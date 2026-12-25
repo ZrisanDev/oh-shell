@@ -33,15 +33,28 @@ running Quickshell instance and ~12× under the 20–60MB target.
 
 ## Known gaps (deferred, by design)
 
-- **Buffer scale**: renders at scale 1; fractional/HiDPI scaling will be
-  blurry. F1 must track `scale_factor_changed` and size buffers by scale.
+- **Buffer scale**: spike renders native 1x (OH_SHELL_SCALE overrides).
+  Scale-2 buffers resample soft through the compositor on scale-1 outputs;
+  F1 must implement per-output scale tracking (`scale_factor_changed`) with
+  native-resolution buffers on HiDPI.
+- **Text raster quality**: swash/cosmic-text AA is slightly softer than
+  Qt's hinted+gamma-corrected raster at 12px (Noto Sans, hinting on).
+  Closing the gap needs stem darkening / gamma-correct coverage blending
+  in our blend stage — F1 rendering work.
 - **Damage granularity**: full-bar `damage_buffer` per draw. Partial damage
   regions are a later optimization once layout is incremental.
 - **Buffer churn**: one pooled buffer per draw; a retained-buffer fast path
   when size is unchanged belongs to F1.
-- **Text metrics**: vertical centering sits a few px low; revisit with real
-  line metrics in F1. Color glyphs (emoji, `Content != Mask`) are skipped.
-- **Clock is UTC** (no chrono dependency in the spike).
+- **Text metrics**: cosmic-text fontdb does not resolve generic families via
+  fontconfig — the family is pinned to "Noto Sans" explicitly. Vertical
+  centering could still be ~1px off vs Qt. Color glyphs (emoji, `Content !=
+  Mask`) are skipped.
+- **Tray, interactions, auto-hide**: the quickshell config's SNI tray,
+  control-center popout, click actions and fullscreen auto-hide are out of
+  spike scope (see S7 deferred list).
+- **Input region**: the whole 40px strip captures pointer input (same as the
+  quickshell PanelWindow). Islands-only input region is F1 polish.
+- **Clock is local time** (chrono); the spike has no TZ-independent tests.
 
 ## Next step (F1, per the inherited build order)
 
