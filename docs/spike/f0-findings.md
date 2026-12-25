@@ -37,10 +37,12 @@ running Quickshell instance and ~12× under the 20–60MB target.
   Scale-2 buffers resample soft through the compositor on scale-1 outputs;
   F1 must implement per-output scale tracking (`scale_factor_changed`) with
   native-resolution buffers on HiDPI.
-- **Text raster quality**: swash/cosmic-text AA is slightly softer than
-  Qt's hinted+gamma-corrected raster at 12px (Noto Sans, hinting on).
-  Closing the gap needs stem darkening / gamma-correct coverage blending
-  in our blend stage — F1 rendering work.
+- **Text raster quality**: RESOLVED for F0 — FreeType + FT_LOAD_TARGET_LIGHT
+  (fontconfig's hintslight) now rasterizes all file-backed fonts; measured
+  'l' stem column at 99% solid coverage. Remaining vs Qt: Qt Quick's
+  distance-field path adds subpixel-positioned edge snapping; ours is
+  classic hinted grayscale (the GTK look). Gamma-correct blending/stem
+  darkening stays optional future work.
 - **Damage granularity**: full-bar `damage_buffer` per draw. Partial damage
   regions are a later optimization once layout is incremental.
 - **Buffer churn**: one pooled buffer per draw; a retained-buffer fast path
