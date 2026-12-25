@@ -3,11 +3,15 @@
 //!
 //! Visual target: the user's running quickshell config — a transparent top
 //! bar with a centered island cluster (workspaces | focused app | hora·fecha)
-//! in Tokyo Night colors. This module is free of Wayland code so drawing
+//! in Tokyo Night colors. Text is rasterized through FreeType with light
+//! hinting (crate::raster) — the Qt/GTK methodology — with a swash fallback.
+//! This module is free of Wayland code so drawing
 //! primitives and pixel conversion can be unit tested without a compositor.
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, SwashCache};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap};
+
+use crate::raster::HintedRaster;
 
 /// Tokyo Night palette used by the quickshell config (RGBA, opaque).
 #[derive(Clone, Copy)]
@@ -61,15 +65,21 @@ pub struct WsChip {
     pub focused: bool,
 }
 
-/// Shared text machinery: cosmic-text font system + swash raster cache.
+/// Shared text machinery: cosmic-text layout + FreeType hinted raster
+/// (swash as fallback for fonts FreeType cannot load from a file).
 pub struct TextEngine {
     font_system: FontSystem,
     swash: SwashCache,
+    db: cosmic_text::fontdb::Database,
+    raster: Option<HintedRaster>,
 }
 
 impl TextEngine {
     pub fn new() -> Self {
-        Self { font_system: FontSystem::new(), swash: SwashCache::new() }
+        let font_system = FontSystem::new();
+        let db = font_system.db().clone();
+        let raster = HintedRaster::new().ok();
+        Self { font_system, swash: SwashCache::new(), db, raster }
     }
 
     /// Width of `text` laid out at the island text size in buffer pixels.
@@ -106,9 +116,58 @@ impl TextEngine {
         let width = pixmap.width();
         let height = pixmap.height();
         let mut canvas = pixmap.data_mut();
+        let pixel_size = (TEXT_SIZE * scale).round() as u32;
         for run in buffer.layout_runs() {
+            // Hinted rendering snaps to integer positions: round the baseline
+            // once per run, like GTK/Qt do.
+            let baseline = (y_top + run.line_y).round() as i32;
             for glyph in run.glyphs {
-                // physical() expects the offset of the line's top edge.
+                let px = glyph.physical((x, 0.0), 1.0).x;
+
+                // FreeType hinted path — the quickshell/GTK methodology.
+                if let (Some(raster), Some(info)) =
+                    (self.raster.as_mut(), self.db.face(glyph.font_id))
+                {
+                    let source = match &info.source {
+                        cosmic_text::fontdb::Source::File(path) => Some(path),
+                        cosmic_text::fontdb::Source::SharedFile(path, _) => Some(path),
+                        cosmic_text::fontdb::Source::Binary(_) => None,
+                    };
+                    if let Some(path) = source {
+                        if let Some(g) =
+                            raster.glyph(path, info.index, glyph.glyph_id, pixel_size)
+                        {
+                            let ox = px + g.left;
+                            let oy = baseline - g.top;
+                            for row in 0..g.height {
+                                let py = oy + row as i32;
+                                if py < 0 || py >= height as i32 {
+                                    continue;
+                                }
+                                for col in 0..g.width {
+                                    let cxx = ox + col as i32;
+                                    if cxx < 0 || cxx >= width as i32 {
+                                        continue;
+                                    }
+                                    let coverage = g.coverage[row * g.width + col] as u32;
+                                    if coverage == 0 {
+                                        continue;
+                                    }
+                                    blend_pixel(
+                                        &mut canvas,
+                                        (cxx as u32, py as u32),
+                                        width,
+                                        color,
+                                        coverage,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                // Swash fallback (unhinted outline rendering).
                 let physical = glyph.physical((x, y_top + run.line_top), 1.0);
                 let Some(image) = self.swash.get_image(&mut self.font_system, physical.cache_key)
                 else {
@@ -342,10 +401,11 @@ mod tests {
         };
         let (cx, cy, _cw, _ch) = draw_bar(&mut pixmap, &mut engine, &model, TOKYO_NIGHT, 1.0);
 
-        // Center of the only chip must be accent-colored.
-        let chip_center_x = (cx + WS_PILL_PAD + CHIP_W / 2.0) as u32;
-        let chip_center_y = (cy + (ISLAND_H - CHIP_H) / 2.0 + CHIP_H / 2.0) as u32;
-        let px = pixmap.pixel(chip_center_x, chip_center_y).expect("pixel");
+        // Solid accent inside the chip, clear of the rounded corners and of
+        // the centered glyph (which hinted rendering may cover).
+        let chip_x = cx + WS_PILL_PAD;
+        let chip_y = cy + (ISLAND_H - CHIP_H) / 2.0;
+        let px = pixmap.pixel((chip_x + 6.0) as u32, (chip_y + 6.0) as u32).expect("pixel");
         assert_eq!([px.red(), px.green(), px.blue()], [122, 162, 247]);
     }
 
@@ -376,5 +436,72 @@ mod tests {
             }
         }
         assert!(text_px > 30, "expected text pixels in time island, got {text_px}");
+    }
+}
+
+#[cfg(test)]
+mod hinted_raster_tests {
+    use super::*;
+
+    /// The whole point of the FreeType path: light hinting snaps vertical
+    /// stems, so the tallest column of a stem glyph must be near-solid
+    /// coverage. Unhinted outlines (swash) spread the same stem over two
+    /// columns of ~50% gray.
+    #[test]
+    fn hinted_stem_is_solid() {
+        let mut fs = FontSystem::new();
+        let attrs = Attrs::new().family(cosmic_text::Family::Name(TEXT_FAMILY));
+        let mut buffer = Buffer::new(&mut fs, Metrics::new(TEXT_SIZE, TEXT_LINE));
+        buffer.set_text("l", &attrs, Shaping::Basic, None);
+        buffer.shape_until_scroll(&mut fs, false);
+        let glyph = buffer.layout_runs().next().expect("run").glyphs[0].clone();
+
+        let mut raster = HintedRaster::new().expect("freetype init");
+        let info = fs.db().face(glyph.font_id).expect("face");
+        let path = match &info.source {
+            cosmic_text::fontdb::Source::File(p) => p.clone(),
+            cosmic_text::fontdb::Source::SharedFile(p, _) => p.clone(),
+            _ => panic!("system Noto Sans should be a file-backed font"),
+        };
+        let g = raster
+            .glyph(&path, info.index, glyph.glyph_id, TEXT_SIZE as u32)
+            .expect("hinted glyph");
+
+        let max_column = (0..g.width)
+            .map(|c| (0..g.height).map(|r| g.coverage[r * g.width + c] as u32).sum::<u32>())
+            .max()
+            .expect("columns");
+        // 12px 'l': stem ~9-11px tall; a snapped column is ~90%+ solid.
+        println!("'l' bitmap {}x{}, max column coverage sum = {max_column}", g.width, g.height);
+        assert!(max_column > 8 * 220, "stem column not solid enough: {max_column}");
+    }
+
+    #[test]
+    fn hinted_text_renders_in_bar() {
+        let mut engine = TextEngine::new();
+        assert!(engine.raster.is_some(), "FreeType must initialize");
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let model = BarModel {
+            workspaces: vec![WsChip { label: "1".into(), focused: true }],
+            focused_app: String::new(),
+            time_text: "10:30".into(),
+            date_text: "lun 25 dic".into(),
+        };
+        let (cx, cy, cw, _ch) = draw_bar(&mut pixmap, &mut engine, &model, TOKYO_NIGHT, 1.0);
+        let mut bright = 0;
+        for py in (cy as u32 + 4)..(cy as u32 + 26) {
+            for px in (cx as u32 + 10)..(cx as u32 + cw as u32 - 10) {
+                if let Some(p) = pixmap.pixel(px, py) {
+                    let rgba = [p.red(), p.green(), p.blue()];
+                    if rgba != [TOKYO_NIGHT.bg[0], TOKYO_NIGHT.bg[1], TOKYO_NIGHT.bg[2]]
+                        && rgba != [TOKYO_NIGHT.hover[0], TOKYO_NIGHT.hover[1], TOKYO_NIGHT.hover[2]]
+                        && p.alpha() > 0
+                    {
+                        bright += 1;
+                    }
+                }
+            }
+        }
+        assert!(bright > 30, "expected text pixels, got {bright}");
     }
 }

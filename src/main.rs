@@ -9,6 +9,8 @@
 
 mod render;
 
+mod raster;
+
 use std::io::{BufRead, BufReader};
 use std::num::NonZeroU32;
 use std::process::{Command, Stdio};
