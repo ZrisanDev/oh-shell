@@ -29,6 +29,10 @@ use smithay_client_toolkit::{
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
+    seat::{
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
     shell::{
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
@@ -40,9 +44,12 @@ use smithay_client_toolkit::{
 };
 use wayland_client::{
     globals::registry_queue_init,
-    protocol::{wl_output, wl_shm, wl_surface},
+    protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     Connection, QueueHandle,
 };
+
+/// Left mouse button (linux input-event-codes).
+const BTN_LEFT: u32 = 0x110;
 
 /// Two full-width slots so one frame can be in flight while the other draws.
 const POOL_SLOTS: u32 = 2;
@@ -103,6 +110,18 @@ fn main() -> Result<()> {
         date_text: String::new(),
         engine: render::TextEngine::new(),
         qh: qh.clone(),
+        seat_state: SeatState::new(&globals, &qh),
+        pointer: None,
+        pointer_pos: (0.0, 0.0),
+        popup_open: false,
+        brightness: 100.0,
+        brightness_pending: false,
+        slider_drag: false,
+        pressed_button: None,
+        hover_hora: false,
+        hover_button: None,
+        last_focus: None,
+        layout: None,
     };
 
     // Discover outputs first so the bar can be pinned to one screen
@@ -131,7 +150,12 @@ fn main() -> Result<()> {
         chosen.as_ref(),
     );
     real_layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
-    real_layer.set_size(0, render::BAR_HEIGHT); // width 0 = full output width
+    let initial_h = if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
+        render::BAR_HEIGHT_POPUP
+    } else {
+        render::BAR_HEIGHT
+    };
+    real_layer.set_size(0, initial_h); // width 0 = full output width
     real_layer.set_exclusive_zone(render::BAR_HEIGHT as i32);
     real_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     // Initial commit without a buffer; the compositor answers with a configure.
@@ -139,6 +163,9 @@ fn main() -> Result<()> {
     state.layer = real_layer; // drops the uncommitted placeholder
 
     // Initial data load, like quickshell's triggeredOnStart handlers.
+    if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
+        state.popup_open = true;
+    }
     refresh_niri_state(&mut state);
     update_clock(&mut state);
 
@@ -167,6 +194,18 @@ fn main() -> Result<()> {
             TimeoutAction::ToDuration(Duration::from_secs(10))
         })
         .map_err(|e| anyhow::anyhow!("failed to register clock timer: {e}"))?;
+
+    // Brightness debounce: 500ms after the last change, apply via gammastep.
+    event_loop
+        .handle()
+        .insert_source(Timer::from_duration(Duration::from_millis(500)), |_, (), state| {
+            if state.brightness_pending {
+                state.brightness_pending = false;
+                spawn_brightness(state.brightness);
+            }
+            TimeoutAction::ToDuration(Duration::from_millis(500))
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register brightness timer: {e}"))?;
 
     loop {
         event_loop
@@ -226,6 +265,8 @@ struct NiriWorkspace {
 #[derive(Deserialize)]
 struct NiriFocusedWindow {
     #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
     app_id: Option<String>,
 }
 
@@ -242,8 +283,23 @@ fn refresh_niri_state(state: &mut Shell) {
         // quickshell config, an absent window must CLEAR the island, not keep
         // the previous app name (stale text drawn over the bar).
         match serde_json::from_slice::<Option<NiriFocusedWindow>>(&output.stdout) {
-            Ok(Some(win)) => state.focused_app = win.app_id.unwrap_or_default(),
-            Ok(None) => state.focused_app = String::new(),
+            Ok(Some(win)) => {
+                state.focused_app = win.app_id.unwrap_or_default();
+                // Focus change closes the popout (quickshell behavior).
+                if win.id != state.last_focus {
+                    if state.last_focus.is_some() && state.popup_open {
+                        state.set_popup_open(false);
+                    }
+                    state.last_focus = win.id;
+                }
+            }
+            Ok(None) => {
+                state.focused_app = String::new();
+                if state.last_focus.is_some() && state.popup_open {
+                    state.set_popup_open(false);
+                }
+                state.last_focus = None;
+            }
             Err(_) => {}
         }
     }
@@ -279,6 +335,31 @@ fn pretty_app(app: &str) -> String {
     }
 }
 
+/// Power actions, button order: logout, moon, reboot, power (shell.qml).
+fn run_power_action(i: usize) {
+    let spawned = match i {
+        0 => Command::new("niri").args(["msg", "action", "quit"]).spawn(),
+        1 => Command::new("systemctl").arg("suspend").spawn(),
+        2 => Command::new("systemctl").arg("reboot").spawn(),
+        _ => Command::new("systemctl").arg("poweroff").spawn(),
+    };
+    if let Err(e) = spawned {
+        eprintln!("power action failed: {e}");
+    }
+}
+
+/// Brightness via the user's exact gammastep pattern (shell.qml
+/// brightDebounce): kill the previous resident daemon, start a new one.
+fn spawn_brightness(value: f32) {
+    let v = format!("{:.2}", value / 100.0);
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "pkill gammastep 2>/dev/null; setsid gammastep -b {v}:{v} -t 6500:6500 -l -34.61:-58.38 >/dev/null 2>&1 < /dev/null &"
+        ))
+        .spawn();
+}
+
 struct Shell {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -303,6 +384,24 @@ struct Shell {
     engine: render::TextEngine,
     scale: u32,
     qh: QueueHandle<Shell>,
+
+    // Pointer + popout state (T9-T11).
+    seat_state: SeatState,
+    pointer: Option<wl_pointer::WlPointer>,
+    /// Last known pointer position in logical surface coords.
+    pointer_pos: (f32, f32),
+    popup_open: bool,
+    brightness: f32,
+    /// Set when brightness changed; the 500ms debounce timer spawns gammastep.
+    brightness_pending: bool,
+    slider_drag: bool,
+    pressed_button: Option<usize>,
+    hover_hora: bool,
+    hover_button: Option<usize>,
+    /// Last focused window id (niri), for close-on-focus-change.
+    last_focus: Option<u64>,
+    /// Hit-test layout of the frame currently on screen.
+    layout: Option<render::BarLayout>,
 }
 
 impl Shell {
@@ -321,6 +420,10 @@ impl Shell {
             focused_app: pretty_app(&self.focused_app),
             time_text: self.time_text.clone(),
             date_text: self.date_text.clone(),
+            popup_open: self.popup_open,
+            brightness: self.brightness,
+            hover_hora: self.hover_hora,
+            hover_button: self.hover_button,
         }
     }
 
@@ -346,13 +449,14 @@ impl Shell {
 
         let mut pixmap =
             tiny_skia::Pixmap::new(width, height).expect("failed to allocate pixmap");
-        render::draw_bar(
+        let layout = render::draw_bar(
             &mut pixmap,
             &mut self.engine,
             &model,
             render::TOKYO_NIGHT,
             scale as f32,
         );
+        self.layout = Some(layout);
         render::rgba_to_bgra(pixmap.data(), canvas);
 
         // Spike debug: OH_SHELL_DUMP=/path.png saves the raw render and exits.
@@ -375,6 +479,116 @@ impl Shell {
             .expect("failed to attach buffer");
         self.layer.commit();
         self.dirty = false;
+    }
+
+    /// Toggles the control-center popout; the layer surface reconfigures to
+    /// 166px (exclusiveZone stays 40 so tiled windows never jump).
+    fn set_popup_open(&mut self, open: bool) {
+        if self.popup_open == open {
+            return;
+        }
+        self.popup_open = open;
+        self.hover_button = None;
+        let h = if open { render::BAR_HEIGHT_POPUP } else { render::BAR_HEIGHT };
+        self.layer.set_size(0, h);
+        self.layer.commit();
+    }
+
+    fn handle_move(&mut self, x: f32, y: f32) {
+        self.pointer_pos = (x, y);
+        let Some(layout) = self.layout.clone() else { return };
+
+        if self.slider_drag {
+            if let Some(popup) = &layout.popup {
+                let v = popup.slider_value_at(x);
+                if v != self.brightness {
+                    self.brightness = v;
+                    self.brightness_pending = true;
+                    self.dirty = true;
+                }
+            }
+        }
+
+        let new_hover_hora = render::rect_contains(layout.time_pill, x, y) && !self.slider_drag;
+        let new_hover_button = if self.popup_open {
+            layout.popup.and_then(|p| p.button_at(x, y))
+        } else {
+            None
+        };
+        if new_hover_hora != self.hover_hora || new_hover_button != self.hover_button {
+            self.hover_hora = new_hover_hora;
+            self.hover_button = new_hover_button;
+            self.dirty = true;
+        }
+        if self.dirty && !self.frame_pending {
+            self.draw();
+        }
+    }
+
+    fn handle_press(&mut self) {
+        let (x, y) = self.pointer_pos;
+        let Some(layout) = self.layout.clone() else { return };
+
+        if self.popup_open {
+            if let Some(popup) = &layout.popup {
+                if let Some(i) = popup.button_at(x, y) {
+                    self.pressed_button = Some(i);
+                    return;
+                }
+                let (gx, gy, gw, gh) = popup.groove;
+                let band = popup.handle_r + 4.0;
+                if x >= gx && x <= gx + gw && y >= gy - band && y <= gy + gh + band {
+                    self.slider_drag = true;
+                    let v = popup.slider_value_at(x);
+                    if v != self.brightness {
+                        self.brightness = v;
+                        self.brightness_pending = true;
+                        self.dirty = true;
+                        if !self.frame_pending {
+                            self.draw();
+                        }
+                    }
+                    return;
+                }
+                // Inside the popout: consumed, nothing closes.
+                if render::rect_contains(popup.rect, x, y) {
+                    return;
+                }
+            }
+        }
+
+        if render::rect_contains(layout.time_pill, x, y) {
+            self.set_popup_open(!self.popup_open);
+            return;
+        }
+        if render::rect_contains(layout.ws_pill, x, y)
+            || layout.app_pill.is_some_and(|r| render::rect_contains(r, x, y))
+        {
+            return; // islands consume clicks (no actions yet)
+        }
+        // Bar strip outside any island: the click-catcher closes the popout.
+        if self.popup_open {
+            self.set_popup_open(false);
+        }
+    }
+
+    fn handle_release(&mut self) {
+        if self.slider_drag {
+            self.slider_drag = false;
+            self.brightness_pending = true; // trailing gammastep spawn
+            return;
+        }
+        if let Some(i) = self.pressed_button.take() {
+            let (x, y) = self.pointer_pos;
+            let still_inside = self
+                .layout
+                .as_ref()
+                .and_then(|l| l.popup.as_ref())
+                .is_some_and(|p| p.button_at(x, y) == Some(i));
+            if still_inside {
+                run_power_action(i);
+            }
+        }
     }
 }
 
@@ -429,6 +643,82 @@ impl CompositorHandler for Shell {
         _surface: &wl_surface::WlSurface,
         _output: &wl_output::WlOutput,
     ) {
+    }
+}
+
+impl SeatHandler for Shell {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            self.pointer.take().unwrap().release();
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for Shell {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if &event.surface != self.layer.wl_surface() {
+                continue;
+            }
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.handle_move(event.position.0 as f32, event.position.1 as f32);
+                }
+                PointerEventKind::Press { button, .. } => {
+                    if button == BTN_LEFT {
+                        self.handle_press();
+                    }
+                }
+                PointerEventKind::Release { button, .. } => {
+                    if button == BTN_LEFT {
+                        self.handle_release();
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    if self.hover_hora || self.hover_button.is_some() {
+                        self.hover_hora = false;
+                        self.hover_button = None;
+                        self.dirty = true;
+                        if !self.frame_pending {
+                            self.draw();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
