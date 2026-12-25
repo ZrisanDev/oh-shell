@@ -1,110 +1,283 @@
-//! Software rendering for the F0 spike bar: tiny-skia canvas + cosmic-text
+//! Software rendering for the spike bar: tiny-skia canvas + cosmic-text
 //! layout, rasterized into an shm-mapped canvas.
 //!
-//! This module is free of Wayland code so the drawing primitives and the
-//! pixel-format conversion can be unit tested without a compositor.
+//! Visual target: the user's running quickshell config — a transparent top
+//! bar with a centered island cluster (workspaces | focused app | hora·fecha)
+//! in Tokyo Night colors. This module is free of Wayland code so drawing
+//! primitives and pixel conversion can be unit tested without a compositor.
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, SwashCache};
-use tiny_skia::Pixmap;
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap};
 
-/// Bar colors (RGBA, 0-255 per channel).
+/// Tokyo Night palette used by the quickshell config (RGBA, opaque).
 #[derive(Clone, Copy)]
 pub struct Colors {
     pub bg: [u8; 4],
     pub fg: [u8; 4],
+    pub accent: [u8; 4],
+    pub hover: [u8; 4],
 }
 
-/// Spike palette: dark slate background, near-white foreground.
-pub const SPIKE_COLORS: Colors = Colors {
-    bg: [24, 26, 37, 255],
-    fg: [225, 229, 244, 255],
+pub const TOKYO_NIGHT: Colors = Colors {
+    bg: [26, 27, 38, 255],     // #1a1b26
+    fg: [192, 202, 245, 255],  // #c0caf5
+    accent: [122, 162, 247, 255], // #7aa2f7
+    hover: [47, 51, 77, 255],  // #2f334d
 };
 
-/// Font metrics for the spike bar (px).
-const FONT_SIZE: f32 = 14.0;
-const LINE_HEIGHT: f32 = 20.0;
+/// Geometry copied from the quickshell shell.qml (logical pixels).
+pub const BAR_HEIGHT: u32 = 40;
+const ISLAND_Y: f32 = 5.0;
+const ISLAND_H: f32 = 30.0;
+const ISLAND_SPACING: f32 = 10.0;
+const PILL_RADIUS: f32 = 15.0;
+const WS_PILL_PAD: f32 = 10.0;
+const TEXT_PILL_PAD: f32 = 14.0;
+const CHIP_W: f32 = 26.0;
+const CHIP_H: f32 = 20.0;
+const CHIP_RADIUS: f32 = 10.0;
+const CHIP_GAP: f32 = 4.0;
+const TEXT_SIZE: f32 = 12.0;
+const TEXT_LINE: f32 = 16.0;
+/// Matches the Qt/fontconfig default (quickshell's font). cosmic-text's
+/// fontdb does not resolve generic families via fontconfig and falls back to
+/// a wider default font, which changes metrics and blurs at 12px.
+const TEXT_FAMILY: &str = "Noto Sans";
 
-/// Draws the spike bar: opaque background with `label` vertically centered,
-/// left-padded by `pad` pixels.
-pub fn draw_bar(
-    pixmap: &mut Pixmap,
-    font_system: &mut FontSystem,
-    swash: &mut SwashCache,
-    label: &str,
-    colors: Colors,
-    pad: u32,
-) {
-    let width = pixmap.width();
-    let height = pixmap.height();
-    pixmap.fill(tiny_skia::Color::from_rgba8(
-        colors.bg[0],
-        colors.bg[1],
-        colors.bg[2],
-        colors.bg[3],
-    ));
+/// What the bar shows this frame; computed by main from live data.
+pub struct BarModel {
+    /// One chip per workspace of the bar's output.
+    pub workspaces: Vec<WsChip>,
+    /// Capitalized app_id of the focused window; empty hides the island.
+    pub focused_app: String,
+    /// "HH:mm"
+    pub time_text: String,
+    /// "lun 25 dic"
+    pub date_text: String,
+}
 
-    let mut buffer = Buffer::new(font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
-    buffer.set_text(label, &Attrs::new(), Shaping::Basic, None);
-    buffer.shape_until_scroll(font_system, false);
+pub struct WsChip {
+    pub label: String,
+    pub focused: bool,
+}
 
-    let mut canvas = pixmap.data_mut();
-    for run in buffer.layout_runs() {
-        // Center the line vertically; line_y is the baseline offset of the run.
-        let y_off = (height as f32 - run.line_height) / 2.0;
-        for glyph in run.glyphs {
-            // physical() expects the offset of the line's top edge; glyph.y is
-            // already relative to the line top, not to the baseline.
-            let physical = glyph.physical((pad as f32, y_off + run.line_top), 1.0);
-            let Some(image) = swash.get_image(font_system, physical.cache_key) else {
-                continue;
-            };
-            // Color (non-mask) glyphs (e.g. emoji) are out of spike scope.
-            if image.content != cosmic_text::SwashContent::Mask {
-                continue;
-            }
-            let place = &image.placement;
-            for row in 0..place.height {
-                let py = physical.y + place.top as i32 + row as i32;
-                if py < 0 || py >= height as i32 {
+/// Shared text machinery: cosmic-text font system + swash raster cache.
+pub struct TextEngine {
+    font_system: FontSystem,
+    swash: SwashCache,
+}
+
+impl TextEngine {
+    pub fn new() -> Self {
+        Self { font_system: FontSystem::new(), swash: SwashCache::new() }
+    }
+
+    /// Width of `text` laid out at the island text size in buffer pixels.
+    fn measure(&mut self, text: &str, scale: f32) -> f32 {
+        let attrs = Attrs::new().family(cosmic_text::Family::Name(TEXT_FAMILY));
+        let mut buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(TEXT_SIZE * scale, TEXT_LINE * scale),
+        );
+        buffer.set_text(text, &attrs, Shaping::Basic, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        buffer.layout_runs().next().map_or(0.0, |run| run.line_w)
+    }
+
+    /// Draws `text` with its line box starting at (`x`, `y_top`) in buffer
+    /// pixels, alpha-blended over whatever is already on the canvas.
+    fn draw_text(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y_top: f32,
+        scale: f32,
+        color: [u8; 4],
+    ) {
+        let attrs = Attrs::new().family(cosmic_text::Family::Name(TEXT_FAMILY));
+        let mut buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(TEXT_SIZE * scale, TEXT_LINE * scale),
+        );
+        buffer.set_text(text, &attrs, Shaping::Basic, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let width = pixmap.width();
+        let height = pixmap.height();
+        let mut canvas = pixmap.data_mut();
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                // physical() expects the offset of the line's top edge.
+                let physical = glyph.physical((x, y_top + run.line_top), 1.0);
+                let Some(image) = self.swash.get_image(&mut self.font_system, physical.cache_key)
+                else {
                     continue;
+                };
+                if image.content != cosmic_text::SwashContent::Mask {
+                    continue; // color glyphs out of spike scope
                 }
-                for col in 0..place.width {
-                    let px = physical.x + place.left as i32 + col as i32;
-                    if px < 0 || px >= width as i32 {
+                let place = &image.placement;
+                for row in 0..place.height {
+                    let py = physical.y + place.top as i32 + row as i32;
+                    if py < 0 || py >= height as i32 {
                         continue;
                     }
-                    let coverage =
-                        image.data[(row * place.width + col) as usize] as u32;
-                    if coverage == 0 {
-                        continue;
+                    for col in 0..place.width {
+                        let px = physical.x + place.left as i32 + col as i32;
+                        if px < 0 || px >= width as i32 {
+                            continue;
+                        }
+                        let coverage =
+                            image.data[(row * place.width + col) as usize] as u32;
+                        if coverage == 0 {
+                            continue;
+                        }
+                        blend_pixel(&mut canvas, (px as u32, py as u32), width, color, coverage);
                     }
-                    blend_pixel(&mut canvas, (px as u32, py as u32), width, colors, coverage);
                 }
             }
         }
     }
 }
 
-/// Blends one foreground-alpha pixel over the opaque background, writing
-/// premultiplied-safe RGBA into the tiny-skia canvas.
-fn blend_pixel(
-    canvas: &mut [u8],
-    pos: (u32, u32),
-    width: u32,
-    colors: Colors,
-    coverage: u32,
-) {
+/// Blends one opaque-color pixel with `coverage` (0-255) over the canvas,
+/// premultiplied-alpha correct.
+fn blend_pixel(canvas: &mut [u8], pos: (u32, u32), width: u32, color: [u8; 4], coverage: u32) {
     let idx = ((pos.1 * width + pos.0) * 4) as usize;
     let a = coverage;
     let inv = 255 - a;
     for c in 0..3 {
-        canvas[idx + c] = ((colors.fg[c] as u32 * a + colors.bg[c] as u32 * inv) / 255) as u8;
+        canvas[idx + c] = ((color[c] as u32 * a + canvas[idx + c] as u32 * inv) / 255) as u8;
     }
-    canvas[idx + 3] = 255;
+    canvas[idx + 3] = ((255 * a + canvas[idx + 3] as u32 * inv) / 255) as u8;
+}
+
+fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    // Cubic corner constant for a circular quadrant.
+    const K: f32 = 0.552_284_75;
+    let k = r * K;
+    let (x0, y0) = (x, y);
+    let (x1, y1) = (x + w, y + h);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0 + r, y0);
+    pb.line_to(x1 - r, y0);
+    pb.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
+    pb.line_to(x1, y1 - r);
+    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    pb.line_to(x0 + r, y1);
+    pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+    pb.line_to(x0, y0 + r);
+    pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_rounded(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: [u8; 4]) {
+    let Some(path) = rounded_rect(x, y, w, h, r) else { return };
+    let paint = Paint {
+        shader: tiny_skia::Shader::SolidColor(Color::from_rgba8(
+            color[0], color[1], color[2], color[3],
+        )),
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+}
+
+/// One island pill: bg fill + 1px border in the hover color (quickshell look).
+fn draw_pill(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, colors: Colors, radius: f32) {
+    fill_rounded(pixmap, x, y, w, h, radius, colors.hover);
+    fill_rounded(pixmap, x + 1.0, y + 1.0, w - 2.0, h - 2.0, radius - 1.0, colors.bg);
+}
+
+/// Renders the full frame: transparent canvas, centered island cluster.
+/// `scale` is the buffer scale (buffer px = logical px * scale); all quickshell
+/// geometry is defined in logical pixels and multiplied here. Returns the
+/// cluster's bounding box `(x, y, w, h)` in buffer pixels.
+pub fn draw_bar(
+    pixmap: &mut Pixmap,
+    engine: &mut TextEngine,
+    model: &BarModel,
+    colors: Colors,
+    scale: f32,
+) -> (f32, f32, f32, f32) {
+    let s = scale;
+    let bar_w = pixmap.width() as f32;
+    let time_text = format!("{}  ·  {}", model.time_text, model.date_text);
+
+    let island_y = ISLAND_Y * s;
+    let island_h = ISLAND_H * s;
+    let island_spacing = ISLAND_SPACING * s;
+    let pill_radius = PILL_RADIUS * s;
+    let ws_pill_pad = WS_PILL_PAD * s;
+    let text_pill_pad = TEXT_PILL_PAD * s;
+    let chip_w = CHIP_W * s;
+    let chip_h = CHIP_H * s;
+    let chip_radius = CHIP_RADIUS * s;
+    let chip_gap = CHIP_GAP * s;
+
+    let ws_row_w = model.workspaces.len() as f32 * chip_w
+        + model.workspaces.len().saturating_sub(1) as f32 * chip_gap;
+    let ws_pill_w = ws_row_w + ws_pill_pad * 2.0;
+    let app_w = if model.focused_app.is_empty() {
+        0.0
+    } else {
+        engine.measure(&model.focused_app, s) + text_pill_pad * 2.0
+    };
+    let time_w = engine.measure(&time_text, s) + text_pill_pad * 2.0;
+
+    let island_count = 1.0 + f32::from(!model.focused_app.is_empty()) + 1.0;
+    let total = ws_pill_w + app_w + time_w + island_spacing * (island_count - 1.0);
+    let mut x = ((bar_w - total) / 2.0).max(0.0);
+
+    // --- workspaces island ---
+    draw_pill(pixmap, x, island_y, ws_pill_w, island_h, colors, pill_radius);
+    let mut chip_x = x + ws_pill_pad;
+    let chip_y = island_y + (island_h - chip_h) / 2.0;
+    for chip in &model.workspaces {
+        if chip.focused {
+            fill_rounded(pixmap, chip_x, chip_y, chip_w, chip_h, chip_radius, colors.accent);
+        }
+        let label_w = engine.measure(&chip.label, s);
+        let tx = chip_x + (chip_w - label_w) / 2.0;
+        let ty = chip_y + (chip_h - TEXT_LINE * s) / 2.0;
+        let color = if chip.focused { colors.bg } else { colors.fg };
+        engine.draw_text(pixmap, &chip.label, tx, ty, s, color);
+        chip_x += chip_w + chip_gap;
+    }
+    x += ws_pill_w + island_spacing;
+
+    // --- focused app island (hidden when no window is focused) ---
+    if !model.focused_app.is_empty() {
+        draw_pill(pixmap, x, island_y, app_w, island_h, colors, pill_radius);
+        engine.draw_text(
+            pixmap,
+            &model.focused_app,
+            x + text_pill_pad,
+            island_y + (island_h - TEXT_LINE * s) / 2.0,
+            s,
+            colors.fg,
+        );
+        x += app_w + island_spacing;
+    }
+
+    // --- hora · fecha island ---
+    draw_pill(pixmap, x, island_y, time_w, island_h, colors, pill_radius);
+    engine.draw_text(
+        pixmap,
+        &time_text,
+        x + text_pill_pad,
+        island_y + (island_h - TEXT_LINE * s) / 2.0,
+        s,
+        colors.fg,
+    );
+    let cluster_x = ((bar_w - total) / 2.0).max(0.0);
+    (cluster_x, island_y, total, island_h)
 }
 
 /// Converts a premultiplied RGBA8 tiny-skia canvas into little-endian
-/// ARGB8888 byte order (B, G, R, A) for wl_shm buffers.
+/// ARGB8888 byte order (B, G, R, A) for wl_shm buffers. Alpha is preserved.
 pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
     assert_eq!(src.len(), dst.len(), "canvas sizes must match");
     for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
@@ -121,38 +294,87 @@ mod tests {
 
     #[test]
     fn rgba_to_bgra_swaps_channels_and_keeps_alpha() {
-        let src = [1, 2, 3, 4, 200, 100, 50, 255];
-        let mut dst = [0u8; 8];
+        let src = [1, 2, 3, 4, 200, 100, 50, 255, 10, 20, 30, 128];
+        let mut dst = [0u8; 12];
         rgba_to_bgra(&src, &mut dst);
-        assert_eq!(dst, [3, 2, 1, 4, 50, 100, 200, 255]);
+        assert_eq!(dst, [3, 2, 1, 4, 50, 100, 200, 255, 30, 20, 10, 128]);
     }
 
     #[test]
-    fn draw_bar_paints_background_and_text_pixels() {
-        let mut font_system = FontSystem::new();
-        let mut swash = SwashCache::new();
-        let mut pixmap = Pixmap::new(240, 32).expect("pixmap");
+    fn draw_bar_keeps_empty_areas_transparent() {
+        let mut engine = TextEngine::new();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let model = BarModel {
+            workspaces: vec![
+                WsChip { label: "1".into(), focused: true },
+                WsChip { label: "2".into(), focused: false },
+            ],
+            focused_app: String::new(),
+            time_text: "10:30".into(),
+            date_text: "lun 25 dic".into(),
+        };
+        let (cx, cy, cw, ch) = draw_bar(&mut pixmap, &mut engine, &model, TOKYO_NIGHT, 1.0);
 
-        draw_bar(&mut pixmap, &mut font_system, &mut swash, "oh-shell", SPIKE_COLORS, 16);
+        // Cluster bounds sane and centered.
+        assert_eq!((cy, ch), (5.0, 30.0));
+        let centered_left = cx;
+        let centered_right = 400.0 - (cx + cw);
+        assert!((centered_left - centered_right).abs() < 2.0, "not centered: {cx} {cw}");
 
-        let bg = SPIKE_COLORS.bg;
-        let first_pixel = [pixmap.data()[0], pixmap.data()[1], pixmap.data()[2], pixmap.data()[3]];
-        assert_eq!(first_pixel, bg, "top-left pixel must be the background color");
+        // Pill background present inside the time island.
+        let inside = pixmap.pixel((cx + cw - 10.0) as u32, (cy + 15.0) as u32).expect("pixel");
+        assert_eq!([inside.red(), inside.green(), inside.blue(), inside.alpha()], TOKYO_NIGHT.bg);
 
-        let text_pixels = pixmap
-            .data()
-            .chunks_exact(4)
-            .filter(|p| p[0] != bg[0] || p[1] != bg[1] || p[2] != bg[2])
-            .count();
-        assert!(text_pixels > 20, "expected rendered text pixels, got {text_pixels}");
+        // Far-left canvas stays fully transparent (no bar background fill).
+        let corner = pixmap.pixel(2, 2).expect("pixel");
+        assert_eq!(corner.alpha(), 0, "bar background must be transparent");
     }
 
     #[test]
-    fn draw_bar_keeps_alpha_opaque() {
-        let mut font_system = FontSystem::new();
-        let mut swash = SwashCache::new();
-        let mut pixmap = Pixmap::new(100, 24).expect("pixmap");
-        draw_bar(&mut pixmap, &mut font_system, &mut swash, "test", SPIKE_COLORS, 8);
-        assert!(pixmap.data().chunks_exact(4).all(|p| p[3] == 255));
+    fn draw_bar_draws_focused_chip_with_accent() {
+        let mut engine = TextEngine::new();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let model = BarModel {
+            workspaces: vec![WsChip { label: "1".into(), focused: true }],
+            focused_app: String::new(),
+            time_text: "10:30".into(),
+            date_text: "lun 25 dic".into(),
+        };
+        let (cx, cy, _cw, _ch) = draw_bar(&mut pixmap, &mut engine, &model, TOKYO_NIGHT, 1.0);
+
+        // Center of the only chip must be accent-colored.
+        let chip_center_x = (cx + WS_PILL_PAD + CHIP_W / 2.0) as u32;
+        let chip_center_y = (cy + (ISLAND_H - CHIP_H) / 2.0 + CHIP_H / 2.0) as u32;
+        let px = pixmap.pixel(chip_center_x, chip_center_y).expect("pixel");
+        assert_eq!([px.red(), px.green(), px.blue()], [122, 162, 247]);
+    }
+
+    #[test]
+    fn text_is_rendered_inside_time_island() {
+        let mut engine = TextEngine::new();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let model = BarModel {
+            workspaces: vec![],
+            focused_app: String::new(),
+            time_text: "10:30".into(),
+            date_text: "lun 25 dic".into(),
+        };
+        let (cx, cy, cw, _ch) = draw_bar(&mut pixmap, &mut engine, &model, TOKYO_NIGHT, 1.0);
+        // Pixels inside the island that are neither bg nor border => text.
+        let mut text_px = 0;
+        for py in (cy as u32 + 4)..(cy as u32 + 26) {
+            for px in (cx as u32 + 10)..(cx as u32 + cw as u32 - 10) {
+                if let Some(p) = pixmap.pixel(px, py) {
+                    let rgba = [p.red(), p.green(), p.blue()];
+                    if rgba != [TOKYO_NIGHT.bg[0], TOKYO_NIGHT.bg[1], TOKYO_NIGHT.bg[2]]
+                        && rgba != [TOKYO_NIGHT.hover[0], TOKYO_NIGHT.hover[1], TOKYO_NIGHT.hover[2]]
+                        && p.alpha() > 0
+                    {
+                        text_px += 1;
+                    }
+                }
+            }
+        }
+        assert!(text_px > 30, "expected text pixels in time island, got {text_px}");
     }
 }
