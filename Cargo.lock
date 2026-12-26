@@ -817,6 +817,7 @@ dependencies = [
  "cosmic-text",
  "freetype-rs",
  "inotify",
+ "libc",
  "resvg",
  "serde",
  "serde_json",

@@ -1802,6 +1802,12 @@ impl Shell {
         self.dirty = true;
         self.layer.set_size(0, self.bar_height);
         self.layer.commit();
+        // Hand the panel's freed heap pages back to the OS: glibc otherwise
+        // retains them for reuse, holding ~2 MB after panel use. The SCT shm
+        // buffer pool is separate and keeps its mapping (see F5 backlog).
+        unsafe {
+            libc::malloc_trim(0);
+        }
     }
 
     /// Repaints the bar frame (the panel is part of it) after a panel edit.
