@@ -34,6 +34,8 @@ pub const DEFAULT_FONT_SIZE: f64 = 12.0;
 pub struct SettingsState {
     pub notifications_enabled: bool,
     pub tray_menu: bool,
+    /// `[behavior] workspace_click_switch` (F7 S2): chips switch on click.
+    pub workspace_click_switch: bool,
     pub bar_height: f64,
     pub tray_icon_size: f64,
     pub font_size: f64,
@@ -77,6 +79,7 @@ pub fn settings_from_document(document: &Document) -> SettingsState {
     SettingsState {
         notifications_enabled: document.notifications.enabled,
         tray_menu: bool_param("tray", "menu", DEFAULT_TRAY_MENU),
+        workspace_click_switch: document.behavior.workspace_click_switch,
         bar_height: f64::from(document.bar.height),
         tray_icon_size: number_param("tray", "icon_size", DEFAULT_TRAY_ICON_SIZE),
         font_size,
@@ -142,9 +145,13 @@ impl std::error::Error for SettingsError {}
 // Round-trip edits
 // ---------------------------------------------------------------------------
 
-/// The v1 boolean controls: `[notifications] enabled` and `[module.tray] menu`.
-const BOOL_CONTROLS: &[(&str, &str)] =
-    &[("notifications", "enabled"), ("module.tray", "menu")];
+/// The v1 boolean controls: `[notifications] enabled`, `[module.tray] menu`
+/// and `[behavior] workspace_click_switch` (F7).
+const BOOL_CONTROLS: &[(&str, &str)] = &[
+    ("notifications", "enabled"),
+    ("module.tray", "menu"),
+    ("behavior", "workspace_click_switch"),
+];
 
 /// The v1 numeric controls: bar height/gap, tray icon size and font size.
 const NUMBER_CONTROLS: &[(&str, &str)] = &[
@@ -406,6 +413,7 @@ enabled = false # daemon off
             SettingsState {
                 notifications_enabled: false,
                 tray_menu: true,
+                workspace_click_switch: true,
                 bar_height: 40.0,
                 tray_icon_size: 18.0,
                 font_size: 12.0,
@@ -455,6 +463,30 @@ enabled = false # daemon off
         assert!(out.contains("menu = false # right-click menu"));
         assert_only_lines_changed(USER_CONFIG, &out, &["menu"]);
         assert!(!settings_from_document(&parse(&out)).tray_menu);
+    }
+
+    #[test]
+    fn set_bool_writes_click_switch_and_document_reads_it() {
+        // Absent table: the edit creates [behavior] with the key.
+        let text = "# my config\n[bar]\nheight = 40\n";
+        let out =
+            set_bool(text, "behavior", "workspace_click_switch", false).expect("edit applies");
+        assert!(out.contains("workspace_click_switch = false"));
+        let doc = parse(&out);
+        assert!(!doc.behavior.workspace_click_switch);
+        assert!(!settings_from_document(&doc).workspace_click_switch);
+
+        // Flipping back preserves the pre-existing content.
+        let again =
+            set_bool(&out, "behavior", "workspace_click_switch", true).expect("edit applies");
+        assert!(again.contains("workspace_click_switch = true"));
+        assert!(again.contains("# my config"));
+        assert!(settings_from_document(&parse(&again)).workspace_click_switch);
+
+        // Defaults: absent key reads on (matches BehaviorConfig::default).
+        let bare = parse("[bar]\nheight = 40\n");
+        assert!(bare.behavior.workspace_click_switch);
+        assert!(settings_from_document(&bare).workspace_click_switch);
     }
 
     #[test]
@@ -614,6 +646,7 @@ enabled = false # daemon off
             SettingsState {
                 notifications_enabled: true,
                 tray_menu: false,
+                workspace_click_switch: true,
                 bar_height: 48.0,
                 tray_icon_size: 22.0,
                 font_size: 13.0,

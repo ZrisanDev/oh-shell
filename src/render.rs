@@ -1351,7 +1351,7 @@ pub fn draw_menu(
 /// Requested panel size in logical pixels; the layout clamps it to the
 /// output so the surface never asks for more than the compositor can show.
 pub const SETTINGS_PANEL_WIDTH: f32 = 360.0;
-pub const SETTINGS_PANEL_HEIGHT: f32 = 480.0;
+pub const SETTINGS_PANEL_HEIGHT: f32 = 516.0;
 
 /// Total panel height with the "Monitores" section for `output_count`
 /// connected outputs (F6): the fixed v1 panel plus one toggle row per
@@ -1479,16 +1479,22 @@ impl SliderControl {
 pub enum ToggleControl {
     Notifications,
     TrayMenu,
+    /// F7 S2: whether workspace chips switch on click.
+    ClickSwitch,
 }
 
 impl ToggleControl {
-    pub const ALL: [ToggleControl; 2] =
-        [ToggleControl::Notifications, ToggleControl::TrayMenu];
+    pub const ALL: [ToggleControl; 3] = [
+        ToggleControl::Notifications,
+        ToggleControl::TrayMenu,
+        ToggleControl::ClickSwitch,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             ToggleControl::Notifications => "Notificaciones",
             ToggleControl::TrayMenu => "Menú del tray",
+            ToggleControl::ClickSwitch => "Cambio por click",
         }
     }
 
@@ -1497,6 +1503,7 @@ impl ToggleControl {
         match self {
             ToggleControl::Notifications => "notifications",
             ToggleControl::TrayMenu => "module.tray",
+            ToggleControl::ClickSwitch => "behavior",
         }
     }
 
@@ -1505,6 +1512,7 @@ impl ToggleControl {
         match self {
             ToggleControl::Notifications => "enabled",
             ToggleControl::TrayMenu => "menu",
+            ToggleControl::ClickSwitch => "workspace_click_switch",
         }
     }
 
@@ -1512,6 +1520,7 @@ impl ToggleControl {
         match self {
             ToggleControl::Notifications => state.notifications_enabled,
             ToggleControl::TrayMenu => state.tray_menu,
+            ToggleControl::ClickSwitch => state.workspace_click_switch,
         }
     }
 
@@ -1519,6 +1528,7 @@ impl ToggleControl {
         match self {
             ToggleControl::Notifications => state.notifications_enabled = value,
             ToggleControl::TrayMenu => state.tray_menu = value,
+            ToggleControl::ClickSwitch => state.workspace_click_switch = value,
         }
     }
 }
@@ -1709,7 +1719,7 @@ pub fn layout_settings_panel(bounds: (f32, f32), output_bars: &[(String, bool)])
     }
     y += PANEL_SECTION_GAP;
 
-    // "Comportamiento": two toggles.
+    // "Comportamiento": toggles (v1 bool controls).
     headers.push(((left, y), "Comportamiento"));
     y += PANEL_HEADER_HEIGHT + PANEL_HEADER_GAP;
     for (index, control) in ToggleControl::ALL.into_iter().enumerate() {
