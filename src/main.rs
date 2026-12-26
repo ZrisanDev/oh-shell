@@ -270,35 +270,18 @@ fn main() -> Result<()> {
     let layer_shell = LayerShell::bind(&globals, &qh).context("wlr-layer-shell unavailable")?;
     let shm = Shm::bind(&globals, &qh).context("wl_shm unavailable")?;
 
-    let surface = compositor.create_surface(&qh);
-    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("oh-shell"), None);
-    // Placeholder: created uncommitted so outputs can be discovered below;
-    // the real layer surface replaces it once a target output is chosen.
-
-    // Sized to the bar canvas, not panel-max: shm pages become resident once
-    // written and SCT pools are grow-only, so panel-height headroom would sit
-    // in RSS forever. Panel draws grow the pool automatically;
-    // close_settings_panel swaps it back down (see pending_pool_shrink).
-    let pool = SlotPool::new(
-        (MAX_POOL_WIDTH * bar_height * 4 * POOL_SLOTS * scale) as usize,
-        &shm,
-    )
-    .context("failed to create shm pool")?;
+    // Bar surfaces are created after the output-discovery roundtrip below:
+    // one per connected output (F5 S2).
 
     let mut state = Shell {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
         shm,
-        pool,
-        pending_pool_shrink: None,
-        layer,
-        width: 1,
-        height: bar_height,
+        bars: Vec::new(),
+        active_bar: 0,
+        popup_bar: 0,
         scale,
-        dirty: true,
-        frame_pending: false,
         exit_requested: false,
-        bar_output: None,
         workspaces: Vec::new(),
         focused_app: String::new(),
         windows: std::collections::HashMap::new(),
@@ -327,7 +310,6 @@ fn main() -> Result<()> {
         hover_hora: false,
         hover_button: None,
         last_focus: None,
-        layout: None,
         tray_items: Vec::new(),
         tray_activator: spawn_tray_activator(),
         menu_worker,
@@ -347,54 +329,48 @@ fn main() -> Result<()> {
         notification_commands: None,
     };
 
-    // Discover outputs first so the bar can be pinned to one screen
-    // (the quickshell config pins itself to DP-2; we take OH_SHELL_OUTPUT).
+    // Discover outputs first: one bar per connected output (F5 S2).
+    // OH_SHELL_OUTPUT pins the set to one named output (unset = all).
     event_queue.roundtrip(&mut state).context("initial roundtrip failed")?;
     let wanted = std::env::var("OH_SHELL_OUTPUT").ok();
-    let chosen: Option<wl_output::WlOutput> = match wanted.as_deref() {
-        Some(name) => state
-            .output_state
-            .outputs()
-            .find(|o| state.output_state.info(o).and_then(|i| i.name).as_deref() == Some(name))
-            .or_else(|| state.output_state.outputs().next()),
-        None => None, // compositor's choice
-    };
-    if let Some(out) = chosen.as_ref() {
-        let name = state.output_state.info(out).and_then(|i| i.name);
-        eprintln!("bar output: {}", name.unwrap_or_default());
+    let wanted = wanted.as_deref();
+    let mut outputs: Vec<wl_output::WlOutput> = state
+        .output_state
+        .outputs()
+        .filter(|o| {
+            wanted.map_or(true, |name| {
+                state.output_state.info(o).and_then(|i| i.name).as_deref() == Some(name)
+            })
+        })
+        .collect();
+    if outputs.is_empty() {
+        // A missing named output (or no outputs yet): fall back to one
+        // compositor-chosen bar, like the spike did.
+        outputs = state.output_state.outputs().take(1).collect();
     }
-
-    let real_surface = compositor.create_surface(&qh);
-    let real_layer = layer_shell.create_layer_surface(
-        &qh,
-        real_surface,
-        Layer::Top,
-        Some("oh-shell"),
-        chosen.as_ref(),
-    );
-    real_layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
-    let initial_h = if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
-        render::BAR_HEIGHT_POPUP
-    } else {
-        bar_height
-    };
-    real_layer.set_size(0, initial_h); // width 0 = full output width
-    real_layer.set_exclusive_zone(bar_height as i32);
-    real_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-    // Initial commit without a buffer; the compositor answers with a configure.
-    real_layer.commit();
-    state.layer = real_layer; // drops the uncommitted placeholder
+    if outputs.is_empty() {
+        // No outputs reported at all: one unanchored bar; its output arrives
+        // via surface_enter.
+        eprintln!("bar output: (compositor choice)");
+        create_bar(&mut state, &qh, &compositor, &layer_shell, None)?;
+    }
+    for output in &outputs {
+        let name = state.output_state.info(output).and_then(|i| i.name);
+        eprintln!("bar output: {}", name.unwrap_or_default());
+        create_bar(&mut state, &qh, &compositor, &layer_shell, Some(output))?;
+    }
 
     // Notification banner: a second, simpler layer surface, created only when
     // the opt-in gate is on. It stays uncommitted until a notification arrives.
     if state.bar_config.theme.notifications.enabled {
+        let banner_output = state.bars.first().and_then(|bar| bar.output.clone());
         let banner_surface = compositor.create_surface(&qh);
         let banner_layer = layer_shell.create_layer_surface(
             &qh,
             banner_surface,
             Layer::Top,
             Some("oh-shell-notification"),
-            chosen.as_ref(),
+            banner_output.as_ref(),
         );
         banner_layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
         banner_layer.set_margin(8, 8, 8, 8);
@@ -421,7 +397,7 @@ fn main() -> Result<()> {
     update_clock(&mut state);
 
     // Kept for surfaces created after startup: the tray menu popup.
-    state.target_output = chosen;
+    state.target_output = state.bars.first().and_then(|bar| bar.output.clone());
     state.compositor = Some(compositor);
     state.layer_shell = Some(layer_shell);
 
@@ -836,6 +812,53 @@ fn spawn_menu_watch(
     });
 }
 
+/// Creates one bar layer surface on `output` (None = compositor's choice)
+/// and appends its state. The pool is sized to the bar canvas, not
+/// panel-max: shm pages become resident once written and SCT pools are
+/// grow-only, so panel-height headroom would sit in RSS forever. Panel
+/// draws grow the pool automatically; close_settings_panel swaps it back
+/// down (see pending_pool_shrink).
+fn create_bar(
+    state: &mut Shell,
+    qh: &QueueHandle<Shell>,
+    compositor: &CompositorState,
+    layer_shell: &LayerShell,
+    output: Option<&wl_output::WlOutput>,
+) -> Result<()> {
+    let surface = compositor.create_surface(qh);
+    let layer = layer_shell.create_layer_surface(qh, surface, Layer::Top, Some("oh-shell"), output);
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+    let initial_h = if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
+        render::BAR_HEIGHT_POPUP
+    } else {
+        state.bar_height
+    };
+    layer.set_size(0, initial_h); // width 0 = full output width
+    layer.set_exclusive_zone(state.bar_height as i32);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    // Initial commit without a buffer; the compositor answers with a configure.
+    layer.commit();
+    let output_name = output.and_then(|o| state.output_state.info(o).and_then(|i| i.name));
+    let pool = SlotPool::new(
+        (MAX_POOL_WIDTH * state.bar_height * 4 * POOL_SLOTS * state.scale) as usize,
+        &state.shm,
+    )
+    .context("failed to create shm pool")?;
+    state.bars.push(BarState {
+        output: output.cloned(),
+        output_name,
+        layer,
+        pool,
+        pending_pool_shrink: None,
+        width: 1,
+        height: state.bar_height,
+        dirty: true,
+        frame_pending: false,
+        layout: None,
+    });
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct NiriWorkspace {
     #[serde(default)]
@@ -889,8 +912,8 @@ fn snapshot_niri_state(state: &mut Shell) {
                 .unwrap_or_default();
         }
     }
-    state.dirty = true;
-    if !state.frame_pending {
+    state.dirty_all();
+    if !state.any_frame_pending() {
         state.draw();
     }
 }
@@ -942,8 +965,8 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
         | niri::NiriEvent::FocusedOutputChanged(_)
         | niri::NiriEvent::OutputsChanged(_) => {}
     }
-    state.dirty = true;
-    if !state.frame_pending {
+    state.dirty_all();
+    if !state.any_frame_pending() {
         state.draw();
     }
 }
@@ -980,8 +1003,8 @@ fn apply_focus_change(state: &mut Shell, id: Option<u64>) {
         state.close_menu();
         state.last_focus = id;
     }
-    state.dirty = true;
-    if !state.frame_pending {
+    state.dirty_all();
+    if !state.any_frame_pending() {
         state.draw();
     }
 }
@@ -997,8 +1020,8 @@ fn update_clock(state: &mut Shell) {
     );
     state.time_text = now.format("%H:%M").to_string();
     state.date_text = date_text;
-    state.dirty = true;
-    if !state.frame_pending {
+    state.dirty_all();
+    if !state.any_frame_pending() {
         state.draw();
     }
 }
@@ -1072,25 +1095,40 @@ fn read_config_text(path: &str) -> Option<String> {
     }
 }
 
-struct Shell {
-    registry_state: RegistryState,
-    output_state: OutputState,
-    shm: Shm,
+/// One bar surface: everything that exists per connected output (F5 S2).
+/// Data (workspaces, windows, clock, tray) stays global on `Shell` and is
+/// filtered per bar at draw time; gestures are serial (one pointer), so
+/// hover/drag/popup state stays global, tagged to `active_bar`/`popup_bar`.
+struct BarState {
+    output: Option<wl_output::WlOutput>,
+    output_name: Option<String>,
+    layer: LayerSurface,
     pool: SlotPool,
     /// Size to recreate `pool` at on the next draw (panel-close cleanup).
     pending_pool_shrink: Option<usize>,
-    layer: LayerSurface,
-
     width: u32,
     height: u32,
     /// A draw is owed to the compositor.
     dirty: bool,
     /// A wl_callback frame request is waiting for the compositor's answer.
     frame_pending: bool,
-    /// The compositor closed the layer surface; the loop should exit.
+    /// Hit-test layout of the frame currently on screen.
+    layout: Option<render::BarLayout>,
+}
+
+struct Shell {
+    registry_state: RegistryState,
+    output_state: OutputState,
+    shm: Shm,
+    /// One bar surface per connected output (F5 S2).
+    bars: Vec<BarState>,
+    /// Bar the pointer/gesture currently acts on (gestures are serial).
+    active_bar: usize,
+    /// Bar a popout or the settings panel was opened on.
+    popup_bar: usize,
+    /// The compositor closed the last layer surface; the loop should exit.
     exit_requested: bool,
 
-    bar_output: Option<String>,
     workspaces: Vec<NiriWorkspace>,
     focused_app: String,
     /// Windows known from the niri event stream, keyed by id; the source
@@ -1137,8 +1175,6 @@ struct Shell {
     hover_button: Option<usize>,
     /// Last focused window id (niri), for close-on-focus-change.
     last_focus: Option<u64>,
-    /// Hit-test layout of the frame currently on screen.
-    layout: Option<render::BarLayout>,
     /// Live SNI tray items, in display order.
     tray_items: Vec<tray::TrayItem>,
     /// Request channel of the tray-activation worker (D-Bus off the loop).
@@ -1181,11 +1217,14 @@ struct BannerState {
 }
 
 impl Shell {
-    fn model(&self) -> render::BarModel {
+    /// Per-bar model: workspace chips filtered to this bar's output; the
+    /// clock, focused app and tray stay global across bars (T4 finishes the
+    /// per-output focused app).
+    fn model_for_output(&self, output_name: Option<&str>) -> render::BarModel {
         let local: Vec<render::WsChip> = self
             .workspaces
             .iter()
-            .filter(|ws| self.bar_output.as_deref().is_none_or(|o| ws.output == o))
+            .filter(|ws| output_name.is_none_or(|o| ws.output == o))
             .map(|ws| render::WsChip {
                 label: ws.name.clone().unwrap_or_else(|| ws.idx.to_string()),
                 focused: ws.focused,
@@ -1228,8 +1267,8 @@ impl Shell {
             }
             tray::TrayEvent::Removed(key) => self.tray_items.retain(|item| item.key != key),
         }
-        self.dirty = true;
-        if !self.frame_pending {
+        self.dirty_all();
+        if !self.any_frame_pending() {
             self.draw();
         }
     }
@@ -1342,31 +1381,48 @@ impl Shell {
     /// Renders the bar into a pooled shm buffer and commits it. Arms a frame
     /// callback; when the compositor answers and nothing is dirty, the loop
     /// goes quiet again (zero wakeups between pushes).
+    /// Draws every bar that owes a frame; per-bar dirty gates the work. A
+    /// bar with a frame callback still in flight is skipped (no double-arms).
     fn draw(&mut self) {
-        if self.width <= 1 {
+        let count = self.bars.len();
+        for idx in 0..count {
+            if self.bars[idx].dirty && !self.bars[idx].frame_pending {
+                self.draw_bar_surface(idx);
+            }
+        }
+    }
+
+    /// Draws one bar surface: its own pool, canvas and hit-test layout.
+    fn draw_bar_surface(&mut self, idx: usize) {
+        // Model first: it reads global data; the rest borrows the bar.
+        let output_name = self.bars.get(idx).and_then(|bar| bar.output_name.clone());
+        let model = self.model_for_output(output_name.as_deref());
+        let scale = self.scale;
+        let Some(bar) = self.bars.get_mut(idx) else {
+            return;
+        };
+        if bar.width <= 1 {
             // No real size yet; the first configure triggers the actual draw.
-            self.dirty = true;
+            bar.dirty = true;
             return;
         }
-        let scale = self.scale;
-        let width = self.width * scale; // buffer pixels
-        let height = self.height * scale;
+        let width = bar.width * scale; // buffer pixels
+        let height = bar.height * scale;
         let stride = (width * 4) as i32;
 
         // Swap in the shrunken pool before allocating a frame buffer. Safe
         // here: draw only runs with the previous frame released, so no
         // buffer from the old pool is in flight.
-        if let Some(need) = self.pending_pool_shrink.take() {
+        if let Some(need) = bar.pending_pool_shrink.take() {
             match SlotPool::new(need, &self.shm) {
-                Ok(pool) => self.pool = pool,
+                Ok(pool) => bar.pool = pool,
                 Err(err) => {
                     eprintln!("oh-shell: pool shrink failed ({err}); keeping oversized pool")
                 }
             }
         }
 
-        let model = self.model();
-        let (buffer, canvas) = self
+        let (buffer, canvas) = bar
             .pool
             .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
             .expect("failed to create shm buffer");
@@ -1380,29 +1436,80 @@ impl Shell {
             &self.bar_config,
             scale as f32,
         );
-        self.layout = Some(layout);
+        bar.layout = Some(layout);
         render::rgba_to_bgra(pixmap.data(), canvas);
 
         // Spike debug: OH_SHELL_DUMP=/path.png saves the raw render and exits.
-        if let Ok(path) = std::env::var("OH_SHELL_DUMP") {
-            let png = pixmap.encode_png().expect("failed to encode debug dump");
-            std::fs::write(&path, png).expect("failed to save debug dump");
-            std::process::exit(0);
+        if idx == 0 {
+            if let Ok(path) = std::env::var("OH_SHELL_DUMP") {
+                let png = pixmap.encode_png().expect("failed to encode debug dump");
+                std::fs::write(&path, png).expect("failed to save debug dump");
+                std::process::exit(0);
+            }
         }
 
-        self.layer
+        bar.layer
             .wl_surface()
             .set_buffer_scale(scale as i32);
-        self.layer.wl_surface().damage_buffer(0, 0, width as i32, height as i32);
-        self.frame_pending = true;
-        self.layer
+        bar.layer.wl_surface().damage_buffer(0, 0, width as i32, height as i32);
+        bar.frame_pending = true;
+        bar.layer
             .wl_surface()
-            .frame(&self.qh, FrameCallbackData(self.layer.wl_surface().clone()));
+            .frame(&self.qh, FrameCallbackData(bar.layer.wl_surface().clone()));
         buffer
-            .attach_to(self.layer.wl_surface())
+            .attach_to(bar.layer.wl_surface())
             .expect("failed to attach buffer");
-        self.layer.commit();
-        self.dirty = false;
+        bar.layer.commit();
+        bar.dirty = false;
+    }
+
+    /// Marks every bar dirty (a global data change: clock, tray, niri event).
+    fn dirty_all(&mut self) {
+        for bar in &mut self.bars {
+            bar.dirty = true;
+        }
+    }
+
+    fn any_frame_pending(&self) -> bool {
+        self.bars.iter().any(|bar| bar.frame_pending)
+    }
+
+    /// Marks the bar under the pointer dirty (hover, drags, panel edits).
+    fn mark_active_dirty(&mut self) {
+        if let Some(bar) = self.bars.get_mut(self.active_bar) {
+            bar.dirty = true;
+        }
+    }
+
+    /// Redraws the active bar when it owes a frame (old dirty+draw pair,
+    /// scoped to the bar the gesture is on).
+    fn maybe_draw_active(&mut self) {
+        let (dirty, pending) = match self.bars.get(self.active_bar) {
+            Some(bar) => (bar.dirty, bar.frame_pending),
+            None => return,
+        };
+        if dirty && !pending {
+            self.draw_bar_surface(self.active_bar);
+        }
+    }
+
+    fn bar_index_by_surface(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
+        self.bars
+            .iter()
+            .position(|bar| bar.layer.wl_surface().id() == surface.id())
+    }
+
+    fn bar_index_by_layer(&self, layer: &LayerSurface) -> Option<usize> {
+        self.bars
+            .iter()
+            .position(|bar| bar.layer.wl_surface().id() == layer.wl_surface().id())
+    }
+
+    /// Hit-test layout of the frame on screen for the active bar.
+    fn active_layout(&self) -> Option<render::BarLayout> {
+        self.bars
+            .get(self.active_bar)
+            .and_then(|bar| bar.layout.clone())
     }
 
     /// Toggles the control-center popout; the layer surface reconfigures to
@@ -1420,9 +1527,16 @@ impl Shell {
         }
         self.popup_open = open;
         self.hover_button = None;
+        if open {
+            // The popout belongs to the bar under the pointer; later closes
+            // (also event-driven ones) reconfigure that same surface.
+            self.popup_bar = self.active_bar;
+        }
         let h = if open { render::BAR_HEIGHT_POPUP } else { self.bar_height };
-        self.layer.set_size(0, h);
-        self.layer.commit();
+        if let Some(bar) = self.bars.get(self.popup_bar) {
+            bar.layer.set_size(0, h);
+            bar.layer.commit();
+        }
     }
 
     fn handle_move(&mut self, x: f32, y: f32) {
@@ -1433,7 +1547,7 @@ impl Shell {
             }
             return;
         }
-        let Some(layout) = self.layout.clone() else { return };
+        let Some(layout) = self.active_layout() else { return };
 
         if self.slider_drag {
             if let Some(popup) = &layout.popup {
@@ -1441,7 +1555,7 @@ impl Shell {
                 if v != self.brightness {
                     self.brightness = v;
                     self.brightness_pending = true;
-                    self.dirty = true;
+                    self.mark_active_dirty();
                 }
             }
         }
@@ -1455,11 +1569,9 @@ impl Shell {
         if new_hover_hora != self.hover_hora || new_hover_button != self.hover_button {
             self.hover_hora = new_hover_hora;
             self.hover_button = new_hover_button;
-            self.dirty = true;
+            self.mark_active_dirty();
         }
-        if self.dirty && !self.frame_pending {
-            self.draw();
-        }
+        self.maybe_draw_active();
     }
 
     fn handle_press(&mut self) {
@@ -1468,7 +1580,7 @@ impl Shell {
             // The panel is part of this surface: clicks inside its rect go to
             // the panel controls first; anything else consumes the click and
             // closes it (the bar shrinks back to its running height).
-            let panel = self.layout.as_ref().and_then(|l| l.settings.clone());
+            let panel = self.active_layout().and_then(|l| l.settings.clone());
             if let Some(panel) = panel {
                 if render::rect_contains(panel.rect(), x, y) {
                     self.settings_press(x, y);
@@ -1483,7 +1595,7 @@ impl Shell {
             self.close_menu();
             return;
         }
-        let Some(layout) = self.layout.clone() else { return };
+        let Some(layout) = self.active_layout() else { return };
 
         if self.popup_open {
             if let Some(popup) = &layout.popup {
@@ -1499,10 +1611,8 @@ impl Shell {
                     if v != self.brightness {
                         self.brightness = v;
                         self.brightness_pending = true;
-                        self.dirty = true;
-                        if !self.frame_pending {
-                            self.draw();
-                        }
+                        self.mark_active_dirty();
+                        self.maybe_draw_active();
                     }
                     return;
                 }
@@ -1555,9 +1665,8 @@ impl Shell {
         if let Some(i) = self.pressed_button.take() {
             let (x, y) = self.pointer_pos;
             let still_inside = self
-                .layout
-                .as_ref()
-                .and_then(|l| l.popup.as_ref())
+                .active_layout()
+                .and_then(|l| l.popup)
                 .is_some_and(|p| p.button_at(x, y) == Some(i));
             if still_inside {
                 if i == render::GEAR_BUTTON {
@@ -1601,7 +1710,7 @@ impl Shell {
         let height_changed = config.theme.bar_height != self.bar_height;
         self.bar_config = config;
         self.bar_height = self.bar_config.theme.bar_height;
-        self.dirty = true;
+        self.dirty_all();
         if height_changed {
             // The surface size is part of the config: reconfigure and let the
             // compositor's configure redraw at the new height.
@@ -1612,10 +1721,15 @@ impl Shell {
             } else {
                 self.bar_height
             };
-            self.layer.set_size(0, height);
-            self.layer.set_exclusive_zone(self.bar_height as i32);
-            self.layer.commit();
-        } else if !self.frame_pending {
+            let count = self.bars.len();
+            for idx in 0..count {
+                if let Some(bar) = self.bars.get(idx) {
+                    bar.layer.set_size(0, height);
+                    bar.layer.set_exclusive_zone(self.bar_height as i32);
+                    bar.layer.commit();
+                }
+            }
+        } else if !self.any_frame_pending() {
             self.draw();
         }
         // A reload can come from the panel's own write: refresh the displayed
@@ -1874,7 +1988,7 @@ impl Shell {
             return;
         }
         let (x, y) = self.pointer_pos;
-        let tray_key = self.layout.as_ref().and_then(|layout| {
+        let tray_key = self.active_layout().and_then(|layout| {
             layout
                 .tray_icons
                 .iter()
@@ -1900,9 +2014,12 @@ impl Shell {
         self.settings.open = true;
         self.settings.drag = None;
         self.refresh_settings_view();
-        self.dirty = true;
-        self.layer.set_size(0, render::BAR_HEIGHT_SETTINGS);
-        self.layer.commit();
+        self.popup_bar = self.active_bar;
+        self.mark_active_dirty();
+        if let Some(bar) = self.bars.get(self.popup_bar) {
+            bar.layer.set_size(0, render::BAR_HEIGHT_SETTINGS);
+            bar.layer.commit();
+        }
     }
 
     /// Closes the panel; the bar surface shrinks back to the running height.
@@ -1912,9 +2029,11 @@ impl Shell {
         }
         self.settings.open = false;
         self.settings.drag = None;
-        self.dirty = true;
-        self.layer.set_size(0, self.bar_height);
-        self.layer.commit();
+        self.mark_active_dirty();
+        if let Some(bar) = self.bars.get(self.popup_bar) {
+            bar.layer.set_size(0, self.bar_height);
+            bar.layer.commit();
+        }
         // Hand the panel's freed heap pages back to the OS: glibc otherwise
         // retains them for reuse, holding ~2 MB after panel use. The shm
         // side is handled below via the pool swap.
@@ -1925,28 +2044,30 @@ impl Shell {
         // (MAX_POOL_WIDTH x BAR_HEIGHT_SETTINGS) and SCT pools are grow-only
         // (RawPool::resize ignores shrinks), so once the panel canvas touches
         // those pages they stay resident until the pool itself is replaced.
-        // draw() consumes this before its next buffer allocation.
-        let need = (self.width
-            * self.scale
-            * (self.bar_height * self.scale)
-            * 4
-            * POOL_SLOTS) as usize;
-        if self.pool.len() > need {
-            self.pending_pool_shrink = Some(need);
+        // draw() consumes this before its next buffer allocation. The target
+        // is the bar-canvas byte size: buffer width × buffer height × 4B ×
+        // slots (both dimensions in buffer pixels, hence the two scales).
+        if let Some(bar) = self.bars.get_mut(self.popup_bar) {
+            let need = (bar.width
+                * self.scale
+                * (self.bar_height * self.scale)
+                * 4
+                * POOL_SLOTS) as usize;
+            if bar.pool.len() > need {
+                bar.pending_pool_shrink = Some(need);
+            }
         }
     }
 
     /// Repaints the bar frame (the panel is part of it) after a panel edit.
     fn redraw_bar(&mut self) {
-        self.dirty = true;
-        if !self.frame_pending {
-            self.draw();
-        }
+        self.mark_active_dirty();
+        self.maybe_draw_active();
     }
 
     /// Panel geometry from the last bar frame, in bar-canvas coordinates.
     fn settings_layout(&self) -> Option<render::SettingsLayout> {
-        self.layout.as_ref()?.settings.clone()
+        self.active_layout()?.settings.clone()
     }
 
     /// Drag update: the visual value follows the pointer immediately and the
@@ -2188,7 +2309,10 @@ impl Shell {
     /// The height is unknown only before the output reports its mode; the menu
     /// then clamps horizontally and keeps the click's y.
     fn output_size(&self) -> (f32, f32) {
-        let wanted = self.bar_output.as_deref();
+        let wanted = self
+            .bars
+            .get(self.active_bar)
+            .and_then(|bar| bar.output_name.as_deref());
         for output in self.output_state.outputs() {
             let Some(info) = self.output_state.info(&output) else {
                 continue;
@@ -2200,7 +2324,7 @@ impl Shell {
                 return (width as f32, height as f32);
             }
         }
-        (self.width as f32, f32::INFINITY)
+        (self.bars.first().map_or(1, |bar| bar.width) as f32, f32::INFINITY)
     }
 }
 
@@ -2231,8 +2355,17 @@ impl CompositorHandler for Shell {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        self.frame_pending = false;
-        if self.dirty {
+        let Some(idx) = self.bar_index_by_surface(_surface) else {
+            return;
+        };
+        self.bars[idx].frame_pending = false;
+        if self.bars[idx].dirty {
+            self.draw_bar_surface(idx);
+        }
+        // Bars marked dirty while this frame was in flight draw now; without
+        // the sweep they would wait for the next event. draw() skips any bar
+        // whose own frame callback is still pending.
+        if self.bars.iter().any(|bar| bar.dirty) {
             self.draw();
         }
         // Not dirty: do not re-arm. The loop goes quiet until the next push.
@@ -2245,7 +2378,17 @@ impl CompositorHandler for Shell {
         _surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
-        self.bar_output = self.output_state.info(output).and_then(|info| info.name);
+        let name = self.output_state.info(output).and_then(|info| info.name);
+        let output = output.clone();
+        if let Some(bar) = self
+            .bars
+            .iter_mut()
+            .find(|bar| bar.layer.wl_surface().id() == _surface.id())
+        {
+            bar.output = Some(output);
+            bar.output_name = name;
+            bar.dirty = true; // its workspace set may differ from other outputs
+        }
     }
 
     fn surface_leave(
@@ -2334,9 +2477,10 @@ impl PointerHandler for Shell {
                 }
                 continue;
             }
-            if event.surface.id() != self.layer.wl_surface().id() {
+            let Some(bar_idx) = self.bar_index_by_surface(&event.surface) else {
                 continue;
-            }
+            };
+            self.active_bar = bar_idx;
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.handle_move(event.position.0 as f32, event.position.1 as f32);
@@ -2360,10 +2504,8 @@ impl PointerHandler for Shell {
                     if self.hover_hora || self.hover_button.is_some() {
                         self.hover_hora = false;
                         self.hover_button = None;
-                        self.dirty = true;
-                        if !self.frame_pending {
-                            self.draw();
-                        }
+                        self.mark_active_dirty();
+                        self.maybe_draw_active();
                     }
                 }
                 _ => {}
@@ -2398,6 +2540,27 @@ impl LayerShellHandler for Shell {
             self.banner_layer = None;
             self.banner = None;
             self.banner_configured = None;
+            return;
+        }
+        if let Some(idx) = self.bar_index_by_layer(layer) {
+            self.bars.remove(idx);
+            if self.active_bar >= self.bars.len() {
+                self.active_bar = self.bars.len().saturating_sub(1);
+            }
+            if self.popup_bar >= self.bars.len() {
+                self.popup_bar = self.bars.len().saturating_sub(1);
+                if self.popup_open {
+                    self.popup_open = false;
+                }
+                if self.settings.open {
+                    self.settings.open = false;
+                    self.settings.drag = None;
+                }
+            }
+            if self.bars.is_empty() {
+                // Last output gone: nothing left to render.
+                self.exit_requested = true;
+            }
             return;
         }
         self.exit_requested = true;
@@ -2436,11 +2599,18 @@ impl LayerShellHandler for Shell {
             self.draw_banner();
             return;
         }
-        self.width = NonZeroU32::new(configure.new_size.0).map_or(self.width, NonZeroU32::get);
-        self.height = NonZeroU32::new(configure.new_size.1).map_or(self.height, NonZeroU32::get);
-        self.dirty = true;
-        if !self.frame_pending {
-            self.draw();
+        let Some(idx) = self.bar_index_by_layer(layer) else {
+            return;
+        };
+        let mut needs_draw = false;
+        if let Some(bar) = self.bars.get_mut(idx) {
+            bar.width = NonZeroU32::new(configure.new_size.0).map_or(bar.width, NonZeroU32::get);
+            bar.height = NonZeroU32::new(configure.new_size.1).map_or(bar.height, NonZeroU32::get);
+            bar.dirty = true;
+            needs_draw = !bar.frame_pending;
+        }
+        if needs_draw {
+            self.draw_bar_surface(idx);
         }
     }
 }
