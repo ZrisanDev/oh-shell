@@ -7,6 +7,8 @@
 //! event-stream` in a child process triggers re-queries; the clock refreshes
 //! on a 10s cadence. No polling loops, no app-name text on the bar.
 
+#[allow(dead_code)] // API consumed starting T2 (control center panel)
+mod audio;
 mod config;
 mod icons;
 mod layout;
