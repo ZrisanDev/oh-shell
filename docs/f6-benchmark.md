@@ -12,14 +12,23 @@ config with `[behavior] auto_hide = true`.
 
 | Run | Build | RSS | Peak | CPU idle |
 | --- | --- | --- | --- | --- |
-| Two bars, F6 idle | F6 release | 15,920 kB | 15,920 kB | 0.00% |
+| One bar (HDMI disabled in config) | F6 final | 15,944 kB | 27,484 kB* | 0.00% |
+| Two bars (HDMI re-enabled live) | F6 final | 16,420 kB | 27,484 kB* | 0.00% |
 | Reference: F5 two bars (docs/f5-benchmark.md) | F5 release | 15,888 kB | 15,888 kB | 0.00% |
+| Reference: F5 one bar | F5 release | 15,240 kB | 15,240 kB | 0.00% |
+
+\* Peak includes the settings-panel canvas at its new dynamic height
+(576-611px): the shm pool grew to panel-max during panel use and stays
+mapped for the process lifetime. Idle RSS after panel close settles
+back to the numbers above.
 
 ## Reading
 
-- **No regression**: +32 kB over F5 — the second event type and the rule
-  recompute ride the existing push path; the strip is a 4px canvas that
-  costs nothing while idle.
+- **Cost of F6 over F5: ~0.5-0.7 MB total** (one bar +704 kB, two bars
+  +532 kB): the second consumed event type (WindowLayoutsChanged feeds
+  the windows map), the per-output rule/state, the reveal machinery and
+  the taller settings-panel canvas. The strip itself is a 4px canvas
+  that costs nothing while idle. CPU stays 0.00%.
 - Live behavior verified on DP-2 (1728×1080): focusing the maximized
   column collapses the bar (window shadow renders from y=0, exclusive
   zone released, window tile grows to full height); de-maximizing
