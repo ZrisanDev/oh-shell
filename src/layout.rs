@@ -89,12 +89,14 @@ pub struct WorkspaceState {
     pub name: Option<String>,
     pub index: u32,
     pub focused: bool,
+    /// Any window on this workspace requests attention (F7 S1).
+    pub urgent: bool,
     pub output: String,
 }
 
 impl WorkspaceState {
     pub fn new(id: u32, index: u32, focused: bool, output: impl Into<String>) -> Self {
-        Self { id, name: None, index, focused, output: output.into() }
+        Self { id, name: None, index, focused, urgent: false, output: output.into() }
     }
 
     /// Display label: the workspace name, or its index.
@@ -137,6 +139,8 @@ pub enum IslandItem {
         rect: Rect,
         label: String,
         focused: bool,
+        /// Urgency dot under the label (F7 S1).
+        urgent: bool,
         /// `None` when the chip has no background (unfocused).
         bg: Option<Rgba>,
         fg: Rgba,
@@ -157,10 +161,11 @@ pub enum IslandItem {
 impl IslandItem {
     fn translated(&self, dx: f32, dy: f32) -> Self {
         match self.clone() {
-            Self::Chip { rect, label, focused, bg, fg } => Self::Chip {
+            Self::Chip { rect, label, focused, urgent, bg, fg } => Self::Chip {
                 rect: rect.translated(dx, dy),
                 label,
                 focused,
+                urgent,
                 bg,
                 fg,
             },
@@ -245,6 +250,7 @@ impl Module for WorkspacesModule {
                     rect: Rect::new(x, chip_y, theme.chip.width, theme.chip.height),
                     label: ws.label(),
                     focused,
+                    urgent: ws.urgent,
                     bg: focused.then_some(theme.accent),
                     fg: if focused { theme.bg } else { theme.fg },
                 }
@@ -705,12 +711,13 @@ mod tests {
             .collect();
         assert_eq!(chips.len(), 2);
 
-        let IslandItem::Chip { rect, label, focused, bg, fg } = chips[0] else {
+        let IslandItem::Chip { rect, label, focused, urgent, bg, fg } = chips[0] else {
             unreachable!()
         };
         assert_eq!(*rect, Rect::new(island.rect.x + 10.0, 10.0, 26.0, 20.0));
         assert_eq!(label, "1");
         assert!(*focused);
+        assert!(!*urgent);
         assert_eq!(*bg, Some(Rgba::rgb(0x7a, 0xa2, 0xf7)));
         assert_eq!(*fg, Rgba::rgb(0x1a, 0x1b, 0x26));
 

@@ -12,6 +12,8 @@
 bg = "#1a1b26"
 fg = "#c0caf5"
 accent = "#7aa2f7"
+# Urgency dot color: marks workspace chips with a window asking attention.
+urgent = "#f7768e"
 hover = "#2f334d"
 
 font = "Noto Sans"

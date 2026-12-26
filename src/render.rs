@@ -159,6 +159,8 @@ pub struct TrayChip {
 pub struct WsChip {
     pub label: String,
     pub focused: bool,
+    /// Urgency dot under the label (F7 S1).
+    pub urgent: bool,
 }
 
 /// Rect in logical pixels: (x, y, w, h).
@@ -557,6 +559,7 @@ fn layout_frame(
                 name: Some(chip.label.clone()),
                 index: chip.label.parse().unwrap_or(index as u32),
                 focused: chip.focused,
+                urgent: chip.urgent,
                 output: String::new(),
             })
             .collect(),
@@ -692,7 +695,7 @@ pub fn draw_bar(
         );
         for item in &island.items {
             match item {
-                IslandItem::Chip { rect, label, bg, fg, .. } => {
+                IslandItem::Chip { rect, label, bg, fg, urgent, .. } => {
                     if let Some(bg) = bg {
                         fill_rounded(
                             pixmap,
@@ -708,6 +711,16 @@ pub fn draw_bar(
                     let tx = (rect.x + (rect.width - label_w) / 2.0) * s;
                     let ty = (rect.y + (rect.height - spec.line_height) / 2.0) * s;
                     engine.draw_text(pixmap, label, tx, ty, spec, s, rgba(*fg));
+                    if *urgent {
+                        // F7 S1: attention dot centered under the label.
+                        fill_circle(
+                            pixmap,
+                            (rect.x + rect.width / 2.0) * s,
+                            (rect.y + rect.height - 3.5) * s,
+                            2.0 * s,
+                            rgba(theme.urgent),
+                        );
+                    }
                 }
                 IslandItem::Text { rect, text, color } => {
                     engine.draw_text(pixmap, text, rect.x * s, rect.y * s, spec, s, rgba(*color));
@@ -2021,8 +2034,8 @@ mod tests {
     pub(crate) fn test_model() -> BarModel {
         BarModel {
             workspaces: vec![
-                WsChip { label: "1".into(), focused: true },
-                WsChip { label: "2".into(), focused: false },
+                WsChip { label: "1".into(), focused: true, urgent: false },
+                WsChip { label: "2".into(), focused: false, urgent: false },
             ],
             focused_app: String::new(),
             time_text: "10:30".into(),
@@ -2090,6 +2103,41 @@ mod tests {
         let chip_y = layout.ws_pill.1 + (theme.island.height - theme.chip.height) / 2.0;
         let px = pixmap.pixel((chip_x + 6.0) as u32, (chip_y + 6.0) as u32).expect("pixel");
         assert_eq!([px.red(), px.green(), px.blue()], [122, 162, 247]);
+    }
+
+    #[test]
+    fn draw_bar_draws_urgent_chip_dot() {
+        let mut engine = TextEngine::new();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let mut model = test_model();
+        model.workspaces[1].urgent = true;
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
+
+        // Chip 2 is the urgent non-focused one: a dot in the urgent color
+        // sits under its label.
+        let theme = config().theme;
+        let chip1_x = layout.ws_pill.0 + theme.island.ws_padding;
+        let chip2_x = chip1_x + theme.chip.width + theme.chip.gap;
+        let chip_y = layout.ws_pill.1 + (theme.island.height - theme.chip.height) / 2.0;
+        let urgent = rgba(theme.urgent);
+        let urgent = [urgent[0], urgent[1], urgent[2]];
+        let dot_area = |x0: f32, y0: f32| {
+            let mut hits = 0;
+            for py in (y0 as u32 + (theme.chip.height as u32) - 6)
+                ..(y0 as u32 + theme.chip.height as u32)
+            {
+                for px in x0 as u32..(x0 as u32 + theme.chip.width as u32) {
+                    if let Some(p) = pixmap.pixel(px, py) {
+                        if [p.red(), p.green(), p.blue()] == urgent {
+                            hits += 1;
+                        }
+                    }
+                }
+            }
+            hits
+        };
+        assert!(dot_area(chip2_x, chip_y) > 4, "expected urgent dot pixels in chip 2");
+        assert_eq!(dot_area(chip1_x, chip_y), 0, "chip 1 must stay dot-free");
     }
 
     #[test]

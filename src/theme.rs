@@ -64,6 +64,8 @@ pub struct Theme {
     pub fg: Rgba,
     pub accent: Rgba,
     pub hover: Rgba,
+    /// Urgency marker color (F7 S1: workspace attention dot).
+    pub urgent: Rgba,
     pub chip: ChipStyle,
     pub island: IslandStyle,
     pub text: TextStyle,
@@ -89,6 +91,7 @@ impl Theme {
             fg: Rgba::rgb(0xc0, 0xca, 0xf5),
             accent: Rgba::rgb(0x7a, 0xa2, 0xf7),
             hover: Rgba::rgb(0x2f, 0x33, 0x4d),
+            urgent: Rgba::rgb(0xf7, 0x76, 0x8e),
             chip: ChipStyle { width: 26.0, height: 20.0, radius: 10.0, gap: 4.0 },
             island: IslandStyle {
                 y: 5.0,
@@ -130,6 +133,9 @@ impl Theme {
         }
         if let Some(value) = ctx.token("accent") {
             theme.accent = color(value, "accent")?;
+        }
+        if let Some(value) = ctx.token("urgent") {
+            theme.urgent = color(value, "urgent")?;
         }
         if let Some(value) = ctx.token("hover") {
             theme.hover = color(value, "hover")?;

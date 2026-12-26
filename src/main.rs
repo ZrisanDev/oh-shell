@@ -933,11 +933,24 @@ struct NiriWorkspace {
     active: bool,
     #[serde(default)]
     active_window_id: Option<u64>,
+    /// Any window on the workspace requests attention (F7 S1).
+    #[serde(default, rename = "is_urgent")]
+    urgent: bool,
 }
 
 /// Maps typed workspaces to the bar's render model, sorted by idx (niri
 /// reports creation order; the bar shows them by index like the quickshell
 /// config did). Pure so tests pin the ordering and the field mapping.
+/// F7 S1: patch one workspace's urgency in place (pure so tests pin it).
+fn patch_workspace_urgency(workspaces: &mut [NiriWorkspace], id: u64, urgent: bool) {
+    for ws in workspaces.iter_mut() {
+        if ws.id == id {
+            ws.urgent = urgent;
+            break;
+        }
+    }
+}
+
 fn workspace_chips_model(list: Vec<niri::Workspace>) -> Vec<NiriWorkspace> {
     let mut chips: Vec<NiriWorkspace> = list
         .into_iter()
@@ -949,6 +962,7 @@ fn workspace_chips_model(list: Vec<niri::Workspace>) -> Vec<NiriWorkspace> {
             focused: ws.is_focused,
             active: ws.is_active,
             active_window_id: ws.active_window_id,
+            urgent: ws.is_urgent,
         })
         .collect();
     chips.sort_by_key(|ws| ws.idx);
@@ -1076,8 +1090,12 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
             apply_focus_change(state, id);
             return; // the focus path owns its own draw
         }
-        niri::NiriEvent::WorkspaceUrgencyChanged { .. }
-        | niri::NiriEvent::KeyboardLayoutsChanged(_)
+        niri::NiriEvent::WorkspaceUrgencyChanged { id, urgent } => {
+            // F7 S1: only the workspace's urgency changes — the dot is
+            // rendered on the frame dirty_all() schedules below.
+            patch_workspace_urgency(&mut state.workspaces, id, urgent);
+        }
+        niri::NiriEvent::KeyboardLayoutsChanged(_)
         | niri::NiriEvent::FocusedOutputChanged(_)
         | niri::NiriEvent::OutputsChanged(_) => {}
     }
@@ -1363,6 +1381,7 @@ impl Shell {
                 // workspace (niri's is_focused is global).
                 label: ws.name.clone().unwrap_or_else(|| ws.idx.to_string()),
                 focused: ws.active,
+                urgent: ws.urgent,
             })
             .collect();
         render::BarModel {
@@ -3133,6 +3152,7 @@ mod tests {
     fn focused_app_derives_per_output() {
         let workspaces = vec![
             NiriWorkspace {
+                urgent: false,
                 id: 11,
                 idx: 1,
                 name: None,
@@ -3142,6 +3162,7 @@ mod tests {
                 active_window_id: Some(8),
             },
             NiriWorkspace {
+                urgent: false,
                 id: 12,
                 idx: 1,
                 name: None,
@@ -3197,6 +3218,7 @@ mod tests {
         // A workspace whose active window is not in the map (closed race):
         // no app rather than a stale one.
         let dangling = vec![NiriWorkspace {
+            urgent: false,
             id: 13,
             idx: 1,
             name: None,
@@ -3244,6 +3266,48 @@ mod tests {
         assert_eq!(chips[1].idx, 2);
         assert_eq!(chips[1].name.as_deref(), Some("dev"));
         assert!(chips[1].focused);
+    }
+
+    #[test]
+    fn workspace_urgency_maps_and_patches() {
+        // WorkspacesChanged carries is_urgent: the model copies it.
+        let list = vec![
+            niri::Workspace {
+                id: 5,
+                idx: 1,
+                name: None,
+                output: "DP-2".into(),
+                is_urgent: true,
+                is_active: true,
+                is_focused: false,
+                active_window_id: None,
+            },
+            niri::Workspace {
+                id: 6,
+                idx: 2,
+                name: None,
+                output: "DP-2".into(),
+                is_urgent: false,
+                is_active: false,
+                is_focused: false,
+                active_window_id: None,
+            },
+        ];
+        let mut chips = workspace_chips_model(list);
+        assert!(chips[0].urgent);
+        assert!(!chips[1].urgent);
+
+        // WorkspaceUrgencyChanged patches only the named workspace; an
+        // unknown id is a no-op.
+        patch_workspace_urgency(&mut chips, 6, true);
+        assert!(chips[1].urgent);
+        assert!(chips[0].urgent, "patching id 6 must not touch id 5");
+        patch_workspace_urgency(&mut chips, 5, false);
+        assert!(!chips[0].urgent);
+        assert!(chips[1].urgent, "clearing id 5 must not clear id 6");
+        patch_workspace_urgency(&mut chips, 99, true);
+        assert!(!chips[0].urgent);
+        assert!(chips[1].urgent, "unknown id must be a no-op");
     }
 
     #[test]
