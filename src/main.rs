@@ -17,6 +17,7 @@ mod render;
 mod raster;
 mod settings;
 mod theme;
+mod themes;
 mod tray;
 mod watch;
 
