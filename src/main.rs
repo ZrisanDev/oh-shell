@@ -15,6 +15,7 @@ mod notifications;
 mod render;
 
 mod raster;
+mod settings;
 mod theme;
 mod tray;
 mod watch;

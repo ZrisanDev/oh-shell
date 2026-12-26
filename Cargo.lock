@@ -823,6 +823,7 @@ dependencies = [
  "smithay-client-toolkit",
  "tiny-skia",
  "toml",
+ "toml_edit",
  "wayland-client",
  "zbus",
 ]
@@ -1414,6 +1415,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

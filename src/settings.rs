@@ -1,0 +1,576 @@
+//! Settings panel model and comment-preserving config edits (F4, S2 + S6).
+//!
+//! Two halves:
+//!
+//! - [`settings_from_document`] is the typed read view the panel renders: the
+//!   exact v1 controls (two toggles, four sliders) with the same defaults the
+//!   config model uses when a key is absent.
+//! - [`set_bool`], [`set_number`] and [`apply_theme`] are round-trip edits over
+//!   the RAW TOML text using `toml_edit`: only the edited values change, so
+//!   every comment and every other formatting detail survives (S2 never
+//!   rewrites the file wholesale). The panel writes the file and the existing
+//!   live-reload (F3) applies it.
+//!
+//! The op surface is deliberately narrow: only the v1 controls are accepted, so
+//! a buggy UI cannot rewrite arbitrary config keys.
+
+use std::fmt;
+
+use crate::config::{Color, Document, Value};
+use toml_edit::{DocumentMut, Item, Table};
+
+/// `[module.tray] menu` default: right-click opens the item's DBusMenu popup.
+pub const DEFAULT_TRAY_MENU: bool = true;
+/// `[module.tray] icon_size` default, matching the embedded default config.
+pub const DEFAULT_TRAY_ICON_SIZE: f64 = 18.0;
+/// `[tokens] font_size` default, matching the embedded default config.
+pub const DEFAULT_FONT_SIZE: f64 = 12.0;
+
+/// The v1 panel controls (S6): two toggles and four sliders.
+///
+/// No free color picker, no module add/remove and no per-slot layout editing:
+/// the panel only exposes what this struct carries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingsState {
+    pub notifications_enabled: bool,
+    pub tray_menu: bool,
+    pub bar_height: f64,
+    pub tray_icon_size: f64,
+    pub font_size: f64,
+    pub bar_gap: f64,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        // Reuse the read view so the empty-document defaults have one source.
+        settings_from_document(&Document::default())
+    }
+}
+
+/// Typed read view over a parsed [`Document`].
+///
+/// `[bar] height`/`gap` and `[notifications] enabled` come from the model's
+/// own defaults; `[module.tray] menu`/`icon_size` and `[tokens] font_size` are
+/// free-form parameters, so their absent-key defaults mirror the embedded
+/// `default_config.toml`.
+pub fn settings_from_document(document: &Document) -> SettingsState {
+    let context = document.eval_context().ok();
+    let param = |module: &str, key: &str| -> Option<Value> {
+        let expr = document.modules.get(module)?.params.get(key)?;
+        context.as_ref()?.eval(expr).ok()
+    };
+    let bool_param = |module: &str, key: &str, default: bool| match param(module, key) {
+        Some(Value::Bool(flag)) => flag,
+        _ => default,
+    };
+    let number_param = |module: &str, key: &str, default: f64| match param(module, key) {
+        Some(Value::Num(number)) => number,
+        _ => default,
+    };
+    let font_size = match document.tokens.get("font_size") {
+        Some(expr) => match context.as_ref().and_then(|ctx| ctx.eval(expr).ok()) {
+            Some(Value::Num(number)) => number,
+            _ => DEFAULT_FONT_SIZE,
+        },
+        None => DEFAULT_FONT_SIZE,
+    };
+    SettingsState {
+        notifications_enabled: document.notifications.enabled,
+        tray_menu: bool_param("tray", "menu", DEFAULT_TRAY_MENU),
+        bar_height: f64::from(document.bar.height),
+        tray_icon_size: number_param("tray", "icon_size", DEFAULT_TRAY_ICON_SIZE),
+        font_size,
+        bar_gap: f64::from(document.bar.gap),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Why a settings edit was rejected. Every failure is an error, never a panic
+/// and never a partial rewrite: the ops return the original text untouched on
+/// error.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsError {
+    /// The text is not valid TOML.
+    InvalidToml(String),
+    /// The table is not part of the v1 control surface.
+    UnknownTable { table: String, valid: String },
+    /// The key is not a v1 control in that table.
+    UnknownKey { table: String, key: String, valid: String },
+    /// The dotted path exists but is not a table.
+    NotATable { path: String },
+    /// A slider value that TOML cannot represent (NaN or infinite).
+    InvalidNumber(f64),
+    /// `apply_theme` was given a token that is not one of the four colors.
+    UnknownColorToken { name: String, valid: String },
+    /// `apply_theme` was given a value that is not a hex color.
+    InvalidColor { name: String, value: String, problem: String },
+}
+
+/// Result of a settings edit.
+pub type Result<T> = std::result::Result<T, SettingsError>;
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidToml(problem) => write!(f, "invalid TOML: {problem}"),
+            Self::UnknownTable { table, valid } => {
+                write!(f, "unknown settings table `{table}` (valid: {valid})")
+            }
+            Self::UnknownKey { table, key, valid } => {
+                write!(f, "unknown settings key `{key}` in `{table}` (valid: {valid})")
+            }
+            Self::NotATable { path } => write!(f, "`{path}` is not a table"),
+            Self::InvalidNumber(number) => {
+                write!(f, "`{number}` is not a finite number")
+            }
+            Self::UnknownColorToken { name, valid } => {
+                write!(f, "unknown theme color `{name}` (valid: {valid})")
+            }
+            Self::InvalidColor { name, value, problem } => {
+                write!(f, "`{value}` is not a valid color for `{name}`: {problem}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+// ---------------------------------------------------------------------------
+// Round-trip edits
+// ---------------------------------------------------------------------------
+
+/// The v1 boolean controls: `[notifications] enabled` and `[module.tray] menu`.
+const BOOL_CONTROLS: &[(&str, &str)] =
+    &[("notifications", "enabled"), ("module.tray", "menu")];
+
+/// The v1 numeric controls: bar height/gap, tray icon size and font size.
+const NUMBER_CONTROLS: &[(&str, &str)] = &[
+    ("bar", "height"),
+    ("bar", "gap"),
+    ("module.tray", "icon_size"),
+    ("tokens", "font_size"),
+];
+
+/// The four tokens a theme preset swaps; everything else in `[tokens]` stays.
+const THEME_COLORS: &[&str] = &["bg", "fg", "accent", "hover"];
+
+/// Sets one v1 boolean control, preserving all comments and formatting.
+///
+/// A missing table is created with the config model's default shape.
+pub fn set_bool(text: &str, table: &str, key: &str, value: bool) -> Result<String> {
+    set_control(text, table, key, BOOL_CONTROLS, toml_edit::value(value))
+}
+
+/// Sets one v1 numeric control, preserving all comments and formatting.
+///
+/// Whole numbers are written as TOML integers: `[bar] height`/`gap` are parsed
+/// as integers and the default config writes `font_size = 12`, not `12.0`.
+pub fn set_number(text: &str, table: &str, key: &str, value: f64) -> Result<String> {
+    let item = number_item(value)?;
+    set_control(text, table, key, NUMBER_CONTROLS, item)
+}
+
+/// Replaces only the four theme colors in `[tokens]` from a preset palette.
+///
+/// `color_tokens` is plain `(name, value)` data, so the caller's preset source
+/// stays independent. Every other token (`font`, `font_size`, geometry, ...)
+/// and every comment is left exactly as it was.
+pub fn apply_theme(text: &str, color_tokens: &[(&str, &str)]) -> Result<String> {
+    for &(name, value) in color_tokens {
+        if !THEME_COLORS.contains(&name) {
+            return Err(SettingsError::UnknownColorToken {
+                name: name.to_string(),
+                valid: THEME_COLORS.join(", "),
+            });
+        }
+        Color::parse_hex(value).map_err(|problem| SettingsError::InvalidColor {
+            name: name.to_string(),
+            value: value.to_string(),
+            problem,
+        })?;
+    }
+    let mut document = parse_document(text)?;
+    let tokens = table_mut(&mut document, "tokens")?;
+    for &(name, value) in color_tokens {
+        set_item(tokens, name, toml_edit::value(value));
+    }
+    Ok(document.to_string())
+}
+
+fn set_control(
+    text: &str,
+    table: &str,
+    key: &str,
+    controls: &[(&str, &str)],
+    item: Item,
+) -> Result<String> {
+    validate_control(table, key, controls)?;
+    let mut document = parse_document(text)?;
+    let target = table_mut(&mut document, table)?;
+    set_item(target, key, item);
+    Ok(document.to_string())
+}
+
+fn parse_document(text: &str) -> Result<DocumentMut> {
+    text.parse::<DocumentMut>()
+        .map_err(|err: toml_edit::TomlError| SettingsError::InvalidToml(err.to_string()))
+}
+
+fn validate_control(table: &str, key: &str, controls: &[(&str, &str)]) -> Result<()> {
+    let mut tables: Vec<&str> = Vec::new();
+    for &(known, _) in controls {
+        if !tables.contains(&known) {
+            tables.push(known);
+        }
+    }
+    if !tables.contains(&table) {
+        return Err(SettingsError::UnknownTable {
+            table: table.to_string(),
+            valid: tables.join(", "),
+        });
+    }
+    let keys: Vec<&str> = controls
+        .iter()
+        .filter(|(known, _)| *known == table)
+        .map(|(_, key)| *key)
+        .collect();
+    if !keys.contains(&key) {
+        return Err(SettingsError::UnknownKey {
+            table: table.to_string(),
+            key: key.to_string(),
+            valid: keys.join(", "),
+        });
+    }
+    Ok(())
+}
+
+fn number_item(value: f64) -> Result<Item> {
+    if !value.is_finite() {
+        return Err(SettingsError::InvalidNumber(value));
+    }
+    Ok(if value.fract() == 0.0 && value.abs() < 9.0e15 {
+        toml_edit::value(value as i64)
+    } else {
+        toml_edit::value(value)
+    })
+}
+
+/// Walks (and creates) a dotted table path, e.g. `module.tray`.
+fn table_mut<'a>(document: &'a mut DocumentMut, path: &str) -> Result<&'a mut Table> {
+    let segments: Vec<&str> = path.split('.').collect();
+    let mut table: &mut Table = document;
+    let mut walked = String::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if !walked.is_empty() {
+            walked.push('.');
+        }
+        walked.push_str(segment);
+        if !table.contains_key(segment) {
+            let mut fresh = Table::new();
+            // Only the leaf gets a header; intermediates stay implicit so
+            // creating `[module.tray]` does not print a stray `[module]`.
+            fresh.set_implicit(index + 1 != segments.len());
+            table.insert(segment, Item::Table(fresh));
+        }
+        let item = table.get_mut(segment).expect("table was just inserted");
+        table = match item.as_table_mut() {
+            Some(next) => next,
+            None => return Err(SettingsError::NotATable { path: walked }),
+        };
+    }
+    Ok(table)
+}
+
+/// Replaces one item in place, keeping the old value's decor.
+///
+/// A value's decor carries the space before it and any trailing `# comment`;
+/// the key's decor carries comments on the lines above. Replacing through
+/// `Table::get_mut` keeps the key untouched, and copying the value decor keeps
+/// inline comments attached to the edited line.
+fn set_item(table: &mut Table, key: &str, mut item: Item) {
+    match table.get_mut(key) {
+        Some(existing) => {
+            if let (Some(old), Some(new)) = (existing.as_value(), item.as_value_mut()) {
+                *new.decor_mut() = old.decor().clone();
+            }
+            *existing = item;
+        }
+        None => {
+            table.insert(key, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Color, Expr, Lit};
+
+    /// A user config with comments everywhere a panel edit could destroy them.
+    const USER_CONFIG: &str = r##"# oh-shell user config
+# keep this header
+
+[tokens]
+bg = "#1a1b26" # background
+fg = "#c0caf5"
+accent = "#7aa2f7"
+hover = "#2f334d"
+font = "Noto Sans" # font family
+font_size = 12
+pill_radius = 15
+
+[module.tray]
+type = "tray"
+icon_size = 18 # tray icon px
+menu = true # right-click menu
+
+[bar]
+height = 40 # bar height
+gap = 10
+
+[notifications]
+enabled = false # daemon off
+"##;
+
+    /// Asserts exactly the lines starting with `keys` changed, and nothing else.
+    fn assert_only_lines_changed(before: &str, after: &str, keys: &[&str]) {
+        let before: Vec<&str> = before.lines().collect();
+        let after: Vec<&str> = after.lines().collect();
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "editing must not add or drop lines:\n{}",
+            after.join("\n")
+        );
+        let mut changed = Vec::new();
+        for (old, new) in before.iter().zip(&after) {
+            if old == new {
+                continue;
+            }
+            let key = keys
+                .iter()
+                .find(|key| old.trim_start().starts_with(&format!("{key} =")));
+            assert!(key.is_some(), "unexpected line changed: {old:?} -> {new:?}");
+            changed.push(key.expect("checked").to_string());
+        }
+        let mut expected: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        changed.sort();
+        expected.sort();
+        assert_eq!(changed, expected);
+    }
+
+    fn parse(text: &str) -> Document {
+        Document::parse(text).unwrap_or_else(|err| panic!("expected valid config, got: {err}"))
+    }
+
+    // -- Read view (S6) -----------------------------------------------------
+
+    #[test]
+    fn read_view_exposes_the_v1_controls() {
+        let state = settings_from_document(&parse(USER_CONFIG));
+        assert_eq!(
+            state,
+            SettingsState {
+                notifications_enabled: false,
+                tray_menu: true,
+                bar_height: 40.0,
+                tray_icon_size: 18.0,
+                font_size: 12.0,
+                bar_gap: 10.0,
+            }
+        );
+    }
+
+    #[test]
+    fn read_view_uses_model_defaults_for_missing_keys() {
+        let state = settings_from_document(&parse(""));
+        assert_eq!(state, SettingsState::default());
+        assert!(!state.notifications_enabled);
+        assert!(state.tray_menu);
+        assert_eq!((state.bar_height, state.bar_gap), (40.0, 10.0));
+        assert_eq!((state.tray_icon_size, state.font_size), (18.0, 12.0));
+    }
+
+    // -- Round-trip edits (S2) ---------------------------------------------
+
+    #[test]
+    fn set_bool_edits_a_toggle_and_keeps_comments() {
+        let out = set_bool(USER_CONFIG, "notifications", "enabled", true).expect("edit applies");
+        assert!(out.contains("enabled = true # daemon off"));
+        assert_only_lines_changed(USER_CONFIG, &out, &["enabled"]);
+        assert!(parse(&out).notifications.enabled);
+
+        let out = set_bool(USER_CONFIG, "module.tray", "menu", false).expect("edit applies");
+        assert!(out.contains("menu = false # right-click menu"));
+        assert_only_lines_changed(USER_CONFIG, &out, &["menu"]);
+        assert!(!settings_from_document(&parse(&out)).tray_menu);
+    }
+
+    #[test]
+    fn set_number_edits_each_slider() {
+        let out = set_number(USER_CONFIG, "bar", "height", 44.0).expect("edit applies");
+        assert!(out.contains("height = 44 # bar height"));
+        assert_only_lines_changed(USER_CONFIG, &out, &["height"]);
+        assert_eq!(parse(&out).bar.height, 44);
+
+        let out = set_number(USER_CONFIG, "bar", "gap", 8.0).expect("edit applies");
+        assert_only_lines_changed(USER_CONFIG, &out, &["gap"]);
+        assert_eq!(parse(&out).bar.gap, 8);
+
+        let out = set_number(USER_CONFIG, "module.tray", "icon_size", 20.0).expect("edit applies");
+        assert!(out.contains("icon_size = 20 # tray icon px"));
+        assert_only_lines_changed(USER_CONFIG, &out, &["icon_size"]);
+
+        let out = set_number(USER_CONFIG, "tokens", "font_size", 14.0).expect("edit applies");
+        assert_only_lines_changed(USER_CONFIG, &out, &["font_size"]);
+        assert_eq!(parse(&out).tokens["font_size"], Expr::Lit(Lit::Num(14.0)));
+    }
+
+    #[test]
+    fn apply_theme_replaces_only_the_four_colors() {
+        let theme =
+            [("bg", "#101010"), ("fg", "#202020"), ("accent", "#303030"), ("hover", "#404040")];
+        let out = apply_theme(USER_CONFIG, &theme).expect("theme applies");
+        assert_only_lines_changed(USER_CONFIG, &out, &["bg", "fg", "accent", "hover"]);
+        let document = parse(&out);
+        assert_eq!(
+            document.tokens["bg"],
+            Expr::Lit(Lit::Color(Color::rgb(0x10, 0x10, 0x10)))
+        );
+        assert_eq!(
+            document.tokens["fg"],
+            Expr::Lit(Lit::Color(Color::rgb(0x20, 0x20, 0x20)))
+        );
+        assert_eq!(
+            document.tokens["accent"],
+            Expr::Lit(Lit::Color(Color::rgb(0x30, 0x30, 0x30)))
+        );
+        assert_eq!(
+            document.tokens["hover"],
+            Expr::Lit(Lit::Color(Color::rgb(0x40, 0x40, 0x40)))
+        );
+        // Every other token, comment and table is untouched.
+        assert_eq!(document.tokens["font"], Expr::Lit(Lit::Str("Noto Sans".into())));
+        assert_eq!(document.tokens["font_size"], Expr::Lit(Lit::Num(12.0)));
+        assert_eq!(document.tokens["pill_radius"], Expr::Lit(Lit::Num(15.0)));
+        assert_eq!(document.bar.height, 40);
+        assert!(out.contains("# background"));
+    }
+
+    #[test]
+    fn missing_tables_are_created() {
+        let bare = "[bar]\nheight = 40\n";
+
+        let out = set_bool(bare, "notifications", "enabled", true).expect("creates the table");
+        assert!(out.contains("[notifications]"));
+        assert!(parse(&out).notifications.enabled);
+
+        let out = set_bool(bare, "module.tray", "menu", false).expect("creates nested table");
+        assert!(out.contains("[module.tray]"));
+        assert!(!out.contains("\n[module]\n"), "intermediate table must stay implicit:\n{out}");
+        // The bare config has no tray `type`, so Document::parse would reject
+        // it; check the raw structure with toml_edit instead.
+        let edited: toml_edit::DocumentMut = out.parse().expect("still valid TOML");
+        assert_eq!(edited["module"]["tray"]["menu"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn unknown_table_or_key_is_rejected() {
+        assert!(matches!(
+            set_bool(USER_CONFIG, "themes", "enabled", true),
+            Err(SettingsError::UnknownTable { .. })
+        ));
+        assert!(matches!(
+            set_bool(USER_CONFIG, "notifications", "urgency", true),
+            Err(SettingsError::UnknownKey { .. })
+        ));
+        assert!(matches!(
+            set_number(USER_CONFIG, "tokens", "bg", 1.0),
+            Err(SettingsError::UnknownKey { .. })
+        ));
+        assert!(matches!(
+            apply_theme(USER_CONFIG, &[("font", "#ffffff")]),
+            Err(SettingsError::UnknownColorToken { .. })
+        ));
+        assert!(matches!(
+            apply_theme(USER_CONFIG, &[("bg", "not-a-color")]),
+            Err(SettingsError::InvalidColor { .. })
+        ));
+        assert!(matches!(
+            set_number(USER_CONFIG, "bar", "height", f64::NAN),
+            Err(SettingsError::InvalidNumber(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_toml_is_rejected() {
+        let broken = "[notifications\nenabled = true\n";
+        assert!(matches!(
+            set_bool(broken, "notifications", "enabled", true),
+            Err(SettingsError::InvalidToml(_))
+        ));
+        assert!(matches!(
+            set_number(broken, "bar", "height", 1.0),
+            Err(SettingsError::InvalidToml(_))
+        ));
+        assert!(matches!(
+            apply_theme(broken, &[("bg", "#000000")]),
+            Err(SettingsError::InvalidToml(_))
+        ));
+    }
+
+    #[test]
+    fn ops_are_idempotent() {
+        let once = set_bool(USER_CONFIG, "notifications", "enabled", true).expect("edit applies");
+        assert_eq!(
+            set_bool(&once, "notifications", "enabled", true).expect("edit applies"),
+            once
+        );
+
+        let once = set_number(USER_CONFIG, "bar", "height", 44.0).expect("edit applies");
+        assert_eq!(set_number(&once, "bar", "height", 44.0).expect("edit applies"), once);
+
+        let theme = [("bg", "#101010"), ("fg", "#202020"), ("accent", "#303030"), ("hover", "#404040")];
+        let once = apply_theme(USER_CONFIG, &theme).expect("theme applies");
+        assert_eq!(apply_theme(&once, &theme).expect("theme applies"), once);
+
+        // Creating a missing table is idempotent too.
+        let bare = "[bar]\nheight = 40\n";
+        let once = set_bool(bare, "notifications", "enabled", true).expect("creates the table");
+        assert_eq!(
+            set_bool(&once, "notifications", "enabled", true).expect("edit applies"),
+            once
+        );
+    }
+
+    #[test]
+    fn edited_text_round_trips_through_the_read_view() {
+        let mut text = USER_CONFIG.to_string();
+        text = set_bool(&text, "notifications", "enabled", true).expect("edit applies");
+        text = set_bool(&text, "module.tray", "menu", false).expect("edit applies");
+        text = set_number(&text, "bar", "height", 48.0).expect("edit applies");
+        text = set_number(&text, "bar", "gap", 6.0).expect("edit applies");
+        text = set_number(&text, "module.tray", "icon_size", 22.0).expect("edit applies");
+        text = set_number(&text, "tokens", "font_size", 13.0).expect("edit applies");
+        text = apply_theme(
+            &text,
+            &[("bg", "#000000"), ("fg", "#ffffff"), ("accent", "#ff0000"), ("hover", "#00ff00")],
+        )
+        .expect("theme applies");
+
+        assert_eq!(
+            settings_from_document(&parse(&text)),
+            SettingsState {
+                notifications_enabled: true,
+                tray_menu: false,
+                bar_height: 48.0,
+                tray_icon_size: 22.0,
+                font_size: 13.0,
+                bar_gap: 6.0,
+            }
+        );
+    }
+}
