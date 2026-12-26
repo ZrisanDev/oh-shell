@@ -13,17 +13,19 @@ reload planned). Push over poll; no animations by default; single process.
 **Positioning**: Quickshell-visuals, waybar-config-simplicity, a footprint
 nobody else measures per feature. niri-first.
 
-**Status**: F3 complete — the bar renders from TOML (embedded default or
+**Status**: F4 complete — the bar renders from TOML (embedded default or
 `OH_SHELL_CONFIG`) and **reloads live**: edit the file, the bar redraws
 instantly; a broken TOML keeps the running bar. Workspaces, focused app,
 clock **and tray** are config-declared modules; oh-shell serves the SNI
 watcher when unowned, renders SVG tray icons and opens **DBusMenu
 context menus on right-click**; notifications daemon v1 ships opt-in
-(`[notifications] enabled`, now a native config table); idle footprint
-**16.0MB / 0.00% CPU** (see `docs/f3-benchmark.md`; F2 in
+(`[notifications] enabled`, now a native config table); and a
+**settings panel** opens from the gear in the clock popout: theme
+gallery, appearance sliders and behavior toggles, all applied live
+through the reload. Idle footprint **16.5MB / 0.00% CPU** (see
+`docs/f4-benchmark.md`; F3 in `docs/f3-benchmark.md`, F2 in
 `docs/f2-benchmark.md`, F1 in `docs/f1-benchmark.md`, F0 in
-`docs/spike/`). Next: F4 theme gallery, F5 deep niri. See
-`odd/tasks/f3-live-reload-dbusmenu.md`.
+`docs/spike/`). Next: F5 deep niri. See `odd/tasks/f4-settings-panel.md`.
 
 ## Configuration
 
@@ -31,6 +33,9 @@ oh-shell reads a TOML document: the embedded Tokyo Night default, or
 `OH_SHELL_CONFIG` (typically `~/.config/oh-shell/config.toml`). The file
 **live-reloads**: save it and the bar redraws instantly — a broken file
 keeps the running bar and logs the parse error, no restart ever.
+Don't want to hand-edit? Click the clock to open the popout, then the
+**gear button**: a settings panel (themes, sliders, toggles) that edits
+this same file in place — your comments survive.
 
 ```toml
 [tokens]                # theme values every module can reference
