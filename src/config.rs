@@ -2,7 +2,8 @@
 //!
 //! [`Document::parse`] turns declarative TOML into a typed AST: `[tokens]`
 //! declares theme values, `[module.<id>]` declares bar modules, `[[slot]]`
-//! composes ordered islands and `[bar]` carries geometry and style overrides.
+//! composes ordered islands, `[bar]` carries geometry and style overrides and
+//! `[notifications]` gates the opt-in notification daemon.
 //! Values may be expressions, evaluated by a deliberately small whitelisted
 //! language:
 //!
@@ -355,6 +356,15 @@ impl Default for BarConfig {
     }
 }
 
+/// `[notifications]` opt-in gate for the notification daemon.
+///
+/// Default is off: the daemon must never claim the D-Bus name unasked, so a
+/// missing table behaves exactly like `enabled = false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NotificationsConfig {
+    pub enabled: bool,
+}
+
 /// A fully parsed config. Order is meaningful for `slots` and preserved for
 /// the tables by `BTreeMap`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -365,6 +375,8 @@ pub struct Document {
     /// Ordered islands, left to right.
     pub slots: Vec<Slot>,
     pub bar: BarConfig,
+    /// Opt-in notification-daemon settings; defaults to disabled.
+    pub notifications: NotificationsConfig,
 }
 
 // ---------------------------------------------------------------------------
@@ -475,9 +487,11 @@ impl Document {
                 "module" => doc.modules = parse_modules(value)?,
                 "slot" => doc.slots = parse_slots(value)?,
                 "bar" => doc.bar = parse_bar(value)?,
+                "notifications" => doc.notifications = parse_notifications(value)?,
                 other => {
                     return Err(ConfigError::new(format!(
-                        "unknown top-level key `{other}` (valid: tokens, module, slot, bar)"
+                        "unknown top-level key `{other}` \
+                         (valid: tokens, module, slot, bar, notifications)"
                     ))
                     .at_path(other));
                 }
@@ -681,6 +695,38 @@ fn parse_bar(value: &toml::Value) -> Result<BarConfig, ConfigError> {
         }
     }
     Ok(bar)
+}
+
+fn parse_notifications(value: &toml::Value) -> Result<NotificationsConfig, ConfigError> {
+    let table = value.as_table().ok_or_else(|| {
+        ConfigError::new(format!(
+            "`notifications` must be a table, found {}",
+            value.type_str()
+        ))
+        .at_path("notifications")
+    })?;
+    let mut config = NotificationsConfig::default();
+    for (key, value) in table {
+        let path = format!("notifications.{key}");
+        match key.as_str() {
+            "enabled" => {
+                config.enabled = value.as_bool().ok_or_else(|| {
+                    ConfigError::new(format!(
+                        "`enabled` must be a boolean, found {}",
+                        value.type_str()
+                    ))
+                    .at_path(&path)
+                })?;
+            }
+            other => {
+                return Err(ConfigError::new(format!(
+                    "unknown notifications key `{other}` (valid: enabled)"
+                ))
+                .at_path(path));
+            }
+        }
+    }
+    Ok(config)
 }
 
 fn dimension(value: &toml::Value, path: &str, name: &str) -> Result<u32, ConfigError> {
@@ -1467,6 +1513,9 @@ modules = ["workspaces"]
 
 [[slot]]
 modules = ["clock", "focus"]
+
+[notifications]
+enabled = true
 "##;
 
     #[test]
@@ -1502,6 +1551,7 @@ modules = ["clock", "focus"]
         assert_eq!(doc.bar.style.len(), 2);
         assert_eq!(doc.bar.style["radius"], Expr::Lit(Lit::Num(15.0)));
         assert!(matches!(doc.bar.style["bg"], Expr::Ref(_)));
+        assert_eq!(doc.notifications, NotificationsConfig { enabled: true });
     }
 
     #[test]
@@ -1513,6 +1563,8 @@ modules = ["clock", "focus"]
         assert!(doc.tokens.is_empty());
         assert!(doc.modules.is_empty());
         assert!(doc.slots.is_empty());
+        assert_eq!(doc.notifications, NotificationsConfig::default());
+        assert!(!doc.notifications.enabled);
     }
 
     #[test]
@@ -1638,6 +1690,45 @@ modules = ["clock", "focus"]
         let err = parse_err("tokns = {}\n");
         assert!(err.problem.contains("unknown top-level key `tokns`"), "{err}");
         assert!(err.problem.contains("tokens, module, slot, bar"), "{err}");
+    }
+
+    #[test]
+    fn notifications_table_parses_into_the_document() {
+        let doc = parse_ok("[notifications]\nenabled = true\n");
+        assert!(doc.notifications.enabled);
+
+        let doc = parse_ok("[notifications]\nenabled = false\n");
+        assert!(!doc.notifications.enabled);
+    }
+
+    #[test]
+    fn absent_notifications_table_defaults_to_disabled() {
+        let doc = parse_ok("[bar]\nheight = 40\n");
+        assert_eq!(doc.notifications, NotificationsConfig::default());
+        assert!(!doc.notifications.enabled);
+    }
+
+    #[test]
+    fn notifications_rejects_unknown_keys() {
+        let err = parse_err("[notifications]\nenabled = true\nunknown = 1\n");
+        assert!(err.problem.contains("unknown notifications key `unknown`"), "{err}");
+        assert!(err.problem.contains("valid: enabled"), "{err}");
+        assert_eq!(err.path.as_deref(), Some("notifications.unknown"));
+    }
+
+    #[test]
+    fn notifications_enabled_must_be_a_bool() {
+        let err = parse_err("[notifications]\nenabled = \"yes\"\n");
+        assert!(err.problem.contains("`enabled` must be a boolean"), "{err}");
+        assert!(err.problem.contains("string"), "{err}");
+        assert_eq!(err.path.as_deref(), Some("notifications.enabled"));
+    }
+
+    #[test]
+    fn notifications_must_be_a_table() {
+        let err = parse_err("notifications = 3\n");
+        assert!(err.problem.contains("`notifications` must be a table"), "{err}");
+        assert_eq!(err.path.as_deref(), Some("notifications"));
     }
 
     #[test]
