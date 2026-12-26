@@ -6,11 +6,15 @@
 //! 2. Otherwise `IconName` is searched in the XDG icon theme hierarchy
 //!    (`$XDG_DATA_HOME/icons`, `~/.icons`, `$XDG_DATA_DIRS/icons`, the current
 //!    GTK theme with `hicolor` fallback) and finally in the legacy
-//!    `.../pixmaps` directories. Only PNG is supported in v1; SVG is deferred.
+//!    `.../pixmaps` directories. Both PNG and SVG are supported, including the
+//!    `scalable/` directories used by vector icon themes.
 //!
 //! Resolutions are cached in memory by `(icon identity, size hint)`, including
-//! negative results so a missing icon is not re-scanned on every frame.
+//! negative results so a missing icon is not re-scanned on every frame. SVGs
+//! are rendered at the requested size, so their cache entry is size-specific
+//! like every other entry.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -175,8 +179,12 @@ impl Resolver {
 
     fn load_named(&self, icon_name: &str, size_hint: u32) -> Option<Pixmap> {
         let path = self.find_icon(icon_name, size_hint)?;
-        let bytes = fs::read(path).ok()?;
-        Pixmap::decode_png(&bytes).ok()
+        let bytes = fs::read(&path).ok()?;
+        if is_svg(&path) {
+            render_svg(&bytes, size_hint)
+        } else {
+            Pixmap::decode_png(&bytes).ok()
+        }
     }
 
     fn find_icon(&self, icon_name: &str, size_hint: u32) -> Option<PathBuf> {
@@ -188,7 +196,10 @@ impl Resolver {
                 return Some(path);
             }
         }
-        let base = icon_name.strip_suffix(".png").unwrap_or(icon_name);
+        let base = icon_name
+            .strip_suffix(".png")
+            .or_else(|| icon_name.strip_suffix(".svg"))
+            .unwrap_or(icon_name);
 
         let mut themes: Vec<&str> = vec![self.theme.as_str()];
         if self.theme != "hicolor" {
@@ -200,14 +211,14 @@ impl Resolver {
                 if !dir.is_dir() {
                     continue;
                 }
-                if let Some(path) = nearest_png(&dir, base, size_hint) {
+                if let Some(path) = best_icon_file(&dir, base, size_hint) {
                     return Some(path);
                 }
             }
         }
 
         for dir in &self.pixmap_dirs {
-            if let Some(path) = nearest_png(dir, base, size_hint) {
+            if let Some(path) = best_icon_file(dir, base, size_hint) {
                 return Some(path);
             }
         }
@@ -249,35 +260,94 @@ fn hash_icon(icon: &IconPixmap) -> u64 {
     hasher.finish()
 }
 
-/// Best PNG under `dir` named `<name>.png`, by size distance to `hint`.
-fn nearest_png(dir: &Path, name: &str, hint: u32) -> Option<PathBuf> {
-    let file_name = format!("{name}.png");
-    let mut best: Option<(u32, u32, PathBuf)> = None;
-    for path in png_files_named(dir, &file_name) {
-        let size = path_size_hint(&path)
-            .or_else(|| fs::read(&path).ok().and_then(|bytes| png_dimensions(&bytes)).map(|(w, h)| w.max(h)))
-            .unwrap_or(0);
-        let distance = size.abs_diff(hint);
-        let better = match &best {
-            None => true,
-            Some((best_distance, best_size, _)) => {
-                distance < *best_distance || (distance == *best_distance && size > *best_size)
-            }
-        };
-        if better {
-            best = Some((distance, size, path));
-        }
-    }
-    best.map(|(_, _, path)| path)
+/// Icon file format. Order matters: `Raster` sorts before `Svg` so a raster
+/// wins at equal size distance (see [`Candidate::rank`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Raster,
+    Svg,
 }
 
-fn png_files_named(dir: &Path, file_name: &str) -> Vec<PathBuf> {
+/// One icon file that could satisfy a name lookup.
+#[derive(Clone, Debug)]
+struct Candidate {
+    path: PathBuf,
+    kind: Kind,
+    /// Nominal size: the size component of the theme directory (`24x24`,
+    /// `48x48@2`, `scalable`) or the PNG header. 0 when unknown.
+    size: u32,
+    /// Distance to the requested size; scalable SVGs always match exactly.
+    distance: u32,
+}
+
+impl Candidate {
+    /// Sort key; lower is better. Ties fall back to the path so the result is
+    /// independent of directory iteration order.
+    fn rank(&self) -> (u32, Kind, Reverse<u32>, &Path) {
+        (self.distance, self.kind, Reverse(self.size), &self.path)
+    }
+}
+
+/// Best icon file under `dir` named `<name>.png` or `<name>.svg`.
+///
+/// Size-selection rule (deterministic, documented once here):
+///
+/// 1. A raster whose size equals the hint wins outright.
+/// 2. Otherwise a scalable SVG wins: it is rendered at exactly the requested
+///    size, while a raster would have to be rescaled. SVGs are treated as an
+///    exact match at any size because `scalable/` icons carry no fixed size.
+/// 3. With rasters only, the nearest size wins; ties go to the larger icon
+///    (downscaling looks better than upscaling), mirroring the SNI pixmap rule.
+/// 4. Any remaining tie is broken by the path, so the choice never depends on
+///    `readdir` order.
+///
+/// This mirrors GTK's behaviour: exact size match first, then the scalable
+/// vector icon, then the nearest raster.
+fn best_icon_file(dir: &Path, name: &str, hint: u32) -> Option<PathBuf> {
+    let mut candidates: Vec<Candidate> = icon_files_named(dir, name)
+        .into_iter()
+        .filter_map(|path| candidate(path, hint))
+        .collect();
+    candidates.sort_by(|a, b| a.rank().cmp(&b.rank()));
+    candidates.into_iter().next().map(|best| best.path)
+}
+
+fn candidate(path: PathBuf, hint: u32) -> Option<Candidate> {
+    let kind = match path.extension().and_then(|extension| extension.to_str())? {
+        "png" => Kind::Raster,
+        "svg" => Kind::Svg,
+        _ => return None,
+    };
+    let size = path_size_hint(&path)
+        .or_else(|| match kind {
+            Kind::Raster => fs::read(&path)
+                .ok()
+                .and_then(|bytes| png_dimensions(&bytes))
+                .map(|(width, height)| width.max(height)),
+            // A scalable SVG has no intrinsic size; the size component of its
+            // directory only serves as a tie-breaker.
+            Kind::Svg => None,
+        })
+        .unwrap_or(0);
+    let distance = match kind {
+        Kind::Raster => size.abs_diff(hint),
+        Kind::Svg => 0,
+    };
+    Some(Candidate {
+        path,
+        kind,
+        size,
+        distance,
+    })
+}
+
+fn icon_files_named(dir: &Path, name: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    walk(dir, file_name, &mut files);
+    walk(dir, name, &mut files);
     files
 }
 
-fn walk(dir: &Path, file_name: &str, files: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, name: &str, files: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -287,11 +357,48 @@ fn walk(dir: &Path, file_name: &str, files: &mut Vec<PathBuf>) {
             continue;
         };
         if file_type.is_dir() {
-            walk(&path, file_name, files);
-        } else if path.file_name().and_then(|name| name.to_str()) == Some(file_name) {
-            files.push(path);
+            walk(&path, name, files);
+        } else {
+            let matches = path.file_stem().and_then(|stem| stem.to_str()) == Some(name)
+                && matches!(
+                    path.extension().and_then(|extension| extension.to_str()),
+                    Some("png" | "svg")
+                );
+            if matches {
+                files.push(path);
+            }
         }
     }
+}
+
+fn is_svg(path: &Path) -> bool {
+    path.extension().and_then(|extension| extension.to_str()) == Some("svg")
+}
+
+/// Render SVG bytes into a pixmap fitted to a `size` x `size` box.
+///
+/// The aspect ratio is preserved, so non-square artwork keeps its shape. Only
+/// the vector subset of SVG is available: this build disables resvg's optional
+/// text, embedded-raster and svgz features, which tray icons do not need.
+fn render_svg(bytes: &[u8], size: u32) -> Option<Pixmap> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
+    let artwork = tree.size();
+    let (width, height) = (artwork.width(), artwork.height());
+    if !(width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let scale = (size as f32 / width).min(size as f32 / height);
+    let target_width = ((width * scale).round() as u32).max(1);
+    let target_height = ((height * scale).round() as u32).max(1);
+    let mut pixmap = Pixmap::new(target_width, target_height)?;
+    // resvg 0.49 draws through the same tiny-skia 0.12 that this crate uses,
+    // so no pixel conversion between versions is needed.
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    Some(pixmap)
 }
 
 /// Size encoded in a theme path component such as `24x24`, `24x24@2` or `48`.
@@ -401,6 +508,22 @@ mod tests {
             *pixel = PremultipliedColorU8::from_rgba(10, 20, 30, 255).expect("opaque color");
         }
         pixmap.save_png(path).expect("write fixture png");
+    }
+
+    /// Write a minimal SVG: a solid rectangle covering the whole viewBox.
+    fn write_svg(path: &Path, width: u32, height: u32, fill: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fixture dirs");
+        }
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><rect width="{width}" height="{height}" fill="{fill}"/></svg>"#
+        );
+        fs::write(path, svg).expect("write fixture svg");
+    }
+
+    fn center_pixel(pixmap: &Pixmap) -> PremultipliedColorU8 {
+        let (x, y) = (pixmap.width() / 2, pixmap.height() / 2);
+        pixmap.pixels()[(y * pixmap.width() + x) as usize]
     }
 
     fn resolver(root: &Path, theme: &str) -> Resolver {
@@ -522,5 +645,81 @@ mod tests {
         assert_eq!(ini_value(text, "gtk-icon-theme-name"), Some("Adwaita".to_string()));
         assert_eq!(ini_value(text, "missing"), None);
         assert_eq!(ini_value("no equals sign", "x"), None);
+    }
+
+    #[test]
+    fn svg_in_scalable_directory_resolves_and_renders() {
+        let tree = temp_tree("svg");
+        write_svg(&tree.0.join("TestTheme/scalable/apps/foo.svg"), 16, 16, "#ff0000");
+
+        let mut resolver = resolver(&tree.0, "TestTheme");
+        let icon = resolver.resolve(&[], "foo", 24).expect("svg icon");
+        assert_eq!((icon.width(), icon.height()), (24, 24), "rendered at the hint");
+        let pixel = center_pixel(&icon);
+        assert_eq!(
+            (pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()),
+            (255, 0, 0, 255),
+            "the red rectangle is visible in the rendered pixels"
+        );
+    }
+
+    #[test]
+    fn svg_keeps_its_aspect_ratio() {
+        let tree = temp_tree("svg-aspect");
+        write_svg(&tree.0.join("TestTheme/scalable/apps/wide.svg"), 16, 8, "#0000ff");
+
+        let mut resolver = resolver(&tree.0, "TestTheme");
+        let icon = resolver.resolve(&[], "wide", 24).expect("svg icon");
+        assert_eq!((icon.width(), icon.height()), (24, 12));
+    }
+
+    #[test]
+    fn exact_raster_size_wins_over_svg() {
+        let tree = temp_tree("svg-vs-raster");
+        let theme = tree.0.join("TestTheme");
+        write_png(&theme.join("24x24/apps/foo.png"), 24, 24);
+        write_svg(&theme.join("scalable/apps/foo.svg"), 16, 16, "#00ff00");
+
+        let mut resolver = resolver(&tree.0, "TestTheme");
+        let icon = resolver.resolve(&[], "foo", 24).expect("icon");
+        assert_eq!((icon.width(), icon.height()), (24, 24));
+        let pixel = center_pixel(&icon);
+        assert_eq!(
+            (pixel.red(), pixel.green(), pixel.blue()),
+            (10, 20, 30),
+            "the exact-size raster fixture wins, not the green svg"
+        );
+    }
+
+    #[test]
+    fn scalable_svg_wins_over_inexact_raster() {
+        let tree = temp_tree("svg-inexact");
+        let theme = tree.0.join("TestTheme");
+        write_png(&theme.join("24x24/apps/foo.png"), 24, 24);
+        write_svg(&theme.join("scalable/apps/foo.svg"), 16, 16, "#00ff00");
+
+        let mut resolver = resolver(&tree.0, "TestTheme");
+        let icon = resolver.resolve(&[], "foo", 16).expect("icon");
+        assert_eq!((icon.width(), icon.height()), (16, 16));
+        let pixel = center_pixel(&icon);
+        assert_eq!(
+            (pixel.red(), pixel.green(), pixel.blue()),
+            (0, 255, 0),
+            "the scalable svg renders crisply at the hint"
+        );
+    }
+
+    #[test]
+    fn svg_is_cached_per_size() {
+        let tree = temp_tree("svg-cache");
+        write_svg(&tree.0.join("TestTheme/scalable/apps/foo.svg"), 16, 16, "#ff0000");
+
+        let mut resolver = resolver(&tree.0, "TestTheme");
+        assert!(resolver.resolve(&[], "foo", 16).is_some());
+        assert!(resolver.resolve(&[], "foo", 16).is_some());
+        assert_eq!(resolver.cache_len(), 1, "same size reuses the entry");
+        let icon = resolver.resolve(&[], "foo.svg", 32).expect("suffix is stripped");
+        assert_eq!((icon.width(), icon.height()), (32, 32));
+        assert_eq!(resolver.cache_len(), 2, "a different size renders again");
     }
 }
