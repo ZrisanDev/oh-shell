@@ -258,6 +258,7 @@ fn main() -> Result<()> {
     let config_path = config_path();
     let bar_config = load_bar_config(config_path.as_deref());
     let bar_height = bar_config.theme.bar_height;
+    let auto_hide = bar_config.theme.behavior.auto_hide;
     // DBusMenu work runs off the event loop, like the tray's activation.
     let (menu_tx, menu_rx) = channel::<menu::MenuEvent>();
     let menu_worker = spawn_menu_worker(menu_tx);
@@ -280,7 +281,7 @@ fn main() -> Result<()> {
         bars: Vec::new(),
         active_bar: 0,
         popup_bar: 0,
-        auto_hide_enabled: false,
+        auto_hide_enabled: auto_hide,
         scale,
         exit_requested: false,
         workspaces: Vec::new(),
@@ -1936,6 +1937,19 @@ impl Shell {
         let height_changed = config.theme.bar_height != self.bar_height;
         self.bar_config = config;
         self.bar_height = self.bar_config.theme.bar_height;
+        // Live behavior switch (F6 T4): flipping it off must restore every
+        // hidden bar now — update_auto_hidden short-circuits when disabled
+        // and would otherwise leave bars collapsed forever.
+        self.auto_hide_enabled = self.bar_config.theme.behavior.auto_hide;
+        if !self.auto_hide_enabled {
+            for idx in 0..self.bars.len() {
+                if let Some(bar) = self.bars.get_mut(idx) {
+                    bar.auto_hidden = false;
+                    bar.revealed = false;
+                }
+                self.sync_bar_geometry(idx);
+            }
+        }
         self.dirty_all();
         if height_changed {
             // The surface size is part of the config: reconfigure and let the

@@ -22,6 +22,9 @@ pub use crate::config::Color as Rgba;
 /// table. Re-exported here so consumers keep using the theme entry point.
 pub use crate::config::NotificationsConfig;
 
+/// `[behavior]` switches from the same document (F6).
+pub use crate::config::BehaviorConfig;
+
 /// The built-in Tokyo Night config, embedded at compile time.
 pub const DEFAULT_CONFIG: &str = include_str!("default_config.toml");
 
@@ -68,6 +71,8 @@ pub struct Theme {
     pub bar_gap: u32,
     /// `[notifications]` resolved from the same document.
     pub notifications: NotificationsConfig,
+    /// `[behavior]` resolved from the same document.
+    pub behavior: BehaviorConfig,
 }
 
 impl Default for Theme {
@@ -100,6 +105,7 @@ impl Theme {
             bar_height: 40,
             bar_gap: 10,
             notifications: NotificationsConfig::default(),
+            behavior: BehaviorConfig::default(),
         }
     }
 
@@ -114,6 +120,7 @@ impl Theme {
         theme.bar_height = doc.bar.height;
         theme.bar_gap = doc.bar.gap;
         theme.notifications = doc.notifications;
+        theme.behavior = doc.behavior.clone();
 
         if let Some(value) = ctx.token("bg") {
             theme.bg = color(value, "bg")?;

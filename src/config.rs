@@ -365,6 +365,14 @@ pub struct NotificationsConfig {
     pub enabled: bool,
 }
 
+/// `[behavior]` shell-level behavior switches (F6).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BehaviorConfig {
+    /// Hide the bar (collapse to a reveal strip) while the focused window
+    /// spans the full workspace width. Default off.
+    pub auto_hide: bool,
+}
+
 /// A fully parsed config. Order is meaningful for `slots` and preserved for
 /// the tables by `BTreeMap`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -377,6 +385,8 @@ pub struct Document {
     pub bar: BarConfig,
     /// Opt-in notification-daemon settings; defaults to disabled.
     pub notifications: NotificationsConfig,
+    /// Shell behavior switches; default off.
+    pub behavior: BehaviorConfig,
 }
 
 // ---------------------------------------------------------------------------
@@ -488,10 +498,11 @@ impl Document {
                 "slot" => doc.slots = parse_slots(value)?,
                 "bar" => doc.bar = parse_bar(value)?,
                 "notifications" => doc.notifications = parse_notifications(value)?,
+                "behavior" => doc.behavior = parse_behavior(value)?,
                 other => {
                     return Err(ConfigError::new(format!(
                         "unknown top-level key `{other}` \
-                         (valid: tokens, module, slot, bar, notifications)"
+                         (valid: tokens, module, slot, bar, notifications, behavior)"
                     ))
                     .at_path(other));
                 }
@@ -721,6 +732,38 @@ fn parse_notifications(value: &toml::Value) -> Result<NotificationsConfig, Confi
             other => {
                 return Err(ConfigError::new(format!(
                     "unknown notifications key `{other}` (valid: enabled)"
+                ))
+                .at_path(path));
+            }
+        }
+    }
+    Ok(config)
+}
+
+fn parse_behavior(value: &toml::Value) -> Result<BehaviorConfig, ConfigError> {
+    let table = value.as_table().ok_or_else(|| {
+        ConfigError::new(format!(
+            "`behavior` must be a table, found {}",
+            value.type_str()
+        ))
+        .at_path("behavior")
+    })?;
+    let mut config = BehaviorConfig::default();
+    for (key, value) in table {
+        let path = format!("behavior.{key}");
+        match key.as_str() {
+            "auto_hide" => {
+                config.auto_hide = value.as_bool().ok_or_else(|| {
+                    ConfigError::new(format!(
+                        "`auto_hide` must be a boolean, found {}",
+                        value.type_str()
+                    ))
+                    .at_path(&path)
+                })?;
+            }
+            other => {
+                return Err(ConfigError::new(format!(
+                    "unknown behavior key `{other}` (valid: auto_hide)"
                 ))
                 .at_path(path));
             }
@@ -1444,6 +1487,17 @@ fn eval_cmp(op: CmpOp, lhs: Value, rhs: Value) -> Result<Value, EvalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn behavior_auto_hide_parses_and_defaults_off() {
+        let doc = Document::parse("[behavior]\nauto_hide = true\n").expect("valid");
+        assert!(doc.behavior.auto_hide);
+        // Default is off (the bar never hides unasked).
+        assert!(!Document::parse("[bar]\nheight = 40\n").expect("valid").behavior.auto_hide);
+        // Unknown keys and non-bools are config errors, not silently ignored.
+        assert!(Document::parse("[behavior]\nnope = true\n").is_err());
+        assert!(Document::parse("[behavior]\nauto_hide = 3\n").is_err());
+    }
 
     const TOKENS: &str = r##"
 [tokens]

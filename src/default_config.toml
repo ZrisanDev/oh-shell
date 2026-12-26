@@ -70,3 +70,6 @@ modules = ["tray"]
 # other daemon) owns org.freedesktop.Notifications, oh-shell leaves it alone.
 [notifications]
 enabled = false
+
+# [behavior]
+# auto_hide = true  # hide the bar into a reveal strip while a window spans the full width
