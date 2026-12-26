@@ -366,11 +366,20 @@ pub struct NotificationsConfig {
 }
 
 /// `[behavior]` shell-level behavior switches (F6).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BehaviorConfig {
     /// Hide the bar (collapse to a reveal strip) while the focused window
     /// spans the full workspace width. Default off.
     pub auto_hide: bool,
+    /// Clicking a workspace chip switches to that workspace (F7 S2).
+    /// Default on; keyboard binds are unaffected.
+    pub workspace_click_switch: bool,
+}
+
+impl Default for BehaviorConfig {
+    fn default() -> Self {
+        Self { auto_hide: false, workspace_click_switch: true }
+    }
 }
 
 /// `[output."NAME"]` per-output settings: whether that monitor shows a
@@ -778,9 +787,18 @@ fn parse_behavior(value: &toml::Value) -> Result<BehaviorConfig, ConfigError> {
                     .at_path(&path)
                 })?;
             }
+            "workspace_click_switch" => {
+                config.workspace_click_switch = value.as_bool().ok_or_else(|| {
+                    ConfigError::new(format!(
+                        "`workspace_click_switch` must be a boolean, found {}",
+                        value.type_str()
+                    ))
+                    .at_path(&path)
+                })?;
+            }
             other => {
                 return Err(ConfigError::new(format!(
-                    "unknown behavior key `{other}` (valid: auto_hide)"
+                    "unknown behavior key `{other}` (valid: auto_hide, workspace_click_switch)"
                 ))
                 .at_path(path));
             }
@@ -1556,6 +1574,23 @@ mod tests {
         // Unknown keys and non-bools are config errors, not silently ignored.
         assert!(Document::parse("[behavior]\nnope = true\n").is_err());
         assert!(Document::parse("[behavior]\nauto_hide = 3\n").is_err());
+    }
+
+    #[test]
+    fn behavior_click_switch_parses_and_defaults_on() {
+        let doc =
+            Document::parse("[behavior]\nworkspace_click_switch = false\n").expect("valid");
+        assert!(!doc.behavior.workspace_click_switch);
+        // Default is on: chips respond to clicks unless opted out.
+        assert!(
+            Document::parse("[bar]\nheight = 40\n")
+                .expect("valid")
+                .behavior
+                .workspace_click_switch
+        );
+        // Non-bools and unknown keys stay config errors.
+        assert!(Document::parse("[behavior]\nworkspace_click_switch = 1\n").is_err());
+        assert!(Document::parse("[behavior]\nnope = true\n").is_err());
     }
 
     #[test]

@@ -969,6 +969,57 @@ fn workspace_chips_model(list: Vec<niri::Workspace>) -> Vec<NiriWorkspace> {
     chips
 }
 
+/// F7 S2 hit-test: click x inside the workspaces island → the chip's
+/// ordinal. Paddings and between-chip gaps are dead zones.
+fn ws_chip_index_at(
+    click_x: f32,
+    pill_x: f32,
+    chip_width: f32,
+    chip_gap: f32,
+    padding: f32,
+    count: usize,
+) -> Option<usize> {
+    let local = click_x - pill_x - padding;
+    if local < 0.0 {
+        return None;
+    }
+    let stride = chip_width + chip_gap;
+    let index = (local / stride) as usize;
+    if index >= count || local - index as f32 * stride >= chip_width {
+        return None;
+    }
+    Some(index)
+}
+
+/// F7 S2 args: take the keyboard to the chip's output first (focus-output
+/// is a no-op when already there), then the workspace index — niri's
+/// focus-workspace Index resolves against the focused output, so the
+/// pairing must arrive in this order.
+fn workspace_switch_args(output: &str, idx: u32) -> (Vec<String>, Vec<String>) {
+    (
+        vec!["msg".into(), "action".into(), "focus-output".into(), output.into()],
+        vec![
+            "msg".into(),
+            "action".into(),
+            "focus-workspace".into(),
+            idx.to_string(),
+        ],
+    )
+}
+
+/// Spawns the two `niri msg` invocations sequentially — niri processes
+/// IPC connections in order, so the pairing is deterministic. Fire and
+/// forget: a missing niri binary must never take the bar down.
+fn spawn_workspace_switch(output: &str, idx: u32) {
+    let (focus_output, focus_workspace) = workspace_switch_args(output, idx);
+    for args in [focus_output, focus_workspace] {
+        if let Err(err) = Command::new("niri").args(&args).spawn() {
+            eprintln!("oh-shell: workspace switch spawn failed: {err}");
+            break;
+        }
+    }
+}
+
 /// F6 auto-hide rule: the bar hides when its output's focused window's
 /// tile spans ≥95% of the workspace view width (gaps eat a few pixels).
 fn auto_hide_wanted(tile_width: Option<f64>, workspace_width: f64) -> bool {
@@ -1967,10 +2018,42 @@ impl Shell {
             }
             return;
         }
-        if render::rect_contains(layout.ws_pill, x, y)
-            || layout.app_pill.is_some_and(|r| render::rect_contains(r, x, y))
-        {
-            return; // islands consume clicks (no actions yet)
+        if render::rect_contains(layout.ws_pill, x, y) {
+            // F7 S2: a chip click switches to that workspace when
+            // `[behavior] workspace_click_switch` allows it (default on;
+            // keyboard binds stay niri's own).
+            if self.bar_config.theme.behavior.workspace_click_switch {
+                let output =
+                    self.bars.get(self.active_bar).and_then(|bar| bar.output_name.clone());
+                let count = self
+                    .workspaces
+                    .iter()
+                    .filter(|ws| output.as_deref().is_none_or(|o| ws.output == o))
+                    .count();
+                let theme = &self.bar_config.theme;
+                let index = ws_chip_index_at(
+                    x,
+                    layout.ws_pill.0,
+                    theme.chip.width,
+                    theme.chip.gap,
+                    theme.island.ws_padding,
+                    count,
+                );
+                if let Some(index) = index {
+                    let ws = self
+                        .workspaces
+                        .iter()
+                        .filter(|ws| output.as_deref().is_none_or(|o| ws.output == o))
+                        .nth(index);
+                    if let (Some(ws), Some(output)) = (ws, output.as_deref()) {
+                        spawn_workspace_switch(output, ws.idx);
+                    }
+                }
+            }
+            return;
+        }
+        if layout.app_pill.is_some_and(|r| render::rect_contains(r, x, y)) {
+            return; // app island consumes clicks (no actions yet)
         }
         // Bar strip outside any island: the click-catcher closes the popout.
         if self.popup_open {
@@ -3308,6 +3391,24 @@ mod tests {
         patch_workspace_urgency(&mut chips, 99, true);
         assert!(!chips[0].urgent);
         assert!(chips[1].urgent, "unknown id must be a no-op");
+    }
+
+    #[test]
+    fn ws_chip_hit_test_and_switch_args() {
+        // Chips: padding 10, width 26, gap 4 → columns [10,36), [40,66).
+        let at = |x: f32| ws_chip_index_at(x, 0.0, 26.0, 4.0, 10.0, 2);
+        assert_eq!(at(10.0), Some(0));
+        assert_eq!(at(35.9), Some(0));
+        assert_eq!(at(40.0), Some(1));
+        assert_eq!(at(65.9), Some(1));
+        assert_eq!(at(36.0), None, "between-chip gap is a dead zone");
+        assert_eq!(at(9.9), None, "left padding is a dead zone");
+        assert_eq!(at(66.0), None, "trailing padding is a dead zone");
+        assert_eq!(ws_chip_index_at(40.0, 0.0, 26.0, 4.0, 10.0, 1), None, "past the last chip");
+
+        let (out_args, ws_args) = workspace_switch_args("HDMI-A-2", 3);
+        assert_eq!(out_args, vec!["msg", "action", "focus-output", "HDMI-A-2"]);
+        assert_eq!(ws_args, vec!["msg", "action", "focus-workspace", "3"]);
     }
 
     #[test]

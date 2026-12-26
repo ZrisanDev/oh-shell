@@ -74,6 +74,10 @@ modules = ["tray"]
 enabled = false
 
 # [behavior]
+# Shell-level switches. auto_hide collapses the bar to a 4px reveal strip
+# while the focused window spans the full workspace width (F6).
+# workspace_click_switch makes workspace chips clickable: the click takes
+# the keyboard to that monitor's workspace (default on).
 # auto_hide = true  # hide the bar into a reveal strip while a window spans the full width
 
 # [output."HDMI-A-2"]
