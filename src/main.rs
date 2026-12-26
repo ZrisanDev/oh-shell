@@ -1481,6 +1481,10 @@ impl Shell {
             focused_app_title: title,
             focused_app_icon,
             hover_app: self.hover_app,
+            today: {
+                let now = Local::now();
+                Some((now.year(), now.month(), now.day()))
+            },
             time_text: self.time_text.clone(),
             date_text: self.date_text.clone(),
             popup_open: self.popup_open,

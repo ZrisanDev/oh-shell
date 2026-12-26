@@ -96,9 +96,10 @@ impl Default for BarConfig {
 }
 
 /// Control-center popout geometry (shell.qml `pop` + ColumnLayout).
-pub const BAR_HEIGHT_POPUP: u32 = 166;
+/// F7 S4: the month calendar block sits below the icon row.
+pub const BAR_HEIGHT_POPUP: u32 = 336;
 const POPUP_W: f32 = 238.0;
-const POPUP_H: f32 = 108.0;
+const POPUP_H: f32 = 278.0;
 const POPUP_Y: f32 = 48.0;
 const POPUP_RADIUS: f32 = 16.0;
 const POPUP_MARGIN: f32 = 12.0;
@@ -113,6 +114,17 @@ const POPUP_BUTTONS: usize = 5;
 pub const GEAR_BUTTON: usize = 4;
 const SLIDER_MIN: f32 = 20.0;
 const SLIDER_MAX: f32 = 100.0;
+/// F7 S4: the month calendar appended below the icon row (display-only).
+const CAL_HEADER_H: f32 = 18.0;
+const CAL_ROW_H: f32 = 20.0;
+const CAL_GAP: f32 = 4.0;
+/// Header + weekday initials row + up to six week rows (es locale).
+const CALENDAR_H: f32 = CAL_HEADER_H + CAL_GAP + CAL_ROW_H * 7.0 + CAL_GAP;
+const DIAS_INICIALES: [&str; 7] = ["L", "M", "X", "J", "V", "S", "D"];
+const MESES_FULL: [&str; 12] = [
+    "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+    "septiembre", "octubre", "noviembre", "diciembre",
+];
 
 /// Reboot/power icon colors from the quickshell action model.
 const REBOOT_COLOR: [u8; 4] = [224, 175, 104, 255]; // #e0af68
@@ -130,6 +142,8 @@ pub struct BarModel {
     pub focused_app_icon: Option<Pixmap>,
     /// Pointer over the app island (F7 S3): swaps the label for the title.
     pub hover_app: bool,
+    /// Today as (year, month, day) — the popout's calendar (F7 S4).
+    pub today: Option<(i32, u32, u32)>,
     /// "HH:mm"
     pub time_text: String,
     /// "lun 25 dic"
@@ -190,7 +204,7 @@ pub struct BarLayout {
     pub settings: Option<SettingsLayout>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PopupLayout {
     pub rect: Rect,
     /// Slider groove (track) rect.
@@ -199,6 +213,24 @@ pub struct PopupLayout {
     pub handle_cy: f32,
     pub handle_r: f32,
     pub buttons: [Rect; POPUP_BUTTONS],
+    /// F7 S4: the month grid below the icon row; `None` without a date.
+    pub calendar: Option<CalendarLayout>,
+}
+
+/// F7 S4: one month's calendar block (display-only, no hit-testing).
+#[derive(Clone, Debug)]
+pub struct CalendarLayout {
+    /// Total block rect inside the popout.
+    pub rect: Rect,
+    /// "diciembre 2026" header rect.
+    pub header: Rect,
+    pub label: String,
+    /// Weekday initials row (L M X J V S D).
+    pub weekdays: [Rect; 7],
+    /// Day cells, 7 per row; `None` for leading/trailing blanks.
+    pub cells: Vec<[(Rect, Option<u32>); 7]>,
+    /// (row, col) of today inside `cells`.
+    pub today: Option<(usize, usize)>,
 }
 
 impl PopupLayout {
@@ -669,6 +701,9 @@ fn layout_popup(bar_w: f32, engine: &mut TextEngine, model: &BarModel, time_pill
         handle_cy,
         handle_r: 8.0,
         buttons,
+        calendar: model.today.map(|(year, month, day)| {
+            layout_calendar(x, POPUP_Y + POPUP_H - CALENDAR_H, year, month, day)
+        }),
     }
 }
 
@@ -691,6 +726,68 @@ fn truncate_title(title: &str, max_chars: usize) -> String {
     } else {
         let cut: String = title.chars().take(max_chars - 1).collect();
         format!("{cut}…")
+    }
+}
+
+/// One month's calendar rows: leading `None` blanks for the first week's
+/// gaps, then days 1..=last. Weeks start on Monday (es locale).
+pub fn calendar_grid(year: i32, month: u32) -> Vec<Vec<Option<u32>>> {
+    use chrono::Datelike;
+    let first = chrono::NaiveDate::from_ymd_opt(year, month, 1).expect("valid month");
+    let lead = first.weekday().num_days_from_monday() as usize;
+    let next = if month == 12 {
+        chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .expect("valid next month");
+    let last = (next - chrono::Duration::days(1)).day();
+    let mut days: Vec<Option<u32>> = vec![None; lead];
+    days.extend((1..=last).map(Some));
+    // Every row is a full week: pad the trailing row with blanks.
+    days
+        .chunks(7)
+        .map(|chunk| {
+            let mut row = chunk.to_vec();
+            row.resize(7, None);
+            row
+        })
+        .collect()
+}
+
+/// F7 S4: places the calendar block at (x, y) for the given month; `day`
+/// marks today's cell.
+fn layout_calendar(x: f32, y: f32, year: i32, month: u32, day: u32) -> CalendarLayout {
+    let inner_w = POPUP_W - POPUP_MARGIN * 2.0;
+    let cell_w = inner_w / 7.0;
+    let weekdays = core::array::from_fn(|i| {
+        (x + POPUP_MARGIN + i as f32 * cell_w, y + CAL_HEADER_H + CAL_GAP, cell_w, CAL_ROW_H)
+    });
+    let mut y_cursor = y + CAL_HEADER_H + CAL_GAP + CAL_ROW_H + CAL_GAP;
+    let mut cells: Vec<[(Rect, Option<u32>); 7]> = Vec::new();
+    let mut today = None;
+    for (row, week) in calendar_grid(year, month).iter().enumerate() {
+        let mut row_cells: [(Rect, Option<u32>); 7] =
+            core::array::from_fn(|_| ((0.0, 0.0, 0.0, 0.0), None));
+        for (col, d) in week.iter().enumerate() {
+            row_cells[col] = (
+                (x + POPUP_MARGIN + col as f32 * cell_w, y_cursor, cell_w, CAL_ROW_H),
+                *d,
+            );
+            if *d == Some(day) {
+                today = Some((row, col));
+            }
+        }
+        cells.push(row_cells);
+        y_cursor += CAL_ROW_H;
+    }
+    CalendarLayout {
+        rect: (x + POPUP_MARGIN, y, inner_w, CALENDAR_H),
+        header: (x + POPUP_MARGIN, y, inner_w, CAL_HEADER_H),
+        label: format!("{} {}", MESES_FULL[month as usize - 1], year),
+        weekdays,
+        cells,
+        today,
     }
 }
 
@@ -786,8 +883,8 @@ pub fn draw_bar(
         }
     }
 
-    // --- popout: still the F0 control center, out of S5 scope ---
-    if let Some(popup) = layout.popup {
+    // --- popout: still the F0 control center, now with the calendar (S4) ---
+    if let Some(popup) = layout.popup.clone() {
         draw_popup(pixmap, engine, model, popup, TOKYO_NIGHT, s);
     }
     if let (Some(panel), Some(settings)) = (layout.settings.as_ref(), model.settings.as_ref()) {
@@ -1062,6 +1159,49 @@ fn draw_popup(
             draw_gear_icon(pixmap, cx, cy, s, icons[i]);
         } else {
             draw_power_icon(pixmap, i, cx, cy, s, icons[i], colors.hover);
+        }
+    }
+
+    // F7 S4: the month calendar (display-only).
+    if let Some(cal) = &popup.calendar {
+        let hw = engine.measure(&cal.label, SPIKE_TEXT, 1.0);
+        engine.draw_text(
+            pixmap,
+            &cal.label,
+            (cal.header.0 + (cal.header.2 - hw) / 2.0) * s,
+            cal.header.1 * s,
+            SPIKE_TEXT,
+            s,
+            colors.fg,
+        );
+        for (i, r) in cal.weekdays.iter().enumerate() {
+            let w = engine.measure(DIAS_INICIALES[i], SPIKE_TEXT, 1.0);
+            engine.draw_text(
+                pixmap,
+                DIAS_INICIALES[i],
+                (r.0 + (r.2 - w) / 2.0) * s,
+                r.1 * s,
+                SPIKE_TEXT,
+                s,
+                colors.hover,
+            );
+        }
+        for (row, week) in cal.cells.iter().enumerate() {
+            for (col, (r, d)) in week.iter().enumerate() {
+                let Some(d) = d else { continue };
+                let text = d.to_string();
+                let tw = engine.measure(&text, SPIKE_TEXT, 1.0);
+                let color = if cal.today == Some((row, col)) { colors.accent } else { colors.fg };
+                engine.draw_text(
+                    pixmap,
+                    &text,
+                    (r.0 + (r.2 - tw) / 2.0) * s,
+                    r.1 * s,
+                    SPIKE_TEXT,
+                    s,
+                    color,
+                );
+            }
         }
     }
 }
@@ -2096,6 +2236,7 @@ mod tests {
             focused_app_title: String::new(),
             focused_app_icon: None,
             hover_app: false,
+            today: None,
             time_text: "10:30".into(),
             date_text: "lun 25 dic".into(),
             popup_open: false,
@@ -2261,6 +2402,51 @@ mod tests {
     }
 
     #[test]
+    fn calendar_grid_december_2026_starts_tuesday() {
+        let grid = calendar_grid(2026, 12);
+        assert_eq!(grid.len(), 5);
+        assert_eq!(
+            grid[0],
+            vec![None, Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)]
+        );
+        assert_eq!(
+            grid[4],
+            vec![Some(28), Some(29), Some(30), Some(31), None, None, None]
+        );
+        // February 2027: 28 days starting Monday → exactly 4 full rows.
+        let feb = calendar_grid(2027, 2);
+        assert_eq!(feb.len(), 4);
+        assert_eq!(feb[0][0], Some(1));
+        assert_eq!(feb[3][6], Some(28));
+    }
+
+    #[test]
+    fn popup_carries_the_month_calendar() {
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.popup_open = true;
+        model.today = Some((2026, 12, 26));
+        let layout = layout_frame(1440.0, &mut engine, &model, &config()).1;
+        let popup = layout.popup.expect("popup");
+        let cal = popup.calendar.expect("calendar");
+        assert_eq!(cal.label, "diciembre 2026");
+        // Dec 1 2026 is a Tuesday: one leading blank, 31 days, 5 rows.
+        assert_eq!(cal.cells.len(), 5);
+        assert_eq!(cal.cells[0][0].1, None);
+        assert_eq!(cal.cells[0][1].1, Some(1));
+        assert_eq!(cal.cells[4][3].1, Some(31));
+        // The 26th is row 3, col 5 (row 3 runs 21..=27).
+        assert_eq!(cal.today, Some((3, 5)));
+        // The popout grew to carry it (POPUP_H = 108 + gap + CALENDAR_H).
+        assert_eq!(popup.rect.3, 278.0);
+        // No date → no calendar.
+        let mut model2 = test_model();
+        model2.popup_open = true;
+        let layout2 = layout_frame(1440.0, &mut engine, &model2, &config()).1;
+        assert!(layout2.popup.expect("popup2").calendar.is_none());
+    }
+
+    #[test]
     fn text_is_rendered_inside_time_island() {
         let mut engine = TextEngine::new();
         let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
@@ -2296,7 +2482,7 @@ mod tests {
         let popup = layout.popup.expect("popup layout");
         let want_x = (layout.time_pill.0 + layout.time_pill.2 / 2.0 - POPUP_W / 2.0)
             .clamp(8.0, bar_w - POPUP_W - 8.0);
-        assert_eq!(popup.rect, (want_x, 48.0, 238.0, 108.0));
+        assert_eq!(popup.rect, (want_x, 48.0, 238.0, 278.0));
 
         // A narrow bar forces the right clamp (cluster stays centered).
         let narrow = layout_frame(400.0, &mut engine, &model, &config()).1;
