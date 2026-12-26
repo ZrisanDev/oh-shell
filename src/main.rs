@@ -312,8 +312,11 @@ fn main() -> Result<()> {
         slider_drag: false,
         pressed_button: None,
         hover_hora: false,
+        hover_app: false,
         hover_button: None,
         last_focus: None,
+        focused_app_title: String::new(),
+        resolver: icons::Resolver::from_env(),
         tray_items: Vec::new(),
         tray_activator: spawn_tray_activator(),
         menu_worker,
@@ -951,6 +954,16 @@ fn patch_workspace_urgency(workspaces: &mut [NiriWorkspace], id: u64, urgent: bo
     }
 }
 
+/// F7 S3: one place sets the global focused app + its window title (the
+/// app-island hover swap reads the title; the icon resolves from app_id).
+fn set_focused_app(state: &mut Shell, app: Option<String>, title: Option<String>) {
+    state.focused_app = app.unwrap_or_default();
+    state.focused_app_title = title.unwrap_or_default();
+}
+
+/// F7 S3: icon size (px) resolved for the focused-app chip.
+const FOCUSED_APP_ICON_SIZE: u32 = 18;
+
 fn workspace_chips_model(list: Vec<niri::Workspace>) -> Vec<NiriWorkspace> {
     let mut chips: Vec<NiriWorkspace> = list
         .into_iter()
@@ -1036,17 +1049,20 @@ const AUTO_HIDE_STRIP_PX: u32 = 4;
 /// Focused app for ONE output: that output's focused workspace's active
 /// window, resolved through the windows map (F5 T4). `None` = the output
 /// shows no focused app right now (its focused workspace is empty).
+/// Returns the raw app_id + the window's full title (F7 S3).
 fn focused_app_for_output(
     workspaces: &[NiriWorkspace],
     windows: &std::collections::HashMap<u64, niri::Window>,
     output_name: &str,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     // The output's OWN active workspace (niri's is_focused is global).
     let ws = workspaces
         .iter()
         .find(|ws| ws.output == output_name && ws.active)?;
     let id = ws.active_window_id?;
-    windows.get(&id).and_then(|win| win.app_id.clone())
+    let win = windows.get(&id)?;
+    let app_id = win.app_id.clone()?;
+    Some((app_id, win.title.clone()))
 }
 
 /// One-time startup snapshot: workspaces + windows are queried once, then
@@ -1066,11 +1082,10 @@ fn snapshot_niri_state(state: &mut Shell) {
                 .iter()
                 .find(|(_, win)| win.is_focused)
                 .map(|(id, _)| *id);
-            state.focused_app = state
-                .last_focus
-                .and_then(|id| state.windows.get(&id))
-                .and_then(|win| win.app_id.clone())
-                .unwrap_or_default();
+            let focused = state.last_focus.and_then(|id| state.windows.get(&id));
+            let app = focused.and_then(|win| win.app_id.clone());
+            let title = focused.and_then(|win| win.title.clone());
+            set_focused_app(state, app, title);
         }
     }
     state.dirty_all();
@@ -1090,26 +1105,24 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
         }
         niri::NiriEvent::WindowsChanged(windows) => {
             state.windows = windows.into_iter().map(|win| (win.id, win)).collect();
-            state.focused_app = state
-                .last_focus
-                .and_then(|id| state.windows.get(&id))
-                .and_then(|win| win.app_id.clone())
-                .unwrap_or_default();
+            let focused = state.last_focus.and_then(|id| state.windows.get(&id));
+            let app = focused.and_then(|win| win.app_id.clone());
+            let title = focused.and_then(|win| win.title.clone());
+            set_focused_app(state, app, title);
         }
         niri::NiriEvent::WindowOpenedOrUpdated(win) => {
             let focused_update = state.last_focus == Some(win.id);
-            let app = win.app_id.clone();
-            state.windows.insert(win.id, win);
             if focused_update {
-                state.focused_app = app.unwrap_or_default();
+                set_focused_app(state, win.app_id.clone(), win.title.clone());
             }
+            state.windows.insert(win.id, win);
         }
         niri::NiriEvent::WindowClosed { id } => {
             state.windows.remove(&id);
             if state.last_focus == Some(id) {
                 // The focused window is gone: clear the island (never keep
                 // stale text) and close the popout/menu, like a focus change.
-                state.focused_app = String::new();
+                set_focused_app(state, None, None);
                 if state.popup_open {
                     state.set_popup_open(false);
                 }
@@ -1183,10 +1196,10 @@ fn apply_focus_change(state: &mut Shell, id: Option<u64>) {
             }
         }
     }
-    state.focused_app = id
-        .and_then(|wid| state.windows.get(&wid))
-        .and_then(|win| win.app_id.clone())
-        .unwrap_or_default();
+    let focused = id.and_then(|wid| state.windows.get(&wid));
+    let app = focused.and_then(|win| win.app_id.clone());
+    let title = focused.and_then(|win| win.title.clone());
+    set_focused_app(state, app, title);
     if id != state.last_focus {
         // Focus change closes the popout and the tray menu
         // (quickshell behavior).
@@ -1333,6 +1346,10 @@ struct Shell {
 
     workspaces: Vec<NiriWorkspace>,
     focused_app: String,
+    /// The focused window's full title (F7 S3 hover swap).
+    focused_app_title: String,
+    /// XDG icon resolver for the focused-app chip (F7 S3); cached lookups.
+    resolver: icons::Resolver,
     /// Windows known from the niri event stream, keyed by id; the source
     /// for the focused-app island (F5 S1).
     windows: std::collections::HashMap<u64, niri::Window>,
@@ -1374,6 +1391,8 @@ struct Shell {
     slider_drag: bool,
     pressed_button: Option<usize>,
     hover_hora: bool,
+    /// Pointer over the app island (F7 S3): label swaps to the title.
+    hover_app: bool,
     hover_button: Option<usize>,
     /// Last focused window id (niri), for close-on-focus-change.
     last_focus: Option<u64>,
@@ -1422,7 +1441,22 @@ impl Shell {
     /// Per-bar model: workspace chips filtered to this bar's output; the
     /// clock, focused app and tray stay global across bars (T4 finishes the
     /// per-output focused app).
-    fn model_for_output(&self, output_name: Option<&str>) -> render::BarModel {
+    fn model_for_output(&mut self, output_name: Option<&str>) -> render::BarModel {
+        // F7 S3: resolve this output's focused app + title + icon. The
+        // resolver caches by (name, size), so steady-state redraws are a
+        // HashMap hit; only a focus change pays a filesystem lookup.
+        let focused: Option<(String, Option<String>)> = match output_name {
+            Some(name) => focused_app_for_output(&self.workspaces, &self.windows, name),
+            None => (!self.focused_app.is_empty())
+                .then(|| (self.focused_app.clone(), Some(self.focused_app_title.clone()))),
+        };
+        let (raw_app, title) = focused
+            .map(|(app, title)| (Some(app), title.unwrap_or_default()))
+            .unwrap_or((None, String::new()));
+        let focused_app_icon = raw_app.as_deref().and_then(|app| {
+            let resolved = self.resolver.resolve(&[], app, FOCUSED_APP_ICON_SIZE);
+            resolved
+        });
         let local: Vec<render::WsChip> = self
             .workspaces
             .iter()
@@ -1440,14 +1474,13 @@ impl Shell {
             // Per-output focused app (T4): this output's focused workspace's
             // active window. A compositor-choice bar (output unknown yet)
             // keeps the global focused app.
-            focused_app: match output_name {
-                Some(name) => {
-                    focused_app_for_output(&self.workspaces, &self.windows, name)
-                        .map(|app| pretty_app(&app))
-                        .unwrap_or_default()
-                }
-                None => pretty_app(&self.focused_app),
-            },
+            focused_app: raw_app
+                .as_deref()
+                .map(pretty_app)
+                .unwrap_or_default(),
+            focused_app_title: title,
+            focused_app_icon,
+            hover_app: self.hover_app,
             time_text: self.time_text.clone(),
             date_text: self.date_text.clone(),
             popup_open: self.popup_open,
@@ -1938,13 +1971,18 @@ impl Shell {
         }
 
         let new_hover_hora = render::rect_contains(layout.time_pill, x, y) && !self.slider_drag;
+        let new_hover_app = layout.app_pill.is_some_and(|r| render::rect_contains(r, x, y));
         let new_hover_button = if self.popup_open {
             layout.popup.and_then(|p| p.button_at(x, y))
         } else {
             None
         };
-        if new_hover_hora != self.hover_hora || new_hover_button != self.hover_button {
+        if new_hover_hora != self.hover_hora
+            || new_hover_app != self.hover_app
+            || new_hover_button != self.hover_button
+        {
             self.hover_hora = new_hover_hora;
+            self.hover_app = new_hover_app;
             self.hover_button = new_hover_button;
             self.mark_active_dirty();
         }
@@ -2480,6 +2518,7 @@ impl Shell {
         self.popup_open = false;
         self.hover_button = None;
         self.hover_hora = false;
+        self.hover_app = false;
         self.settings.open = true;
         self.settings.drag = None;
         self.refresh_settings_view();
@@ -3284,11 +3323,11 @@ mod tests {
         );
         assert_eq!(
             focused_app_for_output(&workspaces, &windows, "DP-2"),
-            Some("brave-origin".to_string())
+            Some(("brave-origin".to_string(), Some("Brave".into())))
         );
         assert_eq!(
             focused_app_for_output(&workspaces, &windows, "HDMI-A-2"),
-            Some("nvim".to_string())
+            Some(("nvim".to_string(), Some("Editor".into())))
         );
         // The output's focused workspace is empty: no app, not another
         // output's app.

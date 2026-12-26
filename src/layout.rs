@@ -114,6 +114,9 @@ pub struct BarState {
     pub workspaces: Vec<WorkspaceState>,
     /// Focused app_id; `None` (or empty) hides the app island.
     pub focused_app: Option<String>,
+    /// The focused-app island resolved an icon (F7 S3): the layout
+    /// reserves the icon slot before the text.
+    pub focused_app_has_icon: bool,
     /// The clock island's full text (for example "21:27  ·  vie 25 dic").
     pub clock_text: String,
     /// Tray item identities in display order; empty hides the tray island.
@@ -302,6 +305,12 @@ impl Module for ClockModule {
 }
 
 /// Focused app: one text island, hidden when there is no focused window.
+/// F7 S3: app icon slot inside the focused-app island (layout geometry +
+/// the renderer draw at the same coordinates).
+pub const APP_ICON_DRAW: f32 = 16.0;
+pub const APP_ICON_GAP: f32 = 6.0;
+pub const APP_ICON_PAD: f32 = 8.0;
+
 #[derive(Clone, Debug)]
 pub struct FocusedAppModule {
     id: String,
@@ -334,11 +343,18 @@ impl Module for FocusedAppModule {
             return None;
         }
         let text_width = measure.measure(&text, theme.text.size);
+        let icon_w =
+            if state.focused_app_has_icon { APP_ICON_DRAW + APP_ICON_GAP } else { 0.0 };
         let y = (theme.island.height - theme.text.line_height) / 2.0;
         Some(ModuleContent {
-            width: text_width + theme.island.text_padding * 2.0,
+            width: icon_w + text_width + theme.island.text_padding * 2.0,
             items: vec![IslandItem::Text {
-                rect: Rect::new(theme.island.text_padding, y, text_width, theme.text.line_height),
+                rect: Rect::new(
+                    theme.island.text_padding + icon_w,
+                    y,
+                    text_width,
+                    theme.text.line_height,
+                ),
                 text,
                 color: theme.fg,
             }],
@@ -634,6 +650,7 @@ mod tests {
                 WorkspaceState::new(2, 2, false, "DP-2"),
             ],
             focused_app: Some("Firefox".into()),
+            focused_app_has_icon: false,
             clock_text: "21:27  ·  vie 25 dic".into(),
             tray: Vec::new(),
             output: None,
@@ -659,6 +676,32 @@ mod tests {
         assert_eq!(islands.len(), 3);
         assert_eq!(ids(&islands), vec!["workspaces", "focused_app", "clock"]);
         assert_eq!(islands.iter().map(|island| island.slot).collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn focused_app_island_reserves_the_icon_slot() {
+        let base = layout(&state())
+            .into_iter()
+            .find(|i| i.modules.iter().any(|m| m == "focused_app"))
+            .expect("app island");
+        let mut s = state();
+        s.focused_app_has_icon = true;
+        let island = layout(&s)
+            .into_iter()
+            .find(|i| i.modules.iter().any(|m| m == "focused_app"))
+            .expect("app island");
+        assert_eq!(island.rect.width, base.rect.width + APP_ICON_DRAW + APP_ICON_GAP);
+        let (Some(IslandItem::Text { rect, .. }), Some(IslandItem::Text { rect: base_rect, .. })) =
+            (island.items.first(), base.items.first())
+        else {
+            unreachable!("focused_app island is a text item")
+        };
+        // The cluster re-centers, so compare the text offset WITHIN each
+        // island, not absolute x.
+        assert_eq!(
+            rect.x - island.rect.x,
+            base_rect.x - base.rect.x + APP_ICON_DRAW + APP_ICON_GAP
+        );
     }
 
     #[test]

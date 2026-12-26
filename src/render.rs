@@ -124,6 +124,12 @@ pub struct BarModel {
     pub workspaces: Vec<WsChip>,
     /// Capitalized app_id of the focused window; empty hides the island.
     pub focused_app: String,
+    /// The focused window's full title (F7 S3 hover swap).
+    pub focused_app_title: String,
+    /// Resolved app icon for the focused app; `None` = text only.
+    pub focused_app_icon: Option<Pixmap>,
+    /// Pointer over the app island (F7 S3): swaps the label for the title.
+    pub hover_app: bool,
     /// "HH:mm"
     pub time_text: String,
     /// "lun 25 dic"
@@ -549,6 +555,8 @@ fn layout_frame(
 ) -> (Vec<IslandLayout>, BarLayout) {
     let theme = &config.theme;
     let spec = TextSpec::from_theme(theme);
+    let app_label =
+        app_island_label(&model.focused_app, &model.focused_app_title, model.hover_app);
     let state = layout::BarState {
         workspaces: model
             .workspaces
@@ -563,7 +571,8 @@ fn layout_frame(
                 output: String::new(),
             })
             .collect(),
-        focused_app: (!model.focused_app.is_empty()).then(|| model.focused_app.clone()),
+        focused_app: (!app_label.is_empty()).then_some(app_label),
+        focused_app_has_icon: model.focused_app_icon.is_some(),
         clock_text: clock_text(model),
         tray: model.tray.iter().map(|chip| chip.key.clone()).collect(),
         output: None,
@@ -665,6 +674,29 @@ fn layout_popup(bar_w: f32, engine: &mut TextEngine, model: &BarModel, time_pill
 
 /// Renders the full frame: transparent canvas, centered island cluster and
 /// (when open) the control-center popout. Returns the hit-test layout.
+/// F7 S3: the app island's label — the app name, or the full window title
+/// while hovered. Empty input stays empty (hide_empty drops the island).
+pub fn app_island_label(app: &str, title: &str, hovered: bool) -> String {
+    if hovered && !title.is_empty() {
+        truncate_title(title, APP_TITLE_MAX_CHARS)
+    } else {
+        app.to_string()
+    }
+}
+
+/// Long titles collapse with an ellipsis so the island never floods the bar.
+fn truncate_title(title: &str, max_chars: usize) -> String {
+    if title.chars().count() <= max_chars {
+        title.to_string()
+    } else {
+        let cut: String = title.chars().take(max_chars - 1).collect();
+        format!("{cut}…")
+    }
+}
+
+/// F7 S3 hover-swap ceiling, in characters.
+const APP_TITLE_MAX_CHARS: usize = 40;
+
 pub fn draw_bar(
     pixmap: &mut Pixmap,
     engine: &mut TextEngine,
@@ -693,6 +725,19 @@ pub fn draw_bar(
             border,
             island.radius * s,
         );
+        if island_kinds(&config.document, island).contains(&ModuleKind::FocusedApp) {
+            if let Some(icon) = &model.focused_app_icon {
+                // F7 S3: the icon sits in the reserved slot before the text
+                // (the layout shifted the text rect by the same amount).
+                let icon_rect = layout::Rect::new(
+                    island.rect.x + layout::APP_ICON_PAD,
+                    island.rect.y + (island.rect.height - layout::APP_ICON_DRAW) / 2.0,
+                    layout::APP_ICON_DRAW,
+                    layout::APP_ICON_DRAW,
+                );
+                draw_icon(pixmap, icon, icon_rect, s);
+            }
+        }
         for item in &island.items {
             match item {
                 IslandItem::Chip { rect, label, bg, fg, urgent, .. } => {
@@ -2048,6 +2093,9 @@ mod tests {
                 WsChip { label: "2".into(), focused: false, urgent: false },
             ],
             focused_app: String::new(),
+            focused_app_title: String::new(),
+            focused_app_icon: None,
+            hover_app: false,
             time_text: "10:30".into(),
             date_text: "lun 25 dic".into(),
             popup_open: false,
@@ -2148,6 +2196,68 @@ mod tests {
         };
         assert!(dot_area(chip2_x, chip_y) > 4, "expected urgent dot pixels in chip 2");
         assert_eq!(dot_area(chip1_x, chip_y), 0, "chip 1 must stay dot-free");
+    }
+
+    #[test]
+    fn app_island_label_swaps_and_truncates() {
+        // No hover (or no title): the app name.
+        assert_eq!(app_island_label("Nvim", "~/Work/file.rs - nvim", false), "Nvim");
+        assert_eq!(app_island_label("Nvim", "", true), "Nvim");
+        // Hover with a title: the full title.
+        assert_eq!(app_island_label("Nvim", "file.rs", true), "file.rs");
+        // Over-long titles truncate with an ellipsis, on the char limit.
+        let long = "x".repeat(50);
+        let label = app_island_label("Nvim", &long, true);
+        assert_eq!(label.chars().count(), 40);
+        assert!(label.ends_with('…'));
+    }
+
+    #[test]
+    fn draw_bar_draws_focused_app_icon_in_its_slot() {
+        let mut engine = TextEngine::new();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let mut model = test_model();
+        model.focused_app = "Firefox".into();
+        let mut icon = Pixmap::new(4, 4).expect("icon");
+        icon.data_mut().fill(255);
+        model.focused_app_icon = Some(icon);
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
+
+        let (px, py, _pw, ph) = layout.app_pill.expect("app pill");
+        // White source icon drawn into the slot at APP_ICON_PAD. The probe
+        // counts WHITE pixels: the pill bg and the fg text are darker.
+        let white = |p: tiny_skia::PremultipliedColorU8| p.red() >= 250 && p.alpha() > 200;
+        let mut hits = 0;
+        for x in (px as u32 + 8)..(px as u32 + 24) {
+            for y in ((py as f32 + (ph - 16.0) / 2.0) as u32)..((py as f32 + (ph + 16.0) / 2.0) as u32)
+            {
+                if let Some(p) = pixmap.pixel(x, y) {
+                    if white(p) {
+                        hits += 1;
+                    }
+                }
+            }
+        }
+        assert!(hits > 50, "expected icon pixels in the app pill, got {hits}");
+
+        // Without an icon the icon slot stays empty (the text starts at
+        // text_padding=14, so keep the probe inside [pad, pad+6)).
+        let mut pixmap2 = Pixmap::new(400, 40).expect("pixmap");
+        let mut model2 = test_model();
+        model2.focused_app = "Firefox".into();
+        draw_bar(&mut pixmap2, &mut engine, &model2, &config(), 1.0);
+        let mut icon_hits = 0;
+        for x in (px as u32 + 8)..(px as u32 + 14) {
+            for y in ((py as f32 + (ph - 16.0) / 2.0) as u32)..((py as f32 + (ph + 16.0) / 2.0) as u32)
+            {
+                if let Some(p) = pixmap2.pixel(x, y) {
+                    if white(p) {
+                        icon_hits += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(icon_hits, 0, "no icon slot pixels without an icon");
     }
 
     #[test]
