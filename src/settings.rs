@@ -173,6 +173,18 @@ pub fn set_number(text: &str, table: &str, key: &str, value: f64) -> Result<Stri
     set_control(text, table, key, NUMBER_CONTROLS, item)
 }
 
+/// Flips `[output."NAME"] enabled` for a per-output bar toggle (F6),
+/// creating the table at the end of the document when absent. Comments and
+/// formatting elsewhere survive (toml_edit round-trip).
+pub fn set_output_enabled(text: &str, name: &str, value: bool) -> Result<String> {
+    if name.is_empty() {
+        return Err(SettingsError::InvalidToml("output name is empty".into()));
+    }
+    let mut doc = parse_document(text)?;
+    doc["output"][name]["enabled"] = toml_edit::value(value);
+    Ok(doc.to_string())
+}
+
 /// Replaces only the four theme colors in `[tokens]` from a preset palette.
 ///
 /// `color_tokens` is plain `(name, value)` data, so the caller's preset source
@@ -395,6 +407,19 @@ enabled = false # daemon off
     }
 
     // -- Round-trip edits (S2) ---------------------------------------------
+
+    #[test]
+    fn set_output_enabled_creates_table_and_keeps_comments() {
+        let src = "# my config\n[bar]\nheight = 39\n";
+        let out = set_output_enabled(src, "HDMI-A-2", false).expect("valid");
+        let doc = crate::config::Document::parse(&out).expect("parses");
+        assert!(!doc.outputs["HDMI-A-2"].enabled);
+        assert!(out.contains("# my config"));
+        // Flipping an existing entry edits it in place.
+        let out = set_output_enabled(&out, "HDMI-A-2", true).expect("valid");
+        let doc = crate::config::Document::parse(&out).expect("parses");
+        assert!(doc.outputs["HDMI-A-2"].enabled);
+    }
 
     #[test]
     fn set_bool_edits_a_toggle_and_keeps_comments() {

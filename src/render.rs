@@ -137,6 +137,9 @@ pub struct BarModel {
     pub hover_button: Option<usize>,
     /// SNI tray icons, in display order.
     pub tray: Vec<TrayChip>,
+    /// Per-output bar toggles: (output name, enabled) — the panel's
+    /// "Monitores" section (F6).
+    pub output_bars: Vec<(String, bool)>,
     /// Settings panel state; `Some` while the panel is open, so the bar grows
     /// to [`BAR_HEIGHT_SETTINGS`] and the panel draws inside the bar canvas.
     pub settings: Option<SettingsModel>,
@@ -609,7 +612,7 @@ fn layout_frame(
     let settings = model
         .settings
         .as_ref()
-        .map(|_| layout_settings_panel((bar_w, f32::INFINITY)));
+        .map(|s| layout_settings_panel((bar_w, f32::INFINITY), &s.output_bars));
 
     (
         islands,
@@ -1336,6 +1339,26 @@ pub fn draw_menu(
 /// output so the surface never asks for more than the compositor can show.
 pub const SETTINGS_PANEL_WIDTH: f32 = 360.0;
 pub const SETTINGS_PANEL_HEIGHT: f32 = 480.0;
+
+/// Total panel height with the "Monitores" section for `output_count`
+/// connected outputs (F6): the fixed v1 panel plus one toggle row per
+/// output and its section header.
+pub fn settings_panel_height(output_count: usize) -> f32 {
+    if output_count == 0 {
+        return SETTINGS_PANEL_HEIGHT;
+    }
+    SETTINGS_PANEL_HEIGHT
+        + PANEL_HEADER_HEIGHT
+        + PANEL_HEADER_GAP
+        + output_count as f32 * PANEL_TOGGLE_HEIGHT
+        + (output_count as f32 - 1.0) * PANEL_TOGGLE_GAP
+}
+
+/// Height the bar surface must grow to when the settings panel opens
+/// (the panel renders inside the bar canvas).
+pub fn settings_surface_height(output_count: usize) -> u32 {
+    BAR_HEIGHT + settings_panel_height(output_count) as u32
+}
 /// Bar canvas height while the panel is open: the strip plus the panel.
 pub const BAR_HEIGHT_SETTINGS: u32 = BAR_HEIGHT + SETTINGS_PANEL_HEIGHT as u32;
 /// Gap kept between the panel and the output edges when clamping.
@@ -1489,10 +1512,12 @@ impl ToggleControl {
 
 /// Everything the panel draws: the displayed values (running config merged
 /// with not-yet-applied edits) and the selected theme preset.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SettingsModel {
     pub state: SettingsState,
     pub selected_theme: Option<usize>,
+    /// Per-output bar toggles: (output name, enabled).
+    pub output_bars: Vec<(String, bool)>,
 }
 
 /// One theme swatch chip of the grid.
@@ -1522,6 +1547,14 @@ pub struct ToggleRow {
     pub control: ToggleControl,
 }
 
+/// One per-output bar toggle row: "Barra en <output>" (F6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputToggleRow {
+    pub rect: Rect,
+    pub switch: Rect,
+    pub name: String,
+}
+
 /// Geometry of the settings panel in BAR-CANVAS coordinates.
 ///
 /// The panel renders inside the bar surface (the same mechanism as the popout),
@@ -1541,6 +1574,9 @@ pub struct SettingsLayout {
     pub swatches: Vec<SwatchChip>,
     pub sliders: Vec<SliderRow>,
     pub toggles: Vec<ToggleRow>,
+    /// Per-output bar toggles ("Monitores" section), one per connected
+    /// output.
+    pub output_rows: Vec<OutputToggleRow>,
 }
 
 impl SettingsLayout {
@@ -1580,16 +1616,24 @@ impl SettingsLayout {
     pub fn toggle_at(&self, px: f32, py: f32) -> Option<usize> {
         self.toggles.iter().position(|row| rect_contains(row.rect, px, py))
     }
+
+    /// Name of the per-output bar toggle under a pointer position (F6).
+    pub fn output_toggle_at(&self, px: f32, py: f32) -> Option<String> {
+        self.output_rows
+            .iter()
+            .find(|row| rect_contains(row.rect, px, py))
+            .map(|row| row.name.clone())
+    }
 }
 
 /// Lays the panel out centered horizontally in `bounds` (the output size in
 /// logical pixels), directly below the bar strip, and clamps its 360px width
 /// to the output. Vertical placement is always `BAR_HEIGHT`: the panel rides
 /// inside the bar surface, whose height grows to [`BAR_HEIGHT_SETTINGS`].
-pub fn layout_settings_panel(bounds: (f32, f32)) -> SettingsLayout {
+pub fn layout_settings_panel(bounds: (f32, f32), output_bars: &[(String, bool)]) -> SettingsLayout {
     let max_w = (bounds.0 - PANEL_MARGIN * 2.0).max(1.0);
     let width = SETTINGS_PANEL_WIDTH.min(max_w);
-    let height = SETTINGS_PANEL_HEIGHT;
+    let height = settings_panel_height(output_bars.len());
     let x = ((bounds.0 - width) / 2.0).clamp(0.0, (bounds.0 - width).max(0.0));
 
     let left = PANEL_PADDING;
@@ -1599,6 +1643,7 @@ pub fn layout_settings_panel(bounds: (f32, f32)) -> SettingsLayout {
     let mut swatches = Vec::new();
     let mut sliders = Vec::new();
     let mut toggles = Vec::new();
+    let mut output_rows = Vec::new();
 
     // "Tema": a two-column grid, one swatch per preset.
     headers.push(((left, y), "Tema"));
@@ -1671,6 +1716,29 @@ pub fn layout_settings_panel(bounds: (f32, f32)) -> SettingsLayout {
         }
     }
 
+    // "Monitores": one bar toggle per connected output (F6). Absent
+    // section when there is nothing connected (never the daily case).
+    if !output_bars.is_empty() {
+        headers.push(((left, y), "Monitores"));
+        y += PANEL_HEADER_HEIGHT + PANEL_HEADER_GAP;
+        for (index, (name, _enabled)) in output_bars.iter().enumerate() {
+            output_rows.push(OutputToggleRow {
+                rect: (left, y, content_w, PANEL_TOGGLE_HEIGHT),
+                switch: (
+                    left + content_w - PANEL_SWITCH_W,
+                    y + (PANEL_TOGGLE_HEIGHT - PANEL_SWITCH_H) / 2.0,
+                    PANEL_SWITCH_W,
+                    PANEL_SWITCH_H,
+                ),
+                name: name.clone(),
+            });
+            y += PANEL_TOGGLE_HEIGHT;
+            if index + 1 < output_bars.len() {
+                y += PANEL_TOGGLE_GAP;
+            }
+        }
+    }
+
     // Re-home the panel-local geometry into the bar canvas: the panel starts
     // just below the strip. Everything main hit-tests is already absolute.
     let ox = x;
@@ -1703,6 +1771,14 @@ pub fn layout_settings_panel(bounds: (f32, f32)) -> SettingsLayout {
                 rect: shift(row.rect),
                 switch: shift(row.switch),
                 control: row.control,
+            })
+            .collect(),
+        output_rows: output_rows
+            .into_iter()
+            .map(|row| OutputToggleRow {
+                rect: shift(row.rect),
+                switch: shift(row.switch),
+                name: row.name,
             })
             .collect(),
     }
@@ -1875,6 +1951,37 @@ pub fn draw_settings_panel(
             rgba(theme.fg),
         );
     }
+
+    // Per-output bar toggles: "Barra en <output>" + the same switch (F6).
+    for row in &layout.output_rows {
+        let on = model
+            .output_bars
+            .iter()
+            .find(|(name, _)| *name == row.name)
+            .is_some_and(|(_, enabled)| *enabled);
+        let label = format!("Barra en {}", row.name);
+        let label_y = row.rect.1 + (row.rect.3 - spec.line_height) / 2.0;
+        engine.draw_text(
+            pixmap,
+            &label,
+            row.rect.0 * s,
+            label_y * s,
+            spec,
+            s,
+            rgba(theme.fg),
+        );
+        let (x, y, sw, sh) = row.switch;
+        let track = if on { rgba(theme.accent) } else { rgba(theme.hover) };
+        fill_rounded(pixmap, x * s, y * s, sw * s, sh * s, sh / 2.0 * s, track);
+        let knob_x = if on { x + sw - sh / 2.0 } else { x + sh / 2.0 };
+        fill_circle(
+            pixmap,
+            knob_x * s,
+            (y + sh / 2.0) * s,
+            (sh / 2.0 - 2.0) * s,
+            rgba(theme.fg),
+        );
+    }
 }
 
 /// Linear blend of two colors; `t` 0 keeps `a`, 1 gives `b`.
@@ -1925,6 +2032,7 @@ mod tests {
             hover_hora: false,
             hover_button: None,
             tray: Vec::new(),
+            output_bars: Vec::new(),
             settings: None,
         }
     }
@@ -2509,8 +2617,33 @@ mod tests {
 
     // -- settings panel (F4 T3) -------------------------------------------
 
+    #[test]
+    fn settings_layout_grows_one_row_per_output() {
+        let outputs = vec![
+            ("DP-2".to_string(), true),
+            ("HDMI-A-2".to_string(), false),
+        ];
+        let layout = layout_settings_panel((1440.0, 900.0), &outputs);
+        assert_eq!(layout.output_rows.len(), 2);
+        // The "Monitores" section adds header + one row per output.
+        assert_eq!(layout.size.1, settings_panel_height(2));
+        // Rows sit below the fixed v1 content, inside the grown panel
+        // (rects are bar-canvas; size is panel-local).
+        let last = layout.output_rows.last().unwrap();
+        assert!(last.rect.1 + last.rect.3 <= layout.origin.1 + layout.size.1);
+        // Hit-testing resolves the output name under the pointer.
+        let row = &layout.output_rows[0];
+        assert_eq!(
+            layout.output_toggle_at(row.rect.0 + 5.0, row.rect.1 + 5.0),
+            Some("DP-2".to_string())
+        );
+        assert_eq!(layout.output_toggle_at(5.0, 5.0), None);
+        // Surface height covers the panel plus the strip.
+        assert!(settings_surface_height(2) >= layout.size.1 as u32 + 39);
+    }
+
     fn panel_layout() -> SettingsLayout {
-        layout_settings_panel((1440.0, 900.0))
+        layout_settings_panel((1440.0, 900.0), &[])
     }
 
     #[test]
@@ -2554,7 +2687,7 @@ mod tests {
         );
 
         // A narrow output clamps the panel width instead of overflowing it.
-        let small = layout_settings_panel((300.0, 400.0));
+        let small = layout_settings_panel((300.0, 400.0), &[]);
         assert_eq!(small.size.0, 300.0 - PANEL_MARGIN * 2.0);
         assert_eq!(small.size.1, SETTINGS_PANEL_HEIGHT);
         assert!(small.origin.0 >= 0.0 && small.origin.0 + small.size.0 <= 300.0);
@@ -2640,8 +2773,10 @@ mod tests {
         let model = SettingsModel {
             state: SettingsState::default(),
             selected_theme: Some(0),
+            output_bars: vec![("DP-2".into(), true), ("HDMI-A-2".into(), false)],
         };
-        let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_SETTINGS).expect("pixmap");
+        let mut pixmap =
+            Pixmap::new(1440, settings_surface_height(2)).expect("pixmap");
         draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
 
         // Inside the rounded panel, clear of the controls: the bg token.

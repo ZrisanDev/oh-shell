@@ -238,6 +238,8 @@ struct SettingsPanel {
     pending_sliders: [Option<f64>; 4],
     /// Toggle values edited locally but not yet seen in the running config.
     pending_toggles: [Option<bool>; 2],
+    /// Per-output bar toggles (output name, enabled), pending-aware (F6).
+    output_bars: Vec<(String, bool)>,
     /// Theme preset clicked but not yet seen in the running config.
     pending_theme: Option<usize>,
     /// Slider currently being dragged, if any.
@@ -1389,9 +1391,11 @@ impl Shell {
                     icon_name: item.icon_name.clone(),
                 })
                 .collect(),
+            output_bars: self.settings.output_bars.clone(),
             settings: self.settings.open.then(|| render::SettingsModel {
                 state: self.settings.view,
                 selected_theme: self.settings.selected_theme,
+                output_bars: self.settings.output_bars.clone(),
             }),
         }
     }
@@ -1705,8 +1709,13 @@ impl Shell {
         self.hover_button = None;
         if open {
             // The popout belongs to the bar under the pointer; later closes
-            // (also event-driven ones) reconfigure that same surface.
+            // (also event-driven ones) reconfigure that same surface. It must
+            // render even if that bar was auto-hidden.
             self.popup_bar = self.active_bar;
+            if let Some(bar) = self.bars.get_mut(self.popup_bar) {
+                bar.auto_hidden = false;
+                bar.revealed = false;
+            }
         }
         let h = if open { render::BAR_HEIGHT_POPUP } else { self.bar_height };
         if let Some(bar) = self.bars.get(self.popup_bar) {
@@ -1781,7 +1790,7 @@ impl Shell {
         let mut apply: Option<(u32, i32)> = None;
         if let Some(bar) = self.bars.get(idx) {
             let target = if self.settings.open && self.popup_bar == idx {
-                render::BAR_HEIGHT_SETTINGS
+                render::settings_surface_height(self.settings.output_bars.len())
             } else if self.popup_open && self.popup_bar == idx {
                 render::BAR_HEIGHT_POPUP
             } else if bar.auto_hidden {
@@ -2055,7 +2064,7 @@ impl Shell {
             // The surface size is part of the config: reconfigure and let the
             // compositor's configure redraw at the new height.
             let height = if self.settings.open {
-                render::BAR_HEIGHT_SETTINGS
+                render::settings_surface_height(self.settings.output_bars.len())
             } else if self.popup_open {
                 render::BAR_HEIGHT_POPUP
             } else {
@@ -2355,9 +2364,16 @@ impl Shell {
         self.settings.drag = None;
         self.refresh_settings_view();
         self.popup_bar = self.active_bar;
+        // The panel must render even if the bar was auto-hidden: clear the
+        // collapse flag or draw_bar_surface paints a transparent canvas.
+        if let Some(bar) = self.bars.get_mut(self.popup_bar) {
+            bar.auto_hidden = false;
+            bar.revealed = false;
+        }
         self.mark_active_dirty();
         if let Some(bar) = self.bars.get(self.popup_bar) {
-            bar.layer.set_size(0, render::BAR_HEIGHT_SETTINGS);
+            bar.layer
+                .set_size(0, render::settings_surface_height(self.settings.output_bars.len()));
             bar.layer.commit();
         }
     }
@@ -2445,6 +2461,19 @@ impl Shell {
         };
         if layout.close_at(x, y) {
             self.close_settings_panel();
+            return;
+        }
+        if let Some(name) = layout.output_toggle_at(x, y) {
+            // Per-output bar toggle: flip the local entry for instant
+            // feedback, then write `[output."NAME"] enabled` — the watcher
+            // reconciles the bars live (create/remove).
+            if let Some(entry) = self.settings.output_bars.iter_mut().find(|(n, _)| *n == name) {
+                entry.1 = !entry.1;
+                let value = entry.1;
+                let name = entry.0.clone();
+                self.redraw_bar();
+                self.write_settings(|text| settings::set_output_enabled(text, &name, value));
+            }
             return;
         }
         if let Some(index) = layout.toggle_at(x, y) {
@@ -2617,6 +2646,28 @@ impl Shell {
             }
         }
         self.settings.view = view;
+        // Per-output bar toggles: every connected output, enabled from the
+        // running document (absent = enabled). Replaces the list wholesale —
+        // a connected/disconnected output reflows the section.
+        let mut names: Vec<String> = self
+            .bars
+            .iter()
+            .filter_map(|bar| bar.output_name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        self.settings.output_bars = names
+            .into_iter()
+            .map(|name| {
+                let enabled = self
+                    .bar_config
+                    .document
+                    .outputs
+                    .get(&name)
+                    .map_or(true, |o| o.enabled);
+                (name, enabled)
+            })
+            .collect();
     }
 
     /// Drops pending edits so the panel shows the running values again.
