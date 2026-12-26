@@ -8,11 +8,13 @@
 //! on a 10s cadence. No polling loops, no app-name text on the bar.
 
 mod config;
+mod icons;
 mod layout;
 mod render;
 
 mod raster;
 mod theme;
+mod tray;
 
 use std::io::{BufRead, BufReader};
 use std::num::NonZeroU32;
