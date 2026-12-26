@@ -18,7 +18,9 @@ use crate::layout::{self, IslandItem, IslandLayout, TextMeasure};
 use crate::menu::MenuTree;
 use crate::notifications::{Notification, Urgency};
 use crate::raster::HintedRaster;
+use crate::settings::SettingsState;
 use crate::theme::{self, Rgba, Theme, ThemeError};
+use crate::themes;
 
 /// Tokyo Night palette used by the quickshell config (RGBA, opaque).
 #[derive(Clone, Copy)]
@@ -104,7 +106,11 @@ const POPUP_ROW_H: f32 = 20.0;
 const POPUP_ROW_SPACING: f32 = 10.0;
 const PCT_COLUMN: f32 = 36.0;
 const BUTTON_SIZE: f32 = 46.0;
-const BUTTON_SPACING: f32 = 10.0;
+const BUTTON_SPACING: f32 = 8.0;
+/// The popout's icon row: four power actions plus the settings gear.
+const POPUP_BUTTONS: usize = 5;
+/// Index of the gear button in [`PopupLayout::buttons`].
+pub const GEAR_BUTTON: usize = 4;
 const SLIDER_MIN: f32 = 20.0;
 const SLIDER_MAX: f32 = 100.0;
 
@@ -176,7 +182,7 @@ pub struct PopupLayout {
     pub handle_cx: f32,
     pub handle_cy: f32,
     pub handle_r: f32,
-    pub buttons: [Rect; 4],
+    pub buttons: [Rect; POPUP_BUTTONS],
 }
 
 impl PopupLayout {
@@ -190,6 +196,12 @@ impl PopupLayout {
 
     pub fn button_at(&self, px: f32, py: f32) -> Option<usize> {
         self.buttons.iter().position(|b| rect_contains(*b, px, py))
+    }
+
+    /// The settings gear: the fifth button of the icon row.
+    #[cfg(test)]
+    pub fn gear_button(&self) -> Rect {
+        self.buttons[GEAR_BUTTON]
     }
 }
 
@@ -607,11 +619,18 @@ fn layout_popup(bar_w: f32, engine: &mut TextEngine, model: &BarModel, time_pill
     let handle_cx = groove_x + groove_w * frac;
     let handle_cy = groove_y + 2.0;
 
-    // Row 2: centered circular buttons.
+    // Row 2: centered circular buttons. Five buttons share the popout's
+    // content width, so each one shrinks below the four-button size.
     let row2_y = content_y + POPUP_ROW_H + POPUP_ROW_SPACING;
-    let total_b = BUTTON_SIZE * 4.0 + BUTTON_SPACING * 3.0;
+    let available = POPUP_W - POPUP_MARGIN * 2.0;
+    let size = ((available - BUTTON_SPACING * (POPUP_BUTTONS as f32 - 1.0))
+        / POPUP_BUTTONS as f32)
+        .min(BUTTON_SIZE);
+    let total_b = size * POPUP_BUTTONS as f32 + BUTTON_SPACING * (POPUP_BUTTONS as f32 - 1.0);
     let bx = x + (POPUP_W - total_b) / 2.0;
-    let buttons = core::array::from_fn(|i| (bx + i as f32 * (BUTTON_SIZE + BUTTON_SPACING), row2_y, BUTTON_SIZE, BUTTON_SIZE));
+    let buttons = core::array::from_fn(|i| {
+        (bx + i as f32 * (size + BUTTON_SPACING), row2_y, size, size)
+    });
 
     PopupLayout {
         rect,
@@ -949,8 +968,9 @@ fn draw_popup(
     let pct_x = px + pw - POPUP_MARGIN - PCT_COLUMN;
     engine.draw_text(pixmap, &pct, pct_x * s, text_y, SPIKE_TEXT, s, colors.fg);
 
-    // Row 2: power buttons.
-    let icons: [[u8; 4]; 4] = [colors.fg, colors.fg, REBOOT_COLOR, POWER_COLOR];
+    // Row 2: power buttons + the settings gear.
+    let icons: [[u8; 4]; POPUP_BUTTONS] =
+        [colors.fg, colors.fg, REBOOT_COLOR, POWER_COLOR, colors.fg];
     for (i, (bx, by, bw, bh)) in popup.buttons.into_iter().enumerate() {
         let cx = (bx + bw / 2.0) * s;
         let cy = (by + bh / 2.0) * s;
@@ -959,7 +979,11 @@ fn draw_popup(
         if model.hover_button == Some(i) {
             stroke_circle_outline(pixmap, cx, cy, r - 0.5 * s, 1.0 * s, colors.accent);
         }
-        draw_power_icon(pixmap, i, cx, cy, s, icons[i], colors.hover);
+        if i == GEAR_BUTTON {
+            draw_gear_icon(pixmap, cx, cy, s, icons[i]);
+        } else {
+            draw_power_icon(pixmap, i, cx, cy, s, icons[i], colors.hover);
+        }
     }
 }
 
@@ -1046,6 +1070,27 @@ fn draw_power_icon(
             );
         }
     }
+}
+
+/// The settings gear, in the same 2.2px round-stroke style as the power
+/// icons: eight teeth around a stroked ring with a hub.
+fn draw_gear_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    let width = 2.2 * s;
+    for i in 0..8 {
+        let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = angle.sin_cos();
+        stroke_polyline(
+            pixmap,
+            &[
+                (cx + cos * 6.0 * s, cy + sin * 6.0 * s),
+                (cx + cos * 9.0 * s, cy + sin * 9.0 * s),
+            ],
+            width,
+            color,
+        );
+    }
+    stroke_arc(pixmap, cx, cy, 6.0 * s, 0.0, 360.0, width, color);
+    stroke_arc(pixmap, cx, cy, 2.5 * s, 0.0, 360.0, width, color);
 }
 
 // --- tray menu popup (F3 T4) ---
@@ -1267,6 +1312,534 @@ pub fn draw_menu(
     }
 }
 
+// --- settings panel (F4 T3) ---
+
+/// Requested panel size in logical pixels; the layout clamps it to the
+/// output so the surface never asks for more than the compositor can show.
+pub const SETTINGS_PANEL_WIDTH: f32 = 360.0;
+pub const SETTINGS_PANEL_HEIGHT: f32 = 480.0;
+/// Gap kept between the panel and the output edges when clamping.
+const PANEL_MARGIN: f32 = 8.0;
+const PANEL_PADDING: f32 = 16.0;
+const PANEL_RADIUS: f32 = 14.0;
+const PANEL_SECTION_GAP: f32 = 12.0;
+const PANEL_HEADER_HEIGHT: f32 = 18.0;
+const PANEL_HEADER_GAP: f32 = 8.0;
+const PANEL_SWATCH_COLUMNS: usize = 2;
+const PANEL_SWATCH_GAP: f32 = 8.0;
+const PANEL_SWATCH_HEIGHT: f32 = 36.0;
+const PANEL_SWATCH_RADIUS: f32 = 8.0;
+const PANEL_SLIDER_HEIGHT: f32 = 32.0;
+const PANEL_SLIDER_GAP: f32 = 4.0;
+const PANEL_SLIDER_TRACK_Y: f32 = 22.0;
+const PANEL_SLIDER_TRACK_H: f32 = 4.0;
+const PANEL_SLIDER_THUMB_R: f32 = 7.0;
+const PANEL_TOGGLE_HEIGHT: f32 = 30.0;
+const PANEL_TOGGLE_GAP: f32 = 6.0;
+const PANEL_SWITCH_W: f32 = 40.0;
+const PANEL_SWITCH_H: f32 = 20.0;
+
+/// One slider of the "Apariencia" section: where it writes and its range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliderControl {
+    BarHeight,
+    TrayIconSize,
+    FontSize,
+    BarGap,
+}
+
+impl SliderControl {
+    /// Display order (S6: bar height, tray icon, font size, gap).
+    pub const ALL: [SliderControl; 4] = [
+        SliderControl::BarHeight,
+        SliderControl::TrayIconSize,
+        SliderControl::FontSize,
+        SliderControl::BarGap,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SliderControl::BarHeight => "Altura de la barra",
+            SliderControl::TrayIconSize => "Ícono del tray",
+            SliderControl::FontSize => "Tamaño de fuente",
+            SliderControl::BarGap => "Separación",
+        }
+    }
+
+    /// Config table written by [`crate::settings::set_number`].
+    pub fn table(self) -> &'static str {
+        match self {
+            SliderControl::BarHeight | SliderControl::BarGap => "bar",
+            SliderControl::TrayIconSize => "module.tray",
+            SliderControl::FontSize => "tokens",
+        }
+    }
+
+    /// Config key written by [`crate::settings::set_number`].
+    pub fn key(self) -> &'static str {
+        match self {
+            SliderControl::BarHeight => "height",
+            SliderControl::TrayIconSize => "icon_size",
+            SliderControl::FontSize => "font_size",
+            SliderControl::BarGap => "gap",
+        }
+    }
+
+    /// Inclusive range of the slider (S6).
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            SliderControl::BarHeight => (32.0, 64.0),
+            SliderControl::TrayIconSize => (12.0, 28.0),
+            SliderControl::FontSize => (10.0, 16.0),
+            SliderControl::BarGap => (4.0, 20.0),
+        }
+    }
+
+    /// The control's current value in `state`.
+    pub fn value(self, state: &SettingsState) -> f32 {
+        match self {
+            SliderControl::BarHeight => state.bar_height as f32,
+            SliderControl::TrayIconSize => state.tray_icon_size as f32,
+            SliderControl::FontSize => state.font_size as f32,
+            SliderControl::BarGap => state.bar_gap as f32,
+        }
+    }
+
+    /// Writes the control's value into a view state (never into the running
+    /// `BarConfig`: the panel only edits the config file).
+    pub fn set(self, state: &mut SettingsState, value: f32) {
+        let value = value.clamp(self.range().0, self.range().1) as f64;
+        match self {
+            SliderControl::BarHeight => state.bar_height = value,
+            SliderControl::TrayIconSize => state.tray_icon_size = value,
+            SliderControl::FontSize => state.font_size = value,
+            SliderControl::BarGap => state.bar_gap = value,
+        }
+    }
+}
+
+/// One toggle of the "Comportamiento" section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleControl {
+    Notifications,
+    TrayMenu,
+}
+
+impl ToggleControl {
+    pub const ALL: [ToggleControl; 2] =
+        [ToggleControl::Notifications, ToggleControl::TrayMenu];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToggleControl::Notifications => "Notificaciones",
+            ToggleControl::TrayMenu => "Menú del tray",
+        }
+    }
+
+    /// Config table written by [`crate::settings::set_bool`].
+    pub fn table(self) -> &'static str {
+        match self {
+            ToggleControl::Notifications => "notifications",
+            ToggleControl::TrayMenu => "module.tray",
+        }
+    }
+
+    /// Config key written by [`crate::settings::set_bool`].
+    pub fn key(self) -> &'static str {
+        match self {
+            ToggleControl::Notifications => "enabled",
+            ToggleControl::TrayMenu => "menu",
+        }
+    }
+
+    pub fn value(self, state: &SettingsState) -> bool {
+        match self {
+            ToggleControl::Notifications => state.notifications_enabled,
+            ToggleControl::TrayMenu => state.tray_menu,
+        }
+    }
+
+    pub fn set(self, state: &mut SettingsState, value: bool) {
+        match self {
+            ToggleControl::Notifications => state.notifications_enabled = value,
+            ToggleControl::TrayMenu => state.tray_menu = value,
+        }
+    }
+}
+
+/// Everything the panel draws: the displayed values (running config merged
+/// with not-yet-applied edits) and the selected theme preset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingsModel {
+    pub state: SettingsState,
+    pub selected_theme: Option<usize>,
+}
+
+/// One theme swatch chip of the grid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwatchChip {
+    pub rect: Rect,
+    /// Index into [`crate::themes::PRESETS`].
+    pub preset: usize,
+}
+
+/// One slider row: the full row, its drag region and the groove.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliderRow {
+    pub rect: Rect,
+    /// Band around the groove that starts a drag (the thumb is easier to grab
+    /// than the 4px track).
+    pub hit: Rect,
+    pub track: Rect,
+    pub control: SliderControl,
+}
+
+/// One toggle row: the clickable row and the switch drawn at its right.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToggleRow {
+    pub rect: Rect,
+    pub switch: Rect,
+    pub control: ToggleControl,
+}
+
+/// Geometry of the settings panel in panel-local coordinates, plus the
+/// surface origin in output coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsLayout {
+    /// Surface position in output coordinates, already clamped to the output.
+    pub origin: (f32, f32),
+    /// Surface size in logical pixels.
+    pub size: (f32, f32),
+    /// Close affordance in the top-right corner.
+    pub close: Rect,
+    /// Section headers with their top-left origin.
+    pub headers: Vec<((f32, f32), &'static str)>,
+    pub swatches: Vec<SwatchChip>,
+    pub sliders: Vec<SliderRow>,
+    pub toggles: Vec<ToggleRow>,
+}
+
+impl SettingsLayout {
+    /// The panel rect in panel-local coordinates.
+    #[cfg(test)]
+    pub fn rect(&self) -> Rect {
+        (0.0, 0.0, self.size.0, self.size.1)
+    }
+
+    /// Whether the close affordance was clicked.
+    pub fn close_at(&self, px: f32, py: f32) -> bool {
+        rect_contains(self.close, px, py)
+    }
+
+    /// Index of the theme swatch under a panel-local pointer position.
+    pub fn swatch_at(&self, px: f32, py: f32) -> Option<usize> {
+        self.swatches
+            .iter()
+            .find(|chip| rect_contains(chip.rect, px, py))
+            .map(|chip| chip.preset)
+    }
+
+    /// Index of the slider whose drag band contains the pointer.
+    pub fn slider_at(&self, px: f32, py: f32) -> Option<usize> {
+        self.sliders.iter().position(|row| rect_contains(row.hit, px, py))
+    }
+
+    /// Slider value for a pointer x, clamped to the control's range and
+    /// snapped to whole units.
+    pub fn slider_value_at(&self, index: usize, px: f32) -> Option<f32> {
+        let row = self.sliders.get(index)?;
+        let (min, max) = row.control.range();
+        let frac = ((px - row.track.0) / row.track.2.max(1.0)).clamp(0.0, 1.0);
+        Some((min + frac * (max - min)).round().clamp(min, max))
+    }
+
+    /// Index of the toggle row (its whole row is the flip region).
+    pub fn toggle_at(&self, px: f32, py: f32) -> Option<usize> {
+        self.toggles.iter().position(|row| rect_contains(row.rect, px, py))
+    }
+}
+
+/// Lays out the panel centered in `bounds` (the output size in logical pixels)
+/// and clamps its 360x480 request inside it.
+pub fn layout_settings_panel(bounds: (f32, f32)) -> SettingsLayout {
+    let max_w = (bounds.0 - PANEL_MARGIN * 2.0).max(1.0);
+    let max_h = if bounds.1.is_finite() {
+        (bounds.1 - PANEL_MARGIN * 2.0).max(1.0)
+    } else {
+        SETTINGS_PANEL_HEIGHT
+    };
+    let width = SETTINGS_PANEL_WIDTH.min(max_w);
+    let height = SETTINGS_PANEL_HEIGHT.min(max_h);
+    let x = ((bounds.0 - width) / 2.0).clamp(0.0, (bounds.0 - width).max(0.0));
+
+    let left = PANEL_PADDING;
+    let content_w = (width - PANEL_PADDING * 2.0).max(1.0);
+    let mut y = PANEL_PADDING;
+    let mut headers = Vec::new();
+    let mut swatches = Vec::new();
+    let mut sliders = Vec::new();
+    let mut toggles = Vec::new();
+
+    // "Tema": a two-column grid, one swatch per preset.
+    headers.push(((left, y), "Tema"));
+    y += PANEL_HEADER_HEIGHT + PANEL_HEADER_GAP;
+    let chip_w = (content_w - PANEL_SWATCH_GAP * (PANEL_SWATCH_COLUMNS as f32 - 1.0))
+        / PANEL_SWATCH_COLUMNS as f32;
+    for index in 0..themes::PRESETS.len() {
+        let column = index % PANEL_SWATCH_COLUMNS;
+        let row = index / PANEL_SWATCH_COLUMNS;
+        swatches.push(SwatchChip {
+            rect: (
+                left + column as f32 * (chip_w + PANEL_SWATCH_GAP),
+                y + row as f32 * (PANEL_SWATCH_HEIGHT + PANEL_SWATCH_GAP),
+                chip_w,
+                PANEL_SWATCH_HEIGHT,
+            ),
+            preset: index,
+        });
+    }
+    let swatch_rows = themes::PRESETS.len().div_ceil(PANEL_SWATCH_COLUMNS);
+    y += swatch_rows as f32 * PANEL_SWATCH_HEIGHT
+        + swatch_rows.saturating_sub(1) as f32 * PANEL_SWATCH_GAP
+        + PANEL_SECTION_GAP;
+
+    // "Apariencia": four labeled sliders.
+    headers.push(((left, y), "Apariencia"));
+    y += PANEL_HEADER_HEIGHT + PANEL_HEADER_GAP;
+    for (index, control) in SliderControl::ALL.into_iter().enumerate() {
+        let track = (
+            left,
+            y + PANEL_SLIDER_TRACK_Y,
+            content_w,
+            PANEL_SLIDER_TRACK_H,
+        );
+        sliders.push(SliderRow {
+            rect: (left, y, content_w, PANEL_SLIDER_HEIGHT),
+            hit: (
+                left,
+                track.1 - PANEL_SLIDER_THUMB_R - 3.0,
+                content_w,
+                PANEL_SLIDER_TRACK_H + (PANEL_SLIDER_THUMB_R + 3.0) * 2.0,
+            ),
+            track,
+            control,
+        });
+        y += PANEL_SLIDER_HEIGHT;
+        if index + 1 < SliderControl::ALL.len() {
+            y += PANEL_SLIDER_GAP;
+        }
+    }
+    y += PANEL_SECTION_GAP;
+
+    // "Comportamiento": two toggles.
+    headers.push(((left, y), "Comportamiento"));
+    y += PANEL_HEADER_HEIGHT + PANEL_HEADER_GAP;
+    for (index, control) in ToggleControl::ALL.into_iter().enumerate() {
+        toggles.push(ToggleRow {
+            rect: (left, y, content_w, PANEL_TOGGLE_HEIGHT),
+            switch: (
+                left + content_w - PANEL_SWITCH_W,
+                y + (PANEL_TOGGLE_HEIGHT - PANEL_SWITCH_H) / 2.0,
+                PANEL_SWITCH_W,
+                PANEL_SWITCH_H,
+            ),
+            control,
+        });
+        y += PANEL_TOGGLE_HEIGHT;
+        if index + 1 < ToggleControl::ALL.len() {
+            y += PANEL_TOGGLE_GAP;
+        }
+    }
+
+    SettingsLayout {
+        origin: (x, y_for_origin(bounds, height)),
+        size: (width, height),
+        close: (width - PANEL_PADDING - 18.0, PANEL_PADDING, 18.0, 18.0),
+        headers,
+        swatches,
+        sliders,
+        toggles,
+    }
+}
+
+/// The panel's y origin: centered when the output height is known, else just
+/// below the top edge.
+fn y_for_origin(bounds: (f32, f32), height: f32) -> f32 {
+    if bounds.1.is_finite() {
+        ((bounds.1 - height) / 2.0).clamp(0.0, (bounds.1 - height).max(0.0))
+    } else {
+        PANEL_MARGIN
+    }
+}
+
+/// Hex preset color to bytes, falling back to black on bad data (the presets
+/// are unit-tested, so this never happens in practice).
+fn preset_color(hex: &str) -> [u8; 4] {
+    match Rgba::parse_hex(hex) {
+        Ok(color) => rgba(color),
+        Err(_) => [0, 0, 0, 255],
+    }
+}
+
+/// Draws the panel on a transparent canvas exactly `layout.size` big.
+pub fn draw_settings_panel(
+    pixmap: &mut Pixmap,
+    engine: &mut TextEngine,
+    layout: &SettingsLayout,
+    model: &SettingsModel,
+    theme: &Theme,
+    scale: f32,
+) {
+    let s = scale;
+    let (w, h) = (layout.size.0 * s, layout.size.1 * s);
+    fill_rounded(pixmap, 0.0, 0.0, w, h, PANEL_RADIUS * s, rgba(theme.hover));
+    fill_rounded(
+        pixmap,
+        s,
+        s,
+        w - 2.0 * s,
+        h - 2.0 * s,
+        (PANEL_RADIUS - 1.0) * s,
+        rgba(theme.bg),
+    );
+
+    let spec = TextSpec::from_theme(theme);
+    // Close affordance: a hover circle with an X.
+    let (close_x, close_y, close_w, close_h) = layout.close;
+    fill_circle(
+        pixmap,
+        (close_x + close_w / 2.0) * s,
+        (close_y + close_h / 2.0) * s,
+        (close_w / 2.0) * s,
+        rgba(theme.hover),
+    );
+    let inset = 5.0;
+    for (from, to) in [
+        ((close_x + inset, close_y + inset), (close_x + close_w - inset, close_y + close_h - inset)),
+        ((close_x + close_w - inset, close_y + inset), (close_x + inset, close_y + close_h - inset)),
+    ] {
+        stroke_polyline(
+            pixmap,
+            &[(from.0 * s, from.1 * s), (to.0 * s, to.1 * s)],
+            1.6 * s,
+            rgba(theme.fg),
+        );
+    }
+    for ((x, y), title) in &layout.headers {
+        engine.draw_text(pixmap, title, x * s, y * s, spec, s, rgba(theme.accent));
+    }
+
+    // Theme swatches: preset bg, accent + hover dots, name in the preset fg.
+    for chip in &layout.swatches {
+        let Some(preset) = themes::PRESETS.get(chip.preset) else {
+            continue;
+        };
+        let (x, y, cw, ch) = chip.rect;
+        let bg = preset_color(preset.bg);
+        let selected = model.selected_theme == Some(chip.preset);
+        if selected {
+            fill_rounded(pixmap, x * s, y * s, cw * s, ch * s, PANEL_SWATCH_RADIUS * s, rgba(theme.accent));
+            fill_rounded(
+                pixmap,
+                (x + 2.0) * s,
+                (y + 2.0) * s,
+                (cw - 4.0) * s,
+                (ch - 4.0) * s,
+                (PANEL_SWATCH_RADIUS - 2.0) * s,
+                bg,
+            );
+        } else {
+            fill_rounded(pixmap, x * s, y * s, cw * s, ch * s, PANEL_SWATCH_RADIUS * s, bg);
+        }
+        let cy = y + ch / 2.0;
+        fill_circle(pixmap, (x + 12.0) * s, cy * s, 4.0 * s, preset_color(preset.accent));
+        fill_circle(pixmap, (x + 24.0) * s, cy * s, 4.0 * s, preset_color(preset.hover));
+        let ty = y + (ch - spec.line_height) / 2.0;
+        engine.draw_text(
+            pixmap,
+            preset.name,
+            (x + 34.0) * s,
+            ty * s,
+            spec,
+            s,
+            preset_color(preset.fg),
+        );
+    }
+
+    // Sliders: label + live value, accent fill up to the thumb.
+    for row in &layout.sliders {
+        let value = row.control.value(&model.state);
+        let (min, max) = row.control.range();
+        engine.draw_text(
+            pixmap,
+            row.control.label(),
+            row.rect.0 * s,
+            row.rect.1 * s,
+            spec,
+            s,
+            rgba(theme.fg),
+        );
+        let value_text = format!("{value:.0}");
+        let value_w = engine.measure(&value_text, spec, s);
+        engine.draw_text(
+            pixmap,
+            &value_text,
+            (row.rect.0 + row.rect.2) * s - value_w,
+            row.rect.1 * s,
+            spec,
+            s,
+            rgba(theme.accent),
+        );
+        let (tx, ty, tw, th) = row.track;
+        fill_rounded(pixmap, tx * s, ty * s, tw * s, th * s, th / 2.0 * s, rgba(theme.hover));
+        let frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            fill_rounded(
+                pixmap,
+                tx * s,
+                ty * s,
+                tw * frac * s,
+                th * s,
+                th / 2.0 * s,
+                rgba(theme.accent),
+            );
+        }
+        fill_circle(
+            pixmap,
+            (tx + tw * frac) * s,
+            (ty + th / 2.0) * s,
+            PANEL_SLIDER_THUMB_R * s,
+            rgba(theme.fg),
+        );
+    }
+
+    // Toggles: label + a switch with a sliding knob.
+    for row in &layout.toggles {
+        let on = row.control.value(&model.state);
+        let label_y = row.rect.1 + (row.rect.3 - spec.line_height) / 2.0;
+        engine.draw_text(
+            pixmap,
+            row.control.label(),
+            row.rect.0 * s,
+            label_y * s,
+            spec,
+            s,
+            rgba(theme.fg),
+        );
+        let (x, y, sw, sh) = row.switch;
+        let track = if on { rgba(theme.accent) } else { rgba(theme.hover) };
+        fill_rounded(pixmap, x * s, y * s, sw * s, sh * s, sh / 2.0 * s, track);
+        let knob_x = if on { x + sw - sh / 2.0 } else { x + sh / 2.0 };
+        fill_circle(
+            pixmap,
+            knob_x * s,
+            (y + sh / 2.0) * s,
+            (sh / 2.0 - 2.0) * s,
+            rgba(theme.fg),
+        );
+    }
+}
+
 /// Linear blend of two colors; `t` 0 keeps `a`, 1 gives `b`.
 fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     let t = t.clamp(0.0, 1.0);
@@ -1430,15 +2003,25 @@ mod tests {
         assert_eq!(popup.slider_value_at(gx + gw * 0.5), 60.0);
         assert_eq!(popup.slider_value_at(gx + gw * 0.13), 30.0, "snaps to step 5");
 
-        // Buttons: 4 rows, centered; hit test inside first and last.
-        assert_eq!(popup.buttons.len(), 4);
+        // Buttons: five in one row (four power actions + gear), centered;
+        // hit test inside first, last and the gear.
+        assert_eq!(popup.buttons.len(), 5);
         let (bx, by, bw, bh) = popup.buttons[0];
         assert_eq!(popup.button_at(bx + bw / 2.0, by + bh / 2.0), Some(0));
         let (lx, ly, lw, lh) = popup.buttons[3];
         assert_eq!(popup.button_at(lx + lw / 2.0, ly + lh / 2.0), Some(3));
+        let gear = popup.gear_button();
+        assert_eq!(
+            popup.button_at(gear.0 + gear.2 / 2.0, gear.1 + gear.3 / 2.0),
+            Some(GEAR_BUTTON)
+        );
         assert_eq!(popup.button_at(bx - 1.0, by + 1.0), None);
 
-        // Popup rect contains all buttons.
+        // The five buttons share the row without overlapping and stay inside
+        // the popout.
+        for pair in popup.buttons.windows(2) {
+            assert!(pair[0].0 + pair[0].2 <= pair[1].0, "buttons overlap: {:?}", pair);
+        }
         for b in popup.buttons {
             assert!(rect_contains(popup.rect, b.0 + 1.0, b.1 + 1.0));
         }
@@ -1453,8 +2036,11 @@ mod tests {
         let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
         let popup = layout.popup.expect("popup");
 
-        // Panel bg present between the two rows at panel center x.
-        let mid = ((popup.rect.0 + popup.rect.2 / 2.0) as u32, (popup.rect.1 + 44.0) as u32);
+        // Panel bg present in the bottom margin, clear of the button row.
+        let mid = (
+            (popup.rect.0 + popup.rect.2 / 2.0) as u32,
+            (popup.rect.1 + popup.rect.3 - 6.0) as u32,
+        );
         let px = pixmap.pixel(mid.0, mid.1).expect("pixel");
         assert_eq!(
             [px.red(), px.green(), px.blue()],
@@ -1472,10 +2058,11 @@ mod tests {
         let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
         let popup = layout.popup.expect("popup");
         // The stroked ring is anti-aliased: count near-accent pixels around
-        // the button's circle (radius ~21.5) and require a visible ring.
+        // the button's circle and require a visible ring.
         let (bx, by, bw, bh) = popup.buttons[0];
         let cx = bx + bw / 2.0;
         let cy = by + bh / 2.0;
+        let ring_r = bw / 2.0 - 1.0;
         let mut ring_px = 0;
         for py in (by as u32 - 2)..(by as u32 + bh as u32 + 2) {
             for px in (bx as u32 - 2)..(bx as u32 + bw as u32 + 2) {
@@ -1485,7 +2072,7 @@ mod tests {
                     let dx = px as f32 + 0.5 - cx;
                     let dy = py as f32 + 0.5 - cy;
                     let dist = dx.hypot(dy);
-                    if (18.0..=24.0).contains(&dist) {
+                    if (ring_r - 2.0..=ring_r + 2.0).contains(&dist) {
                         ring_px += 1;
                     }
                 }
@@ -1880,6 +2467,150 @@ mod tests {
             .pixel((chip_x + 6.0) as u32, (chip_y + 6.0) as u32)
             .expect("pixel");
         assert_eq!([px.red(), px.green(), px.blue()], [255, 0, 0]);
+    }
+
+    // -- settings panel (F4 T3) -------------------------------------------
+
+    fn panel_layout() -> SettingsLayout {
+        layout_settings_panel((1440.0, 900.0))
+    }
+
+    #[test]
+    fn settings_panel_fits_and_clamps_inside_the_output() {
+        let layout = panel_layout();
+        assert_eq!(layout.size, (SETTINGS_PANEL_WIDTH, SETTINGS_PANEL_HEIGHT));
+        assert_eq!(layout.origin, ((1440.0 - 360.0) / 2.0, (900.0 - 480.0) / 2.0));
+
+        // All three sections and every control fit inside the panel.
+        let panel = layout.rect();
+        assert_eq!(
+            layout.headers.iter().map(|(_, title)| *title).collect::<Vec<_>>(),
+            vec!["Tema", "Apariencia", "Comportamiento"]
+        );
+        let inside = |r: Rect| {
+            r.0 >= panel.0
+                && r.1 >= panel.1
+                && r.0 + r.2 <= panel.0 + panel.2
+                && r.1 + r.3 <= panel.1 + panel.3
+        };
+        for chip in &layout.swatches {
+            assert!(inside(chip.rect), "swatch outside panel: {:?}", chip.rect);
+        }
+        assert!(inside(layout.close), "close button outside panel: {:?}", layout.close);
+        assert!(layout.close_at(
+            layout.close.0 + layout.close.2 / 2.0,
+            layout.close.1 + layout.close.3 / 2.0
+        ));
+        assert!(!layout.close_at(-1.0, -1.0));
+        for row in &layout.sliders {
+            assert!(inside(row.rect), "slider outside panel: {:?}", row.rect);
+            assert!(inside(row.track), "track outside panel: {:?}", row.track);
+        }
+        for row in &layout.toggles {
+            assert!(inside(row.rect), "toggle outside panel: {:?}", row.rect);
+        }
+        let last = layout.toggles.last().expect("toggles").rect;
+        assert!(last.1 + last.3 <= panel.3, "toggles overflow the panel");
+
+        // A small output clamps the panel instead of overflowing it.
+        let small = layout_settings_panel((300.0, 400.0));
+        assert!(small.size.0 <= 300.0 && small.size.1 <= 400.0);
+        assert!(small.origin.0 >= 0.0 && small.origin.0 + small.size.0 <= 300.0);
+        assert!(small.origin.1 >= 0.0 && small.origin.1 + small.size.1 <= 400.0);
+
+        // Unknown output height: pin to the top edge instead of centering.
+        let tall = layout_settings_panel((1440.0, f32::INFINITY));
+        assert_eq!(tall.origin.1, PANEL_MARGIN);
+    }
+
+    #[test]
+    fn swatch_grid_hit_tests_each_preset() {
+        let layout = panel_layout();
+        assert_eq!(layout.swatches.len(), themes::PRESETS.len());
+        for (index, chip) in layout.swatches.iter().enumerate() {
+            assert_eq!(chip.preset, index);
+            assert_eq!(
+                layout.swatch_at(chip.rect.0 + chip.rect.2 / 2.0, chip.rect.1 + chip.rect.3 / 2.0),
+                Some(index)
+            );
+        }
+        assert_eq!(layout.swatch_at(-1.0, 0.0), None);
+        assert_eq!(layout.swatch_at(1.0, layout.size.1 - 1.0), None);
+        // Two columns: consecutive chips sit side by side, the third wraps.
+        assert_eq!(layout.swatches[0].rect.1, layout.swatches[1].rect.1);
+        assert!(layout.swatches[2].rect.1 > layout.swatches[0].rect.1);
+    }
+
+    #[test]
+    fn slider_mapping_hits_edges_and_clamps() {
+        let layout = panel_layout();
+        assert_eq!(layout.sliders.len(), SliderControl::ALL.len());
+        for (index, row) in layout.sliders.iter().enumerate() {
+            let (min, max) = row.control.range();
+            let (tx, ty, tw, _th) = row.track;
+            assert_eq!(layout.slider_value_at(index, tx), Some(min));
+            assert_eq!(layout.slider_value_at(index, tx + tw), Some(max));
+            assert_eq!(layout.slider_value_at(index, tx - 100.0), Some(min));
+            assert_eq!(layout.slider_value_at(index, tx + tw + 100.0), Some(max));
+            let mid = ((min + max) / 2.0).round();
+            assert_eq!(layout.slider_value_at(index, tx + tw / 2.0), Some(mid));
+
+            // The thumb band starts a drag; well above it does not.
+            assert_eq!(layout.slider_at(tx + tw / 2.0, ty + 2.0), Some(index));
+            assert_eq!(layout.slider_at(tx + tw / 2.0, ty - 13.0), None);
+        }
+        assert_eq!(layout.slider_value_at(layout.sliders.len(), 10.0), None);
+    }
+
+    #[test]
+    fn toggle_flip_region_hit_tests_each_switch() {
+        let layout = panel_layout();
+        assert_eq!(layout.toggles.len(), ToggleControl::ALL.len());
+        for (index, row) in layout.toggles.iter().enumerate() {
+            let (sx, sy, sw, sh) = row.switch;
+            // The switch itself flips, and so does the rest of its row.
+            assert_eq!(layout.toggle_at(sx + sw / 2.0, sy + sh / 2.0), Some(index));
+            assert_eq!(layout.toggle_at(row.rect.0 + 5.0, row.rect.1 + row.rect.3 / 2.0), Some(index));
+            // The switch is drawn inside its row.
+            assert!(rect_contains(row.rect, sx + 1.0, sy + 1.0));
+        }
+        let last = layout.toggles.last().expect("toggles");
+        assert_eq!(layout.toggle_at(last.rect.0, last.rect.1 + last.rect.3 + 1.0), None);
+        assert_eq!(layout.toggle_at(-1.0, 0.0), None);
+    }
+
+    #[test]
+    fn settings_panel_draws_background_selection_and_switches() {
+        let mut engine = TextEngine::new();
+        let theme = config().theme;
+        let layout = panel_layout();
+        let model = SettingsModel {
+            state: SettingsState::default(),
+            selected_theme: Some(0),
+        };
+        let mut pixmap = Pixmap::new(layout.size.0 as u32, layout.size.1 as u32).expect("pixmap");
+        draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
+
+        // Inside the rounded panel, clear of the controls: the bg token.
+        let bg = pixmap.pixel(4, 240).expect("pixel");
+        assert_eq!([bg.red(), bg.green(), bg.blue()], [theme.bg.r, theme.bg.g, theme.bg.b]);
+
+        // The selected swatch has the accent outline on its top edge, the
+        // unselected one does not.
+        let selected = layout.swatches[0].rect;
+        let px = pixmap
+            .pixel((selected.0 + selected.2 / 2.0) as u32, selected.1 as u32 + 1)
+            .expect("pixel");
+        assert_eq!([px.red(), px.green(), px.blue()], [theme.accent.r, theme.accent.g, theme.accent.b]);
+
+        // Toggles: notifications is off (hover track on its right side),
+        // tray menu is on (accent track on its left side).
+        let off = layout.toggles[0].switch;
+        let px = pixmap.pixel((off.0 + off.2 - 4.0) as u32, (off.1 + off.3 / 2.0) as u32).expect("pixel");
+        assert_eq!([px.red(), px.green(), px.blue()], [theme.hover.r, theme.hover.g, theme.hover.b]);
+        let on = layout.toggles[1].switch;
+        let px = pixmap.pixel((on.0 + 4.0) as u32, (on.1 + on.3 / 2.0) as u32).expect("pixel");
+        assert_eq!([px.red(), px.green(), px.blue()], [theme.accent.r, theme.accent.g, theme.accent.b]);
     }
 }
 

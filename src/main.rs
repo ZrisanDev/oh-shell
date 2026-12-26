@@ -161,6 +161,10 @@ fn load_bar_config(path: Option<&str>) -> render::BarConfig {
 const RELOAD_QUIET: Duration = Duration::from_millis(300);
 /// Period of the repeating reload timer (the gammastep debounce pattern).
 const RELOAD_TICK: Duration = Duration::from_millis(300);
+/// Quiet window after the last slider move before the settings panel writes.
+const SETTINGS_SAVE_QUIET: Duration = Duration::from_millis(300);
+/// Period of the repeating panel-save timer (same debounce pattern).
+const SETTINGS_SAVE_TICK: Duration = Duration::from_millis(300);
 
 /// What the reload timer should do on one tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +215,39 @@ impl ReloadDebounce {
             ReloadTick::Waiting(quiet - elapsed)
         }
     }
+}
+
+/// The settings panel surface and its interaction state (F4 T3).
+///
+/// The panel edits the config FILE only; the running bar changes through the
+/// existing live-reload path. `view` is what the panel shows: the running
+/// config values with any local edit that has not been applied yet merged on
+/// top, so a slider never snaps back to the old value while the watcher is
+/// still parsing.
+#[derive(Default)]
+struct SettingsPanel {
+    open: bool,
+    /// The layer surface, created on first use and reused afterwards.
+    layer: Option<LayerSurface>,
+    pool: Option<SlotPool>,
+    pool_size: usize,
+    /// Size the surface last configured; invalidated on close.
+    configured: Option<(u32, u32)>,
+    layout: Option<render::SettingsLayout>,
+    /// Displayed values (running config + pending local edits).
+    view: settings::SettingsState,
+    /// Selected theme preset index, pending-aware.
+    selected_theme: Option<usize>,
+    /// Slider values edited locally but not yet seen in the running config.
+    pending_sliders: [Option<f64>; 4],
+    /// Toggle values edited locally but not yet seen in the running config.
+    pending_toggles: [Option<bool>; 2],
+    /// Theme preset clicked but not yet seen in the running config.
+    pending_theme: Option<usize>,
+    /// Slider currently being dragged, if any.
+    drag: Option<usize>,
+    /// Quiet-window debounce for slider writes.
+    save: ReloadDebounce,
 }
 
 fn main() -> Result<()> {
@@ -269,6 +306,9 @@ fn main() -> Result<()> {
         bar_config,
         bar_height,
         config_path: None,
+        source_path: config_path.clone(),
+        config_watched: false,
+        settings: SettingsPanel::default(),
         reload: ReloadDebounce::default(),
         qh: qh.clone(),
         compositor: None,
@@ -454,6 +494,27 @@ fn main() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("failed to register brightness timer: {e}"))?;
 
+    // Settings panel slider writes: one gesture is one write burst, fired
+    // 300ms after the last move (same quiet-window pattern as the reload).
+    event_loop
+        .handle()
+        .insert_source(
+            Timer::from_duration(SETTINGS_SAVE_TICK),
+            |deadline, (), state: &mut Shell| {
+                match state.settings.save.tick(deadline, SETTINGS_SAVE_QUIET) {
+                    ReloadTick::Fire => state.flush_settings_write(),
+                    ReloadTick::Waiting(remaining) => {
+                        return TimeoutAction::ToDuration(
+                            remaining.max(Duration::from_millis(10)),
+                        );
+                    }
+                    ReloadTick::Idle => {}
+                }
+                TimeoutAction::ToDuration(SETTINGS_SAVE_TICK)
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("failed to register settings save timer: {e}"))?;
+
     // Live reload (F3 S2): only a file-backed config is watched. Raw inotify
     // events feed a quiet-window debounce; the timer then re-reads the file and
     // runs the same parse+eval pipeline as startup, swapping only on success.
@@ -463,6 +524,7 @@ fn main() -> Result<()> {
             match watch::spawn(path.clone(), watch_tx) {
                 Ok(()) => {
                     state.config_path = Some(path);
+                    state.config_watched = true;
                     event_loop
                         .handle()
                         .insert_source(watch_rx, |event, (), state: &mut Shell| match event {
@@ -481,6 +543,7 @@ fn main() -> Result<()> {
                                 // just before the watch ended.
                                 state.reload_config();
                                 state.config_path = None;
+                                state.config_watched = false;
                             }
                             Event::Closed => {}
                         })
@@ -840,6 +903,41 @@ fn spawn_brightness(value: f32) {
         .spawn();
 }
 
+/// Reads the config file for a settings edit, materializing the embedded
+/// default first when the file does not exist yet (S2: the panel is the first
+/// writer on a fresh install).
+fn read_config_text(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    eprintln!(
+                        "oh-shell settings: cannot create {}: {err}",
+                        parent.display()
+                    );
+                    return None;
+                }
+            }
+            if let Err(err) = std::fs::write(path, theme::DEFAULT_CONFIG) {
+                eprintln!("oh-shell settings: cannot materialize {path}: {err}");
+                return None;
+            }
+            match std::fs::read_to_string(path) {
+                Ok(text) => Some(text),
+                Err(err) => {
+                    eprintln!("oh-shell settings: cannot read {path}: {err}");
+                    None
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("oh-shell settings: cannot read {path}: {err}");
+            None
+        }
+    }
+}
+
 struct Shell {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -868,6 +966,13 @@ struct Shell {
     bar_height: u32,
     /// Path of the watched config file, when live reload is armed.
     config_path: Option<String>,
+    /// The path the config was loaded from (OH_SHELL_CONFIG), even when it
+    /// could not be watched: the settings panel writes there.
+    source_path: Option<String>,
+    /// Whether the F3 watcher is armed for the config file.
+    config_watched: bool,
+    /// Settings panel surface + interaction state (F4 T3).
+    settings: SettingsPanel,
     /// Quiet-window debounce for config file changes.
     reload: ReloadDebounce,
     scale: u32,
@@ -1150,6 +1255,10 @@ impl Shell {
         if self.popup_open == open {
             return;
         }
+        if open {
+            // The panel and the popout are both top-layer popups: never both.
+            self.close_settings_panel();
+        }
         self.popup_open = open;
         self.hover_button = None;
         let h = if open { render::BAR_HEIGHT_POPUP } else { self.bar_height };
@@ -1189,6 +1298,11 @@ impl Shell {
     }
 
     fn handle_press(&mut self) {
+        if self.settings.open {
+            // Any click outside the panel closes it, like the tray menu.
+            self.close_settings_panel();
+            return;
+        }
         if self.menu_requested {
             // A click outside the menu closes it, like the popout.
             self.close_menu();
@@ -1268,7 +1382,11 @@ impl Shell {
                 .and_then(|l| l.popup.as_ref())
                 .is_some_and(|p| p.button_at(x, y) == Some(i));
             if still_inside {
-                run_power_action(i);
+                if i == render::GEAR_BUTTON {
+                    self.open_settings_panel();
+                } else {
+                    run_power_action(i);
+                }
             }
         }
     }
@@ -1319,6 +1437,12 @@ impl Shell {
             self.layer.commit();
         } else if !self.frame_pending {
             self.draw();
+        }
+        // A reload can come from the panel's own write: refresh the displayed
+        // values so a pending edit clears once the running config caught up.
+        if self.settings.open {
+            self.refresh_settings_view();
+            self.draw_settings_panel();
         }
     }
 
@@ -1542,6 +1666,7 @@ impl Shell {
             return;
         }
         self.close_menu();
+        self.close_settings_panel();
         let Some(item) = self.tray_items.iter().find(|item| item.key == key) else {
             return;
         };
@@ -1559,6 +1684,10 @@ impl Shell {
 
     /// Right button: a tray icon opens its menu, anywhere else closes one.
     fn handle_right_press(&mut self) {
+        if self.settings.open {
+            self.close_settings_panel();
+            return;
+        }
         let (x, y) = self.pointer_pos;
         let tray_key = self.layout.as_ref().and_then(|layout| {
             layout
@@ -1571,6 +1700,423 @@ impl Shell {
             Some(key) => self.open_tray_menu(&key),
             None => self.close_menu(),
         }
+    }
+
+    // --- settings panel (F4 T3) ---
+
+    /// Opens the settings panel from the popout gear, closing the popout.
+    fn open_settings_panel(&mut self) {
+        self.close_menu();
+        self.set_popup_open(false);
+        self.settings.open = true;
+        self.settings.drag = None;
+        self.show_settings_panel();
+    }
+
+    /// Unmaps the panel and invalidates its configured size.
+    ///
+    /// After an unmap the compositor forgets the configured size: the next
+    /// open must re-negotiate it or its first commit is a width-0 protocol
+    /// error that kills the event loop (F3 lesson, same as the tray menu).
+    fn close_settings_panel(&mut self) {
+        if !self.settings.open {
+            return;
+        }
+        self.settings.open = false;
+        self.settings.drag = None;
+        self.settings.layout = None;
+        self.settings.configured = None;
+        if let Some(layer) = &self.settings.layer {
+            layer.wl_surface().attach(None, 0, 0);
+            layer.commit();
+        }
+    }
+
+    /// Lays the panel out, ensures its surface and asks for a configure when
+    /// the size changed; draws directly when it did not.
+    fn show_settings_panel(&mut self) {
+        if !self.settings.open {
+            return;
+        }
+        self.refresh_settings_view();
+        let layout = render::layout_settings_panel(self.output_size());
+        let size = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
+        if size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        let origin = (layout.origin.0.round(), layout.origin.1.round());
+        self.settings.layout = Some(layout);
+        if !self.ensure_settings_surface() {
+            return;
+        }
+        let Some(layer) = self.settings.layer.as_ref() else {
+            return;
+        };
+        layer.set_margin(origin.1 as i32, 0, 0, origin.0 as i32);
+        if self.settings.configured != Some(size) {
+            layer.set_size(size.0, size.1);
+            layer.commit(); // the compositor answers with a configure
+        } else {
+            self.draw_settings_panel();
+        }
+    }
+
+    /// Creates the panel layer surface and its shm pool on first use.
+    ///
+    /// Like the tray menu, sctk offers no way to destroy a layer surface, so
+    /// it is created once and reused (unmapped on close). Anchor, keyboard
+    /// interactivity and exclusive zone are re-asserted on every open: an
+    /// unmap makes the compositor forget them.
+    fn ensure_settings_surface(&mut self) -> bool {
+        let (width, height) = match self.settings.layout.as_ref() {
+            Some(layout) => (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32),
+            None => return false,
+        };
+        if width == 0 || height == 0 {
+            return false;
+        }
+        if self.settings.layer.is_none() {
+            let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell)
+            else {
+                return false;
+            };
+            let surface = compositor.create_surface(&self.qh);
+            let layer = layer_shell.create_layer_surface(
+                &self.qh,
+                surface,
+                Layer::Top,
+                Some("oh-shell-settings"),
+                self.target_output.as_ref(),
+            );
+            self.settings.layer = Some(layer);
+        }
+        if let Some(layer) = self.settings.layer.as_ref() {
+            layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_exclusive_zone(-1);
+        }
+        let needed = width as usize
+            * height as usize
+            * 4
+            * MENU_POOL_SLOTS as usize
+            * self.scale as usize;
+        if self.settings.pool.is_none() || self.settings.pool_size < needed {
+            match SlotPool::new(needed, &self.shm) {
+                Ok(pool) => {
+                    self.settings.pool = Some(pool);
+                    self.settings.pool_size = needed;
+                }
+                Err(err) => {
+                    eprintln!("oh-shell settings: cannot create panel pool: {err}");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Renders the panel into its own shm pool and commits it.
+    fn draw_settings_panel(&mut self) {
+        if !self.settings.open {
+            // A configure can race a close: never remap a closed panel.
+            return;
+        }
+        let Some(layout) = self.settings.layout.clone() else {
+            return;
+        };
+        let Some(layer) = self.settings.layer.clone() else {
+            return;
+        };
+        let wanted = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
+        if self
+            .settings
+            .configured
+            .is_some_and(|configured| configured != wanted)
+        {
+            // A configure for the new size is on its way and will draw.
+            return;
+        }
+        let (logical_w, logical_h) = self.settings.configured.unwrap_or(wanted);
+        let scale = self.scale;
+        let width = logical_w * scale;
+        let height = logical_h * scale;
+        let stride = (width * 4) as i32;
+        let model = render::SettingsModel {
+            state: self.settings.view,
+            selected_theme: self.settings.selected_theme,
+        };
+        let theme = self.bar_config.theme.clone();
+        let Some(pool) = self.settings.pool.as_mut() else {
+            return;
+        };
+        let (buffer, canvas) = match pool.create_buffer(
+            width as i32,
+            height as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                eprintln!("oh-shell settings: cannot create panel buffer: {err}");
+                return;
+            }
+        };
+        let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
+            return;
+        };
+        render::draw_settings_panel(
+            &mut pixmap,
+            &mut self.engine,
+            &layout,
+            &model,
+            &theme,
+            scale as f32,
+        );
+        render::rgba_to_bgra(pixmap.data(), canvas);
+
+        layer.wl_surface().set_buffer_scale(scale as i32);
+        layer
+            .wl_surface()
+            .damage_buffer(0, 0, width as i32, height as i32);
+        if let Err(err) = buffer.attach_to(layer.wl_surface()) {
+            eprintln!("oh-shell settings: cannot attach panel buffer: {err}");
+            return;
+        }
+        layer.commit();
+    }
+
+    /// Drag update: the visual value follows the pointer immediately and the
+    /// file write is debounced.
+    fn settings_move(&mut self, x: f32) {
+        let Some(index) = self.settings.drag else {
+            return;
+        };
+        let Some(layout) = self.settings.layout.clone() else {
+            return;
+        };
+        let Some(value) = layout.slider_value_at(index, x) else {
+            return;
+        };
+        self.set_pending_slider(index, value as f64);
+        self.settings.save.changed(Instant::now());
+        self.draw_settings_panel();
+    }
+
+    /// Records a slider value locally: the panel shows it until the running
+    /// config catches up through the watcher.
+    fn set_pending_slider(&mut self, index: usize, value: f64) {
+        let Some(control) = render::SliderControl::ALL.get(index).copied() else {
+            return;
+        };
+        control.set(&mut self.settings.view, value as f32);
+        self.settings.pending_sliders[index] = Some(value);
+    }
+
+    /// Left click inside the panel: flip a toggle (immediate write), pick a
+    /// theme (immediate write) or start a slider drag.
+    fn settings_press(&mut self, x: f32, y: f32) {
+        let Some(layout) = self.settings.layout.clone() else {
+            return;
+        };
+        if layout.close_at(x, y) {
+            self.close_settings_panel();
+            return;
+        }
+        if let Some(index) = layout.toggle_at(x, y) {
+            let Some(control) = render::ToggleControl::ALL.get(index).copied() else {
+                return;
+            };
+            let value = !control.value(&self.settings.view);
+            control.set(&mut self.settings.view, value);
+            self.settings.pending_toggles[index] = Some(value);
+            self.draw_settings_panel();
+            self.write_toggle(control, value);
+            return;
+        }
+        if let Some(index) = layout.swatch_at(x, y) {
+            self.select_theme(index);
+            return;
+        }
+        if let Some(index) = layout.slider_at(x, y) {
+            self.settings.drag = Some(index);
+            if let Some(value) = layout.slider_value_at(index, x) {
+                self.set_pending_slider(index, value as f64);
+                self.settings.save.changed(Instant::now());
+                self.draw_settings_panel();
+            }
+        }
+    }
+
+    /// Ends a slider drag; the quiet window restarts from the release so the
+    /// whole gesture is one write burst.
+    fn settings_release(&mut self) {
+        if self.settings.drag.take().is_some() {
+            self.settings.save.changed(Instant::now());
+        }
+    }
+
+    /// Applies one theme preset to the config file.
+    fn select_theme(&mut self, index: usize) {
+        let Some(preset) = themes::PRESETS.get(index).copied() else {
+            return;
+        };
+        self.settings.selected_theme = Some(index);
+        self.settings.pending_theme = Some(index);
+        self.draw_settings_panel();
+        let pairs = themes::token_pairs(&preset);
+        self.write_settings(|text| settings::apply_theme(text, &pairs));
+    }
+
+    /// Applies one toggle to the config file.
+    fn write_toggle(&mut self, control: render::ToggleControl, value: bool) {
+        self.write_settings(|text| {
+            settings::set_bool(text, control.table(), control.key(), value)
+        });
+    }
+
+    /// Reads the config file FRESH, applies `edit` and writes it back.
+    ///
+    /// The running `BarConfig` is never mutated here: a watched file is
+    /// picked up by the F3 watcher, an unwatched one goes through the same
+    /// reload pipeline directly. Comments and formatting survive because
+    /// `edit` is a `toml_edit` round-trip.
+    fn write_settings<F>(&mut self, edit: F)
+    where
+        F: FnOnce(&str) -> settings::Result<String>,
+    {
+        let Some(path) = self.settings_config_path() else {
+            eprintln!("oh-shell settings: cannot resolve the config path");
+            self.discard_settings_pending();
+            return;
+        };
+        let Some(text) = read_config_text(&path) else {
+            self.discard_settings_pending();
+            return;
+        };
+        let edited = match edit(&text) {
+            Ok(edited) => edited,
+            Err(err) => {
+                eprintln!("oh-shell settings: {err}");
+                self.discard_settings_pending();
+                self.refresh_settings_view();
+                self.draw_settings_panel();
+                return;
+            }
+        };
+        if edited == text {
+            // Idempotent edit (e.g. a debounced slider re-flush of a value the
+            // file already has): no write, so no spurious watcher reload.
+            self.refresh_settings_view();
+            self.draw_settings_panel();
+            return;
+        }
+        if let Err(err) = std::fs::write(&path, edited) {
+            eprintln!("oh-shell settings: cannot write {path}: {err}");
+            self.discard_settings_pending();
+            self.refresh_settings_view();
+            self.draw_settings_panel();
+            return;
+        }
+        if !self.config_watched {
+            self.reload_config();
+        }
+        self.refresh_settings_view();
+        self.draw_settings_panel();
+    }
+
+    /// The config file the panel edits: OH_SHELL_CONFIG when known, else
+    /// `~/.config/oh-shell/config.toml` (materialized on the first save).
+    fn settings_config_path(&mut self) -> Option<String> {
+        if let Some(path) = self.config_path.clone().or_else(|| self.source_path.clone()) {
+            return Some(path);
+        }
+        let home = std::env::var_os("HOME")?;
+        let path = std::path::Path::new(&home).join(".config/oh-shell/config.toml");
+        let path = path.to_string_lossy().into_owned();
+        self.source_path = Some(path.clone());
+        self.config_path = Some(path.clone());
+        Some(path)
+    }
+
+    /// Writes the debounced slider edits in one burst (one read, one write).
+    fn flush_settings_write(&mut self) {
+        let mut pending = Vec::new();
+        for (index, value) in self.settings.pending_sliders.iter().enumerate() {
+            if let Some(value) = value {
+                if let Some(control) = render::SliderControl::ALL.get(index).copied() {
+                    pending.push((control, *value));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        self.write_settings(|text| {
+            let mut edited = text.to_string();
+            for (control, value) in &pending {
+                edited = settings::set_number(&edited, control.table(), control.key(), *value)?;
+            }
+            Ok(edited)
+        });
+    }
+
+    /// Rebuilds the displayed values from the RUNNING config, keeping any
+    /// local edit whose value the running config has not caught up with yet.
+    fn refresh_settings_view(&mut self) {
+        let running = settings::settings_from_document(&self.bar_config.document);
+        let mut view = running;
+        for (index, control) in render::SliderControl::ALL.iter().enumerate() {
+            if let Some(pending) = self.settings.pending_sliders[index] {
+                if (f64::from(control.value(&running)) - pending).abs() < 1e-6 {
+                    self.settings.pending_sliders[index] = None;
+                } else {
+                    control.set(&mut view, pending as f32);
+                }
+            }
+        }
+        for (index, control) in render::ToggleControl::ALL.iter().enumerate() {
+            if let Some(pending) = self.settings.pending_toggles[index] {
+                if control.value(&running) == pending {
+                    self.settings.pending_toggles[index] = None;
+                } else {
+                    control.set(&mut view, pending);
+                }
+            }
+        }
+        let current = self.matching_theme();
+        match self.settings.pending_theme {
+            Some(index) if Some(index) != current => self.settings.selected_theme = Some(index),
+            _ => {
+                self.settings.pending_theme = None;
+                self.settings.selected_theme = current;
+            }
+        }
+        self.settings.view = view;
+    }
+
+    /// Drops pending edits so the panel shows the running values again.
+    fn discard_settings_pending(&mut self) {
+        self.settings.pending_sliders = [None; 4];
+        self.settings.pending_toggles = [None; 2];
+        self.settings.pending_theme = None;
+    }
+
+    /// Index of the preset whose four colors match the running `[tokens]`.
+    fn matching_theme(&self) -> Option<usize> {
+        let context = self.bar_config.document.eval_context().ok()?;
+        let token = |name: &str| context.token(name).and_then(|value| value.as_color());
+        themes::PRESETS.iter().position(|preset| {
+            let same = |name: &str, hex: &str| {
+                let Some(current) = token(name) else {
+                    return false;
+                };
+                config::Color::parse_hex(hex).is_ok_and(|color| color == current)
+            };
+            same("bg", preset.bg)
+                && same("fg", preset.fg)
+                && same("accent", preset.accent)
+                && same("hover", preset.hover)
+        })
     }
 
     /// Logical size of the output the bar lives on, for popup clamping.
@@ -1703,6 +2249,31 @@ impl PointerHandler for Shell {
                 }
                 continue;
             }
+            let on_settings = self
+                .settings
+                .layer
+                .as_ref()
+                .is_some_and(|panel| panel.wl_surface().id() == event.surface.id());
+            if on_settings {
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        self.settings_move(event.position.0 as f32);
+                    }
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        self.settings_press(event.position.0 as f32, event.position.1 as f32);
+                    }
+                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        self.settings_release();
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        // A drag that leaves the surface never sees its
+                        // release: end it here so the write still commits.
+                        self.settings_release();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let on_menu = self
                 .menu_layer
                 .as_ref()
@@ -1769,6 +2340,15 @@ impl OutputHandler for Shell {
 
 impl LayerShellHandler for Shell {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.settings.layer.as_ref() == Some(layer) {
+            self.settings.layer = None;
+            self.settings.open = false;
+            self.settings.layout = None;
+            self.settings.pool = None;
+            self.settings.pool_size = 0;
+            self.settings.configured = None;
+            return;
+        }
         if self.menu_layer.as_ref() == Some(layer) {
             self.menu_layer = None;
             self.menu_requested = false;
@@ -1796,6 +2376,23 @@ impl LayerShellHandler for Shell {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        if self.settings.layer.as_ref() == Some(layer) {
+            if !self.settings.open {
+                // A configure from the commit that was just unmapped: ignore
+                // it so a closed panel is never remapped.
+                return;
+            }
+            let width = NonZeroU32::new(configure.new_size.0).map_or(1, NonZeroU32::get);
+            let height = NonZeroU32::new(configure.new_size.1).map_or(1, NonZeroU32::get);
+            self.settings.configured = Some((width, height));
+            // Follow the compositor if it sized the surface differently from
+            // the request: the buffer must match the surface.
+            if let Some(layout) = &mut self.settings.layout {
+                layout.size = (width as f32, height as f32);
+            }
+            self.draw_settings_panel();
+            return;
+        }
         if self.menu_layer.as_ref() == Some(layer) {
             let width = NonZeroU32::new(configure.new_size.0).map_or(1, NonZeroU32::get);
             let height = NonZeroU32::new(configure.new_size.1).map_or(1, NonZeroU32::get);
