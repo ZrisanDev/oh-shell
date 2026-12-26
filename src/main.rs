@@ -273,8 +273,12 @@ fn main() -> Result<()> {
     // Placeholder: created uncommitted so outputs can be discovered below;
     // the real layer surface replaces it once a target output is chosen.
 
+    // Sized to the bar canvas, not panel-max: shm pages become resident once
+    // written and SCT pools are grow-only, so panel-height headroom would sit
+    // in RSS forever. Panel draws grow the pool automatically;
+    // close_settings_panel swaps it back down (see pending_pool_shrink).
     let pool = SlotPool::new(
-        (MAX_POOL_WIDTH * render::BAR_HEIGHT_SETTINGS * 4 * POOL_SLOTS * scale) as usize,
+        (MAX_POOL_WIDTH * bar_height * 4 * POOL_SLOTS * scale) as usize,
         &shm,
     )
     .context("failed to create shm pool")?;
@@ -284,6 +288,7 @@ fn main() -> Result<()> {
         output_state: OutputState::new(&globals, &qh),
         shm,
         pool,
+        pending_pool_shrink: None,
         layer,
         width: 1,
         height: bar_height,
@@ -981,6 +986,8 @@ struct Shell {
     output_state: OutputState,
     shm: Shm,
     pool: SlotPool,
+    /// Size to recreate `pool` at on the next draw (panel-close cleanup).
+    pending_pool_shrink: Option<usize>,
     layer: LayerSurface,
 
     width: u32,
@@ -1251,6 +1258,18 @@ impl Shell {
         let width = self.width * scale; // buffer pixels
         let height = self.height * scale;
         let stride = (width * 4) as i32;
+
+        // Swap in the shrunken pool before allocating a frame buffer. Safe
+        // here: draw only runs with the previous frame released, so no
+        // buffer from the old pool is in flight.
+        if let Some(need) = self.pending_pool_shrink.take() {
+            match SlotPool::new(need, &self.shm) {
+                Ok(pool) => self.pool = pool,
+                Err(err) => {
+                    eprintln!("oh-shell: pool shrink failed ({err}); keeping oversized pool")
+                }
+            }
+        }
 
         let model = self.model();
         let (buffer, canvas) = self
@@ -1803,10 +1822,23 @@ impl Shell {
         self.layer.set_size(0, self.bar_height);
         self.layer.commit();
         // Hand the panel's freed heap pages back to the OS: glibc otherwise
-        // retains them for reuse, holding ~2 MB after panel use. The SCT shm
-        // buffer pool is separate and keeps its mapping (see F5 backlog).
+        // retains them for reuse, holding ~2 MB after panel use. The shm
+        // side is handled below via the pool swap.
         unsafe {
             libc::malloc_trim(0);
+        }
+        // Schedule the shm pool swap: the pool is pre-allocated at panel-max
+        // (MAX_POOL_WIDTH x BAR_HEIGHT_SETTINGS) and SCT pools are grow-only
+        // (RawPool::resize ignores shrinks), so once the panel canvas touches
+        // those pages they stay resident until the pool itself is replaced.
+        // draw() consumes this before its next buffer allocation.
+        let need = (self.width
+            * self.scale
+            * (self.bar_height * self.scale)
+            * 4
+            * POOL_SLOTS) as usize;
+        if self.pool.len() > need {
+            self.pending_pool_shrink = Some(need);
         }
     }
 
