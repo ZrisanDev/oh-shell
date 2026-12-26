@@ -1,0 +1,55 @@
+# oh-shell default configuration — Tokyo Night bar.
+#
+# This file is embedded into the binary (include_str! in src/theme.rs), so it
+# always describes the built-in look. It reproduces the F0 spike bar exactly:
+# a centered island cluster (workspaces | focused app | clock) in a 40px strip.
+#
+# Everything here is declarative: tokens are theme values, [module.<id>]
+# declares a module, [[slot]] composes islands and [bar] holds geometry.
+
+[tokens]
+bg = "#1a1b26"
+fg = "#c0caf5"
+accent = "#7aa2f7"
+hover = "#2f334d"
+
+font = "Noto Sans"
+font_size = 12
+line_height = 16
+
+pill_radius = 15
+chip_width = 26
+chip_height = 20
+chip_radius = 10
+chip_gap = 4
+
+island_y = 5
+island_height = 30
+ws_padding = 10
+text_padding = 14
+
+[module.workspaces]
+type = "workspaces"
+
+[module.focused_app]
+type = "focused_app"
+hide_empty = true
+
+[module.clock]
+type = "clock"
+format = "%H:%M"
+
+[bar]
+height = 40
+gap = 10
+
+# One island per slot, left to right. The layout engine centers the cluster
+# and drops a slot when all of its modules produce no content.
+[[slot]]
+modules = ["workspaces"]
+
+[[slot]]
+modules = ["focused_app"]
+
+[[slot]]
+modules = ["clock"]

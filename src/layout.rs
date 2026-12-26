@@ -1,0 +1,723 @@
+//! Module seam + pure layout engine (F1 T4, S4 + S5).
+//!
+//! A [`Module`] turns resolved theme values plus bar state into island
+//! content (workspace chips or a text label). [`layout_bar`] walks the
+//! [`Document`]'s ordered slots, asks each declared module for content, and
+//! produces concrete [`IslandLayout`] geometry: a horizontally centered
+//! cluster of 30px-tall pills in the bar strip, with absolute chip/text
+//! rects.
+//!
+//! No Wayland types, no IO: text is measured through the [`TextMeasure`]
+//! seam, so the whole engine is unit-testable with a deterministic metric.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::config::{Document, EvalError, ModuleKind, Value};
+use crate::theme::{Rgba, Theme};
+
+/// A rectangle in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self { x, y, width, height }
+    }
+
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    fn translated(mut self, dx: f32, dy: f32) -> Self {
+        self.x += dx;
+        self.y += dy;
+        self
+    }
+}
+
+/// Text measurement seam. The renderer's font engine implements it in the
+/// wired bar; tests use [`FixedMeasure`].
+pub trait TextMeasure {
+    fn measure(&mut self, text: &str, font_size: f32) -> f32;
+}
+
+/// Deterministic measurement for tests: every character advances by
+/// `advance` pixels (the font size is ignored).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FixedMeasure {
+    pub advance: f32,
+}
+
+impl FixedMeasure {
+    pub const fn new(advance: f32) -> Self {
+        Self { advance }
+    }
+}
+
+impl TextMeasure for FixedMeasure {
+    fn measure(&mut self, text: &str, _font_size: f32) -> f32 {
+        text.chars().count() as f32 * self.advance
+    }
+}
+
+/// One niri workspace, as pushed by the event stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkspaceState {
+    pub id: u32,
+    /// Workspace name; when absent the index is the label.
+    pub name: Option<String>,
+    pub index: u32,
+    pub focused: bool,
+    pub output: String,
+}
+
+impl WorkspaceState {
+    pub fn new(id: u32, index: u32, focused: bool, output: impl Into<String>) -> Self {
+        Self { id, name: None, index, focused, output: output.into() }
+    }
+
+    /// Display label: the workspace name, or its index.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(name) if !name.is_empty() => name.clone(),
+            _ => self.index.to_string(),
+        }
+    }
+}
+
+/// Live inputs the modules render from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BarState {
+    pub workspaces: Vec<WorkspaceState>,
+    /// Focused app_id; `None` (or empty) hides the app island.
+    pub focused_app: Option<String>,
+    /// The clock island's full text (for example "21:27  ·  vie 25 dic").
+    pub clock_text: String,
+    /// When set, only workspaces on this output are shown.
+    pub output: Option<String>,
+}
+
+impl BarState {
+    fn visible_workspaces(&self) -> impl Iterator<Item = &WorkspaceState> {
+        self.workspaces
+            .iter()
+            .filter(|ws| self.output.as_deref().is_none_or(|output| ws.output == output))
+    }
+}
+
+/// A drawable item inside an island. Rects are absolute in the finished
+/// layout, and relative to the island's content origin while a module builds
+/// them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IslandItem {
+    Chip {
+        rect: Rect,
+        label: String,
+        focused: bool,
+        /// `None` when the chip has no background (unfocused).
+        bg: Option<Rgba>,
+        fg: Rgba,
+    },
+    Text {
+        rect: Rect,
+        text: String,
+        color: Rgba,
+    },
+}
+
+impl IslandItem {
+    fn translated(&self, dx: f32, dy: f32) -> Self {
+        match self.clone() {
+            Self::Chip { rect, label, focused, bg, fg } => Self::Chip {
+                rect: rect.translated(dx, dy),
+                label,
+                focused,
+                bg,
+                fg,
+            },
+            Self::Text { rect, text, color } => Self::Text {
+                rect: rect.translated(dx, dy),
+                text,
+                color,
+            },
+        }
+    }
+}
+
+/// What one module contributes to a slot: total width (padding included)
+/// and items relative to the slot's content origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleContent {
+    pub width: f32,
+    pub items: Vec<IslandItem>,
+}
+
+/// The module seam: declared in TOML, implemented by the bar's built-ins.
+pub trait Module {
+    fn id(&self) -> &str;
+    fn kind(&self) -> ModuleKind;
+
+    /// Island content for this frame, or `None` when the module hides.
+    fn content(
+        &self,
+        state: &BarState,
+        theme: &Theme,
+        measure: &mut dyn TextMeasure,
+    ) -> Option<ModuleContent>;
+}
+
+/// Workspaces: one chip per visible workspace, the focused one accented.
+#[derive(Clone, Debug)]
+pub struct WorkspacesModule {
+    id: String,
+}
+
+impl WorkspacesModule {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into() }
+    }
+}
+
+impl Module for WorkspacesModule {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Workspaces
+    }
+
+    fn content(
+        &self,
+        state: &BarState,
+        theme: &Theme,
+        _measure: &mut dyn TextMeasure,
+    ) -> Option<ModuleContent> {
+        let visible: Vec<&WorkspaceState> = state.visible_workspaces().collect();
+        let count = visible.len();
+        let row_width = if count == 0 {
+            0.0
+        } else {
+            count as f32 * theme.chip.width + (count - 1) as f32 * theme.chip.gap
+        };
+        let chip_y = (theme.island.height - theme.chip.height) / 2.0;
+        let items = visible
+            .iter()
+            .enumerate()
+            .map(|(index, ws)| {
+                let x = theme.island.ws_padding
+                    + index as f32 * (theme.chip.width + theme.chip.gap);
+                let focused = ws.focused;
+                IslandItem::Chip {
+                    rect: Rect::new(x, chip_y, theme.chip.width, theme.chip.height),
+                    label: ws.label(),
+                    focused,
+                    bg: focused.then_some(theme.accent),
+                    fg: if focused { theme.bg } else { theme.fg },
+                }
+            })
+            .collect();
+        Some(ModuleContent { width: row_width + theme.island.ws_padding * 2.0, items })
+    }
+}
+
+/// Clock: one text island.
+#[derive(Clone, Debug)]
+pub struct ClockModule {
+    id: String,
+}
+
+impl ClockModule {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into() }
+    }
+}
+
+impl Module for ClockModule {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Clock
+    }
+
+    fn content(
+        &self,
+        state: &BarState,
+        theme: &Theme,
+        measure: &mut dyn TextMeasure,
+    ) -> Option<ModuleContent> {
+        let text = state.clock_text.clone();
+        let text_width = measure.measure(&text, theme.text.size);
+        let y = (theme.island.height - theme.text.line_height) / 2.0;
+        Some(ModuleContent {
+            width: text_width + theme.island.text_padding * 2.0,
+            items: vec![IslandItem::Text {
+                rect: Rect::new(theme.island.text_padding, y, text_width, theme.text.line_height),
+                text,
+                color: theme.fg,
+            }],
+        })
+    }
+}
+
+/// Focused app: one text island, hidden when there is no focused window.
+#[derive(Clone, Debug)]
+pub struct FocusedAppModule {
+    id: String,
+    hide_empty: bool,
+}
+
+impl FocusedAppModule {
+    pub fn new(id: impl Into<String>, hide_empty: bool) -> Self {
+        Self { id: id.into(), hide_empty }
+    }
+}
+
+impl Module for FocusedAppModule {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::FocusedApp
+    }
+
+    fn content(
+        &self,
+        state: &BarState,
+        theme: &Theme,
+        measure: &mut dyn TextMeasure,
+    ) -> Option<ModuleContent> {
+        let text = state.focused_app.clone().unwrap_or_default();
+        if text.is_empty() && self.hide_empty {
+            return None;
+        }
+        let text_width = measure.measure(&text, theme.text.size);
+        let y = (theme.island.height - theme.text.line_height) / 2.0;
+        Some(ModuleContent {
+            width: text_width + theme.island.text_padding * 2.0,
+            items: vec![IslandItem::Text {
+                rect: Rect::new(theme.island.text_padding, y, text_width, theme.text.line_height),
+                text,
+                color: theme.fg,
+            }],
+        })
+    }
+}
+
+/// The modules declared by a document, keyed by id.
+#[derive(Default)]
+pub struct ModuleSet {
+    modules: BTreeMap<String, Box<dyn Module>>,
+}
+
+impl ModuleSet {
+    /// Instantiates every `[module.<id>]` declaration. Module parameters are
+    /// evaluated here, so a bad parameter is an error instead of a silent
+    /// default.
+    pub fn from_document(doc: &Document) -> Result<Self, LayoutError> {
+        let ctx = doc.eval_context().map_err(LayoutError::Eval)?;
+        let mut modules: BTreeMap<String, Box<dyn Module>> = BTreeMap::new();
+        for decl in doc.modules.values() {
+            let module: Box<dyn Module> = match decl.kind {
+                ModuleKind::Workspaces => Box::new(WorkspacesModule::new(decl.id.clone())),
+                ModuleKind::Clock => Box::new(ClockModule::new(decl.id.clone())),
+                ModuleKind::FocusedApp => {
+                    let hide_empty = match decl
+                        .param(&ctx, "hide_empty")
+                        .map_err(LayoutError::Eval)?
+                    {
+                        Some(Value::Bool(flag)) => flag,
+                        Some(other) => {
+                            return Err(LayoutError::ParamType {
+                                module: decl.id.clone(),
+                                param: "hide_empty".to_string(),
+                                expected: "bool",
+                                found: other.type_name(),
+                            });
+                        }
+                        None => true,
+                    };
+                    Box::new(FocusedAppModule::new(decl.id.clone(), hide_empty))
+                }
+            };
+            modules.insert(decl.id.clone(), module);
+        }
+        Ok(Self { modules })
+    }
+
+    pub fn get(&self, id: &str) -> Option<&dyn Module> {
+        self.modules.get(id).map(|module| module.as_ref())
+    }
+
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+}
+
+/// One finished island pill with absolute geometry and drawable items.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IslandLayout {
+    /// Index of the `[[slot]]` that produced it.
+    pub slot: usize,
+    /// Module ids that contributed content, in slot order.
+    pub modules: Vec<String>,
+    pub rect: Rect,
+    pub radius: f32,
+    pub bg: Rgba,
+    pub border: Rgba,
+    pub items: Vec<IslandItem>,
+}
+
+/// Lays out the bar: `(Document, theme, state) → islands`.
+///
+/// Slots are visited in declaration order. A slot whose modules all hide is
+/// dropped (so a missing focused app removes the middle island), and the
+/// remaining islands are centered as one cluster in `bar_width`, separated by
+/// `[bar].gap`.
+pub fn layout_bar(
+    doc: &Document,
+    theme: &Theme,
+    state: &BarState,
+    bar_width: f32,
+    measure: &mut dyn TextMeasure,
+) -> Result<Vec<IslandLayout>, LayoutError> {
+    let modules = ModuleSet::from_document(doc)?;
+    layout_with_modules(doc, theme, state, bar_width, measure, &modules)
+}
+
+fn layout_with_modules(
+    doc: &Document,
+    theme: &Theme,
+    state: &BarState,
+    bar_width: f32,
+    measure: &mut dyn TextMeasure,
+    modules: &ModuleSet,
+) -> Result<Vec<IslandLayout>, LayoutError> {
+    // Gather content first: widths are needed to center the whole cluster.
+    let mut pending: Vec<(usize, Vec<String>, Vec<ModuleContent>)> = Vec::new();
+    for (slot_index, slot) in doc.slots.iter().enumerate() {
+        let mut ids = Vec::new();
+        let mut contents = Vec::new();
+        for id in &slot.modules {
+            let Some(module) = modules.get(id) else {
+                continue;
+            };
+            if let Some(content) = module.content(state, theme, measure) {
+                ids.push(id.clone());
+                contents.push(content);
+            }
+        }
+        if !contents.is_empty() {
+            pending.push((slot_index, ids, contents));
+        }
+    }
+
+    let gap = theme.bar_gap as f32;
+    let total: f32 = pending
+        .iter()
+        .map(|(_, _, contents)| contents.iter().map(|content| content.width).sum::<f32>())
+        .sum::<f32>()
+        + gap * pending.len().saturating_sub(1) as f32;
+    let mut x = ((bar_width - total) / 2.0).max(0.0);
+
+    let mut islands = Vec::with_capacity(pending.len());
+    for (slot, ids, contents) in pending {
+        let width: f32 = contents.iter().map(|content| content.width).sum();
+        let mut items = Vec::new();
+        let mut offset = 0.0;
+        for content in &contents {
+            items.extend(
+                content
+                    .items
+                    .iter()
+                    .map(|item| item.translated(x + offset, theme.island.y)),
+            );
+            offset += content.width;
+        }
+        islands.push(IslandLayout {
+            slot,
+            modules: ids,
+            rect: Rect::new(x, theme.island.y, width, theme.island.height),
+            radius: theme.island.radius,
+            bg: theme.bg,
+            border: theme.hover,
+            items,
+        });
+        x += width + gap;
+    }
+    Ok(islands)
+}
+
+/// A layout could not be built.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayoutError {
+    Eval(EvalError),
+    ParamType {
+        module: String,
+        param: String,
+        expected: &'static str,
+        found: &'static str,
+    },
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eval(err) => write!(f, "module evaluation failed: {err}"),
+            Self::ParamType { module, param, expected, found } => {
+                write!(f, "module `{module}`: `{param}` must be a {expected}, found {found}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+impl From<EvalError> for LayoutError {
+    fn from(err: EvalError) -> Self {
+        Self::Eval(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{default_document, default_theme};
+
+    const BAR_WIDTH: f32 = 1440.0;
+
+    fn measure() -> FixedMeasure {
+        FixedMeasure::new(7.0)
+    }
+
+    fn state() -> BarState {
+        BarState {
+            workspaces: vec![
+                WorkspaceState::new(1, 1, true, "DP-2"),
+                WorkspaceState::new(2, 2, false, "DP-2"),
+            ],
+            focused_app: Some("Firefox".into()),
+            clock_text: "21:27  ·  vie 25 dic".into(),
+            output: None,
+        }
+    }
+
+    fn layout(state: &BarState) -> Vec<IslandLayout> {
+        let doc = default_document().expect("default document");
+        let theme = default_theme().expect("default theme");
+        layout_bar(&doc, &theme, state, BAR_WIDTH, &mut measure()).expect("layout")
+    }
+
+    fn ids(islands: &[IslandLayout]) -> Vec<String> {
+        islands
+            .iter()
+            .map(|island| island.modules.join(","))
+            .collect()
+    }
+
+    #[test]
+    fn default_config_lays_out_three_islands_in_slot_order() {
+        let islands = layout(&state());
+        assert_eq!(islands.len(), 3);
+        assert_eq!(ids(&islands), vec!["workspaces", "focused_app", "clock"]);
+        assert_eq!(islands.iter().map(|island| island.slot).collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn islands_use_the_current_bar_geometry() {
+        let theme = default_theme().expect("default theme");
+        let islands = layout(&state());
+
+        for island in &islands {
+            assert_eq!(island.rect.y, 5.0);
+            assert_eq!(island.rect.height, 30.0);
+            assert_eq!(island.radius, 15.0);
+            assert_eq!(island.bg, theme.bg);
+            assert_eq!(island.border, theme.hover);
+        }
+
+        // Centered cluster, left to right with the bar gap.
+        let first = islands.first().expect("first").rect;
+        let last = islands.last().expect("last").rect;
+        assert!((first.x - (BAR_WIDTH - last.right())).abs() < 1e-4, "cluster not centered");
+        for pair in islands.windows(2) {
+            assert_eq!(pair[1].rect.x, pair[0].rect.right() + 10.0);
+        }
+    }
+
+    #[test]
+    fn island_widths_match_the_formulas() {
+        let theme = default_theme().expect("default theme");
+        let state = state();
+        let islands = layout(&state);
+
+        // workspaces: chips (26 each + 4 gap) + 10 padding each side.
+        assert_eq!(islands[0].rect.width, 2.0 * 26.0 + 4.0 + 20.0);
+
+        // text islands: measured text + 14 padding each side.
+        let app_width = "Firefox".chars().count() as f32 * 7.0;
+        assert_eq!(islands[1].rect.width, app_width + 28.0);
+        let clock_width = state.clock_text.chars().count() as f32 * 7.0;
+        assert_eq!(islands[2].rect.width, clock_width + 28.0);
+        assert_eq!(theme.island.text_padding * 2.0, 28.0);
+    }
+
+    #[test]
+    fn workspace_chips_are_26x20_and_laid_out_inside_the_pill() {
+        let islands = layout(&state());
+        let island = &islands[0];
+        let chips: Vec<&IslandItem> = island
+            .items
+            .iter()
+            .filter(|item| matches!(item, IslandItem::Chip { .. }))
+            .collect();
+        assert_eq!(chips.len(), 2);
+
+        let IslandItem::Chip { rect, label, focused, bg, fg } = chips[0] else {
+            unreachable!()
+        };
+        assert_eq!(*rect, Rect::new(island.rect.x + 10.0, 10.0, 26.0, 20.0));
+        assert_eq!(label, "1");
+        assert!(*focused);
+        assert_eq!(*bg, Some(Rgba::rgb(0x7a, 0xa2, 0xf7)));
+        assert_eq!(*fg, Rgba::rgb(0x1a, 0x1b, 0x26));
+
+        let IslandItem::Chip { rect, focused, bg, .. } = chips[1] else {
+            unreachable!()
+        };
+        assert_eq!(rect.x, island.rect.x + 10.0 + 26.0 + 4.0);
+        assert!(!*focused);
+        assert_eq!(*bg, None);
+    }
+
+    #[test]
+    fn text_items_start_after_the_text_padding() {
+        let islands = layout(&state());
+        let IslandItem::Text { rect, text, .. } = &islands[1].items[0] else {
+            panic!("expected text");
+        };
+        assert_eq!(text, "Firefox");
+        assert_eq!(rect.x, islands[1].rect.x + 14.0);
+        assert_eq!(rect.y, 5.0 + (30.0 - 16.0) / 2.0);
+    }
+
+    #[test]
+    fn no_focused_app_drops_the_middle_island() {
+        let mut state = state();
+        state.focused_app = None;
+        let islands = layout(&state);
+        assert_eq!(islands.len(), 2);
+        assert_eq!(ids(&islands), vec!["workspaces", "clock"]);
+        // Still centered after the drop.
+        let first = islands[0].rect;
+        let last = islands[1].rect;
+        assert!((first.x - (BAR_WIDTH - last.right())).abs() < 1e-4);
+    }
+
+    #[test]
+    fn empty_focused_app_string_also_hides_the_island() {
+        let mut state = state();
+        state.focused_app = Some(String::new());
+        assert_eq!(ids(&layout(&state)), vec!["workspaces", "clock"]);
+    }
+
+    #[test]
+    fn hide_empty_can_be_disabled_in_the_config() {
+        let doc = Document::parse(
+            "[module.app]\ntype = \"focused_app\"\nhide_empty = false\n\n[[slot]]\nmodules = [\"app\"]\n",
+        )
+        .expect("document");
+        let theme = default_theme().expect("theme");
+        let mut state = state();
+        state.focused_app = None;
+        let islands = layout_bar(&doc, &theme, &state, BAR_WIDTH, &mut measure()).expect("layout");
+        assert_eq!(islands.len(), 1);
+        assert_eq!(islands[0].rect.width, 28.0);
+    }
+
+    #[test]
+    fn workspaces_are_filtered_by_output() {
+        let mut state = state();
+        state.workspaces.push(WorkspaceState::new(3, 1, false, "HDMI-A-1"));
+        state.output = Some("DP-2".into());
+        let islands = layout(&state);
+        let chips = islands[0]
+            .items
+            .iter()
+            .filter(|item| matches!(item, IslandItem::Chip { .. }))
+            .count();
+        assert_eq!(chips, 2, "only the DP-2 workspaces are shown");
+    }
+
+    #[test]
+    fn empty_workspace_list_still_produces_the_padded_island() {
+        let mut state = state();
+        state.workspaces.clear();
+        let islands = layout(&state);
+        assert_eq!(islands[0].rect.width, 20.0);
+        assert!(islands[0].items.is_empty());
+    }
+
+    #[test]
+    fn slots_are_honored_in_document_order() {
+        let doc = Document::parse(
+            "[module.clock]\ntype = \"clock\"\n[module.ws]\ntype = \"workspaces\"\n\n\
+             [[slot]]\nmodules = [\"clock\"]\n\n[[slot]]\nmodules = [\"ws\"]\n",
+        )
+        .expect("document");
+        let theme = default_theme().expect("theme");
+        let islands =
+            layout_bar(&doc, &theme, &state(), BAR_WIDTH, &mut measure()).expect("layout");
+        assert_eq!(ids(&islands), vec!["clock", "ws"]);
+    }
+
+    #[test]
+    fn bad_module_parameter_is_an_error() {
+        let doc = Document::parse(
+            "[module.app]\ntype = \"focused_app\"\nhide_empty = 3\n\n[[slot]]\nmodules = [\"app\"]\n",
+        )
+        .expect("document");
+        let theme = default_theme().expect("theme");
+        let err = layout_bar(&doc, &theme, &state(), BAR_WIDTH, &mut measure())
+            .expect_err("hide_empty must be a bool");
+        assert_eq!(
+            err,
+            LayoutError::ParamType {
+                module: "app".into(),
+                param: "hide_empty".into(),
+                expected: "bool",
+                found: "number"
+            }
+        );
+    }
+
+    #[test]
+    fn rect_contains_is_half_open() {
+        let rect = Rect::new(10.0, 5.0, 20.0, 30.0);
+        assert!(rect.contains(10.0, 5.0));
+        assert!(rect.contains(29.9, 34.9));
+        assert!(!rect.contains(30.0, 20.0));
+        assert!(!rect.contains(20.0, 35.0));
+    }
+}
