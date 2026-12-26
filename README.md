@@ -13,22 +13,21 @@ reload planned). Push over poll; no animations by default; single process.
 **Positioning**: Quickshell-visuals, waybar-config-simplicity, a footprint
 nobody else measures per feature. niri-first.
 
-**Status**: F5 complete — **one bar per connected output**: plug or unplug a
-monitor and its bar appears/disappears live; each bar keeps its own
-workspaces, its own focused-app island and its own popout. The niri
-event stream is consumed as **typed events** (one startup snapshot,
-zero subprocess re-querying — the process holds exactly one child, the
-event stream itself). Everything from F4 still stands: TOML rendering
-(embedded default or `OH_SHELL_CONFIG`) with **live reload**, tray with
-SVG icons and DBusMenu right-click menus, opt-in notifications v1
-(`[notifications] enabled`), and the settings panel from the gear in
-the clock popout. Idle footprint **15.2MB one bar / 15.9MB two bars /
-0.00% CPU** — the whole second bar costs ~0.65MB (see
-`docs/f5-benchmark.md`; F4 in `docs/f4-benchmark.md`, F3 in
-`docs/f3-benchmark.md`, F2 in `docs/f2-benchmark.md`, F1 in
-`docs/f1-benchmark.md`, F0 in `docs/spike/`). Next: F6 — deep chips
-(urgency, window counts), per-output TOML, overview. See
-`odd/tasks/f5-deep-niri.md`.
+**Status**: F6 complete — **auto-hide**: a bar collapses to a 4px reveal
+strip while the focused window spans the full width of its monitor and
+comes back on hover (opt-in: `[behavior] auto_hide = true`); every
+output can enable/disable its own bar from the settings panel's
+"Monitores" section (live, no restart). Plus everything from F5:
+**one bar per connected output** with hotplug, per-output focused-app
+islands, and the niri event stream consumed as **typed events** (one
+startup snapshot, zero subprocess re-querying). F4 still stands: TOML
+rendering with **live reload**, tray with SVG icons and DBusMenu
+menus, opt-in notifications v1, and the settings panel from the clock
+popout. Idle footprint **15.9MB one bar / 16.4MB two bars / 0.00%
+CPU** (see `docs/f6-benchmark.md`; F5 in `docs/f5-benchmark.md`, F4 in
+`docs/f4-benchmark.md`, earlier in `docs/` and `docs/spike/`). Next:
+F7 — deep chips (urgency, window counts), per-output TOML, overview.
+See `odd/tasks/f6-auto-hide.md`.
 
 ## Configuration
 
