@@ -68,12 +68,70 @@ const MESES_ABBR: [&str; 12] = [
     "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
 ];
 
+/// The embedded default document.
+fn default_document() -> config::Document {
+    theme::default_document().expect("embedded default config parses")
+}
+
+/// Parses an already-read config source, falling back to the default on any
+/// parse error: a user file must never take the bar down.
+fn document_from_source(source: Option<&str>) -> config::Document {
+    let Some(source) = source else {
+        return default_document();
+    };
+    match config::Document::parse(source) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("oh-shell: invalid config: {err}; using the built-in config");
+            default_document()
+        }
+    }
+}
+
+/// Resolves the bar config from `OH_SHELL_CONFIG` when set, else the
+/// embedded default. Broken files (unreadable, invalid TOML, bad theme or
+/// module parameters) warn on stderr and fall back instead of failing.
+fn load_bar_config() -> render::BarConfig {
+    let document = match std::env::var("OH_SHELL_CONFIG") {
+        Ok(path) => match std::fs::read_to_string(&path) {
+            Ok(source) => document_from_source(Some(&source)),
+            Err(err) => {
+                eprintln!("oh-shell: cannot read {path}: {err}; using the built-in config");
+                default_document()
+            }
+        },
+        Err(_) => default_document(),
+    };
+
+    let fallback = || {
+        render::BarConfig::new(default_document())
+            .expect("the embedded default config resolves")
+    };
+    let config = match render::BarConfig::new(document) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("oh-shell: invalid theme: {err}; using the built-in config");
+            return fallback();
+        }
+    };
+    if let Err(err) = layout::ModuleSet::from_document(&config.document) {
+        eprintln!("oh-shell: invalid modules: {err}; using the built-in config");
+        return fallback();
+    }
+    config
+}
+
 fn main() -> Result<()> {
     let scale: u32 = std::env::var("OH_SHELL_SCALE")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|s| (1..=4).contains(s))
         .unwrap_or(DEFAULT_SCALE);
+
+    // One parse of the config at startup; the draw path consumes the same
+    // document and theme for every frame.
+    let bar_config = load_bar_config();
+    let bar_height = bar_config.theme.bar_height;
 
     let conn = Connection::connect_to_env().context("failed to connect to the Wayland display")?;
     let (globals, mut event_queue) = registry_queue_init(&conn).context("registry init failed")?;
@@ -101,7 +159,7 @@ fn main() -> Result<()> {
         pool,
         layer,
         width: 1,
-        height: render::BAR_HEIGHT,
+        height: bar_height,
         scale,
         dirty: true,
         frame_pending: false,
@@ -112,6 +170,7 @@ fn main() -> Result<()> {
         time_text: String::new(),
         date_text: String::new(),
         engine: render::TextEngine::new(),
+        bar_config,
         qh: qh.clone(),
         seat_state: SeatState::new(&globals, &qh),
         pointer: None,
@@ -156,10 +215,10 @@ fn main() -> Result<()> {
     let initial_h = if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
         render::BAR_HEIGHT_POPUP
     } else {
-        render::BAR_HEIGHT
+        bar_height
     };
     real_layer.set_size(0, initial_h); // width 0 = full output width
-    real_layer.set_exclusive_zone(render::BAR_HEIGHT as i32);
+    real_layer.set_exclusive_zone(bar_height as i32);
     real_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     // Initial commit without a buffer; the compositor answers with a configure.
     real_layer.commit();
@@ -385,6 +444,8 @@ struct Shell {
     time_text: String,
     date_text: String,
     engine: render::TextEngine,
+    /// Parsed config + resolved theme used by the draw path.
+    bar_config: render::BarConfig,
     scale: u32,
     qh: QueueHandle<Shell>,
 
@@ -456,7 +517,7 @@ impl Shell {
             &mut pixmap,
             &mut self.engine,
             &model,
-            render::TOKYO_NIGHT,
+            &self.bar_config,
             scale as f32,
         );
         self.layout = Some(layout);
@@ -773,3 +834,24 @@ impl ProvidesRegistryState for Shell {
 }
 
 delegate_dispatch2!(Shell);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_config_source_falls_back_to_the_default_document() {
+        let document = document_from_source(Some("[tokens]\nbg = "));
+        assert_eq!(document, default_document());
+    }
+
+    #[test]
+    fn valid_config_source_is_used() {
+        let document = document_from_source(Some("[tokens]\nbg = \"#000000\"\n"));
+        let ctx = document.eval_context().expect("tokens resolve");
+        assert_eq!(
+            ctx.token("bg"),
+            Some(&config::Value::Color(config::Color::rgb(0, 0, 0)))
+        );
+    }
+}

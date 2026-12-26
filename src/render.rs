@@ -12,7 +12,10 @@
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, SwashCache};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap};
 
+use crate::config::{Document, ModuleKind};
+use crate::layout::{self, IslandItem, IslandLayout, TextMeasure};
 use crate::raster::HintedRaster;
+use crate::theme::{self, Rgba, Theme, ThemeError};
 
 /// Tokyo Night palette used by the quickshell config (RGBA, opaque).
 #[derive(Clone, Copy)]
@@ -32,22 +35,60 @@ pub const TOKYO_NIGHT: Colors = Colors {
 
 /// Geometry copied from the quickshell shell.qml (logical pixels).
 pub const BAR_HEIGHT: u32 = 40;
-const ISLAND_Y: f32 = 5.0;
-const ISLAND_H: f32 = 30.0;
-const ISLAND_SPACING: f32 = 10.0;
-const PILL_RADIUS: f32 = 15.0;
-const WS_PILL_PAD: f32 = 10.0;
-const TEXT_PILL_PAD: f32 = 14.0;
-const CHIP_W: f32 = 26.0;
-const CHIP_H: f32 = 20.0;
-const CHIP_RADIUS: f32 = 10.0;
-const CHIP_GAP: f32 = 4.0;
 const TEXT_SIZE: f32 = 12.0;
 const TEXT_LINE: f32 = 16.0;
 /// Matches the Qt/fontconfig default (quickshell's font). cosmic-text's
 /// fontdb does not resolve generic families via fontconfig and falls back to
 /// a wider default font, which changes metrics and blurs at 12px.
 const TEXT_FAMILY: &str = "Noto Sans";
+
+/// Text metrics for one layout or draw call.
+#[derive(Clone, Copy, Debug)]
+pub struct TextSpec<'a> {
+    pub family: &'a str,
+    pub size: f32,
+    pub line_height: f32,
+}
+
+impl<'a> TextSpec<'a> {
+    fn from_theme(theme: &'a Theme) -> Self {
+        Self {
+            family: &theme.text.family,
+            size: theme.text.size,
+            line_height: theme.text.line_height,
+        }
+    }
+}
+
+/// The F0 spike's text metrics, kept for the popout (out of S5 scope).
+const SPIKE_TEXT: TextSpec<'static> = TextSpec {
+    family: TEXT_FAMILY,
+    size: TEXT_SIZE,
+    line_height: TEXT_LINE,
+};
+
+/// The bar's resolved configuration: the parsed document plus its theme.
+/// The draw path lays islands out from `document` and styles them with
+/// `theme`, so both always come from the same source.
+#[derive(Clone, Debug)]
+pub struct BarConfig {
+    pub document: Document,
+    pub theme: Theme,
+}
+
+impl BarConfig {
+    pub fn new(document: Document) -> Result<Self, ThemeError> {
+        let theme = Theme::from_document(&document)?;
+        Ok(Self { document, theme })
+    }
+}
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        Self::new(theme::default_document().expect("embedded default config parses"))
+            .expect("embedded default config resolves")
+    }
+}
 
 /// Control-center popout geometry (shell.qml `pop` + ColumnLayout).
 pub const BAR_HEIGHT_POPUP: u32 = 166;
@@ -151,12 +192,12 @@ impl TextEngine {
         Self { font_system, swash: SwashCache::new(), db, raster }
     }
 
-    /// Width of `text` laid out at the island text size in buffer pixels.
-    fn measure(&mut self, text: &str, scale: f32) -> f32 {
-        let attrs = Attrs::new().family(cosmic_text::Family::Name(TEXT_FAMILY));
+    /// Width of `text` laid out with `spec` at `scale` in buffer pixels.
+    fn measure(&mut self, text: &str, spec: TextSpec, scale: f32) -> f32 {
+        let attrs = Attrs::new().family(cosmic_text::Family::Name(spec.family));
         let mut buffer = Buffer::new(
             &mut self.font_system,
-            Metrics::new(TEXT_SIZE * scale, TEXT_LINE * scale),
+            Metrics::new(spec.size * scale, spec.line_height * scale),
         );
         buffer.set_text(text, &attrs, Shaping::Basic, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -171,13 +212,14 @@ impl TextEngine {
         text: &str,
         x: f32,
         y_top: f32,
+        spec: TextSpec,
         scale: f32,
         color: [u8; 4],
     ) {
-        let attrs = Attrs::new().family(cosmic_text::Family::Name(TEXT_FAMILY));
+        let attrs = Attrs::new().family(cosmic_text::Family::Name(spec.family));
         let mut buffer = Buffer::new(
             &mut self.font_system,
-            Metrics::new(TEXT_SIZE * scale, TEXT_LINE * scale),
+            Metrics::new(spec.size * scale, spec.line_height * scale),
         );
         buffer.set_text(text, &attrs, Shaping::Basic, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -185,7 +227,7 @@ impl TextEngine {
         let width = pixmap.width();
         let height = pixmap.height();
         let mut canvas = pixmap.data_mut();
-        let pixel_size = (TEXT_SIZE * scale).round() as u32;
+        let pixel_size = (spec.size * scale).round() as u32;
         for run in buffer.layout_runs() {
             // Hinted rendering snaps to integer positions: round the baseline
             // once per run, like GTK/Qt do.
@@ -265,6 +307,21 @@ impl TextEngine {
                 }
             }
         }
+    }
+}
+
+/// [`TextMeasure`] over the render text engine: real font metrics at the
+/// theme's text style. Layout works in logical pixels, so the scale is 1.
+struct RenderMeasure<'a> {
+    engine: &'a mut TextEngine,
+    spec: TextSpec<'a>,
+    scale: f32,
+}
+
+impl TextMeasure for RenderMeasure<'_> {
+    fn measure(&mut self, text: &str, font_size: f32) -> f32 {
+        let spec = TextSpec { size: font_size, ..self.spec };
+        self.engine.measure(text, spec, self.scale)
     }
 }
 
@@ -406,51 +463,98 @@ fn draw_pill(
     y: f32,
     w: f32,
     h: f32,
-    colors: Colors,
+    bg: [u8; 4],
+    border: [u8; 4],
     radius: f32,
-    hovered: bool,
 ) {
-    let border = if hovered { colors.accent } else { colors.hover };
     fill_rounded(pixmap, x, y, w, h, radius, border);
-    fill_rounded(pixmap, x + 1.0, y + 1.0, w - 2.0, h - 2.0, radius - 1.0, colors.bg);
+    fill_rounded(pixmap, x + 1.0, y + 1.0, w - 2.0, h - 2.0, radius - 1.0, bg);
 }
 
-/// Computes every rect (logical px) for the frame, including the popout when
-/// open. Draw order and hit-testing both use this.
-fn layout_bar(
+fn rgba(color: Rgba) -> [u8; 4] {
+    [color.r, color.g, color.b, color.a]
+}
+
+fn rect_tuple(rect: layout::Rect) -> Rect {
+    (rect.x, rect.y, rect.width, rect.height)
+}
+
+fn clock_text(model: &BarModel) -> String {
+    format!("{}  ·  {}", model.time_text, model.date_text)
+}
+
+/// Module kinds that contributed to an island, resolved through the document
+/// (module ids are user-chosen, kinds are semantic).
+fn island_kinds(document: &Document, island: &IslandLayout) -> Vec<ModuleKind> {
+    document
+        .slots
+        .get(island.slot)
+        .map(|slot| {
+            slot.modules
+                .iter()
+                .filter_map(|id| document.modules.get(id).map(|decl| decl.kind))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Runs the config-driven layout for this frame and maps its islands back to
+/// the hit-test rects the bar uses (workspaces, app, clock). The popout stays
+/// anchored to the clock island, exactly like the spike's time pill.
+fn layout_frame(
     bar_w: f32,
     engine: &mut TextEngine,
     model: &BarModel,
-) -> BarLayout {
-    let s = 1.0; // layout is computed in logical pixels
-    let time_text = format!("{}  ·  {}", model.time_text, model.date_text);
-
-    let ws_row_w =
-        model.workspaces.len() as f32 * CHIP_W + model.workspaces.len().saturating_sub(1) as f32 * CHIP_GAP;
-    let ws_pill_w = ws_row_w + WS_PILL_PAD * 2.0;
-    let app_w = if model.focused_app.is_empty() {
-        0.0
-    } else {
-        engine.measure(&model.focused_app, s) + TEXT_PILL_PAD * 2.0
-    };
-    let time_w = engine.measure(&time_text, s) + TEXT_PILL_PAD * 2.0;
-
-    let island_count = 1.0 + f32::from(!model.focused_app.is_empty()) + 1.0;
-    let total = ws_pill_w + app_w + time_w + ISLAND_SPACING * (island_count - 1.0);
-    let mut x = ((bar_w - total) / 2.0).max(0.0);
-
-    let ws_pill = (x, ISLAND_Y, ws_pill_w, ISLAND_H);
-    x += ws_pill_w + ISLAND_SPACING;
-
-    let app_pill = if !model.focused_app.is_empty() {
-        let r = (x, ISLAND_Y, app_w, ISLAND_H);
-        x += app_w + ISLAND_SPACING;
-        Some(r)
-    } else {
-        None
+    config: &BarConfig,
+) -> (Vec<IslandLayout>, BarLayout) {
+    let theme = &config.theme;
+    let spec = TextSpec::from_theme(theme);
+    let state = layout::BarState {
+        workspaces: model
+            .workspaces
+            .iter()
+            .enumerate()
+            .map(|(index, chip)| layout::WorkspaceState {
+                id: index as u32,
+                name: Some(chip.label.clone()),
+                index: chip.label.parse().unwrap_or(index as u32),
+                focused: chip.focused,
+                output: String::new(),
+            })
+            .collect(),
+        focused_app: (!model.focused_app.is_empty()).then(|| model.focused_app.clone()),
+        clock_text: clock_text(model),
+        output: None,
     };
 
-    let time_pill = (x, ISLAND_Y, time_w, ISLAND_H);
+    let islands = {
+        let mut measure = RenderMeasure { engine: &mut *engine, spec, scale: 1.0 };
+        layout::layout_bar(&config.document, theme, &state, bar_w, &mut measure)
+    };
+    let islands = match islands {
+        Ok(islands) => islands,
+        Err(err) => {
+            eprintln!("oh-shell: layout failed: {err}");
+            Vec::new()
+        }
+    };
+
+    let mut ws_pill = (0.0, 0.0, 0.0, 0.0);
+    let mut app_pill = None;
+    let mut time_pill = (0.0, 0.0, 0.0, 0.0);
+    for island in &islands {
+        let kinds = island_kinds(&config.document, island);
+        let rect = rect_tuple(island.rect);
+        if kinds.contains(&ModuleKind::Workspaces) && ws_pill.2 == 0.0 {
+            ws_pill = rect;
+        }
+        if kinds.contains(&ModuleKind::FocusedApp) && app_pill.is_none() {
+            app_pill = Some(rect);
+        }
+        if kinds.contains(&ModuleKind::Clock) && time_pill.2 == 0.0 {
+            time_pill = rect;
+        }
+    }
 
     let popup = if model.popup_open {
         Some(layout_popup(bar_w, engine, model, time_pill))
@@ -458,7 +562,7 @@ fn layout_bar(
         None
     };
 
-    BarLayout { ws_pill, app_pill, time_pill, popup }
+    (islands, BarLayout { ws_pill, app_pill, time_pill, popup })
 }
 
 fn layout_popup(bar_w: f32, engine: &mut TextEngine, model: &BarModel, time_pill: Rect) -> PopupLayout {
@@ -469,7 +573,7 @@ fn layout_popup(bar_w: f32, engine: &mut TextEngine, model: &BarModel, time_pill
 
     // Row 1: "Brillo" | slider | "NN%" — margins 12, spacing 8/8, pct col 36.
     let content_y = y + POPUP_MARGIN;
-    let brillo_w = engine.measure("Brillo", 1.0);
+    let brillo_w = engine.measure("Brillo", SPIKE_TEXT, 1.0);
     let groove_x = x + POPUP_MARGIN + brillo_w + 8.0;
     let groove_w = POPUP_W - POPUP_MARGIN * 2.0 - brillo_w - 8.0 - 8.0 - PCT_COLUMN;
     let groove_y = content_y + (POPUP_ROW_H - 4.0) / 2.0;
@@ -500,56 +604,59 @@ pub fn draw_bar(
     pixmap: &mut Pixmap,
     engine: &mut TextEngine,
     model: &BarModel,
-    colors: Colors,
+    config: &BarConfig,
     scale: f32,
 ) -> BarLayout {
     let s = scale;
-    let layout = layout_bar(pixmap.width() as f32 / s, engine, model);
+    let theme = &config.theme;
+    let spec = TextSpec::from_theme(theme);
+    let (islands, layout) =
+        layout_frame(pixmap.width() as f32 / s, engine, model, config);
 
-    // --- islands ---
-    let (lx, ly, lw, lh) = layout.ws_pill;
-    draw_pill(pixmap, lx * s, ly * s, lw * s, lh * s, colors, PILL_RADIUS * s, false);
-    let chip_y = ly + (ISLAND_H - CHIP_H) / 2.0;
-    let mut chip_x = lx + WS_PILL_PAD;
-    for chip in &model.workspaces {
-        if chip.focused {
-            fill_rounded(pixmap, chip_x * s, chip_y * s, CHIP_W * s, CHIP_H * s, CHIP_RADIUS * s, colors.accent);
-        }
-        let label_w = engine.measure(&chip.label, s);
-        let tx = (chip_x + (CHIP_W - label_w) / 2.0) * s;
-        let ty = (chip_y + (CHIP_H - TEXT_LINE) / 2.0) * s;
-        let color = if chip.focused { colors.bg } else { colors.fg };
-        engine.draw_text(pixmap, &chip.label, tx, ty, s, color);
-        chip_x += CHIP_W + CHIP_GAP;
-    }
-
-    if let Some((lx, ly, lw, lh)) = layout.app_pill {
-        draw_pill(pixmap, lx * s, ly * s, lw * s, lh * s, colors, PILL_RADIUS * s, false);
-        engine.draw_text(
+    for island in &islands {
+        let hovered =
+            island_kinds(&config.document, island).contains(&ModuleKind::Clock)
+                && model.hover_hora;
+        let border = if hovered { rgba(theme.accent) } else { rgba(island.border) };
+        draw_pill(
             pixmap,
-            &model.focused_app,
-            (lx + TEXT_PILL_PAD) * s,
-            (ly + (ISLAND_H - TEXT_LINE) / 2.0) * s,
-            s,
-            colors.fg,
+            island.rect.x * s,
+            island.rect.y * s,
+            island.rect.width * s,
+            island.rect.height * s,
+            rgba(island.bg),
+            border,
+            island.radius * s,
         );
+        for item in &island.items {
+            match item {
+                IslandItem::Chip { rect, label, bg, fg, .. } => {
+                    if let Some(bg) = bg {
+                        fill_rounded(
+                            pixmap,
+                            rect.x * s,
+                            rect.y * s,
+                            rect.width * s,
+                            rect.height * s,
+                            theme.chip.radius * s,
+                            rgba(*bg),
+                        );
+                    }
+                    let label_w = engine.measure(label, spec, s);
+                    let tx = (rect.x + (rect.width - label_w) / 2.0) * s;
+                    let ty = (rect.y + (rect.height - spec.line_height) / 2.0) * s;
+                    engine.draw_text(pixmap, label, tx, ty, spec, s, rgba(*fg));
+                }
+                IslandItem::Text { rect, text, color } => {
+                    engine.draw_text(pixmap, text, rect.x * s, rect.y * s, spec, s, rgba(*color));
+                }
+            }
+        }
     }
 
-    let (lx, ly, lw, lh) = layout.time_pill;
-    draw_pill(pixmap, lx * s, ly * s, lw * s, lh * s, colors, PILL_RADIUS * s, model.hover_hora);
-    let time_text = format!("{}  ·  {}", model.time_text, model.date_text);
-    engine.draw_text(
-        pixmap,
-        &time_text,
-        (lx + TEXT_PILL_PAD) * s,
-        (ly + (ISLAND_H - TEXT_LINE) / 2.0) * s,
-        s,
-        colors.fg,
-    );
-
-    // --- popout ---
+    // --- popout: still the F0 control center, out of S5 scope ---
     if let Some(popup) = layout.popup {
-        draw_popup(pixmap, engine, model, popup, colors, s);
+        draw_popup(pixmap, engine, model, popup, TOKYO_NIGHT, s);
     }
 
     layout
@@ -577,7 +684,7 @@ fn draw_popup(
 
     // Row 1: Brillo | slider | NN%
     let text_y = (py + POPUP_MARGIN + 2.0) * s;
-    engine.draw_text(pixmap, "Brillo", (px + POPUP_MARGIN) * s, text_y, s, colors.fg);
+    engine.draw_text(pixmap, "Brillo", (px + POPUP_MARGIN) * s, text_y, SPIKE_TEXT, s, colors.fg);
 
     let (gx, gy, gw, gh) = popup.groove;
     fill_rounded(pixmap, gx * s, gy * s, gw * s, gh * s, 2.0 * s, colors.hover);
@@ -589,7 +696,7 @@ fn draw_popup(
 
     let pct = format!("{:.0}%", model.brightness);
     let pct_x = px + pw - POPUP_MARGIN - PCT_COLUMN;
-    engine.draw_text(pixmap, &pct, pct_x * s, text_y, s, colors.fg);
+    engine.draw_text(pixmap, &pct, pct_x * s, text_y, SPIKE_TEXT, s, colors.fg);
 
     // Row 2: power buttons.
     let icons: [[u8; 4]; 4] = [colors.fg, colors.fg, REBOOT_COLOR, POWER_COLOR];
@@ -722,6 +829,10 @@ mod tests {
         }
     }
 
+    fn config() -> BarConfig {
+        BarConfig::default()
+    }
+
     #[test]
     fn rgba_to_bgra_swaps_channels_and_keeps_alpha() {
         let src = [1, 2, 3, 4, 200, 100, 50, 255, 10, 20, 30, 128];
@@ -734,7 +845,7 @@ mod tests {
     fn draw_bar_keeps_empty_areas_transparent() {
         let mut engine = TextEngine::new();
         let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
-        let layout = draw_bar(&mut pixmap, &mut engine, &test_model(), TOKYO_NIGHT, 1.0);
+        let layout = draw_bar(&mut pixmap, &mut engine, &test_model(), &config(), 1.0);
 
         // Cluster sane and centered.
         assert_eq!((layout.time_pill.1), 5.0);
@@ -763,11 +874,12 @@ mod tests {
     fn draw_bar_draws_focused_chip_with_accent() {
         let mut engine = TextEngine::new();
         let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
-        let layout = draw_bar(&mut pixmap, &mut engine, &test_model(), TOKYO_NIGHT, 1.0);
+        let layout = draw_bar(&mut pixmap, &mut engine, &test_model(), &config(), 1.0);
 
         // Solid accent inside the chip, clear of corners and the glyph.
-        let chip_x = layout.ws_pill.0 + WS_PILL_PAD;
-        let chip_y = layout.ws_pill.1 + (ISLAND_H - CHIP_H) / 2.0;
+        let theme = config().theme;
+        let chip_x = layout.ws_pill.0 + theme.island.ws_padding;
+        let chip_y = layout.ws_pill.1 + (theme.island.height - theme.chip.height) / 2.0;
         let px = pixmap.pixel((chip_x + 6.0) as u32, (chip_y + 6.0) as u32).expect("pixel");
         assert_eq!([px.red(), px.green(), px.blue()], [122, 162, 247]);
     }
@@ -776,7 +888,7 @@ mod tests {
     fn text_is_rendered_inside_time_island() {
         let mut engine = TextEngine::new();
         let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
-        let layout = draw_bar(&mut pixmap, &mut engine, &test_model(), TOKYO_NIGHT, 1.0);
+        let layout = draw_bar(&mut pixmap, &mut engine, &test_model(), &config(), 1.0);
         let (cx, cy, cw, _ch) = (layout.time_pill.0, layout.time_pill.1, layout.time_pill.2, layout.time_pill.3);
         let mut text_px = 0;
         for py in (cy as u32 + 4)..(cy as u32 + 26) {
@@ -804,14 +916,14 @@ mod tests {
 
         // Panel is centered under the time island, clamped to [8, width-246].
         let bar_w = 1440.0;
-        let layout = layout_bar(bar_w, &mut engine, &model);
+        let layout = layout_frame(bar_w, &mut engine, &model, &config()).1;
         let popup = layout.popup.expect("popup layout");
         let want_x = (layout.time_pill.0 + layout.time_pill.2 / 2.0 - POPUP_W / 2.0)
             .clamp(8.0, bar_w - POPUP_W - 8.0);
         assert_eq!(popup.rect, (want_x, 48.0, 238.0, 108.0));
 
         // A narrow bar forces the right clamp (cluster stays centered).
-        let narrow = layout_bar(400.0, &mut engine, &model);
+        let narrow = layout_frame(400.0, &mut engine, &model, &config()).1;
         let np = narrow.popup.expect("popup");
         let want_x_narrow = (narrow.time_pill.0 + narrow.time_pill.2 / 2.0 - POPUP_W / 2.0)
             .clamp(8.0, 400.0 - POPUP_W - 8.0);
@@ -849,7 +961,7 @@ mod tests {
         let mut model = test_model();
         model.popup_open = true;
         let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_POPUP as u32).expect("pixmap");
-        let layout = draw_bar(&mut pixmap, &mut engine, &model, TOKYO_NIGHT, 1.0);
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
         let popup = layout.popup.expect("popup");
 
         // Panel bg present between the two rows at panel center x.
@@ -868,7 +980,7 @@ mod tests {
         model.popup_open = true;
         model.hover_button = Some(0);
         let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_POPUP as u32).expect("pixmap");
-        let layout = draw_bar(&mut pixmap, &mut engine, &model, TOKYO_NIGHT, 1.0);
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
         let popup = layout.popup.expect("popup");
         // The stroked ring is anti-aliased: count near-accent pixels around
         // the button's circle (radius ~21.5) and require a visible ring.
@@ -895,6 +1007,66 @@ mod tests {
             "expected an accent ring around the hovered button, got {ring_px} px"
         );
     }
+
+    #[test]
+    fn default_config_layout_reproduces_the_spike_geometry() {
+        let mut engine = TextEngine::new();
+        let config = config();
+        let theme = &config.theme;
+        let (islands, hit) = layout_frame(400.0, &mut engine, &test_model(), &config);
+
+        // Workspaces + clock (no focused app): two 30px pills, 10px apart.
+        assert_eq!(islands.len(), 2);
+        for island in &islands {
+            assert_eq!(island.rect.y, 5.0);
+            assert_eq!(island.rect.height, 30.0);
+            assert_eq!(island.radius, 15.0);
+        }
+        // Two chips (26 + 4 gap) plus 10px padding on each side.
+        assert_eq!(islands[0].rect.width, 2.0 * 26.0 + 4.0 + 20.0);
+        assert_eq!(islands[1].rect.x, islands[0].rect.right() + 10.0);
+
+        // Hit-test rects are the layout islands themselves.
+        assert_eq!(hit.ws_pill, rect_tuple(islands[0].rect));
+        assert_eq!(hit.time_pill, rect_tuple(islands[1].rect));
+        assert_eq!(hit.app_pill, None);
+
+        // Chip at (island + padding, vertically centered, 26x20).
+        let IslandItem::Chip { rect, .. } = &islands[0].items[0] else {
+            panic!("expected the first workspace chip");
+        };
+        assert_eq!(
+            *rect,
+            layout::Rect::new(islands[0].rect.x + theme.island.ws_padding, 10.0, 26.0, 20.0)
+        );
+
+        // Clock text starts after the text padding, on the line box.
+        let IslandItem::Text { rect, .. } = &islands[1].items[0] else {
+            panic!("expected the clock text");
+        };
+        assert_eq!(rect.x, islands[1].rect.x + theme.island.text_padding);
+        assert_eq!(rect.y, 5.0 + (30.0 - theme.text.line_height) / 2.0);
+    }
+
+    #[test]
+    fn custom_accent_token_reaches_the_drawn_chip() {
+        let doc = Document::parse(
+            "[tokens]\naccent = \"#ff0000\"\n\n[module.ws]\ntype = \"workspaces\"\n\n[[slot]]\nmodules = [\"ws\"]\n",
+        )
+        .expect("document");
+        let config = BarConfig::new(doc).expect("config");
+        let mut engine = TextEngine::new();
+        let mut pixmap = Pixmap::new(200, 40).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &test_model(), &config, 1.0);
+
+        let chip_x = layout.ws_pill.0 + config.theme.island.ws_padding;
+        let chip_y =
+            layout.ws_pill.1 + (config.theme.island.height - config.theme.chip.height) / 2.0;
+        let px = pixmap
+            .pixel((chip_x + 6.0) as u32, (chip_y + 6.0) as u32)
+            .expect("pixel");
+        assert_eq!([px.red(), px.green(), px.blue()], [255, 0, 0]);
+    }
 }
 
 #[cfg(test)]
@@ -909,7 +1081,7 @@ mod ring_debug {
         model.popup_open = true;
         model.hover_button = Some(0);
         let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_POPUP as u32).expect("pixmap");
-        let layout = draw_bar(&mut pixmap, &mut engine, &model, TOKYO_NIGHT, 1.0);
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &BarConfig::default(), 1.0);
         let popup = layout.popup.expect("popup");
         let (bx, by, bw, bh) = popup.buttons[0];
         println!("button rect: {bx},{by} {bw}x{bh}");
