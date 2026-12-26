@@ -1393,10 +1393,15 @@ impl Shell {
                 Some("oh-shell-menu"),
                 self.target_output.as_ref(),
             );
+            self.menu_layer = Some(layer);
+        }
+        // Re-assert the geometry state on every open: an unmap makes the
+        // compositor forget anchor and margins, and a remap without an
+        // anchor gets centered on the output.
+        if let Some(layer) = self.menu_layer.as_ref() {
             layer.set_anchor(Anchor::TOP | Anchor::LEFT);
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.set_exclusive_zone(-1);
-            self.menu_layer = Some(layer);
         }
         let needed = width as usize
             * height as usize
