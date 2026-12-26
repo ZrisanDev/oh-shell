@@ -1021,6 +1021,15 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
                 state.last_focus = None;
             }
         }
+        niri::NiriEvent::WindowLayoutsChanged(changes) => {
+            // Tile resizes carry no window object: patch the layout in place.
+            // Unknown ids skip — a WindowOpenedOrUpdated brings the window.
+            for (id, layout) in changes {
+                if let Some(win) = state.windows.get_mut(&id) {
+                    win.layout = Some(layout);
+                }
+            }
+        }
         niri::NiriEvent::WindowFocusChanged(id) => {
             apply_focus_change(state, id);
             return; // the focus path owns its own draw

@@ -78,6 +78,9 @@ pub enum NiriEvent {
     WindowOpenedOrUpdated(Window),
     WindowClosed { id: u64 },
     WindowFocusChanged(Option<u64>),
+    /// Layout-only updates: [window_id, layout] pairs (fires on tile
+    /// resizes — the auto-hide rule's real-time input).
+    WindowLayoutsChanged(Vec<(u64, WindowLayout)>),
     KeyboardLayoutsChanged(KeyboardLayouts),
     FocusedOutputChanged(Option<String>),
     OutputsChanged(Vec<Output>),
@@ -100,6 +103,12 @@ struct WindowsChangedPayload {
 struct WindowOpenedOrUpdatedPayload {
     #[serde(default)]
     window: Option<Window>,
+}
+
+#[derive(Deserialize)]
+struct WindowLayoutsChangedPayload {
+    #[serde(default)]
+    changes: Vec<(u64, WindowLayout)>,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +172,10 @@ pub fn parse_event(line: &str) -> Option<NiriEvent> {
         "WindowClosed" => {
             let p: IdPayload = serde_json::from_value(payload.clone()).ok()?;
             Some(NiriEvent::WindowClosed { id: p.id? })
+        }
+        "WindowLayoutsChanged" => {
+            let p: WindowLayoutsChangedPayload = serde_json::from_value(payload.clone()).ok()?;
+            Some(NiriEvent::WindowLayoutsChanged(p.changes))
         }
         "WindowFocusChanged" => {
             let p: IdPayload = serde_json::from_value(payload.clone()).ok()?;
@@ -285,6 +298,20 @@ mod tests {
             outputs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
             vec!["DP-2", "HDMI-A-2"]
         );
+    }
+
+    #[test]
+    fn parses_captured_window_layouts_changed() {
+        // Captured verbatim during a maximize-column cycle on 26.04: layout
+        // changes arrive as [window_id, layout] pairs, one event per tile
+        // resize — the auto-hide rule's real-time input (F6 T5).
+        let line = r#"{"WindowLayoutsChanged":{"changes":[[6,{"pos_in_scrolling_layout":[1,1],"tile_size":[822.0,1026.0],"window_size":[818,1022],"tile_pos_in_workspace_view":null,"window_offset_in_tile":[0.0,1.0]}]]}}"#;
+        let Some(NiriEvent::WindowLayoutsChanged(changes)) = parse_event(line) else {
+            panic!("expected WindowLayoutsChanged");
+        };
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].0, 6);
+        assert_eq!(changes[0].1.tile_size, Some((822.0, 1026.0)));
     }
 
     #[test]
