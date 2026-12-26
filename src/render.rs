@@ -1580,6 +1580,12 @@ const PANEL_TOGGLE_GAP: f32 = 6.0;
 const PANEL_SWITCH_W: f32 = 40.0;
 const PANEL_SWITCH_H: f32 = 20.0;
 
+/// Pending-edit arrays in main.rs are sized by these counts: adding a
+/// control must not require touching main.rs (the F7 ClickSwitch panic —
+/// a hardcoded [Option; 2] indexed [2] on the first panel open).
+pub const SLIDER_COUNT: usize = SliderControl::ALL.len();
+pub const TOGGLE_COUNT: usize = ToggleControl::ALL.len();
+
 /// One slider of the "Apariencia" section: where it writes and its range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderControl {

@@ -235,9 +235,9 @@ struct SettingsPanel {
     /// Selected theme preset index, pending-aware.
     selected_theme: Option<usize>,
     /// Slider values edited locally but not yet seen in the running config.
-    pending_sliders: [Option<f64>; 4],
+    pending_sliders: [Option<f64>; render::SLIDER_COUNT],
     /// Toggle values edited locally but not yet seen in the running config.
-    pending_toggles: [Option<bool>; 2],
+    pending_toggles: [Option<bool>; render::TOGGLE_COUNT],
     /// Per-output bar toggles (output name, enabled), pending-aware (F6).
     output_bars: Vec<(String, bool)>,
     /// Theme preset clicked but not yet seen in the running config.
@@ -2875,8 +2875,8 @@ impl Shell {
 
     /// Drops pending edits so the panel shows the running values again.
     fn discard_settings_pending(&mut self) {
-        self.settings.pending_sliders = [None; 4];
-        self.settings.pending_toggles = [None; 2];
+        self.settings.pending_sliders = [None; render::SLIDER_COUNT];
+        self.settings.pending_toggles = [None; render::TOGGLE_COUNT];
         self.settings.pending_theme = None;
     }
 
