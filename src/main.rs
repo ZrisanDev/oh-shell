@@ -339,6 +339,8 @@ fn main() -> Result<()> {
         notif_history: std::collections::VecDeque::new(),
         notif_unseen: 0,
         notif_dnd: false,
+        center_open: false,
+        center_bar: 0,
     };
 
     // Discover outputs first: one bar per connected output (F5 S2).
@@ -1080,6 +1082,17 @@ fn apply_workspace_activated(workspaces: &mut [NiriWorkspace], id: u64, focused:
     }
 }
 
+/// F9 S1: Spanish relative time for a history entry.
+fn relative_time(at: Instant, now: Instant) -> String {
+    let secs = now.saturating_duration_since(at).as_secs();
+    match secs {
+        0..=59 => "ahora".to_string(),
+        60..=3599 => format!("hace {} min", secs / 60),
+        3600..=86_399 => format!("hace {} h", secs / 3600),
+        _ => format!("hace {} d", secs / 86_400),
+    }
+}
+
 /// F8 S1: byte size of the bar-canvas shm pool (both dimensions in
 /// buffer pixels; SCT pools are grow-only, so this is the shrink target
 /// after any taller surface closes).
@@ -1388,6 +1401,14 @@ struct BarState {
     layout: Option<render::BarLayout>,
 }
 
+/// One notification center history entry (F9): the notification plus
+/// its arrival time for the relative "hace N min" column.
+#[derive(Clone, Debug)]
+struct NotifEntry {
+    notification: notifications::Notification,
+    at: Instant,
+}
+
 struct Shell {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -1488,11 +1509,14 @@ struct Shell {
     /// Command channel to the notification D-Bus worker.
     notification_commands: Option<std::sync::mpsc::Sender<notifications::Command>>,
     /// Notification center history (F9 S1): newest first, capped.
-    notif_history: std::collections::VecDeque<notifications::Notification>,
+    notif_history: std::collections::VecDeque<NotifEntry>,
     /// Notifications arrived since the center was last open (bell badge).
     notif_unseen: u32,
     /// Do-not-disturb, mirrored to the daemon via Command::SetDnd (F9 S2).
     notif_dnd: bool,
+    /// F9: the notification center (open + hosting bar).
+    center_open: bool,
+    center_bar: usize,
 }
 
 /// The notification currently displayed by the banner surface.
@@ -1550,6 +1574,29 @@ impl Shell {
                 Some((now.year(), now.month(), now.day()))
             },
             notif_unseen: self.notif_unseen,
+            notif_center: self.center_open.then(|| render::NotifCenterModel {
+                dnd: self.notif_dnd,
+                rows: self
+                    .notif_history
+                    .iter()
+                    .take(render::CENTER_MAX_ROWS)
+                    .map(|entry| {
+                        let body = entry.notification.body.trim();
+                        let mut snippet: String = body.chars().take(48).collect();
+                        if body.chars().count() > 48 {
+                            snippet.push('…');
+                        }
+                        render::CenterRow {
+                            summary: entry.notification.summary.clone(),
+                            detail: format!(
+                                "{} · {}",
+                                entry.notification.app_name, snippet
+                            ),
+                            when: relative_time(entry.at, Instant::now()),
+                        }
+                    })
+                    .collect(),
+            }),
             time_text: self.time_text.clone(),
             date_text: self.date_text.clone(),
             popup_open: self.popup_open,
@@ -1592,6 +1639,53 @@ impl Shell {
         }
     }
 
+    /// F9 S4: reconfigures the host bar to the center's height.
+    fn set_center_surface_height(&mut self, rows: usize) {
+        if let Some(bar) = self.bars.get(self.center_bar) {
+            let h = render::center_surface_height(rows);
+            bar.layer.set_size(0, h);
+            bar.layer.commit();
+        }
+    }
+
+    /// F9 S3: opens the notification center on the active bar (never
+    /// alongside the popout or the settings panel).
+    fn open_notification_center(&mut self) {
+        if self.settings.open {
+            self.close_settings_panel();
+        }
+        if self.popup_open {
+            self.set_popup_open(false);
+        }
+        self.center_open = true;
+        self.center_bar = self.active_bar;
+        self.notif_unseen = 0;
+        if let Some(bar) = self.bars.get_mut(self.center_bar) {
+            bar.auto_hidden = false;
+            bar.revealed = false;
+        }
+        let rows = self.notif_history.len().min(render::CENTER_MAX_ROWS);
+        self.set_center_surface_height(rows);
+        self.mark_active_dirty();
+        self.maybe_draw_active();
+    }
+
+    /// F9 S4: closes the center; the surface returns to the bar and the
+    /// pool releases like any other tall surface (F8 S1).
+    fn close_notification_center(&mut self) {
+        if !self.center_open {
+            return;
+        }
+        self.center_open = false;
+        if let Some(bar) = self.bars.get(self.center_bar) {
+            bar.layer.set_size(0, self.bar_height);
+            bar.layer.commit();
+        }
+        self.refresh_auto_hidden(self.center_bar);
+        self.schedule_pool_shrink_and_trim(self.center_bar);
+        self.mark_active_dirty();
+    }
+
     /// Applies one notification event (push-driven from the D-Bus worker).
     fn handle_notification_event(&mut self, event: notifications::NotificationEvent) {
         match event {
@@ -1605,10 +1699,17 @@ impl Shell {
             }
             notifications::NotificationEvent::Received(notification) => {
                 // F9 S1: every notification lands in the history — DND or
-                // not — and bumps the bell badge unless it is being watched.
-                self.notif_history.push_front(notification);
+                // not — and bumps the bell badge unless the center is open
+                // (entries arriving under the user's eyes are seen).
+                let at = Instant::now();
+                self.notif_history.push_front(NotifEntry { notification, at });
                 self.notif_history.truncate(NOTIF_HISTORY_CAP);
-                self.notif_unseen = self.notif_unseen.saturating_add(1);
+                if self.center_open {
+                    let rows = self.notif_history.len().min(render::CENTER_MAX_ROWS);
+                    self.set_center_surface_height(rows);
+                } else {
+                    self.notif_unseen = self.notif_unseen.saturating_add(1);
+                }
                 self.mark_active_dirty();
             }
         }
@@ -1857,6 +1958,10 @@ impl Shell {
         if idx >= self.bars.len() {
             return;
         }
+        // An open center on the removed bar dies with it.
+        if self.center_open && self.center_bar == idx {
+            self.center_open = false;
+        }
         self.bars.remove(idx);
         if self.active_bar >= self.bars.len() {
             self.active_bar = self.bars.len().saturating_sub(1);
@@ -1941,7 +2046,10 @@ impl Shell {
                     .revealed_at
                     .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
         });
-        let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
+        // F9: the notification center suppresses auto-hide like the
+        // popout and the panel do.
+        let suppressed = (self.popup_open || self.settings.open || self.center_open)
+            && (self.popup_bar == idx || self.center_bar == idx);
         let want = if suppressed || revealed {
             false
         } else {
@@ -2093,6 +2201,32 @@ impl Shell {
             self.close_menu();
             return;
         }
+        if self.center_open {
+            // F9 S4: a click on a row dismisses it, on the switch toggles
+            // DND, on the footer clears; anywhere else closes the center.
+            let layout = self.active_layout().and_then(|l| l.center.clone());
+            if let Some(center) = layout {
+                match render::center_hit(&center, x, y) {
+                    render::CenterHit::Dnd => self.set_notification_dnd(!self.notif_dnd),
+                    render::CenterHit::Clear => {
+                        self.notif_history.clear();
+                        self.notif_unseen = 0;
+                        self.set_center_surface_height(0);
+                        self.mark_active_dirty();
+                    }
+                    render::CenterHit::Row(index) => {
+                        self.notif_history.remove(index);
+                        let rows = self.notif_history.len().min(render::CENTER_MAX_ROWS);
+                        self.set_center_surface_height(rows);
+                        self.mark_active_dirty();
+                    }
+                    render::CenterHit::None => self.close_notification_center(),
+                }
+            } else {
+                self.close_notification_center();
+            }
+            return;
+        }
         let Some(layout) = self.active_layout() else { return };
 
         if self.popup_open {
@@ -2138,6 +2272,13 @@ impl Shell {
                 });
             }
             return;
+        }
+        // F9 S3: the bell chip toggles the notification center.
+        if let Some(bell) = layout.bell {
+            if render::rect_contains(bell, x, y) {
+                self.open_notification_center();
+                return;
+            }
         }
         if render::rect_contains(layout.ws_pill, x, y) {
             // F7 S2: a chip click switches to that workspace when
@@ -3523,6 +3664,19 @@ mod tests {
         assert_eq!(bar_canvas_pool_bytes(1440, 2, 40, 2), 1440 * 2 * 40 * 2 * 4 * 2);
     }
 
+    #[test]
+    fn relative_time_buckets() {
+        let now = Instant::now();
+        assert_eq!(relative_time(now, now), "ahora");
+        assert_eq!(relative_time(now - Duration::from_secs(90), now), "hace 1 min");
+        assert_eq!(relative_time(now - Duration::from_secs(7200), now), "hace 2 h");
+        assert_eq!(
+            relative_time(now - Duration::from_secs(3 * 86_400), now),
+            "hace 3 d"
+        );
+    }
+
+    #[test]
     #[test]
     fn ws_chip_hit_test_and_switch_args() {
         // Chips: padding 10, width 26, gap 4 → columns [10,36), [40,66).

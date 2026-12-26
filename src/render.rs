@@ -144,6 +144,8 @@ pub struct BarModel {
     pub today: Option<(i32, u32, u32)>,
     /// Unseen notifications: the bell badge count (F9 S3).
     pub notif_unseen: u32,
+    /// The notification center model while it is open (F9 T4).
+    pub notif_center: Option<NotifCenterModel>,
     /// "HH:mm"
     pub time_text: String,
     /// "lun 25 dic"
@@ -201,6 +203,8 @@ pub struct BarLayout {
     pub tray_icons: Vec<(Rect, String)>,
     /// F9: the notification bell chip — click target for the center.
     pub bell: Option<Rect>,
+    /// F9: the notification center panel, when open.
+    pub center: Option<CenterLayout>,
     pub popup: Option<PopupLayout>,
     /// In-bar settings panel geometry, in bar-canvas coordinates.
     pub settings: Option<SettingsLayout>,
@@ -665,9 +669,23 @@ fn layout_frame(
         .as_ref()
         .map(|s| layout_settings_panel((bar_w, f32::INFINITY), &s.output_bars));
 
+    let center = model
+        .notif_center
+        .as_ref()
+        .map(|c| layout_notification_center((bar_w, f32::INFINITY), c.rows.len()));
+
     (
         islands,
-        BarLayout { ws_pill, app_pill, time_pill, tray_icons, bell, popup, settings },
+        BarLayout {
+            ws_pill,
+            app_pill,
+            time_pill,
+            tray_icons,
+            bell,
+            center,
+            popup,
+            settings,
+        },
     )
 }
 
@@ -775,6 +793,97 @@ fn layout_calendar(x: f32, y: f32, year: i32, month: u32, day: u32) -> CalendarL
         today,
     }
 }
+
+/// F9: the notification center's on-panel geometry.
+#[derive(Clone, Debug)]
+pub struct CenterLayout {
+    /// Total panel rect (bar-canvas coordinates).
+    pub rect: Rect,
+    /// Header row: title text left, "No molestar" + switch right.
+    pub title: Rect,
+    /// Footer "Limpiar todo" button; `None` with an empty history.
+    pub footer: Option<Rect>,
+    pub dnd_switch: Rect,
+    /// Visible rows, top to bottom (click dismisses that entry).
+    pub rows: Vec<Rect>,
+}
+
+/// What a pointer press inside the center means (pure, testable).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CenterHit {
+    Dnd,
+    Clear,
+    Row(usize),
+    None,
+}
+
+pub fn center_hit(layout: &CenterLayout, x: f32, y: f32) -> CenterHit {
+    if rect_contains(layout.dnd_switch, x, y) {
+        return CenterHit::Dnd;
+    }
+    if let Some(footer) = layout.footer {
+        if rect_contains(footer, x, y) {
+            return CenterHit::Clear;
+        }
+    }
+    for (index, row) in layout.rows.iter().enumerate() {
+        if rect_contains(*row, x, y) {
+            return CenterHit::Row(index);
+        }
+    }
+    CenterHit::None
+}
+
+pub fn layout_notification_center(
+    bounds: (f32, f32),
+    row_count: usize,
+) -> CenterLayout {
+    let (bar_w, _bar_h) = bounds;
+    let height = center_panel_height(row_count);
+    let width = bar_w.min(CENTER_PANEL_W);
+    let x = (bar_w - width) / 2.0;
+    let y = BAR_HEIGHT as f32;
+    let inner_w = width - POPUP_MARGIN * 2.0;
+    let mut y_cursor = y + PANEL_SECTION_GAP;
+
+    // Header: "Notificaciones" left, "No molestar" + switch right.
+    let title = (x + POPUP_MARGIN, y_cursor, inner_w * 0.45, CENTER_HEADER_H);
+    let dnd_switch = (
+        x + POPUP_MARGIN + inner_w - PANEL_SWITCH_W,
+        y_cursor + (CENTER_HEADER_H - PANEL_SWITCH_H) / 2.0,
+        PANEL_SWITCH_W,
+        PANEL_SWITCH_H,
+    );
+    y_cursor += CENTER_HEADER_H + 4.0;
+
+    let visible = row_count.min(CENTER_MAX_ROWS).max(1);
+    let mut rows = Vec::with_capacity(visible);
+    for _ in 0..visible {
+        rows.push((x + POPUP_MARGIN, y_cursor, inner_w, CENTER_ROW_H));
+        y_cursor += CENTER_ROW_H;
+    }
+
+    // Footer button: only when there is something to clear.
+    let footer = if row_count > 0 {
+        let rect = (x + POPUP_MARGIN, y_cursor + PANEL_SECTION_GAP, inner_w, CENTER_FOOTER_H);
+        y_cursor += PANEL_SECTION_GAP + CENTER_FOOTER_H;
+        Some(rect)
+    } else {
+        None
+    };
+
+    CenterLayout {
+        rect: (x, y, width, height),
+        title,
+        footer,
+        dnd_switch,
+        rows,
+    }
+}
+
+/// Panel max width (the bar spans the output; a centered 420px panel
+/// reads better than a full-width one).
+const CENTER_PANEL_W: f32 = 420.0;
 
 /// F7: the focused-app label mode lives in the module (`show_title`) —
 /// icon-only by default, page title when enabled. No hover swap.
@@ -909,6 +1018,11 @@ pub fn draw_bar(
     }
     if let (Some(panel), Some(settings)) = (layout.settings.as_ref(), model.settings.as_ref()) {
         draw_settings_panel(pixmap, engine, panel, settings, theme, s);
+    }
+    if let (Some(center_layout), Some(center)) =
+        (layout.center.clone(), model.notif_center.as_ref())
+    {
+        draw_notification_center(pixmap, engine, center, &center_layout, theme, s);
     }
 
     layout
@@ -1313,6 +1427,104 @@ fn draw_power_icon(
 
 /// The settings gear, in the same 2.2px round-stroke style as the power
 /// icons: eight teeth around a stroked ring with a hub.
+/// F9: the notification center — header (title + No molestar switch),
+/// history rows (summary + detail · time) and a Limpiar footer.
+fn draw_notification_center(
+    pixmap: &mut Pixmap,
+    engine: &mut TextEngine,
+    model: &NotifCenterModel,
+    layout: &CenterLayout,
+    theme: &Theme,
+    s: f32,
+) {
+    let spec = TextSpec::from_theme(theme);
+    let (rx, ry, rw, rh) = layout.rect;
+    draw_pill(pixmap, rx * s, ry * s, rw * s, rh * s, rgba(theme.bg), rgba(theme.hover), POPUP_RADIUS * s);
+
+    // Header: title + "No molestar" + switch.
+    engine.draw_text(
+        pixmap,
+        "Notificaciones",
+        layout.title.0 * s,
+        (layout.title.1 + (CENTER_HEADER_H - spec.line_height) / 2.0) * s,
+        spec,
+        s,
+        rgba(theme.accent),
+    );
+    let label = "No molestar";
+    let lw = engine.measure(label, spec, 1.0);
+    let lx = layout.dnd_switch.0 - 8.0 - lw;
+    let ly = layout.dnd_switch.1 + (PANEL_SWITCH_H - spec.line_height) / 2.0;
+    engine.draw_text(pixmap, label, lx * s, ly * s, spec, s, rgba(theme.fg));
+    // Switch: rounded track + knob (on = accent, knob right).
+    let (sx, sy, sw, sh) = layout.dnd_switch;
+    fill_rounded(pixmap, sx * s, sy * s, sw * s, sh * s, sh * s / 2.0, rgba(if model.dnd { theme.accent } else { theme.hover }));
+    let knob_x = if model.dnd { sx + sw - sh / 2.0 } else { sx + sh / 2.0 };
+    fill_circle(pixmap, knob_x * s, (sy + sh / 2.0) * s, (sh / 2.0 - 2.0) * s, rgba(theme.fg));
+
+    // Rows (or the empty state).
+    if model.rows.is_empty() {
+        let row = layout.rows[0];
+        let text = "Sin notificaciones";
+        let tw = engine.measure(text, spec, 1.0);
+        engine.draw_text(
+            pixmap,
+            text,
+            (row.0 + (row.2 - tw) / 2.0) * s,
+            (row.1 + (row.3 - spec.line_height) / 2.0) * s,
+            spec,
+            s,
+            rgba(theme.hover),
+        );
+    }
+    for (row_rect, row) in layout.rows.iter().zip(&model.rows) {
+        // Line 1: summary + relative time right-aligned.
+        engine.draw_text(pixmap, &row.summary, row_rect.0 * s, row_rect.1 * s, spec, s, rgba(theme.fg));
+        let ww = engine.measure(&row.when, spec, 1.0);
+        engine.draw_text(
+            pixmap,
+            &row.when,
+            (row_rect.0 + row_rect.2 - ww) * s,
+            row_rect.1 * s,
+            spec,
+            s,
+            rgba(theme.hover),
+        );
+        // Line 2: app · body snippet (dim).
+        engine.draw_text(
+            pixmap,
+            &row.detail,
+            row_rect.0 * s,
+            (row_rect.1 + 17.0) * s,
+            spec,
+            s,
+            rgba(theme.hover),
+        );
+        // Separator.
+        stroke_polyline(
+            pixmap,
+            &[(row_rect.0 * s, (row_rect.1 + row_rect.3) * s), ((row_rect.0 + row_rect.2) * s, (row_rect.1 + row_rect.3) * s)],
+            1.0 * s,
+            rgba(theme.hover),
+        );
+    }
+
+    // Footer: Limpiar todo (a centered text button row).
+    if let Some(footer) = layout.footer {
+        let text = "Limpiar todo";
+        let tw = engine.measure(text, spec, 1.0);
+        engine.draw_text(
+            pixmap,
+            text,
+            (footer.0 + (footer.2 - tw) / 2.0) * s,
+            (footer.1 + (footer.3 - spec.line_height) / 2.0) * s,
+            spec,
+            s,
+            rgba(theme.accent),
+        );
+    }
+}
+
 /// F9: a bell glyph (dome + rim + clapper), 2.2 round strokes like the
 /// popup action icons; centered on (cx, cy) at ~16px.
 fn draw_bell_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
@@ -1790,6 +2002,45 @@ pub struct SettingsModel {
     pub selected_theme: Option<usize>,
     /// Per-output bar toggles: (output name, enabled).
     pub output_bars: Vec<(String, bool)>,
+}
+
+/// One row of the notification center (F9): precomputed display strings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CenterRow {
+    pub summary: String,
+    /// "app · body-snippet" dim line.
+    pub detail: String,
+    /// Relative time ("ahora", "hace 2 min"), right-aligned.
+    pub when: String,
+}
+
+/// F9: the notification center model, present while it is open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotifCenterModel {
+    pub dnd: bool,
+    pub rows: Vec<CenterRow>,
+}
+
+/// F9 geometry: header + up to six 36px rows + a footer button when
+/// there is anything to clear (history shows the most recent; older
+/// entries stay in memory).
+pub const CENTER_HEADER_H: f32 = 30.0;
+pub const CENTER_ROW_H: f32 = 36.0;
+pub const CENTER_FOOTER_H: f32 = 30.0;
+pub const CENTER_MAX_ROWS: usize = 6;
+
+pub fn center_panel_height(row_count: usize) -> f32 {
+    let rows = row_count.min(CENTER_MAX_ROWS);
+    let mut height =
+        PANEL_SECTION_GAP + CENTER_HEADER_H + 4.0 + rows.max(1) as f32 * CENTER_ROW_H;
+    if rows > 0 {
+        height += PANEL_SECTION_GAP + CENTER_FOOTER_H;
+    }
+    height + PANEL_SECTION_GAP
+}
+
+pub fn center_surface_height(row_count: usize) -> u32 {
+    BAR_HEIGHT + center_panel_height(row_count) as u32
 }
 
 /// One theme swatch chip of the grid.
@@ -2301,6 +2552,7 @@ mod tests {
             focused_app_icon: None,
             today: None,
             notif_unseen: 0,
+            notif_center: None,
             time_text: "10:30".into(),
             date_text: "lun 25 dic".into(),
             popup_open: false,
@@ -2493,6 +2745,30 @@ mod tests {
         assert_eq!(feb.len(), 4);
         assert_eq!(feb[0][0], Some(1));
         assert_eq!(feb[3][6], Some(28));
+    }
+
+    #[test]
+    fn center_layout_clamps_rows_and_hit_tests() {
+        let layout = layout_notification_center((420.0, 1000.0), 9);
+        assert_eq!(layout.rows.len(), CENTER_MAX_ROWS, "nine rows clamp to six");
+        let footer = layout.footer.expect("footer with rows");
+
+        let (sx, sy, _sw, _sh) = layout.dnd_switch;
+        assert_eq!(center_hit(&layout, sx + 2.0, sy + 2.0), CenterHit::Dnd);
+        assert_eq!(
+            center_hit(&layout, footer.0 + footer.2 / 2.0, footer.1 + footer.3 / 2.0),
+            CenterHit::Clear
+        );
+        assert_eq!(
+            center_hit(&layout, layout.rows[0].0 + 4.0, layout.rows[0].1 + 4.0),
+            CenterHit::Row(0)
+        );
+        assert_eq!(center_hit(&layout, 5.0, 5.0), CenterHit::None, "the strip is not the panel");
+
+        // Empty history: no footer, one placeholder row.
+        let empty = layout_notification_center((420.0, 1000.0), 0);
+        assert!(empty.footer.is_none());
+        assert_eq!(empty.rows.len(), 1);
     }
 
     #[test]
