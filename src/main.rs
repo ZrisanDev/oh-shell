@@ -1549,6 +1549,7 @@ impl Shell {
                 let now = Local::now();
                 Some((now.year(), now.month(), now.day()))
             },
+            notif_unseen: self.notif_unseen,
             time_text: self.time_text.clone(),
             date_text: self.date_text.clone(),
             popup_open: self.popup_open,

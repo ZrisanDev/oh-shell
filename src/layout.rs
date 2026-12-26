@@ -120,6 +120,8 @@ pub struct BarState {
     /// The focused window's title, as pushed by the event stream (F7:
     /// shown when `[module.focused_app] show_title` is on).
     pub focused_app_title: String,
+    /// Notifications seen since the center was last open (F9 badge).
+    pub notif_unseen: u32,
     /// The clock island's full text (for example "21:27  ·  vie 25 dic").
     pub clock_text: String,
     /// Tray item identities in display order; empty hides the tray island.
@@ -156,6 +158,9 @@ pub enum IslandItem {
         text: String,
         color: Rgba,
     },
+    /// F9: the notification-center bell chip (click opens the center;
+    /// the renderer draws the unseen badge from the bar model).
+    Bell { rect: Rect },
     /// One tray icon slot. `key` identifies the SNI item so the renderer can
     /// resolve its icon and the bar can route clicks back to it.
     Icon {
@@ -174,6 +179,9 @@ impl IslandItem {
                 urgent,
                 bg,
                 fg,
+            },
+            Self::Bell { rect } => Self::Bell {
+                rect: rect.translated(dx, dy),
             },
             Self::Text { rect, text, color } => Self::Text {
                 rect: rect.translated(dx, dy),
@@ -308,6 +316,49 @@ impl Module for ClockModule {
 }
 
 /// Focused app: one text island, hidden when there is no focused window.
+/// F9: the notification-center bell — one 16px chip; click opens the
+/// center (routed in main), the badge is drawn from `BarState`.
+#[derive(Clone, Debug)]
+pub struct NotificationsModule {
+    id: String,
+}
+
+impl NotificationsModule {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into() }
+    }
+}
+
+impl Module for NotificationsModule {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Notifications
+    }
+
+    fn content(
+        &self,
+        _state: &BarState,
+        theme: &Theme,
+        _measure: &mut dyn TextMeasure,
+    ) -> Option<ModuleContent> {
+        let width = APP_ICON_DRAW + theme.island.text_padding * 2.0;
+        Some(ModuleContent {
+            width,
+            items: vec![IslandItem::Bell {
+                rect: Rect::new(
+                    theme.island.text_padding,
+                    (theme.island.height - APP_ICON_DRAW) / 2.0,
+                    APP_ICON_DRAW,
+                    APP_ICON_DRAW,
+                ),
+            }],
+        })
+    }
+}
+
 /// F7 S3: app icon slot inside the focused-app island (layout geometry +
 /// the renderer draw at the same coordinates).
 pub const APP_ICON_DRAW: f32 = 16.0;
@@ -471,6 +522,9 @@ impl ModuleSet {
         for decl in doc.modules.values() {
             let module: Box<dyn Module> = match decl.kind {
                 ModuleKind::Workspaces => Box::new(WorkspacesModule::new(decl.id.clone())),
+                ModuleKind::Notifications => {
+                    Box::new(NotificationsModule::new(decl.id.clone()))
+                }
                 ModuleKind::Clock => Box::new(ClockModule::new(decl.id.clone())),
                 ModuleKind::FocusedApp => {
                     let hide_empty = match decl
@@ -703,6 +757,7 @@ mod tests {
             focused_app: Some("Firefox".into()),
             focused_app_has_icon: false,
             focused_app_title: String::new(),
+            notif_unseen: 0,
             clock_text: "21:27  ·  vie 25 dic".into(),
             tray: Vec::new(),
             output: None,
@@ -723,11 +778,15 @@ mod tests {
     }
 
     #[test]
-    fn default_config_lays_out_three_islands_in_slot_order() {
+    fn default_config_lays_out_islands_in_slot_order() {
         let islands = layout(&state());
-        assert_eq!(islands.len(), 3);
-        assert_eq!(ids(&islands), vec!["workspaces", "focused_app", "clock"]);
-        assert_eq!(islands.iter().map(|island| island.slot).collect::<Vec<_>>(), vec![0, 1, 2]);
+        // F9: the bell joined the tray slot, so the tray island never drops.
+        assert_eq!(islands.len(), 4);
+        assert_eq!(
+            ids(&islands),
+            vec!["workspaces", "focused_app", "clock", "notifications"]
+        );
+        assert_eq!(islands.iter().map(|island| island.slot).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
     }
 
     #[test]
@@ -832,6 +891,25 @@ mod tests {
     }
 
     #[test]
+    fn notifications_module_renders_the_bell_chip() {
+        let islands = layout(&state());
+        // The default config composes the bell into the tray slot; the
+        // bell always has content, so the slot never drops.
+        let tray_island = islands
+            .iter()
+            .find(|i| i.modules.iter().any(|m| m == "notifications"))
+            .expect("bell island");
+        let Some(IslandItem::Bell { rect }) = tray_island.items.first() else {
+            panic!("expected a bell item");
+        };
+        assert_eq!(rect.width, APP_ICON_DRAW);
+        assert_eq!(
+            tray_island.rect.width,
+            APP_ICON_DRAW + default_theme().unwrap().island.text_padding * 2.0
+        );
+    }
+
+    #[test]
     fn focused_app_show_title_modes() {
         let theme = default_theme().expect("default theme");
         let mut s = state();
@@ -883,11 +961,11 @@ mod tests {
         let mut state = state();
         state.focused_app = None;
         let islands = layout(&state);
-        assert_eq!(islands.len(), 2);
-        assert_eq!(ids(&islands), vec!["workspaces", "clock"]);
+        assert_eq!(islands.len(), 3);
+        assert_eq!(ids(&islands), vec!["workspaces", "clock", "notifications"]);
         // Still centered after the drop.
         let first = islands[0].rect;
-        let last = islands[1].rect;
+        let last = islands[2].rect;
         assert!((first.x - (BAR_WIDTH - last.right())).abs() < 1e-4);
     }
 
@@ -895,7 +973,7 @@ mod tests {
     fn empty_focused_app_string_also_hides_the_island() {
         let mut state = state();
         state.focused_app = Some(String::new());
-        assert_eq!(ids(&layout(&state)), vec!["workspaces", "clock"]);
+        assert_eq!(ids(&layout(&state)), vec!["workspaces", "clock", "notifications"]);
     }
 
     #[test]

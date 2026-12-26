@@ -293,6 +293,8 @@ pub enum ModuleKind {
     Clock,
     FocusedApp,
     Tray,
+    /// F9: the notification-center bell (unseen badge, click opens it).
+    Notifications,
 }
 
 impl ModuleKind {
@@ -302,6 +304,7 @@ impl ModuleKind {
             Self::Clock => "clock",
             Self::FocusedApp => "focused_app",
             Self::Tray => "tray",
+            Self::Notifications => "notifications",
         }
     }
 
@@ -311,6 +314,7 @@ impl ModuleKind {
             "clock" => Some(Self::Clock),
             "focused_app" => Some(Self::FocusedApp),
             "tray" => Some(Self::Tray),
+            "notifications" => Some(Self::Notifications),
             _ => None,
         }
     }

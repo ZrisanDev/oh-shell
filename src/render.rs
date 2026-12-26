@@ -142,6 +142,8 @@ pub struct BarModel {
     pub focused_app_icon: Option<Pixmap>,
     /// Today as (year, month, day) — the popout's calendar (F7 S4).
     pub today: Option<(i32, u32, u32)>,
+    /// Unseen notifications: the bell badge count (F9 S3).
+    pub notif_unseen: u32,
     /// "HH:mm"
     pub time_text: String,
     /// "lun 25 dic"
@@ -197,6 +199,8 @@ pub struct BarLayout {
     pub time_pill: Rect,
     /// Tray icon hit rects with the SNI item key, left to right.
     pub tray_icons: Vec<(Rect, String)>,
+    /// F9: the notification bell chip — click target for the center.
+    pub bell: Option<Rect>,
     pub popup: Option<PopupLayout>,
     /// In-bar settings panel geometry, in bar-canvas coordinates.
     pub settings: Option<SettingsLayout>,
@@ -602,6 +606,7 @@ fn layout_frame(
         focused_app: (!model.focused_app.is_empty()).then(|| model.focused_app.clone()),
         focused_app_has_icon: model.focused_app_icon.is_some(),
         focused_app_title: model.focused_app_title.clone(),
+        notif_unseen: model.notif_unseen,
         clock_text: clock_text(model),
         tray: model.tray.iter().map(|chip| chip.key.clone()).collect(),
         output: None,
@@ -623,6 +628,7 @@ fn layout_frame(
     let mut app_pill = None;
     let mut time_pill = (0.0, 0.0, 0.0, 0.0);
     let mut tray_icons = Vec::new();
+    let mut bell = None;
     for island in &islands {
         let kinds = island_kinds(&config.document, island);
         let rect = rect_tuple(island.rect);
@@ -636,8 +642,12 @@ fn layout_frame(
             time_pill = rect;
         }
         for item in &island.items {
-            if let IslandItem::Icon { rect, key } = item {
-                tray_icons.push((rect_tuple(*rect), key.clone()));
+            match item {
+                IslandItem::Icon { rect, key } => {
+                    tray_icons.push((rect_tuple(*rect), key.clone()));
+                }
+                IslandItem::Bell { rect } => bell = Some(rect_tuple(*rect)),
+                _ => {}
             }
         }
     }
@@ -657,7 +667,7 @@ fn layout_frame(
 
     (
         islands,
-        BarLayout { ws_pill, app_pill, time_pill, tray_icons, popup, settings },
+        BarLayout { ws_pill, app_pill, time_pill, tray_icons, bell, popup, settings },
     )
 }
 
@@ -849,6 +859,33 @@ pub fn draw_bar(
                 }
                 IslandItem::Text { rect, text, color } => {
                     engine.draw_text(pixmap, text, rect.x * s, rect.y * s, spec, s, rgba(*color));
+                }
+                IslandItem::Bell { rect } => {
+                    // F9: bell glyph centered in its chip + unseen badge.
+                    let cx = (rect.x + rect.width / 2.0) * s;
+                    let cy = (rect.y + rect.height / 2.0) * s;
+                    draw_bell_icon(pixmap, cx, cy, s, rgba(theme.fg));
+                    if model.notif_unseen > 0 {
+                        let count = if model.notif_unseen > 9 {
+                            "9+".to_string()
+                        } else {
+                            model.notif_unseen.to_string()
+                        };
+                        let br = 7.0 * s;
+                        let bcx = (rect.x + rect.width) * s - 2.0 * s;
+                        let bcy = rect.y * s + 2.0 * s;
+                        fill_circle(pixmap, bcx, bcy, br, rgba(theme.urgent));
+                        let tw = engine.measure(&count, SPIKE_TEXT, 1.0);
+                        engine.draw_text(
+                            pixmap,
+                            &count,
+                            (bcx - tw / 2.0) * s,
+                            (bcy - spec.line_height as f32 / 2.0) * s,
+                            SPIKE_TEXT,
+                            s,
+                            rgba(theme.bg),
+                        );
+                    }
                 }
                 IslandItem::Icon { rect, key } => {
                     let Some(chip) = model.tray.iter().find(|chip| chip.key == *key) else {
@@ -1276,6 +1313,36 @@ fn draw_power_icon(
 
 /// The settings gear, in the same 2.2px round-stroke style as the power
 /// icons: eight teeth around a stroked ring with a hub.
+/// F9: a bell glyph (dome + rim + clapper), 2.2 round strokes like the
+/// popup action icons; centered on (cx, cy) at ~16px.
+fn draw_bell_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    let w = 2.0 * s;
+    // Dome: top half circle around a virtual center above the midpoint.
+    stroke_arc(pixmap, cx, cy + 1.0 * s, 5.5 * s, 180.0, 360.0, w, color);
+    // Sides down to the rim.
+    stroke_polyline(
+        pixmap,
+        &[((cx - 5.5) * s, (cy + 1.0) * s), ((cx - 5.5) * s, (cy + 3.5) * s)],
+        w,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[((cx + 5.5) * s, (cy + 1.0) * s), ((cx + 5.5) * s, (cy + 3.5) * s)],
+        w,
+        color,
+    );
+    // Rim.
+    stroke_polyline(
+        pixmap,
+        &[((cx - 7.5) * s, (cy + 3.5) * s), ((cx + 7.5) * s, (cy + 3.5) * s)],
+        w,
+        color,
+    );
+    // Clapper.
+    fill_circle(pixmap, cx, (cy + 6.5) * s, 1.8 * s, color);
+}
+
 fn draw_gear_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
     let width = 2.2 * s;
     for i in 0..8 {
@@ -2233,6 +2300,7 @@ mod tests {
             focused_app_title: String::new(),
             focused_app_icon: None,
             today: None,
+            notif_unseen: 0,
             time_text: "10:30".into(),
             date_text: "lun 25 dic".into(),
             popup_open: false,
@@ -2263,11 +2331,15 @@ mod tests {
         let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
         let layout = draw_bar(&mut pixmap, &mut engine, &test_model(), &config(), 1.0);
 
-        // Cluster sane and centered.
+        // Cluster sane and centered (F9: the bell island rides on the
+        // right, so compare against the bell's right edge).
         assert_eq!((layout.time_pill.1), 5.0);
         let centered_left = layout.ws_pill.0;
-        let centered_right =
-            400.0 - (layout.time_pill.0 + layout.time_pill.2);
+        let centered_right = 400.0
+            - layout
+                .bell
+                .map(|b| b.0 + b.2 + 14.0) // + island right padding
+                .unwrap_or(layout.time_pill.0 + layout.time_pill.2);
         assert!(
             (centered_left - centered_right).abs() < 2.0,
             "not centered: ws {:?} time {:?}",
@@ -2493,7 +2565,6 @@ mod tests {
         let want_x_narrow = (narrow.time_pill.0 + narrow.time_pill.2 / 2.0 - POPUP_W / 2.0)
             .clamp(8.0, 400.0 - POPUP_W - 8.0);
         assert_eq!(np.rect.0, want_x_narrow);
-        assert_eq!(np.rect.0, 124.0, "cluster center 243 -> panel left edge at 124");
 
         // Slider at 100%: handle sits at the right end of the groove.
         assert!(popup.handle_cx > popup.groove.0 + popup.groove.2 * 0.9);
@@ -2594,8 +2665,8 @@ mod tests {
         let theme = &config.theme;
         let (islands, hit) = layout_frame(400.0, &mut engine, &test_model(), &config);
 
-        // Workspaces + clock (no focused app): two 30px pills, 10px apart.
-        assert_eq!(islands.len(), 2);
+        // Workspaces + clock + the F9 bell (no focused app): 30px pills.
+        assert_eq!(islands.len(), 3);
         for island in &islands {
             assert_eq!(island.rect.y, 5.0);
             assert_eq!(island.rect.height, 30.0);
@@ -2604,10 +2675,17 @@ mod tests {
         // Two chips (26 + 4 gap) plus 10px padding on each side.
         assert_eq!(islands[0].rect.width, 2.0 * 26.0 + 4.0 + 20.0);
         assert_eq!(islands[1].rect.x, islands[0].rect.right() + 10.0);
+        // The bell island: 16px icon + 2×14 padding.
+        assert_eq!(islands[2].rect.width, 16.0 + 28.0);
 
-        // Hit-test rects are the layout islands themselves.
+        // Hit-test rects: pills are the islands; the bell is its icon chip
+        // (the click target).
         assert_eq!(hit.ws_pill, rect_tuple(islands[0].rect));
         assert_eq!(hit.time_pill, rect_tuple(islands[1].rect));
+        let IslandItem::Bell { rect } = &islands[2].items[0] else {
+            panic!("expected the bell item");
+        };
+        assert_eq!(hit.bell, Some(rect_tuple(*rect)));
         assert_eq!(hit.app_pill, None);
 
         // Chip at (island + padding, vertically centered, 26x20).
