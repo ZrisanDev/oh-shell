@@ -327,7 +327,12 @@ mod tests {
             .collect();
         assert_eq!(
             slots,
-            vec![vec!["workspaces"], vec!["focused_app"], vec!["clock"], vec!["tray"]]
+            vec![
+                vec!["workspaces"],
+                vec!["focused_app"],
+                vec!["clock"],
+                vec!["notifications", "tray"],
+            ]
         );
     }
 

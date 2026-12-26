@@ -54,9 +54,47 @@ menu = true             # right-click opens the item's DBusMenu popup
 modules = ["workspaces"]
 ```
 
-Modules: `workspaces`, `focused_app`, `clock`, `tray`. Notifications are
-opt-in — `[notifications] enabled = true` — and skipped politely if
+Modules: `workspaces`, `focused_app`, `clock`, `notifications`, `tray`.
+Notifications are opt-in — `[notifications] enabled = true`, also the
+**Notificaciones** toggle in the settings panel — and skipped politely if
 another daemon already owns the bus name.
+
+### Notification center
+
+The bell chip opens a history panel on its bar (replacing the popout or
+settings panel there) and badges the unseen count (`9+` past nine). Add the
+module and put it in a slot like any other:
+
+```toml
+[module.notifications]
+type = "notifications"
+
+[[slot]]
+modules = ["notifications", "tray"]
+
+[notifications]
+enabled = true          # the daemon must run for history to fill
+```
+
+| Action | Result |
+|--------|--------|
+| Click the bell | Opens the center (unseen count resets); click outside closes it |
+| Click a row | Dismisses that entry |
+| **Limpiar todo** | Clears the whole history (footer appears when there is something to clear) |
+| **No molestar** switch | Toggles do-not-disturb |
+| Click the banner | Dismisses the banner (unchanged) |
+
+Do-not-disturb gates only the banners: critical urgency still shows (the
+mako/dunst convention) and every notification keeps landing in the history.
+The center lists the newest six entries; the history keeps the last 50,
+newest first, each with app name, summary, a body snippet and a relative
+time (`ahora`, `hace 2 min`, `hace 1 h`, `hace 1 d`).
+
+v1 limitations: history and the DND switch are in-memory only, so a restart
+empties both; the center shows six rows at a time (older entries stay in the
+history until dismissed); the daemon starts at launch, so after toggling
+`[notifications] enabled` restart oh-shell to spawn it; one banner is visible
+at a time and D-Bus action buttons remain out of scope.
 
 ### Behavior switches (`[behavior]`)
 

@@ -334,7 +334,7 @@ fn main() -> Result<()> {
         banner_layer: None,
         banner_pool: None,
         banner: None,
-        banner_configured: None,
+        banner_configure: BannerConfigure::default(),
         notification_commands: None,
         notif_history: std::collections::VecDeque::new(),
         notif_unseen: 0,
@@ -1503,9 +1503,8 @@ struct Shell {
     banner_layer: Option<LayerSurface>,
     banner_pool: Option<SlotPool>,
     banner: Option<BannerState>,
-    /// Size the banner surface last configured, so size changes reconfigure
-    /// while same-size notifications can redraw directly.
-    banner_configured: Option<(u32, u32)>,
+    /// Configure lifecycle of the banner surface.
+    banner_configure: BannerConfigure,
     /// Command channel to the notification D-Bus worker.
     notification_commands: Option<std::sync::mpsc::Sender<notifications::Command>>,
     /// Notification center history (F9 S1): newest first, capped.
@@ -1524,6 +1523,65 @@ struct Shell {
 struct BannerState {
     notification: notifications::Notification,
     size: (u32, u32),
+}
+
+/// What a banner state change needs from the surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BannerConfigureAction {
+    /// Attach a buffer at the configured size.
+    Draw,
+    /// Commit without a buffer and wait for the configure.
+    Reconfigure,
+    /// A configure that does not match the latest request: keep waiting.
+    Ignore,
+}
+
+/// Configure lifecycle of the notification banner surface.
+///
+/// A layer surface must ack its initial configure before a buffer can be
+/// attached, and unmapping it (hiding the banner) makes the compositor forget
+/// that ack. Bufferless commits request a fresh configure; only the configure
+/// for the latest request is drawn.
+#[derive(Debug, Default)]
+struct BannerConfigure {
+    /// Size the compositor configured for the mapped surface.
+    configured: Option<(u32, u32)>,
+    /// Size of the latest bufferless commit still waiting for its configure.
+    requested: Option<(u32, u32)>,
+    /// The banner is shown; a configure for a hidden surface is stale.
+    visible: bool,
+}
+
+impl BannerConfigure {
+    fn show(&mut self, size: (u32, u32)) -> BannerConfigureAction {
+        self.visible = true;
+        if self.requested.is_none() && self.configured == Some(size) {
+            BannerConfigureAction::Draw
+        } else {
+            self.requested = Some(size);
+            BannerConfigureAction::Reconfigure
+        }
+    }
+
+    fn configure(&mut self, size: (u32, u32)) -> BannerConfigureAction {
+        if !self.visible {
+            self.configured = None;
+            self.requested = None;
+            return BannerConfigureAction::Ignore;
+        }
+        if self.requested.is_some_and(|requested| requested != size) {
+            return BannerConfigureAction::Ignore;
+        }
+        self.requested = None;
+        self.configured = Some(size);
+        BannerConfigureAction::Draw
+    }
+
+    fn hide(&mut self) {
+        self.visible = false;
+        self.configured = None;
+        self.requested = None;
+    }
 }
 
 impl Shell {
@@ -1738,14 +1796,14 @@ impl Shell {
         let size = (layout.width, layout.height);
         self.banner = Some(BannerState { notification, size });
 
-        let reconfigure = self.banner_configured != Some(size);
+        let action = self.banner_configure.show(size);
         if let Some(layer) = &self.banner_layer {
             layer.set_size(size.0, size.1);
-            if reconfigure {
+            if action == BannerConfigureAction::Reconfigure {
                 layer.commit();
             }
         }
-        if !reconfigure {
+        if action == BannerConfigureAction::Draw {
             self.draw_banner();
         }
     }
@@ -1757,6 +1815,7 @@ impl Shell {
             layer.commit();
         }
         self.banner = None;
+        self.banner_configure.hide();
     }
 
     /// A click anywhere on the banner dismisses it (reason 2 in the worker).
@@ -2207,18 +2266,21 @@ impl Shell {
             let layout = self.active_layout().and_then(|l| l.center.clone());
             if let Some(center) = layout {
                 match render::center_hit(&center, x, y) {
-                    render::CenterHit::Dnd => self.set_notification_dnd(!self.notif_dnd),
+                    render::CenterHit::Dnd => {
+                        self.set_notification_dnd(!self.notif_dnd);
+                        self.redraw_bar();
+                    }
                     render::CenterHit::Clear => {
                         self.notif_history.clear();
                         self.notif_unseen = 0;
                         self.set_center_surface_height(0);
-                        self.mark_active_dirty();
+                        self.redraw_bar();
                     }
                     render::CenterHit::Row(index) => {
                         self.notif_history.remove(index);
                         let rows = self.notif_history.len().min(render::CENTER_MAX_ROWS);
                         self.set_center_surface_height(rows);
-                        self.mark_active_dirty();
+                        self.redraw_bar();
                     }
                     render::CenterHit::None => self.close_notification_center(),
                 }
@@ -3390,7 +3452,7 @@ impl LayerShellHandler for Shell {
         if self.banner_layer.as_ref() == Some(layer) {
             self.banner_layer = None;
             self.banner = None;
-            self.banner_configured = None;
+            self.banner_configure = BannerConfigure::default();
             return;
         }
         if let Some(idx) = self.bar_index_by_layer(layer) {
@@ -3426,11 +3488,15 @@ impl LayerShellHandler for Shell {
                 .map_or(fallback.0, NonZeroU32::get);
             let height = NonZeroU32::new(configure.new_size.1)
                 .map_or(fallback.1, NonZeroU32::get);
-            self.banner_configured = Some((width, height));
-            if let Some(banner) = &mut self.banner {
-                banner.size = (width, height);
+            match self.banner_configure.configure((width, height)) {
+                BannerConfigureAction::Draw => {
+                    if let Some(banner) = &mut self.banner {
+                        banner.size = (width, height);
+                    }
+                    self.draw_banner();
+                }
+                BannerConfigureAction::Reconfigure | BannerConfigureAction::Ignore => {}
             }
-            self.draw_banner();
             return;
         }
         let Some(idx) = self.bar_index_by_layer(layer) else {
@@ -3856,5 +3922,68 @@ mod tests {
             ctx.token("bg"),
             Some(&config::Value::Color(config::Color::rgb(0, 0, 0)))
         );
+    }
+
+    #[test]
+    fn banner_waits_for_its_initial_configure_before_drawing() {
+        let mut banner = BannerConfigure::default();
+        assert_eq!(
+            banner.show((200, 60)),
+            BannerConfigureAction::Reconfigure,
+            "a fresh surface must request a configure"
+        );
+        assert_eq!(
+            banner.configure((200, 60)),
+            BannerConfigureAction::Draw,
+            "the acked configure releases the buffer"
+        );
+        assert_eq!(
+            banner.show((200, 60)),
+            BannerConfigureAction::Draw,
+            "a mapped, same-size replacement redraws directly"
+        );
+    }
+
+    #[test]
+    fn hiding_the_banner_forgets_the_acked_configure() {
+        let mut banner = BannerConfigure::default();
+        banner.show((200, 60));
+        banner.configure((200, 60));
+        banner.hide();
+        assert_eq!(
+            banner.show((200, 60)),
+            BannerConfigureAction::Reconfigure,
+            "after an unmap the same size still needs a new configure"
+        );
+    }
+
+    #[test]
+    fn a_configure_in_flight_when_hiding_is_ignored() {
+        let mut banner = BannerConfigure::default();
+        banner.show((200, 60));
+        banner.hide();
+        assert_eq!(
+            banner.configure((200, 60)),
+            BannerConfigureAction::Ignore,
+            "the hidden surface must not look configured"
+        );
+        assert_eq!(
+            banner.show((200, 60)),
+            BannerConfigureAction::Reconfigure,
+            "the next show negotiates from scratch"
+        );
+    }
+
+    #[test]
+    fn only_the_latest_requested_configure_draws() {
+        let mut banner = BannerConfigure::default();
+        assert_eq!(banner.show((200, 60)), BannerConfigureAction::Reconfigure);
+        assert_eq!(banner.show((240, 80)), BannerConfigureAction::Reconfigure);
+        assert_eq!(
+            banner.configure((200, 60)),
+            BannerConfigureAction::Ignore,
+            "the stale configure is not drawn at the old size"
+        );
+        assert_eq!(banner.configure((240, 80)), BannerConfigureAction::Draw);
     }
 }
