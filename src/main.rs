@@ -886,6 +886,7 @@ fn create_bar(
         frame_pending: false,
         auto_hidden: false,
         revealed: false,
+        revealed_at: None,
         layout: None,
     });
     Ok(())
@@ -966,12 +967,6 @@ fn auto_hide_wanted(tile_width: Option<f64>, workspace_width: f64) -> bool {
 /// Height of the reveal strip a hidden bar collapses to (F6 S3).
 const AUTO_HIDE_STRIP_PX: u32 = 4;
 
-/// Temporary F6 diagnosis: OH_SHELL_DEBUG_AUTOHIDE traces every recompute.
-fn autohide_debug(msg: &str) {
-    if std::env::var("OH_SHELL_DEBUG_AUTOHIDE").is_ok() {
-        eprintln!("oh-shell autohide: {msg}");
-    }
-}
 
 /// Focused app for ONE output: that output's focused workspace's active
 /// window, resolved through the windows map (F5 T4). `None` = the output
@@ -1243,8 +1238,11 @@ struct BarState {
     frame_pending: bool,
     /// F6 auto-hide: the bar is collapsed to the reveal strip.
     auto_hidden: bool,
-    /// Pointer is over the strip/bar: the rule is overridden until leave.
+    /// Pointer is over the strip/bar: the rule is overridden until leave —
+    /// or until `revealed_at` expires (a Leave can be lost mid-resize, so
+    /// the reveal must not hold forever on a stale flag).
     revealed: bool,
+    revealed_at: Option<Instant>,
     /// Hit-test layout of the frame currently on screen.
     layout: Option<render::BarLayout>,
 }
@@ -1745,7 +1743,14 @@ impl Shell {
         let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
         let revealed = self.bars.get(idx).is_some_and(|bar| bar.revealed);
         let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
-        let revealed = self.bars.get(idx).is_some_and(|bar| bar.revealed);
+        // A reveal expires 3s after the last pointer event on the bar: a
+        // Leave lost mid-resize must not hold the bar open forever.
+        let revealed = self.bars.get(idx).is_some_and(|bar| {
+            bar.revealed
+                && bar
+                    .revealed_at
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
+        });
         let want = if suppressed || revealed {
             false
         } else {
@@ -1775,11 +1780,7 @@ impl Shell {
                     .unwrap_or(bar_width as f64),
                 None => bar_width as f64,
             };
-            let want = auto_hide_wanted(tile_width, workspace_width);
-            autohide_debug(&format!(
-                "bar {idx}: out={output_name:?} tile={tile_width:?} ws_w={workspace_width} want={want}"
-            ));
-            want
+            auto_hide_wanted(tile_width, workspace_width)
         };
         let changed = match self.bars.get(idx) {
             Some(bar) => bar.auto_hidden != want,
@@ -1840,6 +1841,7 @@ impl Shell {
     fn reveal_bar(&mut self, idx: usize) {
         if let Some(bar) = self.bars.get_mut(idx) {
             bar.revealed = true;
+            bar.revealed_at = Some(Instant::now());
         }
         self.refresh_auto_hidden(idx);
     }
@@ -2905,6 +2907,12 @@ impl PointerHandler for Shell {
                 continue;
             };
             self.active_bar = bar_idx;
+            // Live pointer on the bar: keep its reveal alive while it lasts.
+            if let Some(bar) = self.bars.get_mut(bar_idx) {
+                if bar.revealed {
+                    bar.revealed_at = Some(Instant::now());
+                }
+            }
             match event.kind {
                 PointerEventKind::Enter { .. } => {
                     if self.bars.get(self.active_bar).is_some_and(|bar| bar.auto_hidden) {
