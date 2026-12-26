@@ -186,6 +186,8 @@ fn main() -> Result<()> {
         hover_button: None,
         last_focus: None,
         layout: None,
+        tray_items: Vec::new(),
+        tray_activator: spawn_tray_activator(),
     };
 
     // Discover outputs first so the bar can be pinned to one screen
@@ -241,10 +243,30 @@ fn main() -> Result<()> {
     // Push feed: any niri event re-queries workspaces + focused window.
     let (feed_tx, feed_rx) = channel::<FeedMsg>();
     spawn_event_stream(feed_tx.clone())?;
+
+    // Push feed: SNI tray events from the blocking D-Bus client thread, sent
+    // into the same calloop channel as niri's (one event-loop thread).
+    let (tray_tx, tray_rx) = channel::<tray::TrayEvent>();
+    std::thread::spawn(move || {
+        if let Err(err) = tray::watch(tray_tx) {
+            eprintln!("oh-shell tray: {err:#}");
+        }
+    });
+    let tray_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(tray_rx, move |event, (), _state| {
+            if let Event::Msg(tray_event) = event {
+                let _ = tray_feed.send(FeedMsg::TrayEvent(tray_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register tray feed: {e}"))?;
+
     event_loop
         .handle()
         .insert_source(feed_rx, |event, (), state| match event {
             Event::Msg(FeedMsg::NiriEvent) => refresh_niri_state(state),
+            Event::Msg(FeedMsg::TrayEvent(tray_event)) => state.handle_tray_event(tray_event),
             Event::Msg(FeedMsg::EventStreamEnded) => { /* compositor gone; keep last frame */ }
             Event::Closed => {}
         })
@@ -312,6 +334,53 @@ fn spawn_event_stream(tx: Sender<FeedMsg>) -> Result<()> {
 enum FeedMsg {
     NiriEvent,
     EventStreamEnded,
+    TrayEvent(tray::TrayEvent),
+}
+
+/// One left-click on a tray icon, routed to the activation worker.
+struct ActivateRequest {
+    service: String,
+    path: String,
+}
+
+/// Spawns the tray-activation worker and returns its request sender.
+///
+/// SNI `Activate` is a D-Bus call, so it runs on its own thread with its own
+/// blocking session connection: a click never touches the event loop, and a
+/// dead item or bus only costs one failed call. The worker reconnects lazily
+/// after a failure.
+fn spawn_tray_activator() -> std::sync::mpsc::Sender<ActivateRequest> {
+    let (tx, rx) = std::sync::mpsc::channel::<ActivateRequest>();
+    std::thread::spawn(move || {
+        let mut connection: Option<zbus::blocking::Connection> = None;
+        while let Ok(request) = rx.recv() {
+            let conn = match connection.take() {
+                Some(conn) => conn,
+                None => match zbus::blocking::Connection::session() {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        eprintln!("oh-shell tray: cannot connect to activate: {err:#}");
+                        continue;
+                    }
+                },
+            };
+            let result = conn.call_method(
+                Some(request.service.as_str()),
+                request.path.as_str(),
+                Some(tray::ITEM_INTERFACE),
+                "Activate",
+                &(0i32, 0i32),
+            );
+            match result {
+                Ok(_) => connection = Some(conn),
+                Err(err) => eprintln!(
+                    "oh-shell tray: Activate on {}{} failed: {err:#}",
+                    request.service, request.path
+                ),
+            }
+        }
+    });
+    tx
 }
 
 #[derive(Deserialize)]
@@ -471,6 +540,10 @@ struct Shell {
     last_focus: Option<u64>,
     /// Hit-test layout of the frame currently on screen.
     layout: Option<render::BarLayout>,
+    /// Live SNI tray items, in display order.
+    tray_items: Vec<tray::TrayItem>,
+    /// Request channel of the tray-activation worker (D-Bus off the loop).
+    tray_activator: std::sync::mpsc::Sender<ActivateRequest>,
 }
 
 impl Shell {
@@ -493,6 +566,33 @@ impl Shell {
             brightness: self.brightness,
             hover_hora: self.hover_hora,
             hover_button: self.hover_button,
+            tray: self
+                .tray_items
+                .iter()
+                .map(|item| render::TrayChip {
+                    key: item.key.clone(),
+                    icon_pixmaps: item.icon_pixmap.clone(),
+                    icon_name: item.icon_name.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Applies one SNI tray event and redraws (push-driven, like niri's).
+    fn handle_tray_event(&mut self, event: tray::TrayEvent) {
+        match event {
+            tray::TrayEvent::Started(items) => self.tray_items = items,
+            tray::TrayEvent::Added(item) | tray::TrayEvent::Updated(item) => {
+                match self.tray_items.iter_mut().find(|existing| existing.key == item.key) {
+                    Some(existing) => *existing = item,
+                    None => self.tray_items.push(item),
+                }
+            }
+            tray::TrayEvent::Removed(key) => self.tray_items.retain(|item| item.key != key),
+        }
+        self.dirty = true;
+        if !self.frame_pending {
+            self.draw();
         }
     }
 
@@ -628,6 +728,20 @@ impl Shell {
 
         if render::rect_contains(layout.time_pill, x, y) {
             self.set_popup_open(!self.popup_open);
+            return;
+        }
+        // Tray icons: left-click activates the SNI item off the event loop.
+        if let Some((_, key)) = layout
+            .tray_icons
+            .iter()
+            .find(|(rect, _)| render::rect_contains(*rect, x, y))
+        {
+            if let Some(item) = self.tray_items.iter().find(|item| &item.key == key) {
+                let _ = self.tray_activator.send(ActivateRequest {
+                    service: item.service.clone(),
+                    path: item.path.clone(),
+                });
+            }
             return;
         }
         if render::rect_contains(layout.ws_pill, x, y)

@@ -2,7 +2,8 @@
 #
 # This file is embedded into the binary (include_str! in src/theme.rs), so it
 # always describes the built-in look. It reproduces the F0 spike bar exactly:
-# a centered island cluster (workspaces | focused app | clock) in a 40px strip.
+# a centered island cluster (workspaces | focused app | clock | tray) in a
+# 40px strip.
 #
 # Everything here is declarative: tokens are theme values, [module.<id>]
 # declares a module, [[slot]] composes islands and [bar] holds geometry.
@@ -39,6 +40,10 @@ hide_empty = true
 type = "clock"
 format = "%H:%M"
 
+[module.tray]
+type = "tray"
+icon_size = 18
+
 [bar]
 height = 40
 gap = 10
@@ -53,3 +58,8 @@ modules = ["focused_app"]
 
 [[slot]]
 modules = ["clock"]
+
+# Rightmost island, like the QML bar (workspaces | app | clock | tray). An
+# empty tray hides its island, so the default look is unchanged without items.
+[[slot]]
+modules = ["tray"]

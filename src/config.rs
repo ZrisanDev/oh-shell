@@ -15,7 +15,7 @@
 //! rounded = true          # bool
 //!
 //! [module.clock]
-//! type = "clock"          # workspaces | clock | focused_app
+//! type = "clock"          # workspaces | clock | focused_app | tray
 //! format = "%H:%M"
 //! margin = "${token.pad * 2}"
 //!
@@ -291,6 +291,7 @@ pub enum ModuleKind {
     Workspaces,
     Clock,
     FocusedApp,
+    Tray,
 }
 
 impl ModuleKind {
@@ -299,6 +300,7 @@ impl ModuleKind {
             Self::Workspaces => "workspaces",
             Self::Clock => "clock",
             Self::FocusedApp => "focused_app",
+            Self::Tray => "tray",
         }
     }
 
@@ -307,12 +309,13 @@ impl ModuleKind {
             "workspaces" => Some(Self::Workspaces),
             "clock" => Some(Self::Clock),
             "focused_app" => Some(Self::FocusedApp),
+            "tray" => Some(Self::Tray),
             _ => None,
         }
     }
 
     fn valid_list() -> &'static str {
-        "workspaces, clock, focused_app"
+        "workspaces, clock, focused_app, tray"
     }
 }
 
@@ -1558,6 +1561,16 @@ modules = ["clock", "focus"]
         assert!(err.problem.contains("unknown type `analog`"), "{err}");
         assert!(err.problem.contains("workspaces, clock, focused_app"), "{err}");
         assert_eq!(err.path.as_deref(), Some("module.clock.type"));
+    }
+
+    #[test]
+    fn tray_module_type_and_params_are_accepted() {
+        let doc = parse_ok(
+            "[module.tray]\ntype = \"tray\"\nicon_size = 20\n\n[[slot]]\nmodules = [\"tray\"]\n",
+        );
+        assert_eq!(doc.modules["tray"].kind, ModuleKind::Tray);
+        assert_eq!(doc.modules["tray"].params["icon_size"], Expr::Lit(Lit::Num(20.0)));
+        assert_eq!(doc.slots, vec![Slot { modules: vec!["tray".into()] }]);
     }
 
     #[test]

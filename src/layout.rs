@@ -16,6 +16,13 @@ use std::fmt;
 use crate::config::{Document, EvalError, ModuleKind, Value};
 use crate::theme::{Rgba, Theme};
 
+/// Default tray icon edge in logical pixels (`icon_size` module param).
+pub const TRAY_ICON_SIZE: f32 = 18.0;
+/// Gap between tray icon slots.
+pub const TRAY_ICON_GAP: f32 = 6.0;
+/// Horizontal padding inside the tray island (each side).
+pub const TRAY_PADDING: f32 = 10.0;
+
 /// A rectangle in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -107,6 +114,8 @@ pub struct BarState {
     pub focused_app: Option<String>,
     /// The clock island's full text (for example "21:27  ·  vie 25 dic").
     pub clock_text: String,
+    /// Tray item identities in display order; empty hides the tray island.
+    pub tray: Vec<String>,
     /// When set, only workspaces on this output are shown.
     pub output: Option<String>,
 }
@@ -137,6 +146,12 @@ pub enum IslandItem {
         text: String,
         color: Rgba,
     },
+    /// One tray icon slot. `key` identifies the SNI item so the renderer can
+    /// resolve its icon and the bar can route clicks back to it.
+    Icon {
+        rect: Rect,
+        key: String,
+    },
 }
 
 impl IslandItem {
@@ -153,6 +168,10 @@ impl IslandItem {
                 rect: rect.translated(dx, dy),
                 text,
                 color,
+            },
+            Self::Icon { rect, key } => Self::Icon {
+                rect: rect.translated(dx, dy),
+                key,
             },
         }
     }
@@ -321,6 +340,63 @@ impl Module for FocusedAppModule {
     }
 }
 
+/// Tray: one square icon slot per SNI item, hidden when the tray is empty.
+#[derive(Clone, Debug)]
+pub struct TrayModule {
+    id: String,
+    icon_size: f32,
+}
+
+impl TrayModule {
+    pub fn new(id: impl Into<String>, icon_size: f32) -> Self {
+        Self { id: id.into(), icon_size }
+    }
+}
+
+impl Module for TrayModule {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Tray
+    }
+
+    fn content(
+        &self,
+        state: &BarState,
+        theme: &Theme,
+        _measure: &mut dyn TextMeasure,
+    ) -> Option<ModuleContent> {
+        let count = state.tray.len();
+        if count == 0 {
+            return None;
+        }
+        let size = self.icon_size;
+        let y = (theme.island.height - size) / 2.0;
+        let items = state
+            .tray
+            .iter()
+            .enumerate()
+            .map(|(index, key)| IslandItem::Icon {
+                rect: Rect::new(
+                    TRAY_PADDING + index as f32 * (size + TRAY_ICON_GAP),
+                    y,
+                    size,
+                    size,
+                ),
+                key: key.clone(),
+            })
+            .collect();
+        Some(ModuleContent {
+            width: count as f32 * size
+                + count.saturating_sub(1) as f32 * TRAY_ICON_GAP
+                + TRAY_PADDING * 2.0,
+            items,
+        })
+    }
+}
+
 /// The modules declared by a document, keyed by id.
 #[derive(Default)]
 pub struct ModuleSet {
@@ -355,6 +431,32 @@ impl ModuleSet {
                         None => true,
                     };
                     Box::new(FocusedAppModule::new(decl.id.clone(), hide_empty))
+                }
+                ModuleKind::Tray => {
+                    let icon_size = match decl.param(&ctx, "icon_size").map_err(LayoutError::Eval)? {
+                        Some(Value::Num(number)) if number.is_finite() && number >= 0.0 => {
+                            number as f32
+                        }
+                        Some(Value::Num(number)) => {
+                            return Err(LayoutError::InvalidParam {
+                                module: decl.id.clone(),
+                                param: "icon_size".to_string(),
+                                problem: format!(
+                                    "must be a non-negative number, found {number}"
+                                ),
+                            });
+                        }
+                        Some(other) => {
+                            return Err(LayoutError::ParamType {
+                                module: decl.id.clone(),
+                                param: "icon_size".to_string(),
+                                expected: "number",
+                                found: other.type_name(),
+                            });
+                        }
+                        None => TRAY_ICON_SIZE,
+                    };
+                    Box::new(TrayModule::new(decl.id.clone(), icon_size))
                 }
             };
             modules.insert(decl.id.clone(), module);
@@ -479,6 +581,11 @@ pub enum LayoutError {
         expected: &'static str,
         found: &'static str,
     },
+    InvalidParam {
+        module: String,
+        param: String,
+        problem: String,
+    },
 }
 
 impl fmt::Display for LayoutError {
@@ -487,6 +594,9 @@ impl fmt::Display for LayoutError {
             Self::Eval(err) => write!(f, "module evaluation failed: {err}"),
             Self::ParamType { module, param, expected, found } => {
                 write!(f, "module `{module}`: `{param}` must be a {expected}, found {found}")
+            }
+            Self::InvalidParam { module, param, problem } => {
+                write!(f, "module `{module}`: `{param}` {problem}")
             }
         }
     }
@@ -519,6 +629,7 @@ mod tests {
             ],
             focused_app: Some("Firefox".into()),
             clock_text: "21:27  ·  vie 25 dic".into(),
+            tray: Vec::new(),
             output: None,
         }
     }
@@ -654,6 +765,87 @@ mod tests {
         let islands = layout_bar(&doc, &theme, &state, BAR_WIDTH, &mut measure()).expect("layout");
         assert_eq!(islands.len(), 1);
         assert_eq!(islands[0].rect.width, 28.0);
+    }
+
+    const TRAY_DOC: &str = "[module.tray]\ntype = \"tray\"\n\n[[slot]]\nmodules = [\"tray\"]\n";
+
+    #[test]
+    fn tray_island_has_one_slot_per_icon_and_hides_when_empty() {
+        let doc = Document::parse(TRAY_DOC).expect("document");
+        let theme = default_theme().expect("theme");
+
+        let mut state = state();
+        let islands =
+            layout_bar(&doc, &theme, &state, BAR_WIDTH, &mut measure()).expect("layout");
+        assert!(islands.is_empty(), "an empty tray hides its island");
+
+        state.tray = vec!["a".into(), "b".into()];
+        let islands =
+            layout_bar(&doc, &theme, &state, BAR_WIDTH, &mut measure()).expect("layout");
+        assert_eq!(islands.len(), 1);
+        assert_eq!(ids(&islands), vec!["tray"]);
+        // Two 18px icons, one 6px gap and 10px padding on each side.
+        assert_eq!(islands[0].rect.width, 2.0 * 18.0 + 6.0 + 20.0);
+        assert_eq!(islands[0].rect.height, 30.0);
+
+        let icons: Vec<&IslandItem> = islands[0]
+            .items
+            .iter()
+            .filter(|item| matches!(item, IslandItem::Icon { .. }))
+            .collect();
+        assert_eq!(icons.len(), 2);
+        let IslandItem::Icon { rect, key } = icons[0] else {
+            unreachable!()
+        };
+        assert_eq!(key, "a");
+        assert_eq!(
+            *rect,
+            Rect::new(islands[0].rect.x + 10.0, 5.0 + (30.0 - 18.0) / 2.0, 18.0, 18.0)
+        );
+        let IslandItem::Icon { rect, key } = icons[1] else {
+            unreachable!()
+        };
+        assert_eq!(key, "b");
+        assert_eq!(rect.x, islands[0].rect.x + 10.0 + 18.0 + 6.0);
+    }
+
+    #[test]
+    fn tray_icon_size_is_configurable() {
+        let doc = Document::parse(
+            "[module.tray]\ntype = \"tray\"\nicon_size = 22\n\n[[slot]]\nmodules = [\"tray\"]\n",
+        )
+        .expect("document");
+        let theme = default_theme().expect("theme");
+        let mut state = state();
+        state.tray = vec!["a".into()];
+        let islands =
+            layout_bar(&doc, &theme, &state, BAR_WIDTH, &mut measure()).expect("layout");
+        assert_eq!(islands[0].rect.width, 22.0 + 20.0);
+        let IslandItem::Icon { rect, .. } = &islands[0].items[0] else {
+            panic!("expected a tray icon")
+        };
+        assert_eq!((rect.width, rect.height), (22.0, 22.0));
+        assert_eq!(rect.y, 5.0 + (30.0 - 22.0) / 2.0);
+    }
+
+    #[test]
+    fn bad_tray_icon_size_is_an_error() {
+        let doc = Document::parse(
+            "[module.tray]\ntype = \"tray\"\nicon_size = \"big\"\n\n[[slot]]\nmodules = [\"tray\"]\n",
+        )
+        .expect("document");
+        let theme = default_theme().expect("theme");
+        let err = layout_bar(&doc, &theme, &state(), BAR_WIDTH, &mut measure())
+            .expect_err("icon_size must be a number");
+        assert_eq!(
+            err,
+            LayoutError::ParamType {
+                module: "tray".into(),
+                param: "icon_size".into(),
+                expected: "number",
+                found: "string"
+            }
+        );
     }
 
     #[test]

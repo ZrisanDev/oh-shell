@@ -10,9 +10,10 @@
 //! rects can be unit tested without a compositor.
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, SwashCache};
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap};
+use tiny_skia::{Color, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
 
 use crate::config::{Document, ModuleKind};
+use crate::icons::{self, IconPixmap};
 use crate::layout::{self, IslandItem, IslandLayout, TextMeasure};
 use crate::raster::HintedRaster;
 use crate::theme::{self, Rgba, Theme, ThemeError};
@@ -126,6 +127,19 @@ pub struct BarModel {
     /// Pointer feedback for hover borders/rings.
     pub hover_hora: bool,
     pub hover_button: Option<usize>,
+    /// SNI tray icons, in display order.
+    pub tray: Vec<TrayChip>,
+}
+
+/// One tray icon to draw: the SNI item identity plus its icon sources.
+#[derive(Clone, Debug)]
+pub struct TrayChip {
+    /// Matches `TrayItem::key`; routes clicks back to the item.
+    pub key: String,
+    /// SNI `IconPixmap` bitmaps, already decoded to straight RGBA.
+    pub icon_pixmaps: Vec<IconPixmap>,
+    /// SNI `IconName`, used when no pixmap is available.
+    pub icon_name: String,
 }
 
 pub struct WsChip {
@@ -147,6 +161,8 @@ pub struct BarLayout {
     pub app_pill: Option<Rect>,
     /// The hora·fecha island — click target for the popout.
     pub time_pill: Rect,
+    /// Tray icon hit rects with the SNI item key, left to right.
+    pub tray_icons: Vec<(Rect, String)>,
     pub popup: Option<PopupLayout>,
 }
 
@@ -524,6 +540,7 @@ fn layout_frame(
             .collect(),
         focused_app: (!model.focused_app.is_empty()).then(|| model.focused_app.clone()),
         clock_text: clock_text(model),
+        tray: model.tray.iter().map(|chip| chip.key.clone()).collect(),
         output: None,
     };
 
@@ -542,6 +559,7 @@ fn layout_frame(
     let mut ws_pill = (0.0, 0.0, 0.0, 0.0);
     let mut app_pill = None;
     let mut time_pill = (0.0, 0.0, 0.0, 0.0);
+    let mut tray_icons = Vec::new();
     for island in &islands {
         let kinds = island_kinds(&config.document, island);
         let rect = rect_tuple(island.rect);
@@ -554,6 +572,11 @@ fn layout_frame(
         if kinds.contains(&ModuleKind::Clock) && time_pill.2 == 0.0 {
             time_pill = rect;
         }
+        for item in &island.items {
+            if let IslandItem::Icon { rect, key } = item {
+                tray_icons.push((rect_tuple(*rect), key.clone()));
+            }
+        }
     }
 
     let popup = if model.popup_open {
@@ -562,7 +585,7 @@ fn layout_frame(
         None
     };
 
-    (islands, BarLayout { ws_pill, app_pill, time_pill, popup })
+    (islands, BarLayout { ws_pill, app_pill, time_pill, tray_icons, popup })
 }
 
 fn layout_popup(bar_w: f32, engine: &mut TextEngine, model: &BarModel, time_pill: Rect) -> PopupLayout {
@@ -650,6 +673,18 @@ pub fn draw_bar(
                 IslandItem::Text { rect, text, color } => {
                     engine.draw_text(pixmap, text, rect.x * s, rect.y * s, spec, s, rgba(*color));
                 }
+                IslandItem::Icon { rect, key } => {
+                    let Some(chip) = model.tray.iter().find(|chip| chip.key == *key) else {
+                        continue;
+                    };
+                    let size_hint = (rect.width.min(rect.height) * s).round().max(1.0) as u32;
+                    let Some(icon) =
+                        icons::resolve(&chip.icon_pixmaps, &chip.icon_name, size_hint)
+                    else {
+                        continue;
+                    };
+                    draw_icon(pixmap, &icon, *rect, s);
+                }
             }
         }
     }
@@ -660,6 +695,29 @@ pub fn draw_bar(
     }
 
     layout
+}
+
+/// Draws a resolved tray icon scaled to fit `rect` (logical pixels) and
+/// centered in it. SNI icons come at arbitrary sizes, so the scale is the
+/// smaller of the two axis ratios and the aspect ratio is preserved.
+fn draw_icon(pixmap: &mut Pixmap, icon: &Pixmap, rect: layout::Rect, s: f32) {
+    let (x, y) = (rect.x * s, rect.y * s);
+    let (w, h) = (rect.width * s, rect.height * s);
+    let scale = (w / icon.width() as f32).min(h / icon.height() as f32);
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let dx = x + (w - icon.width() as f32 * scale) / 2.0;
+    let dy = y + (h - icon.height() as f32 * scale) / 2.0;
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
+    // tiny_skia fills the source-sized rect and applies `transform` to both the
+    // rect and the pattern, so the scale and the centering translate go into
+    // one transform anchored at the origin.
+    let transform = Transform::from_translate(dx, dy).pre_scale(scale, scale);
+    pixmap.draw_pixmap(0, 0, icon.as_ref(), &paint, transform, None);
 }
 
 fn draw_popup(
@@ -826,6 +884,7 @@ mod tests {
             brightness: 100.0,
             hover_hora: false,
             hover_button: None,
+            tray: Vec::new(),
         }
     }
 
@@ -1046,6 +1105,72 @@ mod tests {
         };
         assert_eq!(rect.x, islands[1].rect.x + theme.island.text_padding);
         assert_eq!(rect.y, 5.0 + (30.0 - theme.text.line_height) / 2.0);
+    }
+
+    fn tray_config() -> BarConfig {
+        let doc = Document::parse(
+            "[module.tray]\ntype = \"tray\"\n\n[[slot]]\nmodules = [\"tray\"]\n",
+        )
+        .expect("document");
+        BarConfig::new(doc).expect("config")
+    }
+
+    fn solid_icon(width: u32, height: u32, rgba: [u8; 4]) -> IconPixmap {
+        IconPixmap::new(width, height, rgba.repeat((width * height) as usize)).expect("icon")
+    }
+
+    #[test]
+    fn tray_icons_are_scaled_to_fit_their_slots() {
+        let config = tray_config();
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.tray = vec![TrayChip {
+            key: "update".into(),
+            // 4x8 source in an 18x18 slot: scale 2.25, 9x18 drawn, centered.
+            icon_pixmaps: vec![solid_icon(4, 8, [255, 0, 0, 255])],
+            icon_name: String::new(),
+        }];
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+
+        let (rect, key) = layout.tray_icons.first().expect("tray hit rect");
+        assert_eq!(key, "update");
+        let center = pixmap
+            .pixel((rect.0 + rect.2 / 2.0) as u32, (rect.1 + rect.3 / 2.0) as u32)
+            .expect("pixel");
+        assert_eq!([center.red(), center.green(), center.blue()], [255, 0, 0]);
+        assert_eq!(center.alpha(), 255);
+
+        // Aspect ratio preserved: the side margin is pill background.
+        let margin = pixmap
+            .pixel((rect.0 + 1.0) as u32, (rect.1 + rect.3 / 2.0) as u32)
+            .expect("pixel");
+        assert_eq!(
+            [margin.red(), margin.green(), margin.blue()],
+            [TOKYO_NIGHT.bg[0], TOKYO_NIGHT.bg[1], TOKYO_NIGHT.bg[2]]
+        );
+    }
+
+    #[test]
+    fn tray_items_without_an_icon_draw_nothing() {
+        let config = tray_config();
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.tray = vec![TrayChip {
+            key: "ghost".into(),
+            icon_pixmaps: Vec::new(),
+            icon_name: String::new(),
+        }];
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+        let (rect, _) = layout.tray_icons.first().expect("tray hit rect");
+        let center = pixmap
+            .pixel((rect.0 + rect.2 / 2.0) as u32, (rect.1 + rect.3 / 2.0) as u32)
+            .expect("pixel");
+        assert_eq!(
+            [center.red(), center.green(), center.blue()],
+            [TOKYO_NIGHT.bg[0], TOKYO_NIGHT.bg[1], TOKYO_NIGHT.bg[2]]
+        );
     }
 
     #[test]
