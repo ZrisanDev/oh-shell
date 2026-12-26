@@ -859,7 +859,7 @@ fn create_bar(
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct NiriWorkspace {
     #[serde(default)]
     idx: u32,
@@ -869,6 +869,8 @@ struct NiriWorkspace {
     output: String,
     #[serde(default, rename = "is_focused")]
     focused: bool,
+    #[serde(default)]
+    active_window_id: Option<u64>,
 }
 
 /// Maps typed workspaces to the bar's render model, sorted by idx (niri
@@ -882,10 +884,26 @@ fn workspace_chips_model(list: Vec<niri::Workspace>) -> Vec<NiriWorkspace> {
             name: ws.name,
             output: ws.output,
             focused: ws.is_focused,
+            active_window_id: ws.active_window_id,
         })
         .collect();
     chips.sort_by_key(|ws| ws.idx);
     chips
+}
+
+/// Focused app for ONE output: that output's focused workspace's active
+/// window, resolved through the windows map (F5 T4). `None` = the output
+/// shows no focused app right now (its focused workspace is empty).
+fn focused_app_for_output(
+    workspaces: &[NiriWorkspace],
+    windows: &std::collections::HashMap<u64, niri::Window>,
+    output_name: &str,
+) -> Option<String> {
+    let ws = workspaces
+        .iter()
+        .find(|ws| ws.output == output_name && ws.focused)?;
+    let id = ws.active_window_id?;
+    windows.get(&id).and_then(|win| win.app_id.clone())
 }
 
 /// One-time startup snapshot: workspaces + windows are queried once, then
@@ -1232,7 +1250,17 @@ impl Shell {
             .collect();
         render::BarModel {
             workspaces: local,
-            focused_app: pretty_app(&self.focused_app),
+            // Per-output focused app (T4): this output's focused workspace's
+            // active window. A compositor-choice bar (output unknown yet)
+            // keeps the global focused app.
+            focused_app: match output_name {
+                Some(name) => {
+                    focused_app_for_output(&self.workspaces, &self.windows, name)
+                        .map(|app| pretty_app(&app))
+                        .unwrap_or_default()
+                }
+                None => pretty_app(&self.focused_app),
+            },
             time_text: self.time_text.clone(),
             date_text: self.date_text.clone(),
             popup_open: self.popup_open,
@@ -2648,6 +2676,77 @@ fn tray_menu_enabled(document: &config::Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_app_derives_per_output() {
+        let workspaces = vec![
+            NiriWorkspace {
+                idx: 1,
+                name: None,
+                output: "DP-2".into(),
+                focused: true,
+                active_window_id: Some(8),
+            },
+            NiriWorkspace {
+                idx: 1,
+                name: None,
+                output: "HDMI-A-2".into(),
+                focused: true,
+                active_window_id: Some(2),
+            },
+        ];
+        let mut windows = std::collections::HashMap::new();
+        windows.insert(
+            8,
+            niri::Window {
+                id: 8,
+                title: Some("Brave".into()),
+                app_id: Some("brave-origin".into()),
+                pid: Some(1),
+                workspace_id: Some(1),
+                is_focused: true,
+                is_urgent: false,
+            },
+        );
+        windows.insert(
+            2,
+            niri::Window {
+                id: 2,
+                title: Some("Editor".into()),
+                app_id: Some("nvim".into()),
+                pid: Some(2),
+                workspace_id: Some(1),
+                is_focused: true,
+                is_urgent: false,
+            },
+        );
+        assert_eq!(
+            focused_app_for_output(&workspaces, &windows, "DP-2"),
+            Some("brave-origin".to_string())
+        );
+        assert_eq!(
+            focused_app_for_output(&workspaces, &windows, "HDMI-A-2"),
+            Some("nvim".to_string())
+        );
+        // The output's focused workspace is empty: no app, not another
+        // output's app.
+        let only_dp2: Vec<NiriWorkspace> = workspaces
+            .iter()
+            .filter(|ws| ws.output == "DP-2")
+            .cloned()
+            .collect();
+        assert_eq!(focused_app_for_output(&only_dp2, &windows, "HDMI-A-2"), None);
+        // A workspace whose active window is not in the map (closed race):
+        // no app rather than a stale one.
+        let dangling = vec![NiriWorkspace {
+            idx: 1,
+            name: None,
+            output: "DP-2".into(),
+            focused: true,
+            active_window_id: Some(999),
+        }];
+        assert_eq!(focused_app_for_output(&dangling, &windows, "DP-2"), None);
+    }
 
     #[test]
     fn workspace_chips_model_sorts_by_idx_and_maps_fields() {
