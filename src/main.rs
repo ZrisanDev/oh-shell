@@ -336,7 +336,10 @@ struct NiriFocusedWindow {
 /// like quickshell's collectors; niri IPC answers in a few ms).
 fn refresh_niri_state(state: &mut Shell) {
     if let Ok(output) = Command::new("niri").args(["msg", "--json", "workspaces"]).output() {
-        if let Ok(list) = serde_json::from_slice::<Vec<NiriWorkspace>>(&output.stdout) {
+        if let Ok(mut list) = serde_json::from_slice::<Vec<NiriWorkspace>>(&output.stdout) {
+            // niri reports workspaces in creation order; the bar shows them
+            // by index like the quickshell config did (slice().sort).
+            list.sort_by_key(|ws| ws.idx);
             state.workspaces = list;
         }
     }
