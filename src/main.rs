@@ -301,6 +301,7 @@ fn main() -> Result<()> {
         bar_output: None,
         workspaces: Vec::new(),
         focused_app: String::new(),
+        windows: std::collections::HashMap::new(),
         time_text: String::new(),
         date_text: String::new(),
         engine: render::TextEngine::new(),
@@ -416,7 +417,7 @@ fn main() -> Result<()> {
     if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
         state.popup_open = true;
     }
-    refresh_niri_state(&mut state);
+    snapshot_niri_state(&mut state);
     update_clock(&mut state);
 
     // Kept for surfaces created after startup: the tray menu popup.
@@ -429,7 +430,7 @@ fn main() -> Result<()> {
         .insert(event_loop.handle())
         .map_err(|e| anyhow::anyhow!("failed to register wayland source: {e}"))?;
 
-    // Push feed: any niri event re-queries workspaces + focused window.
+    // Push feed: typed niri events update state in place — no subprocess.
     let (feed_tx, feed_rx) = channel::<FeedMsg>();
     spawn_event_stream(feed_tx.clone())?;
 
@@ -468,7 +469,7 @@ fn main() -> Result<()> {
     event_loop
         .handle()
         .insert_source(feed_rx, |event, (), state| match event {
-            Event::Msg(FeedMsg::NiriEvent) => refresh_niri_state(state),
+            Event::Msg(FeedMsg::NiriEvent(event)) => apply_niri_event(state, event),
             Event::Msg(FeedMsg::TrayEvent(tray_event)) => state.handle_tray_event(tray_event),
             Event::Msg(FeedMsg::EventStreamEnded) => { /* compositor gone; keep last frame */ }
             Event::Closed => {}
@@ -648,8 +649,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Long-running `niri msg --json event-stream`; every compositor event is a
-/// push telling the bar that state may have changed.
+/// Long-running `niri msg --json event-stream`; each line parses into a
+/// typed event — unparseable lines and unknown event names are dropped.
 fn spawn_event_stream(tx: Sender<FeedMsg>) -> Result<()> {
     let mut child = Command::new("niri")
         .args(["msg", "--json", "event-stream"])
@@ -660,10 +661,13 @@ fn spawn_event_stream(tx: Sender<FeedMsg>) -> Result<()> {
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
-                if line.is_err() {
+                let Ok(line) = line else {
                     break;
-                }
-                if tx.send(FeedMsg::NiriEvent).is_err() {
+                };
+                let Some(event) = niri::parse_event(&line) else {
+                    continue;
+                };
+                if tx.send(FeedMsg::NiriEvent(event)).is_err() {
                     break; // bar closed; niri will see EOF and exit
                 }
             }
@@ -675,7 +679,7 @@ fn spawn_event_stream(tx: Sender<FeedMsg>) -> Result<()> {
 
 #[derive(Debug)]
 enum FeedMsg {
-    NiriEvent,
+    NiriEvent(niri::NiriEvent),
     EventStreamEnded,
     TrayEvent(tray::TrayEvent),
 }
@@ -844,52 +848,137 @@ struct NiriWorkspace {
     focused: bool,
 }
 
-#[derive(Deserialize)]
-struct NiriFocusedWindow {
-    #[serde(default)]
-    id: Option<u64>,
-    #[serde(default)]
-    app_id: Option<String>,
+/// Maps typed workspaces to the bar's render model, sorted by idx (niri
+/// reports creation order; the bar shows them by index like the quickshell
+/// config did). Pure so tests pin the ordering and the field mapping.
+fn workspace_chips_model(list: Vec<niri::Workspace>) -> Vec<NiriWorkspace> {
+    let mut chips: Vec<NiriWorkspace> = list
+        .into_iter()
+        .map(|ws| NiriWorkspace {
+            idx: u32::try_from(ws.idx).unwrap_or(0),
+            name: ws.name,
+            output: ws.output,
+            focused: ws.is_focused,
+        })
+        .collect();
+    chips.sort_by_key(|ws| ws.idx);
+    chips
 }
 
-/// Re-queries workspaces and the focused window from niri IPC (synchronous,
-/// like quickshell's collectors; niri IPC answers in a few ms).
-fn refresh_niri_state(state: &mut Shell) {
+/// One-time startup snapshot: workspaces + windows are queried once, then
+/// the typed event stream keeps state current with no subprocess (F5 S1).
+fn snapshot_niri_state(state: &mut Shell) {
     if let Ok(output) = Command::new("niri").args(["msg", "--json", "workspaces"]).output() {
-        if let Ok(mut list) = serde_json::from_slice::<Vec<NiriWorkspace>>(&output.stdout) {
-            // niri reports workspaces in creation order; the bar shows them
-            // by index like the quickshell config did (slice().sort).
-            list.sort_by_key(|ws| ws.idx);
-            state.workspaces = list;
+        if let Ok(list) = serde_json::from_slice::<Vec<niri::Workspace>>(&output.stdout) {
+            state.workspaces = workspace_chips_model(list);
         }
     }
-    if let Ok(output) = Command::new("niri").args(["msg", "--json", "focused-window"]).output() {
-        // `niri msg` answers `null` when no window is focused: like the
-        // quickshell config, an absent window must CLEAR the island, not keep
-        // the previous app name (stale text drawn over the bar).
-        match serde_json::from_slice::<Option<NiriFocusedWindow>>(&output.stdout) {
-            Ok(Some(win)) => {
-                state.focused_app = win.app_id.unwrap_or_default();
-                // Focus change closes the popout and the tray menu
-                // (quickshell behavior).
-                if win.id != state.last_focus {
-                    if state.last_focus.is_some() && state.popup_open {
-                        state.set_popup_open(false);
-                    }
-                    state.close_menu();
-                    state.last_focus = win.id;
-                }
+    if let Ok(output) = Command::new("niri").args(["msg", "--json", "windows"]).output() {
+        if let Ok(windows) = serde_json::from_slice::<Vec<niri::Window>>(&output.stdout) {
+            state.windows = windows.into_iter().map(|win| (win.id, win)).collect();
+            // Startup authority: the window niri marks focused.
+            state.last_focus = state
+                .windows
+                .iter()
+                .find(|(_, win)| win.is_focused)
+                .map(|(id, _)| *id);
+            state.focused_app = state
+                .last_focus
+                .and_then(|id| state.windows.get(&id))
+                .and_then(|win| win.app_id.clone())
+                .unwrap_or_default();
+        }
+    }
+    state.dirty = true;
+    if !state.frame_pending {
+        state.draw();
+    }
+}
+
+/// Applies one typed niri event to the bar state: no subprocess, no
+/// re-query — each event carries everything needed (F5 S1). Events the bar
+/// does not render yet (urgency chips, layouts, hotplug) are ignored here
+/// and wired by later tasks.
+fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
+    match event {
+        niri::NiriEvent::WorkspacesChanged(list) => {
+            state.workspaces = workspace_chips_model(list);
+        }
+        niri::NiriEvent::WindowsChanged(windows) => {
+            state.windows = windows.into_iter().map(|win| (win.id, win)).collect();
+            state.focused_app = state
+                .last_focus
+                .and_then(|id| state.windows.get(&id))
+                .and_then(|win| win.app_id.clone())
+                .unwrap_or_default();
+        }
+        niri::NiriEvent::WindowOpenedOrUpdated(win) => {
+            let focused_update = state.last_focus == Some(win.id);
+            let app = win.app_id.clone();
+            state.windows.insert(win.id, win);
+            if focused_update {
+                state.focused_app = app.unwrap_or_default();
             }
-            Ok(None) => {
+        }
+        niri::NiriEvent::WindowClosed { id } => {
+            state.windows.remove(&id);
+            if state.last_focus == Some(id) {
+                // The focused window is gone: clear the island (never keep
+                // stale text) and close the popout/menu, like a focus change.
                 state.focused_app = String::new();
-                if state.last_focus.is_some() && state.popup_open {
+                if state.popup_open {
                     state.set_popup_open(false);
                 }
                 state.close_menu();
                 state.last_focus = None;
             }
-            Err(_) => {}
         }
+        niri::NiriEvent::WindowFocusChanged(id) => {
+            apply_focus_change(state, id);
+            return; // the focus path owns its own draw
+        }
+        niri::NiriEvent::WorkspaceUrgencyChanged { .. }
+        | niri::NiriEvent::KeyboardLayoutsChanged(_)
+        | niri::NiriEvent::FocusedOutputChanged(_)
+        | niri::NiriEvent::OutputsChanged(_) => {}
+    }
+    state.dirty = true;
+    if !state.frame_pending {
+        state.draw();
+    }
+}
+
+/// WindowFocusChanged: derives the focused-app island from the windows map.
+/// A focus event naming a window we have never seen triggers one snapshot
+/// as a rare recovery valve — the stream normally delivers
+/// WindowOpenedOrUpdated first. `niri` answers null when no window is
+/// focused: like the quickshell config, an absent window must CLEAR the
+/// island, not keep the previous app name (stale text over the bar).
+fn apply_focus_change(state: &mut Shell, id: Option<u64>) {
+    let known = match id {
+        None => true,
+        Some(wid) => state.windows.contains_key(&wid),
+    };
+    if !known {
+        snapshot_niri_state(state);
+        if let Some(wid) = id {
+            if !state.windows.contains_key(&wid) {
+                return; // still unknown: keep whatever the snapshot derived
+            }
+        }
+    }
+    state.focused_app = id
+        .and_then(|wid| state.windows.get(&wid))
+        .and_then(|win| win.app_id.clone())
+        .unwrap_or_default();
+    if id != state.last_focus {
+        // Focus change closes the popout and the tray menu
+        // (quickshell behavior).
+        if state.last_focus.is_some() && state.popup_open {
+            state.set_popup_open(false);
+        }
+        state.close_menu();
+        state.last_focus = id;
     }
     state.dirty = true;
     if !state.frame_pending {
@@ -1004,6 +1093,9 @@ struct Shell {
     bar_output: Option<String>,
     workspaces: Vec<NiriWorkspace>,
     focused_app: String,
+    /// Windows known from the niri event stream, keyed by id; the source
+    /// for the focused-app island (F5 S1).
+    windows: std::collections::HashMap<u64, niri::Window>,
     time_text: String,
     date_text: String,
     engine: render::TextEngine,
@@ -2386,6 +2478,42 @@ fn tray_menu_enabled(document: &config::Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_chips_model_sorts_by_idx_and_maps_fields() {
+        let list = vec![
+            niri::Workspace {
+                id: 9,
+                idx: 2,
+                name: Some("dev".into()),
+                output: "DP-2".into(),
+                is_urgent: false,
+                is_active: false,
+                is_focused: true,
+                active_window_id: None,
+            },
+            niri::Workspace {
+                id: 7,
+                idx: 1,
+                name: None,
+                output: "HDMI-A-2".into(),
+                is_urgent: false,
+                is_active: true,
+                is_focused: false,
+                active_window_id: None,
+            },
+        ];
+        let chips = workspace_chips_model(list);
+        assert_eq!(chips.len(), 2);
+        // niri reports creation order; the bar shows by idx.
+        assert_eq!(chips[0].idx, 1);
+        assert_eq!(chips[0].output, "HDMI-A-2");
+        assert_eq!(chips[0].name, None);
+        assert!(!chips[0].focused);
+        assert_eq!(chips[1].idx, 2);
+        assert_eq!(chips[1].name.as_deref(), Some("dev"));
+        assert!(chips[1].focused);
+    }
 
     #[test]
     fn tray_menu_popup_defaults_on_and_can_be_disabled() {
