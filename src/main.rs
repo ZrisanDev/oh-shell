@@ -1129,7 +1129,7 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
             let title = focused.and_then(|win| win.title.clone());
             set_focused_app(state, app, title);
         }
-        niri::NiriEvent::WindowOpenedOrUpdated(win) => {
+        niri::NiriEvent::WindowOpenedOrChanged(win) => {
             let focused_update = state.last_focus == Some(win.id);
             if focused_update {
                 set_focused_app(state, win.app_id.clone(), win.title.clone());
@@ -1151,7 +1151,7 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
         }
         niri::NiriEvent::WindowLayoutsChanged(changes) => {
             // Tile resizes carry no window object: patch the layout in place.
-            // Unknown ids skip — a WindowOpenedOrUpdated brings the window.
+            // Unknown ids skip — a WindowOpenedOrChanged brings the window.
             for (id, layout) in changes {
                 if let Some(win) = state.windows.get_mut(&id) {
                     win.layout = Some(layout);

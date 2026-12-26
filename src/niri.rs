@@ -84,7 +84,10 @@ pub enum NiriEvent {
         active_window_id: Option<u64>,
     },
     WindowsChanged(Vec<Window>),
-    WindowOpenedOrUpdated(Window),
+    /// A window opened or CHANGED (title, app_id, focus…). niri ≤25.x
+    /// named it WindowOpenedOrUpdated; 26.04+ WindowOpenedOrChanged —
+    /// both are parsed (title changes arrive ONLY through this event).
+    WindowOpenedOrChanged(Window),
     WindowClosed { id: u64 },
     WindowFocusChanged(Option<u64>),
     /// Layout-only updates: [window_id, layout] pairs (fires on tile
@@ -109,7 +112,7 @@ struct WindowsChangedPayload {
 }
 
 #[derive(Deserialize)]
-struct WindowOpenedOrUpdatedPayload {
+struct WindowOpenedOrChangedPayload {
     #[serde(default)]
     window: Option<Window>,
 }
@@ -205,9 +208,9 @@ pub fn parse_event(line: &str) -> Option<NiriEvent> {
             let p: WindowsChangedPayload = serde_json::from_value(payload.clone()).ok()?;
             Some(NiriEvent::WindowsChanged(p.windows))
         }
-        "WindowOpenedOrUpdated" => {
-            let p: WindowOpenedOrUpdatedPayload = serde_json::from_value(payload.clone()).ok()?;
-            Some(NiriEvent::WindowOpenedOrUpdated(p.window?))
+        "WindowOpenedOrChanged" | "WindowOpenedOrUpdated" => {
+            let p: WindowOpenedOrChangedPayload = serde_json::from_value(payload.clone()).ok()?;
+            Some(NiriEvent::WindowOpenedOrChanged(p.window?))
         }
         "WindowClosed" => {
             let p: IdPayload = serde_json::from_value(payload.clone()).ok()?;
@@ -329,12 +332,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_window_opened_or_updated() {
-        let line = r#"{"WindowOpenedOrUpdated":{"window":{"id":9,"title":"nvim","app_id":"nvim","pid":100,"workspace_id":1,"is_focused":true,"is_floating":false,"is_urgent":false}}}"#;
-        let Some(NiriEvent::WindowOpenedOrUpdated(win)) = parse_event(line) else {
-            panic!("expected WindowOpenedOrUpdated");
+    fn parses_window_opened_or_changed_both_names() {
+        // niri 26.04 verbatim (live capture): the name changed from
+        // WindowOpenedOrUpdated — title changes arrive ONLY through this
+        // event, so the old name must keep parsing for older niris.
+        let new_line = r#"{"WindowOpenedOrChanged":{"window":{"id":9,"title":"TITLE_B","app_id":"kitty","pid":7,"workspace_id":1,"is_focused":true,"is_floating":false,"is_urgent":false}}}"#;
+        let Some(NiriEvent::WindowOpenedOrChanged(win)) = parse_event(new_line) else {
+            panic!("expected WindowOpenedOrChanged");
         };
         assert_eq!(win.id, 9);
+        assert_eq!(win.title.as_deref(), Some("TITLE_B"));
+
+        let old_line = r#"{"WindowOpenedOrUpdated":{"window":{"id":9,"title":"nvim","app_id":"nvim","pid":100,"workspace_id":1,"is_focused":true,"is_floating":false,"is_urgent":false}}}"#;
+        let Some(NiriEvent::WindowOpenedOrChanged(win)) = parse_event(old_line) else {
+            panic!("expected WindowOpenedOrUpdated alias");
+        };
         assert_eq!(win.app_id.as_deref(), Some("nvim"));
     }
 
