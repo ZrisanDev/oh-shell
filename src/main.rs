@@ -280,6 +280,7 @@ fn main() -> Result<()> {
         bars: Vec::new(),
         active_bar: 0,
         popup_bar: 0,
+        auto_hide_enabled: false,
         scale,
         exit_requested: false,
         workspaces: Vec::new(),
@@ -875,6 +876,7 @@ fn create_bar(
         height: bar_height,
         dirty: true,
         frame_pending: false,
+        auto_hidden: false,
         layout: None,
     });
     Ok(())
@@ -920,6 +922,15 @@ fn workspace_chips_model(list: Vec<niri::Workspace>) -> Vec<NiriWorkspace> {
         .collect();
     chips.sort_by_key(|ws| ws.idx);
     chips
+}
+
+/// F6 auto-hide rule: the bar hides when its output's focused window's
+/// tile spans ≥95% of the workspace view width (gaps eat a few pixels).
+fn auto_hide_wanted(tile_width: Option<f64>, workspace_width: f64) -> bool {
+    match tile_width {
+        Some(w) => workspace_width > 0.0 && w >= workspace_width * 0.95,
+        None => false,
+    }
 }
 
 /// Focused app for ONE output: that output's focused workspace's active
@@ -1013,6 +1024,15 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
         | niri::NiriEvent::KeyboardLayoutsChanged(_)
         | niri::NiriEvent::FocusedOutputChanged(_)
         | niri::NiriEvent::OutputsChanged(_) => {}
+    }
+    // Auto-hide is driven by the same typed events as everything else.
+    let count = state.bars.len();
+    let mut auto_changed = false;
+    for idx in 0..count {
+        auto_changed |= state.update_auto_hidden(idx);
+    }
+    if auto_changed {
+        state.dirty_all();
     }
     state.dirty_all();
     if !state.any_frame_pending() {
@@ -1161,6 +1181,8 @@ struct BarState {
     dirty: bool,
     /// A wl_callback frame request is waiting for the compositor's answer.
     frame_pending: bool,
+    /// F6 auto-hide: the bar is collapsed to the reveal strip.
+    auto_hidden: bool,
     /// Hit-test layout of the frame currently on screen.
     layout: Option<render::BarLayout>,
 }
@@ -1175,6 +1197,8 @@ struct Shell {
     active_bar: usize,
     /// Bar a popout or the settings panel was opened on.
     popup_bar: usize,
+    /// F6 auto-hide master switch, from `[behavior] auto_hide` (default off).
+    auto_hide_enabled: bool,
     /// The compositor closed the last layer surface; the loop should exit.
     exit_requested: bool,
 
@@ -1624,6 +1648,57 @@ impl Shell {
             bar.layer.set_size(0, h);
             bar.layer.commit();
         }
+    }
+
+    /// Recomputes one bar's auto-hidden state from its output's focused
+    /// window (F6 T2). Suppressed while the popout or the settings panel
+    /// is open on that bar. Returns true when the state changed.
+    fn update_auto_hidden(&mut self, idx: usize) -> bool {
+        if !self.auto_hide_enabled {
+            return false;
+        }
+        let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
+        let want = if suppressed {
+            false
+        } else {
+            let (output_name, bar_width) = match self.bars.get(idx) {
+                Some(bar) => (bar.output_name.clone(), bar.width),
+                None => return false,
+            };
+            // Focused window of this output's focused workspace.
+            let tile_width = output_name
+                .as_deref()
+                .and_then(|name| {
+                    self.workspaces
+                        .iter()
+                        .find(|ws| ws.output == name && ws.focused)
+                })
+                .and_then(|ws| ws.active_window_id)
+                .and_then(|id| self.windows.get(&id))
+                .and_then(|win| win.layout.as_ref())
+                .and_then(|l| l.tile_size)
+                .map(|(w, _)| w);
+            let workspace_width = match self.bars.get(idx).and_then(|bar| bar.output.as_ref()) {
+                Some(output) => self
+                    .output_state
+                    .info(output)
+                    .and_then(|info| info.logical_size)
+                    .map(|(w, _)| w as f64)
+                    .unwrap_or(bar_width as f64),
+                None => bar_width as f64,
+            };
+            auto_hide_wanted(tile_width, workspace_width)
+        };
+        let changed = match self.bars.get(idx) {
+            Some(bar) => bar.auto_hidden != want,
+            None => false,
+        };
+        if changed {
+            if let Some(bar) = self.bars.get_mut(idx) {
+                bar.auto_hidden = want;
+            }
+        }
+        changed
     }
 
     fn handle_move(&mut self, x: f32, y: f32) {
@@ -2754,6 +2829,16 @@ fn tray_menu_enabled(document: &config::Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_hide_rule_matches_full_width_tiles() {
+        assert!(auto_hide_wanted(Some(1440.0), 1440.0));
+        assert!(auto_hide_wanted(Some(1424.0), 1440.0)); // gaps eat a few px
+        assert!(!auto_hide_wanted(Some(1080.0), 1440.0)); // 3/4 column
+        assert!(!auto_hide_wanted(Some(720.0), 1440.0));
+        assert!(!auto_hide_wanted(None, 1440.0)); // no tile info: show
+        assert!(!auto_hide_wanted(Some(1440.0), 0.0)); // no size yet: show
+    }
 
     #[test]
     fn focused_app_derives_per_output() {
