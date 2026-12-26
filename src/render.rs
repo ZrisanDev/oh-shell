@@ -15,6 +15,7 @@ use tiny_skia::{Color, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, T
 use crate::config::{Document, ModuleKind};
 use crate::icons::{self, IconPixmap};
 use crate::layout::{self, IslandItem, IslandLayout, TextMeasure};
+use crate::notifications::{Notification, Urgency};
 use crate::raster::HintedRaster;
 use crate::theme::{self, Rgba, Theme, ThemeError};
 
@@ -720,6 +721,197 @@ fn draw_icon(pixmap: &mut Pixmap, icon: &Pixmap, rect: layout::Rect, s: f32) {
     pixmap.draw_pixmap(0, 0, icon.as_ref(), &paint, transform, None);
 }
 
+/// Banner width in logical pixels: 280px of text plus 12px padding each side.
+pub const BANNER_WIDTH: f32 = 304.0;
+/// Upper bound used to size the banner shm pool.
+pub const BANNER_MAX_HEIGHT: u32 = 256;
+const BANNER_PADDING: f32 = 12.0;
+const BANNER_ICON: f32 = 24.0;
+const BANNER_GAP: f32 = 8.0;
+const BANNER_TEXT_WIDTH: f32 = 280.0;
+const BANNER_RADIUS: f32 = 12.0;
+
+/// Geometry of one banner frame, produced before drawing so the caller can
+/// size its layer surface.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BannerLayout {
+    pub width: u32,
+    pub height: u32,
+    /// Icon box in logical pixels, when an icon name is available.
+    pub icon: Option<Rect>,
+    /// Wrapped summary lines.
+    pub summary: Vec<String>,
+    /// Wrapped body lines.
+    pub body: Vec<String>,
+    pub summary_origin: (f32, f32),
+    pub body_origin: (f32, f32),
+}
+
+/// Wraps `text` to `max_width`, honouring explicit newlines and hard-splitting
+/// a single word that cannot fit.
+fn wrap_text(
+    engine: &mut TextEngine,
+    text: &str,
+    max_width: f32,
+    spec: TextSpec,
+    scale: f32,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        if paragraph.trim().is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if engine.measure(&candidate, spec, scale) <= max_width {
+                line = candidate;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            if engine.measure(word, spec, scale) <= max_width {
+                line = word.to_string();
+                continue;
+            }
+            // A single word wider than the banner: split it by characters.
+            let mut chunk = String::new();
+            for ch in word.chars() {
+                let mut candidate = chunk.clone();
+                candidate.push(ch);
+                if !chunk.is_empty() && engine.measure(&candidate, spec, scale) > max_width {
+                    lines.push(std::mem::take(&mut chunk));
+                }
+                chunk.push(ch);
+            }
+            line = chunk;
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Computes the banner size and wrapped text for `notification`.
+pub fn banner_layout(
+    engine: &mut TextEngine,
+    notification: &Notification,
+    theme: &Theme,
+) -> BannerLayout {
+    let spec = TextSpec::from_theme(theme);
+    let has_icon = !notification.icon_name().is_empty();
+    let summary_width = if has_icon {
+        BANNER_TEXT_WIDTH - BANNER_ICON - BANNER_GAP
+    } else {
+        BANNER_TEXT_WIDTH
+    };
+    let summary = wrap_text(engine, &notification.summary, summary_width, spec, 1.0);
+    let body = if notification.body.trim().is_empty() {
+        Vec::new()
+    } else {
+        wrap_text(engine, &notification.body, BANNER_TEXT_WIDTH, spec, 1.0)
+    };
+
+    let line = theme.text.line_height;
+    let summary_height = summary.len() as f32 * line;
+    let row_height = summary_height.max(if has_icon { BANNER_ICON } else { 0.0 });
+    let body_height = if body.is_empty() {
+        0.0
+    } else {
+        4.0 + body.len() as f32 * line
+    };
+    let height = BANNER_PADDING * 2.0 + row_height + body_height;
+
+    let icon = has_icon.then(|| {
+        (
+            BANNER_PADDING,
+            BANNER_PADDING + (row_height - BANNER_ICON) / 2.0,
+            BANNER_ICON,
+            BANNER_ICON,
+        )
+    });
+    let summary_x = BANNER_PADDING + if has_icon { BANNER_ICON + BANNER_GAP } else { 0.0 };
+    let summary_y = BANNER_PADDING + (row_height - summary_height) / 2.0;
+    let body_y = BANNER_PADDING + row_height + if body.is_empty() { 0.0 } else { 4.0 };
+
+    BannerLayout {
+        width: BANNER_WIDTH as u32,
+        height: height.ceil() as u32,
+        icon,
+        summary,
+        body,
+        summary_origin: (summary_x, summary_y),
+        body_origin: (BANNER_PADDING, body_y),
+    }
+}
+
+/// Draws the notification banner on a transparent canvas (top-right layer
+/// surface). Returns the layout used, so the caller can hit-test if needed.
+pub fn draw_banner(
+    pixmap: &mut Pixmap,
+    engine: &mut TextEngine,
+    notification: &Notification,
+    theme: &Theme,
+    scale: f32,
+) -> BannerLayout {
+    let s = scale;
+    let layout = banner_layout(engine, notification, theme);
+    let spec = TextSpec::from_theme(theme);
+    let width = layout.width as f32 * s;
+    let height = layout.height as f32 * s;
+    let border = match notification.urgency {
+        Urgency::Critical => rgba(theme.accent),
+        _ => rgba(theme.hover),
+    };
+    fill_rounded(pixmap, 0.0, 0.0, width, height, BANNER_RADIUS * s, border);
+    fill_rounded(
+        pixmap,
+        s,
+        s,
+        width - 2.0 * s,
+        height - 2.0 * s,
+        (BANNER_RADIUS - 1.0) * s,
+        rgba(theme.bg),
+    );
+
+    if let Some((x, y, w, h)) = layout.icon {
+        if let Some(icon) = icons::resolve(&[], notification.icon_name(), (BANNER_ICON * s) as u32) {
+            draw_icon(pixmap, &icon, layout::Rect::new(x, y, w, h), s);
+        }
+    }
+
+    for (i, line) in layout.summary.iter().enumerate() {
+        let y = layout.summary_origin.1 + i as f32 * theme.text.line_height;
+        engine.draw_text(
+            pixmap,
+            line,
+            layout.summary_origin.0 * s,
+            y * s,
+            spec,
+            s,
+            rgba(theme.accent),
+        );
+    }
+    for (i, line) in layout.body.iter().enumerate() {
+        let y = layout.body_origin.1 + i as f32 * theme.text.line_height;
+        engine.draw_text(
+            pixmap,
+            line,
+            layout.body_origin.0 * s,
+            y * s,
+            spec,
+            s,
+            rgba(theme.fg),
+        );
+    }
+    layout
+}
+
 fn draw_popup(
     pixmap: &mut Pixmap,
     engine: &mut TextEngine,
@@ -1171,6 +1363,87 @@ mod tests {
             [center.red(), center.green(), center.blue()],
             [TOKYO_NIGHT.bg[0], TOKYO_NIGHT.bg[1], TOKYO_NIGHT.bg[2]]
         );
+    }
+
+    fn notification(body: &str, icon: &str) -> Notification {
+        Notification {
+            id: 7,
+            app_name: "Test App".into(),
+            app_icon: icon.into(),
+            summary: "Build finished".into(),
+            body: body.into(),
+            urgency: Urgency::Normal,
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn banner_wraps_a_long_body_at_the_text_width() {
+        let mut engine = TextEngine::new();
+        let theme = config().theme;
+        let long = "a fairly long notification body that should wrap ".repeat(8);
+        let mut no_icon = notification(&long, "");
+        no_icon.app_name.clear();
+        let layout = banner_layout(&mut engine, &no_icon, &theme);
+
+        assert_eq!(layout.width, BANNER_WIDTH as u32);
+        assert!(layout.body.len() > 1, "body should wrap: {:?}", layout.body);
+        assert!(layout.height > theme.text.line_height as u32);
+        assert_eq!(layout.icon, None);
+        // Every wrapped line fits the 280px text column.
+        let spec = TextSpec::from_theme(&theme);
+        for line in &layout.body {
+            assert!(
+                engine.measure(line, spec, 1.0) <= BANNER_TEXT_WIDTH + 0.5,
+                "line too wide: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn banner_reserves_icon_space_and_grows_with_content() {
+        let mut engine = TextEngine::new();
+        let theme = config().theme;
+        let short = banner_layout(&mut engine, &notification("", "dialog-information"), &theme);
+        let long = banner_layout(
+            &mut engine,
+            &notification(&"word ".repeat(80), "dialog-information"),
+            &theme,
+        );
+        assert!(short.icon.is_some());
+        assert!(short.summary_origin.0 > BANNER_PADDING);
+        assert!(long.height > short.height);
+    }
+
+    #[test]
+    fn banner_draws_background_and_text() {
+        let mut engine = TextEngine::new();
+        let theme = config().theme;
+        let notification = notification(&"body text that is drawn".repeat(4), "");
+        let layout = banner_layout(&mut engine, &notification, &theme);
+        let mut pixmap = Pixmap::new(layout.width, layout.height).expect("pixmap");
+        draw_banner(&mut pixmap, &mut engine, &notification, &theme, 1.0);
+
+        // Inside the rounded panel: the Tokyo Night background.
+        let bg = pixmap.pixel(5, layout.height / 2).expect("pixel");
+        assert_eq!(
+            [bg.red(), bg.green(), bg.blue()],
+            [theme.bg.r, theme.bg.g, theme.bg.b]
+        );
+        // Some non-background pixels exist where the text was drawn.
+        let mut ink = 0;
+        for y in 0..layout.height {
+            for x in 0..layout.width {
+                let p = pixmap.pixel(x, y).expect("pixel");
+                if p.alpha() > 0
+                    && [p.red(), p.green(), p.blue()] != [theme.bg.r, theme.bg.g, theme.bg.b]
+                    && [p.red(), p.green(), p.blue()] != [theme.hover.r, theme.hover.g, theme.hover.b]
+                {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 20, "expected banner text pixels, got {ink}");
     }
 
     #[test]

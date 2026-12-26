@@ -10,6 +10,7 @@
 mod config;
 mod icons;
 mod layout;
+mod notifications;
 mod render;
 
 mod raster;
@@ -50,7 +51,7 @@ use smithay_client_toolkit::{
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-    Connection, QueueHandle,
+    Connection, Proxy, QueueHandle,
 };
 
 /// Left mouse button (linux input-event-codes).
@@ -75,50 +76,62 @@ fn default_document() -> config::Document {
     theme::default_document().expect("embedded default config parses")
 }
 
+fn default_config_pair() -> (config::Document, theme::NotificationsConfig) {
+    theme::parse_source(theme::DEFAULT_CONFIG).expect("embedded default config parses")
+}
+
 /// Parses an already-read config source, falling back to the default on any
 /// parse error: a user file must never take the bar down.
-fn document_from_source(source: Option<&str>) -> config::Document {
+fn document_from_source(
+    source: Option<&str>,
+) -> (config::Document, theme::NotificationsConfig) {
     let Some(source) = source else {
-        return default_document();
+        return default_config_pair();
     };
-    match config::Document::parse(source) {
-        Ok(document) => document,
+    match theme::parse_source(source) {
+        Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("oh-shell: invalid config: {err}; using the built-in config");
-            default_document()
+            default_config_pair()
         }
     }
+}
+
+fn default_bar_config() -> render::BarConfig {
+    let (document, notifications) = default_config_pair();
+    let mut config =
+        render::BarConfig::new(document).expect("the embedded default config resolves");
+    config.theme.notifications = notifications;
+    config
 }
 
 /// Resolves the bar config from `OH_SHELL_CONFIG` when set, else the
 /// embedded default. Broken files (unreadable, invalid TOML, bad theme or
 /// module parameters) warn on stderr and fall back instead of failing.
 fn load_bar_config() -> render::BarConfig {
-    let document = match std::env::var("OH_SHELL_CONFIG") {
+    let source = match std::env::var("OH_SHELL_CONFIG") {
         Ok(path) => match std::fs::read_to_string(&path) {
-            Ok(source) => document_from_source(Some(&source)),
+            Ok(source) => Some(source),
             Err(err) => {
                 eprintln!("oh-shell: cannot read {path}: {err}; using the built-in config");
-                default_document()
+                None
             }
         },
-        Err(_) => default_document(),
+        Err(_) => None,
     };
+    let (document, notifications) = document_from_source(source.as_deref());
 
-    let fallback = || {
-        render::BarConfig::new(default_document())
-            .expect("the embedded default config resolves")
-    };
-    let config = match render::BarConfig::new(document) {
+    let mut config = match render::BarConfig::new(document) {
         Ok(config) => config,
         Err(err) => {
             eprintln!("oh-shell: invalid theme: {err}; using the built-in config");
-            return fallback();
+            return default_bar_config();
         }
     };
+    config.theme.notifications = notifications;
     if let Err(err) = layout::ModuleSet::from_document(&config.document) {
         eprintln!("oh-shell: invalid modules: {err}; using the built-in config");
-        return fallback();
+        return default_bar_config();
     }
     config
 }
@@ -188,6 +201,11 @@ fn main() -> Result<()> {
         layout: None,
         tray_items: Vec::new(),
         tray_activator: spawn_tray_activator(),
+        banner_layer: None,
+        banner_pool: None,
+        banner: None,
+        banner_configured: None,
+        notification_commands: None,
     };
 
     // Discover outputs first so the bar can be pinned to one screen
@@ -228,6 +246,34 @@ fn main() -> Result<()> {
     real_layer.commit();
     state.layer = real_layer; // drops the uncommitted placeholder
 
+    // Notification banner: a second, simpler layer surface, created only when
+    // the opt-in gate is on. It stays uncommitted until a notification arrives.
+    if state.bar_config.theme.notifications.enabled {
+        let banner_surface = compositor.create_surface(&qh);
+        let banner_layer = layer_shell.create_layer_surface(
+            &qh,
+            banner_surface,
+            Layer::Top,
+            Some("oh-shell-notification"),
+            chosen.as_ref(),
+        );
+        banner_layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+        banner_layer.set_margin(8, 8, 8, 8);
+        banner_layer.set_exclusive_zone(-1);
+        banner_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        state.banner_layer = Some(banner_layer);
+
+        let pool_size = render::BANNER_WIDTH as usize
+            * render::BANNER_MAX_HEIGHT as usize
+            * 4
+            * 2
+            * scale as usize;
+        match SlotPool::new(pool_size, &state.shm) {
+            Ok(pool) => state.banner_pool = Some(pool),
+            Err(err) => eprintln!("oh-shell notifications: cannot create banner pool: {err}"),
+        }
+    }
+
     // Initial data load, like quickshell's triggeredOnStart handlers.
     if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
         state.popup_open = true;
@@ -261,6 +307,20 @@ fn main() -> Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("failed to register tray feed: {e}"))?;
+
+    // Notification daemon: the D-Bus service only starts when the gate is on.
+    if state.bar_config.theme.notifications.enabled {
+        let (notification_tx, notification_rx) = channel::<notifications::NotificationEvent>();
+        state.notification_commands = Some(notifications::spawn(notification_tx));
+        event_loop
+            .handle()
+            .insert_source(notification_rx, |event, (), state| {
+                if let Event::Msg(notification) = event {
+                    state.handle_notification_event(notification);
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("failed to register notification feed: {e}"))?;
+    }
 
     event_loop
         .handle()
@@ -544,6 +604,23 @@ struct Shell {
     tray_items: Vec<tray::TrayItem>,
     /// Request channel of the tray-activation worker (D-Bus off the loop).
     tray_activator: std::sync::mpsc::Sender<ActivateRequest>,
+
+    // Notification banner (only when `[notifications] enabled = true`).
+    banner_layer: Option<LayerSurface>,
+    banner_pool: Option<SlotPool>,
+    banner: Option<BannerState>,
+    /// Size the banner surface last configured, so size changes reconfigure
+    /// while same-size notifications can redraw directly.
+    banner_configured: Option<(u32, u32)>,
+    /// Command channel to the notification D-Bus worker.
+    notification_commands: Option<std::sync::mpsc::Sender<notifications::Command>>,
+}
+
+/// The notification currently displayed by the banner surface.
+#[derive(Clone)]
+struct BannerState {
+    notification: notifications::Notification,
+    size: (u32, u32),
 }
 
 impl Shell {
@@ -594,6 +671,111 @@ impl Shell {
         if !self.frame_pending {
             self.draw();
         }
+    }
+
+    /// Applies one notification event (push-driven from the D-Bus worker).
+    fn handle_notification_event(&mut self, event: notifications::NotificationEvent) {
+        match event {
+            notifications::NotificationEvent::Show(notification) => {
+                self.show_banner(notification)
+            }
+            notifications::NotificationEvent::Hide(id) => {
+                if self.banner.as_ref().is_some_and(|b| b.notification.id == id) {
+                    self.hide_banner();
+                }
+            }
+        }
+    }
+
+    /// Shows (or replaces) the banner. The surface is committed only when its
+    /// size changes; a same-size replacement just draws a new buffer.
+    fn show_banner(&mut self, notification: notifications::Notification) {
+        if self.banner_layer.is_none() {
+            return;
+        }
+        let layout = render::banner_layout(
+            &mut self.engine,
+            &notification,
+            &self.bar_config.theme,
+        );
+        let size = (layout.width, layout.height);
+        self.banner = Some(BannerState { notification, size });
+
+        let reconfigure = self.banner_configured != Some(size);
+        if let Some(layer) = &self.banner_layer {
+            layer.set_size(size.0, size.1);
+            if reconfigure {
+                layer.commit();
+            }
+        }
+        if !reconfigure {
+            self.draw_banner();
+        }
+    }
+
+    /// Unmaps the banner (null buffer) and forgets the displayed notification.
+    fn hide_banner(&mut self) {
+        if let Some(layer) = &self.banner_layer {
+            layer.wl_surface().attach(None, 0, 0);
+            layer.commit();
+        }
+        self.banner = None;
+    }
+
+    /// A click anywhere on the banner dismisses it (reason 2 in the worker).
+    fn dismiss_banner(&mut self) {
+        if let Some(banner) = &self.banner {
+            if let Some(commands) = &self.notification_commands {
+                let _ = commands.send(notifications::Command::Dismiss(banner.notification.id));
+            }
+        }
+        self.hide_banner();
+    }
+
+    /// Renders the current banner into its own shm pool and commits it.
+    fn draw_banner(&mut self) {
+        let Some(banner) = self.banner.clone() else { return };
+        let Some(layer) = self.banner_layer.as_ref() else { return };
+        let Some(pool) = self.banner_pool.as_mut() else { return };
+
+        let scale = self.scale;
+        let width = banner.size.0 * scale;
+        let height = banner.size.1 * scale;
+        let stride = (width * 4) as i32;
+        let (buffer, canvas) = match pool.create_buffer(
+            width as i32,
+            height as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                eprintln!("oh-shell notifications: cannot create banner buffer: {err}");
+                return;
+            }
+        };
+        let mut pixmap = match tiny_skia::Pixmap::new(width, height) {
+            Some(pixmap) => pixmap,
+            None => return,
+        };
+        render::draw_banner(
+            &mut pixmap,
+            &mut self.engine,
+            &banner.notification,
+            &self.bar_config.theme,
+            scale as f32,
+        );
+        render::rgba_to_bgra(pixmap.data(), canvas);
+
+        layer.wl_surface().set_buffer_scale(scale as i32);
+        layer
+            .wl_surface()
+            .damage_buffer(0, 0, width as i32, height as i32);
+        if let Err(err) = buffer.attach_to(layer.wl_surface()) {
+            eprintln!("oh-shell notifications: cannot attach banner buffer: {err}");
+            return;
+        }
+        layer.commit();
     }
 
     /// Renders the bar into a pooled shm buffer and commits it. Arms a frame
@@ -872,7 +1054,19 @@ impl PointerHandler for Shell {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if &event.surface != self.layer.wl_surface() {
+            let on_banner = self
+                .banner_layer
+                .as_ref()
+                .is_some_and(|banner| banner.wl_surface().id() == event.surface.id());
+            if on_banner {
+                if let PointerEventKind::Press { button, .. } = event.kind {
+                    if button == BTN_LEFT {
+                        self.dismiss_banner();
+                    }
+                }
+                continue;
+            }
+            if event.surface.id() != self.layer.wl_surface().id() {
                 continue;
             }
             match event.kind {
@@ -916,7 +1110,13 @@ impl OutputHandler for Shell {
 }
 
 impl LayerShellHandler for Shell {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.banner_layer.as_ref() == Some(layer) {
+            self.banner_layer = None;
+            self.banner = None;
+            self.banner_configured = None;
+            return;
+        }
         self.exit_requested = true;
     }
 
@@ -924,10 +1124,23 @@ impl LayerShellHandler for Shell {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _layer: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        if self.banner_layer.as_ref() == Some(layer) {
+            let fallback = self.banner.as_ref().map(|banner| banner.size).unwrap_or((1, 1));
+            let width = NonZeroU32::new(configure.new_size.0)
+                .map_or(fallback.0, NonZeroU32::get);
+            let height = NonZeroU32::new(configure.new_size.1)
+                .map_or(fallback.1, NonZeroU32::get);
+            self.banner_configured = Some((width, height));
+            if let Some(banner) = &mut self.banner {
+                banner.size = (width, height);
+            }
+            self.draw_banner();
+            return;
+        }
         self.width = NonZeroU32::new(configure.new_size.0).map_or(self.width, NonZeroU32::get);
         self.height = NonZeroU32::new(configure.new_size.1).map_or(self.height, NonZeroU32::get);
         self.dirty = true;
@@ -960,17 +1173,34 @@ mod tests {
 
     #[test]
     fn broken_config_source_falls_back_to_the_default_document() {
-        let document = document_from_source(Some("[tokens]\nbg = "));
+        let (document, notifications) = document_from_source(Some("[tokens]\nbg = "));
         assert_eq!(document, default_document());
+        assert!(!notifications.enabled);
     }
 
     #[test]
     fn valid_config_source_is_used() {
-        let document = document_from_source(Some("[tokens]\nbg = \"#000000\"\n"));
+        let (document, _) = document_from_source(Some("[tokens]\nbg = \"#000000\"\n"));
         let ctx = document.eval_context().expect("tokens resolve");
         assert_eq!(
             ctx.token("bg"),
             Some(&config::Value::Color(config::Color::rgb(0, 0, 0)))
         );
+    }
+
+    #[test]
+    fn notifications_daemon_does_not_spawn_on_the_default_config() {
+        let config = default_bar_config();
+        assert!(!config.theme.notifications.enabled);
+    }
+
+    #[test]
+    fn notifications_gate_is_read_from_the_source() {
+        let (_, notifications) = document_from_source(Some(
+            "[notifications]\nenabled = true\n\n[tokens]\nbg = \"#000000\"\n",
+        ));
+        assert!(notifications.enabled);
+        let (_, notifications) = document_from_source(Some("[notifications]\nenabled = false\n"));
+        assert!(!notifications.enabled);
     }
 }

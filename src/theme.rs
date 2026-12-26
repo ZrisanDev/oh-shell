@@ -50,6 +50,16 @@ pub struct TextStyle {
     pub line_height: f32,
 }
 
+/// Opt-in notification-daemon settings (`[notifications]`).
+///
+/// The table is not part of the bar document model, so [`split_notifications`]
+/// removes it before `config::Document` parses the rest and hands it back
+/// separately. Default is off: the banner daemon must never appear unasked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NotificationsConfig {
+    pub enabled: bool,
+}
+
 /// Resolved theme: every value the bar needs to style itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
@@ -62,6 +72,9 @@ pub struct Theme {
     pub text: TextStyle,
     pub bar_height: u32,
     pub bar_gap: u32,
+    /// `[notifications]` from the same source; set by [`Theme::from_toml`] and
+    /// by `main` after it splits a user config.
+    pub notifications: NotificationsConfig,
 }
 
 impl Default for Theme {
@@ -93,6 +106,7 @@ impl Theme {
             },
             bar_height: 40,
             bar_gap: 10,
+            notifications: NotificationsConfig::default(),
         }
     }
 
@@ -160,19 +174,96 @@ impl Theme {
 
     /// Convenience: parse TOML and resolve it.
     pub fn from_toml(src: &str) -> Result<Self, ThemeError> {
-        let doc = Document::parse(src).map_err(ThemeError::Config)?;
-        Self::from_document(&doc)
+        let (doc, notifications) = parse_source(src)?;
+        let mut theme = Self::from_document(&doc)?;
+        theme.notifications = notifications;
+        Ok(theme)
     }
 }
 
-/// Parses the embedded default config.
+/// Splits the optional `[notifications]` table out of a config source.
+///
+/// `config::Document` only knows the bar tables and rejects unknown top-level
+/// keys, so the notifications table is parsed here and the remainder is
+/// re-serialized for the document parser. Sources without the table are
+/// returned untouched, preserving the original error locations.
+pub fn split_notifications(
+    source: &str,
+) -> Result<(NotificationsConfig, String), ThemeError> {
+    if !source.contains("notifications") {
+        return Ok((NotificationsConfig::default(), source.to_string()));
+    }
+    let mut table: toml::Table = source.parse().map_err(|err: toml::de::Error| {
+        ThemeError::Config(ConfigError::new(format!("invalid TOML: {}", err.message())))
+    })?;
+    let Some(value) = table.remove("notifications") else {
+        return Ok((NotificationsConfig::default(), source.to_string()));
+    };
+    let notifications = notifications_from_toml(&value)?;
+    let rest = toml::to_string(&table).map_err(|err| {
+        ThemeError::Config(ConfigError::new(format!(
+            "cannot re-serialize config without [notifications]: {err}"
+        )))
+    })?;
+    Ok((notifications, rest))
+}
+
+fn notifications_from_toml(value: &toml::Value) -> Result<NotificationsConfig, ThemeError> {
+    let table = value.as_table().ok_or_else(|| {
+        ThemeError::Config(
+            ConfigError::new(format!(
+                "`notifications` must be a table, found {}",
+                value.type_str()
+            ))
+            .at_path("notifications"),
+        )
+    })?;
+    let mut config = NotificationsConfig::default();
+    for (key, value) in table {
+        let path = format!("notifications.{key}");
+        match key.as_str() {
+            "enabled" => {
+                config.enabled = value.as_bool().ok_or_else(|| {
+                    ThemeError::Config(
+                        ConfigError::new(format!(
+                            "`enabled` must be a boolean, found {}",
+                            value.type_str()
+                        ))
+                        .at_path(&path),
+                    )
+                })?;
+            }
+            other => {
+                return Err(ThemeError::Config(
+                    ConfigError::new(format!(
+                        "unknown notifications key `{other}` (valid: enabled)"
+                    ))
+                    .at_path(path),
+                ));
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// Parses a config source into the bar document plus its notification gate.
+pub fn parse_source(source: &str) -> Result<(Document, NotificationsConfig), ThemeError> {
+    let (notifications, rest) = split_notifications(source)?;
+    let document = Document::parse(&rest).map_err(ThemeError::Config)?;
+    Ok((document, notifications))
+}
+
+/// Parses the embedded default config (the notification table is split off).
 pub fn default_document() -> Result<Document, ThemeError> {
-    Document::parse(DEFAULT_CONFIG).map_err(ThemeError::Config)
+    Ok(parse_source(DEFAULT_CONFIG)?.0)
 }
 
 /// Resolves the embedded default config into a theme.
 pub fn default_theme() -> Result<Theme, ThemeError> {
-    Theme::from_document(&default_document()?)
+    let (document, notifications) = parse_source(DEFAULT_CONFIG)?;
+    let mut theme = Theme::from_document(&document)?;
+    theme.notifications = notifications;
+    Ok(theme)
 }
 
 fn color(value: &TokenValue, token: &str) -> Result<Rgba, ThemeError> {
@@ -367,6 +458,40 @@ mod tests {
         let err = Theme::from_toml("[tokens]\nchip_width = -1\n").expect_err("negative width");
         assert!(matches!(err, ThemeError::Invalid { .. }));
         assert!(err.to_string().contains("must not be negative"), "{err}");
+    }
+
+    #[test]
+    fn notifications_are_off_by_default_and_true_is_accepted() {
+        let default = Theme::from_toml("[tokens]\nbg = \"#000000\"\n").expect("theme");
+        assert!(!default.notifications.enabled);
+
+        let enabled = Theme::from_toml("[notifications]\nenabled = true\n").expect("theme");
+        assert!(enabled.notifications.enabled);
+
+        let disabled = Theme::from_toml("[notifications]\nenabled = false\n").expect("theme");
+        assert!(!disabled.notifications.enabled);
+    }
+
+    #[test]
+    fn embedded_default_config_keeps_notifications_off() {
+        let theme = default_theme().expect("default theme");
+        assert!(!theme.notifications.enabled);
+        // The rest of the document still parses after splitting the table.
+        assert_eq!(theme.bar_height, 40);
+    }
+
+    #[test]
+    fn invalid_notification_settings_are_errors() {
+        let err = Theme::from_toml("[notifications]\nenabled = \"yes\"\n")
+            .expect_err("string is not a bool");
+        assert!(err.to_string().contains("notifications.enabled"), "{err}");
+
+        let err = Theme::from_toml("[notifications]\nunknown = 1\n")
+            .expect_err("unknown key");
+        assert!(err.to_string().contains("unknown notifications key"), "{err}");
+
+        let err = Theme::from_toml("notifications = 3\n").expect_err("not a table");
+        assert!(err.to_string().contains("must be a table"), "{err}");
     }
 
     #[test]

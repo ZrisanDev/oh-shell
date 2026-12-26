@@ -63,3 +63,8 @@ modules = ["clock"]
 # empty tray hides its island, so the default look is unchanged without items.
 [[slot]]
 modules = ["tray"]
+
+# Opt-in notification daemon + banner. Off by default: if dunst/mako (or any
+# other daemon) owns org.freedesktop.Notifications, oh-shell leaves it alone.
+[notifications]
+enabled = false
