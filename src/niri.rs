@@ -74,6 +74,11 @@ pub struct Output {
 pub enum NiriEvent {
     WorkspacesChanged(Vec<Workspace>),
     WorkspaceUrgencyChanged { id: u64, urgent: bool },
+    /// A workspace became the active one on its output (niri emits this
+    /// on every workspace switch — there is no WorkspacesChanged then,
+    /// so this is the only signal that updates the per-output active
+    /// flags the auto-hide rule reads).
+    WorkspaceActivated { id: u64, focused: bool },
     WorkspaceActiveWindowChanged {
         workspace_id: u64,
         active_window_id: Option<u64>,
@@ -130,6 +135,14 @@ struct WorkspaceUrgencyChangedPayload {
 }
 
 #[derive(Deserialize)]
+struct WorkspaceActivatedPayload {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    focused: bool,
+}
+
+#[derive(Deserialize)]
 struct WorkspaceActiveWindowChangedPayload {
     #[serde(default)]
     workspace_id: Option<u64>,
@@ -171,6 +184,13 @@ pub fn parse_event(line: &str) -> Option<NiriEvent> {
             Some(NiriEvent::WorkspaceUrgencyChanged {
                 id: p.id?,
                 urgent: p.urgent,
+            })
+        }
+        "WorkspaceActivated" => {
+            let p: WorkspaceActivatedPayload = serde_json::from_value(payload.clone()).ok()?;
+            Some(NiriEvent::WorkspaceActivated {
+                id: p.id?,
+                focused: p.focused,
             })
         }
         "WorkspaceActiveWindowChanged" => {
@@ -293,6 +313,18 @@ mod tests {
                 id: 1,
                 urgent: true
             })
+        );
+    }
+
+    #[test]
+    fn workspace_activated_parses_verbatim_sample() {
+        // Captured verbatim from `niri msg --json event-stream` on niri
+        // 26.04 when switching workspaces: this is the ONLY switch signal
+        // (no WorkspacesChanged arrives) — dropping it left the auto-hide
+        // rule reading stale per-output active flags (F7 bug report).
+        assert_eq!(
+            parse_event(r#"{"WorkspaceActivated":{"id":4,"focused":true}}"#),
+            Some(NiriEvent::WorkspaceActivated { id: 4, focused: true })
         );
     }
 

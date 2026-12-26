@@ -1033,6 +1033,25 @@ fn spawn_workspace_switch(output: &str, idx: u32) {
     }
 }
 
+/// F7 bugfix: a workspace became its output's active one. Marks the
+/// workspace active and demotes its same-output siblings — without this
+/// the auto-hide rule kept reading the PREVIOUS workspace's active flags
+/// (stale full-width tile) after every switch. Pure so tests pin it.
+fn apply_workspace_activated(workspaces: &mut [NiriWorkspace], id: u64, focused: bool) {
+    let output = workspaces
+        .iter()
+        .find(|ws| ws.id == id)
+        .map(|ws| ws.output.clone());
+    let Some(output) = output else { return };
+    for ws in workspaces.iter_mut() {
+        if ws.id == id {
+            ws.active = focused;
+        } else if focused && ws.output == output {
+            ws.active = false;
+        }
+    }
+}
+
 /// F6 auto-hide rule: the bar hides when its output's focused window's
 /// tile spans ≥95% of the workspace view width (gaps eat a few pixels).
 fn auto_hide_wanted(tile_width: Option<f64>, workspace_width: f64) -> bool {
@@ -1153,6 +1172,11 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
         niri::NiriEvent::WindowFocusChanged(id) => {
             apply_focus_change(state, id);
             return; // the focus path owns its own draw
+        }
+        niri::NiriEvent::WorkspaceActivated { id, focused } => {
+            // F7 bugfix: the per-output active flags feed the auto-hide
+            // rule — a switch must re-run it (the generic tail below).
+            apply_workspace_activated(&mut state.workspaces, id, focused);
         }
         niri::NiriEvent::WorkspaceUrgencyChanged { id, urgent } => {
             // F7 S1: only the workspace's urgency changes — the dot is
@@ -1848,9 +1872,6 @@ impl Shell {
         if !self.auto_hide_enabled {
             return false;
         }
-        let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
-        let revealed = self.bars.get(idx).is_some_and(|bar| bar.revealed);
-        let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
         // A reveal expires 3s after the last pointer event on the bar: a
         // Leave lost mid-resize must not hold the bar open forever.
         let revealed = self.bars.get(idx).is_some_and(|bar| {
@@ -1859,6 +1880,7 @@ impl Shell {
                     .revealed_at
                     .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
         });
+        let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
         let want = if suppressed || revealed {
             false
         } else {
@@ -3453,6 +3475,60 @@ mod tests {
         let (out_args, ws_args) = workspace_switch_args("HDMI-A-2", 3);
         assert_eq!(out_args, vec!["msg", "action", "focus-output", "HDMI-A-2"]);
         assert_eq!(ws_args, vec!["msg", "action", "focus-workspace", "3"]);
+    }
+
+    #[test]
+    fn workspace_switch_recomputes_the_hide_rule() {
+        // F7 bug report: switching to an EMPTY workspace left the bar
+        // hidden because the active flags never moved. DP-2: ws1 active
+        // (brave full-width), ws2 empty. Activating ws2 must demote ws1
+        // (same output only) so the rule shows the bar again.
+        let mut workspaces = vec![
+            NiriWorkspace {
+                id: 1,
+                idx: 1,
+                name: None,
+                output: "DP-2".into(),
+                focused: true,
+                active: true,
+                active_window_id: Some(6),
+                urgent: false,
+            },
+            NiriWorkspace {
+                id: 4,
+                idx: 2,
+                name: None,
+                output: "DP-2".into(),
+                focused: false,
+                active: false,
+                active_window_id: None,
+                urgent: false,
+            },
+            NiriWorkspace {
+                id: 2,
+                idx: 1,
+                name: None,
+                output: "HDMI-A-2".into(),
+                focused: false,
+                active: true,
+                active_window_id: Some(3),
+                urgent: false,
+            },
+        ];
+        apply_workspace_activated(&mut workspaces, 4, true);
+        assert!(workspaces[1].active, "ws2 becomes active");
+        assert!(!workspaces[0].active, "ws1 demoted (same output)");
+        assert!(workspaces[2].active, "HDMI's active workspace untouched");
+
+        // Unknown id: no-op (no workspace is demoted either).
+        apply_workspace_activated(&mut workspaces, 99, true);
+        assert!(workspaces[1].active && workspaces[2].active);
+        assert!(!workspaces[0].active);
+
+        // focused=false only clears the named workspace.
+        apply_workspace_activated(&mut workspaces, 4, false);
+        assert!(!workspaces[1].active);
+        assert!(!workspaces[0].active, "ws1 stays demoted");
     }
 
     #[test]
