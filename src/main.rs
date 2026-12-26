@@ -340,6 +340,7 @@ fn main() -> Result<()> {
         .filter(|o| {
             let name = state.output_state.info(o).and_then(|i| i.name);
             output_wanted(name.as_deref())
+                && output_enabled_in_config(&state.bar_config.document.outputs, name.as_deref())
         })
         .collect();
     if outputs.is_empty() {
@@ -894,6 +895,18 @@ fn output_wanted(name: Option<&str>) -> bool {
     }
 }
 
+/// `[output."NAME"] enabled`: an output absent from the config gets a bar
+/// (F6, per-output visibility).
+fn output_enabled_in_config(
+    outputs: &std::collections::BTreeMap<String, config::OutputConfig>,
+    name: Option<&str>,
+) -> bool {
+    match name {
+        None => true,
+        Some(name) => outputs.get(name).map_or(true, |o| o.enabled),
+    }
+}
+
 #[derive(Clone, Deserialize)]
 struct NiriWorkspace {
     #[serde(default)]
@@ -906,6 +919,11 @@ struct NiriWorkspace {
     output: String,
     #[serde(default, rename = "is_focused")]
     focused: bool,
+    /// Per-output active workspace (niri's `is_focused` is GLOBAL — only
+    /// the focused output's workspace carries it — while `is_active` marks
+    /// each output's own active workspace; everything per-bar reads this).
+    #[serde(default, rename = "is_active")]
+    active: bool,
     #[serde(default)]
     active_window_id: Option<u64>,
 }
@@ -922,6 +940,7 @@ fn workspace_chips_model(list: Vec<niri::Workspace>) -> Vec<NiriWorkspace> {
             name: ws.name,
             output: ws.output,
             focused: ws.is_focused,
+            active: ws.is_active,
             active_window_id: ws.active_window_id,
         })
         .collect();
@@ -941,6 +960,13 @@ fn auto_hide_wanted(tile_width: Option<f64>, workspace_width: f64) -> bool {
 /// Height of the reveal strip a hidden bar collapses to (F6 S3).
 const AUTO_HIDE_STRIP_PX: u32 = 4;
 
+/// Temporary F6 diagnosis: OH_SHELL_DEBUG_AUTOHIDE traces every recompute.
+fn autohide_debug(msg: &str) {
+    if std::env::var("OH_SHELL_DEBUG_AUTOHIDE").is_ok() {
+        eprintln!("oh-shell autohide: {msg}");
+    }
+}
+
 /// Focused app for ONE output: that output's focused workspace's active
 /// window, resolved through the windows map (F5 T4). `None` = the output
 /// shows no focused app right now (its focused workspace is empty).
@@ -949,9 +975,10 @@ fn focused_app_for_output(
     windows: &std::collections::HashMap<u64, niri::Window>,
     output_name: &str,
 ) -> Option<String> {
+    // The output's OWN active workspace (niri's is_focused is global).
     let ws = workspaces
         .iter()
-        .find(|ws| ws.output == output_name && ws.focused)?;
+        .find(|ws| ws.output == output_name && ws.active)?;
     let id = ws.active_window_id?;
     windows.get(&id).and_then(|win| win.app_id.clone())
 }
@@ -1328,8 +1355,10 @@ impl Shell {
             .iter()
             .filter(|ws| output_name.is_none_or(|o| ws.output == o))
             .map(|ws| render::WsChip {
+                // Per-output highlight: each bar marks its own active
+                // workspace (niri's is_focused is global).
                 label: ws.name.clone().unwrap_or_else(|| ws.idx.to_string()),
-                focused: ws.focused,
+                focused: ws.active,
             })
             .collect();
         render::BarModel {
@@ -1695,6 +1724,8 @@ impl Shell {
         }
         let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
         let revealed = self.bars.get(idx).is_some_and(|bar| bar.revealed);
+        let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
+        let revealed = self.bars.get(idx).is_some_and(|bar| bar.revealed);
         let want = if suppressed || revealed {
             false
         } else {
@@ -1708,7 +1739,7 @@ impl Shell {
                 .and_then(|name| {
                     self.workspaces
                         .iter()
-                        .find(|ws| ws.output == name && ws.focused)
+                        .find(|ws| ws.output == name && ws.active)
                 })
                 .and_then(|ws| ws.active_window_id)
                 .and_then(|id| self.windows.get(&id))
@@ -1724,7 +1755,11 @@ impl Shell {
                     .unwrap_or(bar_width as f64),
                 None => bar_width as f64,
             };
-            auto_hide_wanted(tile_width, workspace_width)
+            let want = auto_hide_wanted(tile_width, workspace_width);
+            autohide_debug(&format!(
+                "bar {idx}: out={output_name:?} tile={tile_width:?} ws_w={workspace_width} want={want}"
+            ));
+            want
         };
         let changed = match self.bars.get(idx) {
             Some(bar) => bar.auto_hidden != want,
@@ -1971,6 +2006,48 @@ impl Shell {
                     bar.revealed = false;
                 }
                 self.sync_bar_geometry(idx);
+            }
+        }
+        // Reconcile per-output bars with [output."NAME"] enabled, live.
+        let doc_outputs = self.bar_config.document.outputs.clone();
+        let mut i = self.bars.len();
+        while i > 0 {
+            i -= 1;
+            let name = self.bars.get(i).and_then(|bar| bar.output_name.clone());
+            if !output_enabled_in_config(&doc_outputs, name.as_deref()) {
+                self.remove_bar(i);
+            }
+        }
+        let existing: Vec<Option<String>> =
+            self.bars.iter().map(|bar| bar.output_name.clone()).collect();
+        let enabled_outputs: Vec<wl_output::WlOutput> = self
+            .output_state
+            .outputs()
+            .filter(|o| {
+                let name = self.output_state.info(o).and_then(|i| i.name);
+                output_enabled_in_config(&doc_outputs, name.as_deref())
+            })
+            .collect();
+        for output in enabled_outputs {
+            let name = self.output_state.info(&output).and_then(|i| i.name);
+            // An unnamed bar may still be that output pending surface_enter.
+            let taken = existing.contains(&name) || (name.is_some() && existing.contains(&None));
+            if !taken {
+                if let (Some(compositor), Some(layer_shell)) =
+                    (self.compositor.as_ref(), self.layer_shell.as_ref())
+                {
+                    let _ = create_bar(
+                        &mut self.bars,
+                        &self.shm,
+                        self.bar_height,
+                        self.scale,
+                        &self.output_state,
+                        &self.qh,
+                        compositor,
+                        layer_shell,
+                        Some(&output),
+                    );
+                }
             }
         }
         self.dirty_all();
@@ -2810,7 +2887,9 @@ impl OutputHandler for Shell {
             return;
         };
         let name = self.output_state.info(&output).and_then(|i| i.name);
-        if !output_wanted(name.as_deref()) {
+        let outputs_map = self.bar_config.document.outputs.clone();
+        if !output_wanted(name.as_deref()) || !output_enabled_in_config(&outputs_map, name.as_deref())
+        {
             return;
         }
         let _ = create_bar(
@@ -2966,7 +3045,8 @@ mod tests {
                 idx: 1,
                 name: None,
                 output: "DP-2".into(),
-                focused: true,
+                focused: false,
+                active: true,
                 active_window_id: Some(8),
             },
             NiriWorkspace {
@@ -2974,7 +3054,8 @@ mod tests {
                 idx: 1,
                 name: None,
                 output: "HDMI-A-2".into(),
-                focused: true,
+                focused: false,
+                active: true,
                 active_window_id: Some(2),
             },
         ];
@@ -3028,7 +3109,8 @@ mod tests {
             idx: 1,
             name: None,
             output: "DP-2".into(),
-            focused: true,
+            focused: false,
+            active: true,
             active_window_id: Some(999),
         }];
         assert_eq!(focused_app_for_output(&dangling, &windows, "DP-2"), None);
@@ -3060,7 +3142,9 @@ mod tests {
         ];
         let chips = workspace_chips_model(list);
         assert_eq!(chips.len(), 2);
-        // niri reports creation order; the bar shows by idx.
+        // niri reports creation order; the bar shows by idx. `focused`
+        // mirrors is_focused verbatim — the per-output highlight uses
+        // `active` later, in the bar model (niri's is_focused is global).
         assert_eq!(chips[0].idx, 1);
         assert_eq!(chips[0].output, "HDMI-A-2");
         assert_eq!(chips[0].name, None);

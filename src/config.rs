@@ -373,6 +373,20 @@ pub struct BehaviorConfig {
     pub auto_hide: bool,
 }
 
+/// `[output."NAME"]` per-output settings: whether that monitor shows a
+/// bar. Absent name = enabled (F6, per-output visibility).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputConfig {
+    pub enabled: bool,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        // Absent config: every output gets a bar.
+        Self { enabled: true }
+    }
+}
+
 /// A fully parsed config. Order is meaningful for `slots` and preserved for
 /// the tables by `BTreeMap`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -387,6 +401,8 @@ pub struct Document {
     pub notifications: NotificationsConfig,
     /// Shell behavior switches; default off.
     pub behavior: BehaviorConfig,
+    /// Per-output bar settings, keyed by output name.
+    pub outputs: BTreeMap<String, OutputConfig>,
 }
 
 // ---------------------------------------------------------------------------
@@ -499,10 +515,11 @@ impl Document {
                 "bar" => doc.bar = parse_bar(value)?,
                 "notifications" => doc.notifications = parse_notifications(value)?,
                 "behavior" => doc.behavior = parse_behavior(value)?,
+                "output" => doc.outputs = parse_output_tables(value)?,
                 other => {
                     return Err(ConfigError::new(format!(
                         "unknown top-level key `{other}` \
-                         (valid: tokens, module, slot, bar, notifications, behavior)"
+                         (valid: tokens, module, slot, bar, notifications, behavior, output)"
                     ))
                     .at_path(other));
                 }
@@ -770,6 +787,48 @@ fn parse_behavior(value: &toml::Value) -> Result<BehaviorConfig, ConfigError> {
         }
     }
     Ok(config)
+}
+
+fn parse_output_tables(
+    value: &toml::Value,
+) -> Result<BTreeMap<String, OutputConfig>, ConfigError> {
+    let table = value.as_table().ok_or_else(|| {
+        ConfigError::new(format!("`output` must be a table, found {}", value.type_str()))
+            .at_path("output")
+    })?;
+    let mut map = BTreeMap::new();
+    for (name, value) in table {
+        let inner = value.as_table().ok_or_else(|| {
+            ConfigError::new(format!(
+                "`output.{name}` must be a table, found {}",
+                value.type_str()
+            ))
+            .at_path(format!("output.{name}"))
+        })?;
+        let mut cfg = OutputConfig::default();
+        for (key, value) in inner {
+            let path = format!("output.{name}.{key}");
+            match key.as_str() {
+                "enabled" => {
+                    cfg.enabled = value.as_bool().ok_or_else(|| {
+                        ConfigError::new(format!(
+                            "`enabled` must be a boolean, found {}",
+                            value.type_str()
+                        ))
+                        .at_path(&path)
+                    })?;
+                }
+                other => {
+                    return Err(ConfigError::new(format!(
+                        "unknown output.{name} key `{other}` (valid: enabled)"
+                    ))
+                    .at_path(path));
+                }
+            }
+        }
+        map.insert(name.clone(), cfg);
+    }
+    Ok(map)
 }
 
 fn dimension(value: &toml::Value, path: &str, name: &str) -> Result<u32, ConfigError> {
@@ -1497,6 +1556,20 @@ mod tests {
         // Unknown keys and non-bools are config errors, not silently ignored.
         assert!(Document::parse("[behavior]\nnope = true\n").is_err());
         assert!(Document::parse("[behavior]\nauto_hide = 3\n").is_err());
+    }
+
+    #[test]
+    fn output_tables_parse_and_default_enabled() {
+        let doc = Document::parse(
+            "[output.\"HDMI-A-2\"]\nenabled = false\n\n[output.\"DP-2\"]\nenabled = true\n",
+        )
+        .expect("valid");
+        assert!(!doc.outputs["HDMI-A-2"].enabled);
+        assert!(doc.outputs["DP-2"].enabled);
+        // An output not mentioned in the config: bar enabled (the default).
+        assert!(!doc.outputs.contains_key("DP-3"));
+        assert!(Document::parse("[output.\"X\"]\nnope = 1\n").is_err());
+        assert!(Document::parse("[output]\nHDMI = 3\n").is_err());
     }
 
     const TOKENS: &str = r##"
