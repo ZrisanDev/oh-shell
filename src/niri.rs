@@ -74,6 +74,10 @@ pub struct Output {
 pub enum NiriEvent {
     WorkspacesChanged(Vec<Workspace>),
     WorkspaceUrgencyChanged { id: u64, urgent: bool },
+    WorkspaceActiveWindowChanged {
+        workspace_id: u64,
+        active_window_id: Option<u64>,
+    },
     WindowsChanged(Vec<Window>),
     WindowOpenedOrUpdated(Window),
     WindowClosed { id: u64 },
@@ -126,6 +130,14 @@ struct WorkspaceUrgencyChangedPayload {
 }
 
 #[derive(Deserialize)]
+struct WorkspaceActiveWindowChangedPayload {
+    #[serde(default)]
+    workspace_id: Option<u64>,
+    #[serde(default)]
+    active_window_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct KeyboardLayoutsChangedPayload {
     #[serde(default)]
     keyboard_layouts: Option<KeyboardLayouts>,
@@ -159,6 +171,14 @@ pub fn parse_event(line: &str) -> Option<NiriEvent> {
             Some(NiriEvent::WorkspaceUrgencyChanged {
                 id: p.id?,
                 urgent: p.urgent,
+            })
+        }
+        "WorkspaceActiveWindowChanged" => {
+            let p: WorkspaceActiveWindowChangedPayload =
+                serde_json::from_value(payload.clone()).ok()?;
+            Some(NiriEvent::WorkspaceActiveWindowChanged {
+                workspace_id: p.workspace_id?,
+                active_window_id: p.active_window_id,
             })
         }
         "WindowsChanged" => {
@@ -312,6 +332,30 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].0, 6);
         assert_eq!(changes[0].1.tile_size, Some((822.0, 1026.0)));
+    }
+
+    #[test]
+    fn parses_captured_workspace_active_window_changed() {
+        // Captured verbatim on a same-workspace focus switch: the workspace
+        // list must track the active window or the auto-hide rule reads a
+        // stale one (F6 T5).
+        let line = r#"{"WorkspaceActiveWindowChanged":{"workspace_id":1,"active_window_id":6}}"#;
+        let Some(NiriEvent::WorkspaceActiveWindowChanged { workspace_id, active_window_id }) =
+            parse_event(line)
+        else {
+            panic!("expected WorkspaceActiveWindowChanged");
+        };
+        assert_eq!(workspace_id, 1);
+        assert_eq!(active_window_id, Some(6));
+        // Null clears it (the workspace has no active window).
+        let line = r#"{"WorkspaceActiveWindowChanged":{"workspace_id":2,"active_window_id":null}}"#;
+        assert_eq!(
+            parse_event(line),
+            Some(NiriEvent::WorkspaceActiveWindowChanged {
+                workspace_id: 2,
+                active_window_id: None
+            })
+        );
     }
 
     #[test]

@@ -897,6 +897,8 @@ fn output_wanted(name: Option<&str>) -> bool {
 #[derive(Clone, Deserialize)]
 struct NiriWorkspace {
     #[serde(default)]
+    id: u64,
+    #[serde(default)]
     idx: u32,
     #[serde(default)]
     name: Option<String>,
@@ -915,6 +917,7 @@ fn workspace_chips_model(list: Vec<niri::Workspace>) -> Vec<NiriWorkspace> {
     let mut chips: Vec<NiriWorkspace> = list
         .into_iter()
         .map(|ws| NiriWorkspace {
+            id: ws.id,
             idx: u32::try_from(ws.idx).unwrap_or(0),
             name: ws.name,
             output: ws.output,
@@ -1027,6 +1030,17 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
             for (id, layout) in changes {
                 if let Some(win) = state.windows.get_mut(&id) {
                     win.layout = Some(layout);
+                }
+            }
+        }
+        niri::NiriEvent::WorkspaceActiveWindowChanged { workspace_id, active_window_id } => {
+            // Same-workspace focus switches update only the workspace's
+            // active window — the focused-app island and the auto-hide rule
+            // both read it.
+            for ws in state.workspaces.iter_mut() {
+                if ws.id == workspace_id {
+                    ws.active_window_id = active_window_id;
+                    break;
                 }
             }
         }
@@ -2948,6 +2962,7 @@ mod tests {
     fn focused_app_derives_per_output() {
         let workspaces = vec![
             NiriWorkspace {
+                id: 11,
                 idx: 1,
                 name: None,
                 output: "DP-2".into(),
@@ -2955,6 +2970,7 @@ mod tests {
                 active_window_id: Some(8),
             },
             NiriWorkspace {
+                id: 12,
                 idx: 1,
                 name: None,
                 output: "HDMI-A-2".into(),
@@ -3008,6 +3024,7 @@ mod tests {
         // A workspace whose active window is not in the map (closed race):
         // no app rather than a stale one.
         let dangling = vec![NiriWorkspace {
+            id: 13,
             idx: 1,
             name: None,
             output: "DP-2".into(),
