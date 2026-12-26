@@ -11,6 +11,8 @@ mod config;
 mod icons;
 mod layout;
 mod menu;
+#[allow(dead_code)] // events consumed starting T2 (typed IPC wiring)
+mod niri;
 mod notifications;
 mod render;
 
