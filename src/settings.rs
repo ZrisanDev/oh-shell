@@ -181,7 +181,25 @@ pub fn set_output_enabled(text: &str, name: &str, value: bool) -> Result<String>
         return Err(SettingsError::InvalidToml("output name is empty".into()));
     }
     let mut doc = parse_document(text)?;
-    doc["output"][name]["enabled"] = toml_edit::value(value);
+    // Explicit Table (not index-auto-creation, which renders an inline
+    // `output = {...}` at the TOP of the file): standard [output."NAME"]
+    // sections appended at the end, comments untouched.
+    let output = doc
+        .entry("output")
+        .or_insert(Item::Table(Table::new()));
+    if !output.is_table() {
+        *output = Item::Table(Table::new());
+    }
+    let table = output.as_table_mut().expect("just ensured a table");
+    if !table.contains_key(name) || table[name].as_table().is_none() {
+        // Explicit Table: renders as an [output.NAME] header, not an inline
+        // value.
+        let mut entry = Table::new();
+        entry["enabled"] = toml_edit::value(value);
+        table.insert(name, Item::Table(entry));
+    } else {
+        table[name]["enabled"] = toml_edit::value(value);
+    }
     Ok(doc.to_string())
 }
 
@@ -415,6 +433,11 @@ enabled = false # daemon off
         let doc = crate::config::Document::parse(&out).expect("parses");
         assert!(!doc.outputs["HDMI-A-2"].enabled);
         assert!(out.contains("# my config"));
+        // Renders as a standard section appended at the end, never an
+        // inline table injected at the top of the file (the user's first
+        // line must survive verbatim).
+        assert!(out.contains("[output.\"HDMI-A-2\"") || out.contains("[output.HDMI-A-2]"));
+        assert!(!out.starts_with("output = {"));
         // Flipping an existing entry edits it in place.
         let out = set_output_enabled(&out, "HDMI-A-2", true).expect("valid");
         let doc = crate::config::Document::parse(&out).expect("parses");

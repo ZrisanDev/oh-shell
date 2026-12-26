@@ -346,9 +346,13 @@ fn main() -> Result<()> {
         })
         .collect();
     if outputs.is_empty() {
-        // A missing named output (or no outputs yet): fall back to one
-        // compositor-chosen bar, like the spike did.
-        outputs = state.output_state.outputs().take(1).collect();
+        // A named-but-missing OH_SHELL_OUTPUT falls back to one
+        // compositor-chosen bar, like the spike did. A config that disables
+        // every output deliberately starts with zero bars: the shell stays
+        // alive and the watcher recreates bars when the config re-enables.
+        if std::env::var("OH_SHELL_OUTPUT").is_ok() {
+            outputs = state.output_state.outputs().take(1).collect();
+        }
     }
     if outputs.is_empty() {
         // No outputs reported at all: one unanchored bar; its output arrives
@@ -1657,10 +1661,12 @@ impl Shell {
             .position(|bar| bar.layer.wl_surface().id() == layer.wl_surface().id())
     }
 
-    /// Removes a bar and clamps the gesture/popup indices; the shell exits
-    /// when the last bar is gone, and the tray menu follows the first
-    /// remaining output.
-    fn remove_bar(&mut self, idx: usize) {
+    /// Removes a bar and clamps the gesture/popup indices; the tray menu
+    /// follows the first remaining output. `exit_on_empty` is true only for
+    /// output death (nothing left to serve): a config-driven removal may
+    /// legally reach zero bars — the shell stays alive and the watcher
+    /// recreates bars when the config re-enables them (F6 recovery).
+    fn remove_bar(&mut self, idx: usize, exit_on_empty: bool) {
         if idx >= self.bars.len() {
             return;
         }
@@ -1679,7 +1685,7 @@ impl Shell {
             }
         }
         self.target_output = self.bars.first().and_then(|bar| bar.output.clone());
-        if self.bars.is_empty() {
+        if self.bars.is_empty() && exit_on_empty {
             // Last output gone: nothing left to render.
             self.exit_requested = true;
         }
@@ -2018,13 +2024,18 @@ impl Shell {
             }
         }
         // Reconcile per-output bars with [output."NAME"] enabled, live.
+        // The bar hosting the open panel is spared until the panel closes:
+        // it is the only canvas the toggles live in, and removing it here
+        // would strand the user mid-toggle (and kill the shell at zero
+        // bars). close_settings_panel re-checks and removes it then.
         let doc_outputs = self.bar_config.document.outputs.clone();
         let mut i = self.bars.len();
         while i > 0 {
             i -= 1;
             let name = self.bars.get(i).and_then(|bar| bar.output_name.clone());
-            if !output_enabled_in_config(&doc_outputs, name.as_deref()) {
-                self.remove_bar(i);
+            let disabled = !output_enabled_in_config(&doc_outputs, name.as_deref());
+            if disabled && !(self.settings.open && i == self.popup_bar) {
+                self.remove_bar(i, false);
             }
         }
         let existing: Vec<Option<String>> =
@@ -2412,6 +2423,15 @@ impl Shell {
             if bar.pool.len() > need {
                 bar.pending_pool_shrink = Some(need);
             }
+        }
+        // If the panel's host bar was disabled while the panel was open, it
+        // was kept alive as the panel's canvas: now that the panel is closed,
+        // honor the pending removal (never exiting — the watcher recreates
+        // bars when the config re-enables them).
+        let name = self.bars.get(self.popup_bar).and_then(|bar| bar.output_name.clone());
+        if !output_enabled_in_config(&self.bar_config.document.outputs, name.as_deref()) {
+            let idx = self.popup_bar;
+            self.remove_bar(idx, false);
         }
     }
 
@@ -2965,7 +2985,7 @@ impl OutputHandler for Shell {
             .iter()
             .position(|bar| bar.output.as_ref() == Some(&output))
         {
-            self.remove_bar(idx);
+            self.remove_bar(idx, true);
         }
     }
 }
@@ -2989,7 +3009,7 @@ impl LayerShellHandler for Shell {
             return;
         }
         if let Some(idx) = self.bar_index_by_layer(layer) {
-            self.remove_bar(idx);
+            self.remove_bar(idx, true);
             return;
         }
         self.exit_requested = true;
