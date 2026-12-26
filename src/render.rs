@@ -1269,8 +1269,14 @@ fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
 
 /// Converts a premultiplied RGBA8 tiny-skia canvas into little-endian
 /// ARGB8888 byte order (B, G, R, A) for wl_shm buffers. Alpha is preserved.
+/// `dst` may be longer than `src`: shm pool slots are alignment-padded, so
+/// the buffer slice can exceed the canvas by up to the alignment slack;
+/// those trailing bytes are left untouched.
 pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
-    assert_eq!(src.len(), dst.len(), "canvas sizes must match");
+    assert!(
+        dst.len() >= src.len(),
+        "destination buffer smaller than canvas"
+    );
     for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
         d[0] = s[2];
         d[1] = s[1];
@@ -1517,6 +1523,34 @@ mod tests {
         };
         assert_eq!(rect.x, islands[1].rect.x + theme.island.text_padding);
         assert_eq!(rect.y, 5.0 + (30.0 - theme.text.line_height) / 2.0);
+    }
+
+    #[test]
+    fn rgba_to_bgra_tolerates_pool_padding() {
+        // SlotPool slots are 32-byte aligned: a menu canvas of 2131x48 px
+        // (409136 bytes) lands in a 409152-byte slot. The conversion must
+        // copy exactly the canvas and leave the padding untouched.
+        let src = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        let mut dst = vec![0u8; src.len() + 16];
+        rgba_to_bgra(&src, &mut dst);
+        assert_eq!(&dst[..8], &[30, 20, 10, 40, 70, 60, 50, 80]);
+        assert!(dst[8..].iter().all(|&b| b == 0), "padding must stay zero");
+    }
+
+    #[test]
+    #[should_panic]
+    fn rgba_to_bgra_rejects_short_destination() {
+        let src = [0u8; 8];
+        let mut dst = [0u8; 4];
+        rgba_to_bgra(&src, &mut dst);
+    }
+
+    #[test]
+    fn rgba_to_bgra_is_exact_when_sizes_match() {
+        let src = [1u8, 2, 3, 4, 255, 254, 253, 252];
+        let mut dst = vec![0u8; src.len()];
+        rgba_to_bgra(&src, &mut dst);
+        assert_eq!(dst, [3, 2, 1, 4, 253, 254, 255, 252]);
     }
 
     fn tray_config() -> BarConfig {
