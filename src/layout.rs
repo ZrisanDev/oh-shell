@@ -355,9 +355,15 @@ impl Module for FocusedAppModule {
         } else {
             String::new()
         };
-        let text_width = if text.is_empty() { 0.0 } else { measure.measure(&text, theme.text.size) };
-        let icon_w =
-            if state.focused_app_has_icon { APP_ICON_DRAW + APP_ICON_GAP } else { 0.0 };
+        let has_text = !text.is_empty();
+        let text_width = if has_text { measure.measure(&text, theme.text.size) } else { 0.0 };
+        // The gap only exists between icon and text; icon-only pills are
+        // symmetric (16 + 2×padding).
+        let icon_w = if state.focused_app_has_icon {
+            APP_ICON_DRAW + if has_text { APP_ICON_GAP } else { 0.0 }
+        } else {
+            0.0
+        };
         let y = (theme.island.height - theme.text.line_height) / 2.0;
         let mut items = Vec::new();
         if !text.is_empty() {
@@ -736,7 +742,9 @@ mod tests {
             .into_iter()
             .find(|i| i.modules.iter().any(|m| m == "focused_app"))
             .expect("app island");
-        assert_eq!(island.rect.width, base.rect.width + APP_ICON_DRAW + APP_ICON_GAP);
+        // F7 icon-only: no ghost gap — width = 16 + 2×padding, and the
+        // icon is CENTERED in the pill (no text slot).
+        assert_eq!(island.rect.width, base.rect.width + APP_ICON_DRAW);
         // Icon-only by default: no text items in either island.
         assert!(island.items.is_empty() && base.items.is_empty());
     }

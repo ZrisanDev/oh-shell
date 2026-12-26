@@ -798,10 +798,19 @@ pub fn draw_bar(
         );
         if island_kinds(&config.document, island).contains(&ModuleKind::FocusedApp) {
             if let Some(icon) = &model.focused_app_icon {
-                // F7 S3: the icon sits in the reserved slot before the text
-                // (the layout shifted the text rect by the same amount).
+                // F7: with text the icon sits in the reserved slot before
+                // it; icon-only pills CENTER the icon.
+                let has_text = island
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, IslandItem::Text { .. }));
+                let icon_x = if has_text {
+                    island.rect.x + theme.island.text_padding
+                } else {
+                    island.rect.x + (island.rect.width - layout::APP_ICON_DRAW) / 2.0
+                };
                 let icon_rect = layout::Rect::new(
-                    island.rect.x + layout::APP_ICON_PAD,
+                    icon_x,
                     island.rect.y + (island.rect.height - layout::APP_ICON_DRAW) / 2.0,
                     layout::APP_ICON_DRAW,
                     layout::APP_ICON_DRAW,
@@ -2337,22 +2346,43 @@ mod tests {
         model.focused_app_icon = Some(icon);
         let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
 
-        let (px, py, _pw, ph) = layout.app_pill.expect("app pill");
-        // White source icon drawn into the slot at APP_ICON_PAD. The probe
-        // counts WHITE pixels: the pill bg and the fg text are darker.
+        let (px, py, pw, ph) = layout.app_pill.expect("app pill");
+        // F7 icon-only: the icon is CENTERED in the pill (no text slot),
+        // so the white pixels must sit in the central 16px band.
+        let icon_x = px + (pw - 16.0) / 2.0;
         let white = |p: tiny_skia::PremultipliedColorU8| p.red() >= 250 && p.alpha() > 200;
-        let mut hits = 0;
-        for x in (px as u32 + 8)..(px as u32 + 24) {
-            for y in ((py as f32 + (ph - 16.0) / 2.0) as u32)..((py as f32 + (ph + 16.0) / 2.0) as u32)
+        let hits_at = |x0: f32| -> u32 {
+            let mut n = 0;
+            for x in (x0 as u32)..((x0 + 16.0) as u32) {
+                for y in ((py as f32 + (ph - 16.0) / 2.0) as u32)
+                    ..((py as f32 + (ph + 16.0) / 2.0) as u32)
+                {
+                    if let Some(p) = pixmap.pixel(x, y) {
+                        if white(p) {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            n
+        };
+        let centered = hits_at(icon_x);
+        assert!(centered > 50, "expected icon pixels centered, got {centered}");
+        // The old left-padded slot must stay empty: probe LEFT of the
+        // centered icon's start (icon begins at (pw-16)/2 = 14 = padding).
+        let mut left_hits = 0;
+        for x in (px as u32 + 8)..(icon_x as u32) {
+            for y in ((py as f32 + (ph - 16.0) / 2.0) as u32)
+                ..((py as f32 + (ph + 16.0) / 2.0) as u32)
             {
                 if let Some(p) = pixmap.pixel(x, y) {
                     if white(p) {
-                        hits += 1;
+                        left_hits += 1;
                     }
                 }
             }
         }
-        assert!(hits > 50, "expected icon pixels in the app pill, got {hits}");
+        assert_eq!(left_hits, 0, "icon must not be left-aligned");
 
         // Without an icon the icon slot stays empty (the text starts at
         // text_padding=14, so keep the probe inside [pad, pad+6)).
