@@ -10,6 +10,7 @@
 mod config;
 mod icons;
 mod layout;
+mod menu;
 mod notifications;
 mod render;
 
