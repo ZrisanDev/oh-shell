@@ -95,6 +95,9 @@ pub enum NotificationEvent {
     Show(Notification),
     /// The notification `id` is no longer visible.
     Hide(u32),
+    /// A notification arrived — sent ALWAYS, even under do-not-disturb,
+    /// so the center's history never misses one (F9 S1/S2).
+    Received(Notification),
 }
 
 /// Commands from the UI back to the daemon worker.
@@ -106,6 +109,8 @@ pub enum Command {
     Close { id: u32, reason: u32 },
     /// The user clicked the banner (reason 2).
     Dismiss(u32),
+    /// Toggle do-not-disturb (F9 S2): banners gate, history doesn't.
+    SetDnd(bool),
 }
 
 /// Which side of the daemon name this connection plays.
@@ -176,11 +181,14 @@ struct LiveNotification {
 pub struct DaemonState {
     current: Option<LiveNotification>,
     next_id: u32,
+    /// Do-not-disturb: new banners are suppressed EXCEPT critical urgency
+    /// (mako/dunst standard); history is unaffected (F9 S2).
+    dnd: bool,
 }
 
 impl Default for DaemonState {
     fn default() -> Self {
-        Self { current: None, next_id: 1 }
+        Self { current: None, next_id: 1, dnd: false }
     }
 }
 
@@ -197,7 +205,7 @@ impl DaemonState {
         hints: &HashMap<String, OwnedValue>,
         expire_timeout: i32,
         now: Instant,
-    ) -> Notification {
+    ) -> (Notification, bool) {
         let id = if replaces_id != 0 {
             replaces_id
         } else {
@@ -218,11 +226,28 @@ impl DaemonState {
             urgency: urgency_from_hints(hints),
             timeout,
         };
-        self.current = Some(LiveNotification {
-            notification: notification.clone(),
-            deadline: now + timeout,
-        });
-        notification
+        // F9 S2: under DND only critical urgency shows a banner — but the
+        // caller still gets the notification (the Received event carries
+        // it to the center's history either way).
+        let show = !self.dnd || notification.urgency == Urgency::Critical;
+        if show {
+            self.current = Some(LiveNotification {
+                notification: notification.clone(),
+                deadline: now + timeout,
+            });
+        }
+        (notification, show)
+    }
+
+    /// Toggle do-not-disturb (F9 S2).
+    pub fn set_dnd(&mut self, on: bool) {
+        self.dnd = on;
+    }
+
+    /// Whether do-not-disturb is on (tests only).
+    #[cfg(test)]
+    pub fn dnd(&self) -> bool {
+        self.dnd
     }
 
     /// Deadline of the visible notification, if any.
@@ -288,7 +313,7 @@ impl NotificationServer {
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> u32 {
-        let notification = lock_state(&self.state).notify(
+        let (notification, show) = lock_state(&self.state).notify(
             app_name,
             replaces_id,
             app_icon,
@@ -298,10 +323,15 @@ impl NotificationServer {
             expire_timeout,
             Instant::now(),
         );
+        // F9 S1/S2: the center's history receives EVERY notification;
+        // only the banner is gated by do-not-disturb.
         let _ = self
             .events
-            .send(NotificationEvent::Show(notification.clone()));
-        let _ = self.commands.send(Command::Wake);
+            .send(NotificationEvent::Received(notification.clone()));
+        if show {
+            let _ = self.events.send(NotificationEvent::Show(notification.clone()));
+            let _ = self.commands.send(Command::Wake);
+        }
         notification.id
     }
 
@@ -382,6 +412,9 @@ fn serve(events: Sender<NotificationEvent>, commands: Receiver<Command>) -> Resu
 
         match received {
             Ok(Command::Wake) => {}
+            Ok(Command::SetDnd(on)) => {
+                lock_state(&state).set_dnd(on);
+            }
             Ok(Command::Close { id, reason }) => {
                 if let Some(notification) = lock_state(&state).close(id) {
                     emit_closed(&connection, notification.id, reason);
@@ -481,21 +514,49 @@ mod tests {
     }
 
     #[test]
+    fn dnd_gates_banners_but_critical_bypasses() {
+        let now = Instant::now();
+        let mut state = DaemonState::default();
+        assert!(!state.dnd(), "DND starts off");
+
+        state.set_dnd(true);
+        let (normal, shown) = state.notify("app", 0, "", "quiet", "", &HashMap::new(), 0, now);
+        assert!(!shown, "DND suppresses normal banners");
+        assert!(state.current().is_none(), "no banner deadline under DND");
+        assert_eq!(normal.summary, "quiet", "the notification still exists");
+
+        let critical_hints = hint(2);
+        let (critical, shown) =
+            state.notify("app", 0, "", "wake up", "", &critical_hints, 0, now);
+        assert!(shown, "critical urgency bypasses DND");
+        assert!(state.current().is_some());
+        assert_eq!(critical.summary, "wake up");
+
+        state.set_dnd(false);
+        assert!(!state.dnd());
+        let (_, shown) = state.notify("app", 0, "", "back", "", &HashMap::new(), 0, now);
+        assert!(shown, "turning DND off restores banners");
+    }
+
+    #[test]
     fn notify_respects_replaces_id_and_expires_at_the_deadline() {
         let now = Instant::now();
         let mut state = DaemonState::default();
 
-        let first = state.notify("app", 0, "", "one", "body", &HashMap::new(), 1000, now);
+        let (first, shown) = state.notify("app", 0, "", "one", "body", &HashMap::new(), 1000, now);
         assert_eq!(first.id, 1);
         assert_eq!(first.timeout, Duration::from_millis(1000));
+        assert!(shown, "no DND: the banner shows");
         assert_eq!(state.next_deadline(), Some(now + Duration::from_millis(1000)));
         assert_eq!(state.expire(now + Duration::from_millis(999)), None);
 
-        let replaced = state.notify("app", first.id, "", "two", "", &HashMap::new(), 2000, now);
+        let (replaced, shown) =
+            state.notify("app", first.id, "", "two", "", &HashMap::new(), 2000, now);
         assert_eq!(replaced.id, first.id, "replaces_id is reused");
+        assert!(shown);
         assert_eq!(state.current().map(|n| n.summary.as_str()), Some("two"));
 
-        let next = state.notify("app", 0, "", "three", "", &HashMap::new(), 0, now);
+        let (next, shown) = state.notify("app", 0, "", "three", "", &HashMap::new(), 0, now);
         assert_ne!(next.id, first.id);
         assert_eq!(next.timeout, DEFAULT_TIMEOUT);
 
@@ -509,7 +570,7 @@ mod tests {
         let now = Instant::now();
         let mut state = DaemonState::default();
         let notification =
-            state.notify("app", 0, "", "one", "", &HashMap::new(), 0, now);
+            state.notify("app", 0, "", "one", "", &HashMap::new(), 0, now).0;
         assert_eq!(state.close(notification.id + 1), None);
         assert_eq!(state.close(notification.id), Some(notification));
         assert_eq!(state.current(), None);

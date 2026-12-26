@@ -69,6 +69,8 @@ const BTN_RIGHT: u32 = 0x111;
 
 /// Two full-width slots so one frame can be in flight while the other draws.
 const POOL_SLOTS: u32 = 2;
+/// F9 S1: notification center history cap (oldest entries fall off).
+const NOTIF_HISTORY_CAP: usize = 50;
 /// Slots for the tray-menu popup pool (one frame in flight while drawing).
 const MENU_POOL_SLOTS: u32 = 2;
 const MAX_POOL_WIDTH: u32 = 4096;
@@ -334,6 +336,9 @@ fn main() -> Result<()> {
         banner: None,
         banner_configured: None,
         notification_commands: None,
+        notif_history: std::collections::VecDeque::new(),
+        notif_unseen: 0,
+        notif_dnd: false,
     };
 
     // Discover outputs first: one bar per connected output (F5 S2).
@@ -1482,6 +1487,12 @@ struct Shell {
     banner_configured: Option<(u32, u32)>,
     /// Command channel to the notification D-Bus worker.
     notification_commands: Option<std::sync::mpsc::Sender<notifications::Command>>,
+    /// Notification center history (F9 S1): newest first, capped.
+    notif_history: std::collections::VecDeque<notifications::Notification>,
+    /// Notifications arrived since the center was last open (bell badge).
+    notif_unseen: u32,
+    /// Do-not-disturb, mirrored to the daemon via Command::SetDnd (F9 S2).
+    notif_dnd: bool,
 }
 
 /// The notification currently displayed by the banner surface.
@@ -1591,7 +1602,24 @@ impl Shell {
                     self.hide_banner();
                 }
             }
+            notifications::NotificationEvent::Received(notification) => {
+                // F9 S1: every notification lands in the history — DND or
+                // not — and bumps the bell badge unless it is being watched.
+                self.notif_history.push_front(notification);
+                self.notif_history.truncate(NOTIF_HISTORY_CAP);
+                self.notif_unseen = self.notif_unseen.saturating_add(1);
+                self.mark_active_dirty();
+            }
         }
+    }
+
+    /// F9 S2: toggles do-not-disturb and mirrors it to the daemon.
+    fn set_notification_dnd(&mut self, on: bool) {
+        self.notif_dnd = on;
+        if let Some(commands) = &self.notification_commands {
+            let _ = commands.send(notifications::Command::SetDnd(on));
+        }
+        self.mark_active_dirty();
     }
 
     /// Shows (or replaces) the banner. The surface is committed only when its
