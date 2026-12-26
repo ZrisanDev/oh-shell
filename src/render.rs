@@ -1122,9 +1122,16 @@ impl MenuLayout {
 /// children) are skipped: v1 draws no separator lines.
 pub fn visible_menu_entries(tree: &MenuTree) -> Vec<MenuEntry> {
     fn entry(node: &MenuTree, depth: usize) -> MenuEntry {
+        // A runaway label would stretch the popup wider than the output;
+        // menus never legitimately need more than a line.
+        const MAX_LABEL_CHARS: usize = 120;
+        let mut label = node.label.clone();
+        if label.chars().count() > MAX_LABEL_CHARS {
+            label = label.chars().take(MAX_LABEL_CHARS).collect::<String>() + "…";
+        }
         MenuEntry {
             id: node.id,
-            label: node.label.clone(),
+            label,
             enabled: node.enabled,
             submenu: node.opens_submenu(),
             depth,
@@ -1175,6 +1182,11 @@ pub fn layout_menu(
     // Never wider than the output (minus the clamp margin on both sides).
     let max_width = (bounds.0 - MENU_MARGIN * 2.0).max(1.0);
     width = width.min(max_width).max(MENU_MIN_WIDTH.min(max_width));
+    // The surface anchors TOP|LEFT at the origin: never request more than
+    // fits from there, or the compositor clamps the configure and the
+    // layout no longer matches what we asked to draw.
+    let fits_from_origin = (bounds.0 - origin.0 - MENU_MARGIN).max(1.0);
+    width = width.min(fits_from_origin.max(MENU_MIN_WIDTH.min(fits_from_origin)));
     let height = MENU_PADDING * 2.0 + entries.len() as f32 * MENU_ROW_HEIGHT;
 
     let x = origin.0.clamp(0.0, (bounds.0 - width - MENU_MARGIN).max(0.0));

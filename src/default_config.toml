@@ -43,6 +43,8 @@ format = "%H:%M"
 [module.tray]
 type = "tray"
 icon_size = 18
+# Right-click opens the item's DBusMenu popup. Set false to disable it.
+menu = true
 
 [bar]
 height = 40

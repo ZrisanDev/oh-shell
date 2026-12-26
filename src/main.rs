@@ -1515,6 +1515,10 @@ impl Shell {
         self.menu_requested = false;
         self.menu = None;
         self.menu_hover = None;
+        // After an unmap the compositor forgets the configured size: the
+        // next open must re-negotiate it or its first commit is a width-0
+        // protocol error that kills the event loop.
+        self.menu_configured = None;
         if !was_open {
             return;
         }
@@ -1527,6 +1531,9 @@ impl Shell {
 
     /// Right-click on a tray icon: opens its DBusMenu, when it has one.
     fn open_tray_menu(&mut self, key: &str) {
+        if !tray_menu_enabled(&self.bar_config.document) {
+            return;
+        }
         self.close_menu();
         let Some(item) = self.tray_items.iter().find(|item| item.key == key) else {
             return;
@@ -1833,9 +1840,31 @@ impl ProvidesRegistryState for Shell {
 
 delegate_dispatch2!(Shell);
 
+/// `[module.tray] menu = false` disables the right-click popup; default on.
+fn tray_menu_enabled(document: &config::Document) -> bool {
+    document
+        .modules
+        .get("tray")
+        .and_then(|m| m.params.get("menu"))
+        .and_then(|expr| match expr {
+            config::Expr::Lit(config::Lit::Bool(b)) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_menu_popup_defaults_on_and_can_be_disabled() {
+        let on = eval_bar_config("[module.tray]\ntype = \"tray\"\n").expect("valid");
+        assert!(tray_menu_enabled(&on.document));
+        let off =
+            eval_bar_config("[module.tray]\ntype = \"tray\"\nmenu = false\n").expect("valid");
+        assert!(!tray_menu_enabled(&off.document));
+    }
 
     #[test]
     fn broken_config_source_is_rejected_whole() {
