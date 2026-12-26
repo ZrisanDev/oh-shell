@@ -24,8 +24,10 @@ use std::sync::{LazyLock, Mutex};
 
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
-/// How many resolutions the cache keeps before it is cleared.
-const CACHE_LIMIT: usize = 256;
+/// How many resolutions the cache keeps before it is cleared. Small on
+/// purpose (F8 S2): each entry is a full pixmap and the desktop resolves
+/// at most a few dozen icons (tray items + focused apps).
+const CACHE_LIMIT: usize = 64;
 
 /// A decoded SNI icon bitmap with straight (non-premultiplied) RGBA pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]

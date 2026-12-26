@@ -321,6 +321,7 @@ fn main() -> Result<()> {
         menu_worker,
         menu_requested: false,
         test_panel_step: 0,
+        test_popout_step: 0,
         menu_origin: (0.0, 0.0),
         menu: None,
         menu_hover: None,
@@ -563,6 +564,29 @@ fn main() -> Result<()> {
                 }
             })
             .map_err(|e| anyhow::anyhow!("failed to register test panel timer: {e}"))?;
+    }
+    // OH_SHELL_TEST_POPOUT: open/close/open/close the clock popout and
+    // END CLOSED, so a memory probe sees the post-close pool (F8 S1).
+    if std::env::var("OH_SHELL_TEST_POPOUT").is_ok() {
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(Duration::from_secs(2)), |_, (), state| {
+                state.test_popout_step += 1;
+                match state.test_popout_step {
+                    1 | 3 => {
+                        eprintln!("oh-shell dbg: TEST popout open step {}", state.test_popout_step);
+                        state.set_popup_open(true);
+                        TimeoutAction::ToDuration(Duration::from_secs(3))
+                    }
+                    2 | 4 => {
+                        eprintln!("oh-shell dbg: TEST popout close step {}", state.test_popout_step);
+                        state.set_popup_open(false);
+                        TimeoutAction::ToDuration(Duration::from_secs(3))
+                    }
+                    _ => TimeoutAction::Drop,
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("failed to register test popout timer: {e}"))?;
     }
 
     // Live reload (F3 S2): only a file-backed config is watched. Raw inotify
@@ -1051,6 +1075,13 @@ fn apply_workspace_activated(workspaces: &mut [NiriWorkspace], id: u64, focused:
     }
 }
 
+/// F8 S1: byte size of the bar-canvas shm pool (both dimensions in
+/// buffer pixels; SCT pools are grow-only, so this is the shrink target
+/// after any taller surface closes).
+fn bar_canvas_pool_bytes(width: u32, scale: u32, height: u32, slots: u32) -> usize {
+    (width * scale * height * scale * 4 * slots) as usize
+}
+
 /// F6 auto-hide rule: the bar hides when its output's focused window's
 /// tile spans ≥95% of the workspace view width (gaps eat a few pixels).
 fn auto_hide_wanted(tile_width: Option<f64>, workspace_width: f64) -> bool {
@@ -1428,6 +1459,8 @@ struct Shell {
     /// Click point the open menu is placed near.
     menu_origin: (f32, f32),
     test_panel_step: u32,
+    /// OH_SHELL_TEST_POPOUT self-drive step.
+    test_popout_step: u32,
     /// Latest menu layout; `None` until the first fetch answers.
     menu: Option<render::MenuLayout>,
     /// Id of the hovered menu row.
@@ -1858,6 +1891,9 @@ impl Shell {
             // Popout closed: its auto-hide suppression ends — re-evaluate so
             // a full-width focused window re-hides the bar immediately.
             self.refresh_auto_hidden(self.popup_bar);
+            // F8 S1: the popout canvas grew the pool (336 px since the
+            // calendar); release it exactly like the panel close does.
+            self.schedule_pool_shrink_and_trim(self.popup_bar);
         }
     }
 
@@ -2554,6 +2590,25 @@ impl Shell {
         }
     }
 
+    /// F8 S1: after a tall surface (settings panel or popout) closes, hand
+    /// the freed heap pages back to the OS (glibc otherwise retains them,
+    /// holding ~2 MB) and schedule the shm pool swap back to the bar
+    /// canvas: once the taller canvas touched the pool's pages they stay
+    /// resident until the pool itself is replaced. draw() consumes the
+    /// shrink before its next buffer allocation.
+    fn schedule_pool_shrink_and_trim(&mut self, idx: usize) {
+        if let Some(bar) = self.bars.get_mut(idx) {
+            let need =
+                bar_canvas_pool_bytes(bar.width, self.scale, self.bar_height, POOL_SLOTS);
+            if bar.pool.len() > need {
+                bar.pending_pool_shrink = Some(need);
+            }
+        }
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+
     /// Closes the panel; the bar surface shrinks back to the running height.
     fn close_settings_panel(&mut self) {
         if !self.settings.open {
@@ -2566,29 +2621,10 @@ impl Shell {
             bar.layer.set_size(0, self.bar_height);
             bar.layer.commit();
         }
-        // Hand the panel's freed heap pages back to the OS: glibc otherwise
-        // retains them for reuse, holding ~2 MB after panel use. The shm
-        // side is handled below via the pool swap.
-        unsafe {
-            libc::malloc_trim(0);
-        }
-        // Schedule the shm pool swap: the pool is pre-allocated at panel-max
-        // (MAX_POOL_WIDTH x BAR_HEIGHT_SETTINGS) and SCT pools are grow-only
-        // (RawPool::resize ignores shrinks), so once the panel canvas touches
-        // those pages they stay resident until the pool itself is replaced.
-        // draw() consumes this before its next buffer allocation. The target
-        // is the bar-canvas byte size: buffer width × buffer height × 4B ×
-        // slots (both dimensions in buffer pixels, hence the two scales).
-        if let Some(bar) = self.bars.get_mut(self.popup_bar) {
-            let need = (bar.width
-                * self.scale
-                * (self.bar_height * self.scale)
-                * 4
-                * POOL_SLOTS) as usize;
-            if bar.pool.len() > need {
-                bar.pending_pool_shrink = Some(need);
-            }
-        }
+        // Hand the panel's freed heap pages back to the OS and swap the
+        // pool back to the bar canvas (shared with the popout close,
+        // F8 S1).
+        self.schedule_pool_shrink_and_trim(self.popup_bar);
         // If the panel's host bar was disabled while the panel was open, it
         // was kept alive as the panel's canvas: now that the panel is closed,
         // honor the pending removal (never exiting — the watcher recreates
@@ -3447,6 +3483,15 @@ mod tests {
         patch_workspace_urgency(&mut chips, 99, true);
         assert!(!chips[0].urgent);
         assert!(chips[1].urgent, "unknown id must be a no-op");
+    }
+
+    #[test]
+    #[test]
+    fn bar_canvas_pool_bytes_matches_the_canvas_formula() {
+        // 1680-wide output at scale 1, 40px bar, 2 slots.
+        assert_eq!(bar_canvas_pool_bytes(1680, 1, 40, 2), 1680 * 40 * 4 * 2);
+        // HiDPI: both dimensions scale (1440x80 buffer, 4B, 2 slots).
+        assert_eq!(bar_canvas_pool_bytes(1440, 2, 40, 2), 1440 * 2 * 40 * 2 * 4 * 2);
     }
 
     #[test]
