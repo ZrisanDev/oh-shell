@@ -332,15 +332,12 @@ fn main() -> Result<()> {
     // Discover outputs first: one bar per connected output (F5 S2).
     // OH_SHELL_OUTPUT pins the set to one named output (unset = all).
     event_queue.roundtrip(&mut state).context("initial roundtrip failed")?;
-    let wanted = std::env::var("OH_SHELL_OUTPUT").ok();
-    let wanted = wanted.as_deref();
     let mut outputs: Vec<wl_output::WlOutput> = state
         .output_state
         .outputs()
         .filter(|o| {
-            wanted.map_or(true, |name| {
-                state.output_state.info(o).and_then(|i| i.name).as_deref() == Some(name)
-            })
+            let name = state.output_state.info(o).and_then(|i| i.name);
+            output_wanted(name.as_deref())
         })
         .collect();
     if outputs.is_empty() {
@@ -352,12 +349,32 @@ fn main() -> Result<()> {
         // No outputs reported at all: one unanchored bar; its output arrives
         // via surface_enter.
         eprintln!("bar output: (compositor choice)");
-        create_bar(&mut state, &qh, &compositor, &layer_shell, None)?;
+        create_bar(
+            &mut state.bars,
+            &state.shm,
+            state.bar_height,
+            state.scale,
+            &state.output_state,
+            &qh,
+            &compositor,
+            &layer_shell,
+            None,
+        )?;
     }
     for output in &outputs {
         let name = state.output_state.info(output).and_then(|i| i.name);
         eprintln!("bar output: {}", name.unwrap_or_default());
-        create_bar(&mut state, &qh, &compositor, &layer_shell, Some(output))?;
+        create_bar(
+            &mut state.bars,
+            &state.shm,
+            state.bar_height,
+            state.scale,
+            &state.output_state,
+            &qh,
+            &compositor,
+            &layer_shell,
+            Some(output),
+        )?;
     }
 
     // Notification banner: a second, simpler layer surface, created only when
@@ -819,7 +836,11 @@ fn spawn_menu_watch(
 /// draws grow the pool automatically; close_settings_panel swaps it back
 /// down (see pending_pool_shrink).
 fn create_bar(
-    state: &mut Shell,
+    bars: &mut Vec<BarState>,
+    shm: &Shm,
+    bar_height: u32,
+    scale: u32,
+    output_state: &OutputState,
     qh: &QueueHandle<Shell>,
     compositor: &CompositorState,
     layer_shell: &LayerShell,
@@ -831,32 +852,42 @@ fn create_bar(
     let initial_h = if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
         render::BAR_HEIGHT_POPUP
     } else {
-        state.bar_height
+        bar_height
     };
     layer.set_size(0, initial_h); // width 0 = full output width
-    layer.set_exclusive_zone(state.bar_height as i32);
+    layer.set_exclusive_zone(bar_height as i32);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     // Initial commit without a buffer; the compositor answers with a configure.
     layer.commit();
-    let output_name = output.and_then(|o| state.output_state.info(o).and_then(|i| i.name));
+    let output_name = output.and_then(|o| output_state.info(o).and_then(|i| i.name));
     let pool = SlotPool::new(
-        (MAX_POOL_WIDTH * state.bar_height * 4 * POOL_SLOTS * state.scale) as usize,
-        &state.shm,
+        (MAX_POOL_WIDTH * bar_height * 4 * POOL_SLOTS * scale) as usize,
+        shm,
     )
     .context("failed to create shm pool")?;
-    state.bars.push(BarState {
+    bars.push(BarState {
         output: output.cloned(),
         output_name,
         layer,
         pool,
         pending_pool_shrink: None,
         width: 1,
-        height: state.bar_height,
+        height: bar_height,
         dirty: true,
         frame_pending: false,
         layout: None,
     });
     Ok(())
+}
+
+/// `OH_SHELL_OUTPUT` pins the bar set to one named output; unset = all
+/// outputs. The settings-panel test hooks may still pin a single bar via
+/// the same variable.
+fn output_wanted(name: Option<&str>) -> bool {
+    match std::env::var("OH_SHELL_OUTPUT") {
+        Ok(wanted) => name == Some(wanted.as_str()),
+        Err(_) => true,
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -1531,6 +1562,34 @@ impl Shell {
         self.bars
             .iter()
             .position(|bar| bar.layer.wl_surface().id() == layer.wl_surface().id())
+    }
+
+    /// Removes a bar and clamps the gesture/popup indices; the shell exits
+    /// when the last bar is gone, and the tray menu follows the first
+    /// remaining output.
+    fn remove_bar(&mut self, idx: usize) {
+        if idx >= self.bars.len() {
+            return;
+        }
+        self.bars.remove(idx);
+        if self.active_bar >= self.bars.len() {
+            self.active_bar = self.bars.len().saturating_sub(1);
+        }
+        if self.popup_bar >= self.bars.len() {
+            self.popup_bar = self.bars.len().saturating_sub(1);
+            if self.popup_open {
+                self.popup_open = false;
+            }
+            if self.settings.open {
+                self.settings.open = false;
+                self.settings.drag = None;
+            }
+        }
+        self.target_output = self.bars.first().and_then(|bar| bar.output.clone());
+        if self.bars.is_empty() {
+            // Last output gone: nothing left to render.
+            self.exit_requested = true;
+        }
     }
 
     /// Hit-test layout of the frame on screen for the active bar.
@@ -2547,9 +2606,45 @@ impl OutputHandler for Shell {
         &mut self.output_state
     }
 
-    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+    fn new_output(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        // Hotplug: a monitor connected at runtime gets its own bar (F5 T5).
+        // During the startup roundtrip the stored states are still None;
+        // the startup loop owns bar creation then.
+        let Some(compositor) = self.compositor.as_ref() else {
+            return;
+        };
+        let Some(layer_shell) = self.layer_shell.as_ref() else {
+            return;
+        };
+        let name = self.output_state.info(&output).and_then(|i| i.name);
+        if !output_wanted(name.as_deref()) {
+            return;
+        }
+        let _ = create_bar(
+            &mut self.bars,
+            &self.shm,
+            self.bar_height,
+            self.scale,
+            &self.output_state,
+            qh,
+            compositor,
+            layer_shell,
+            Some(&output),
+        );
+    }
     fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        // The compositor closes the layer surface on the dying output and
+        // closed() removes the bar; this is housekeeping if that has not
+        // happened yet.
+        if let Some(idx) = self
+            .bars
+            .iter()
+            .position(|bar| bar.output.as_ref() == Some(&output))
+        {
+            self.remove_bar(idx);
+        }
+    }
 }
 
 impl LayerShellHandler for Shell {
@@ -2571,24 +2666,7 @@ impl LayerShellHandler for Shell {
             return;
         }
         if let Some(idx) = self.bar_index_by_layer(layer) {
-            self.bars.remove(idx);
-            if self.active_bar >= self.bars.len() {
-                self.active_bar = self.bars.len().saturating_sub(1);
-            }
-            if self.popup_bar >= self.bars.len() {
-                self.popup_bar = self.bars.len().saturating_sub(1);
-                if self.popup_open {
-                    self.popup_open = false;
-                }
-                if self.settings.open {
-                    self.settings.open = false;
-                    self.settings.drag = None;
-                }
-            }
-            if self.bars.is_empty() {
-                // Last output gone: nothing left to render.
-                self.exit_requested = true;
-            }
+            self.remove_bar(idx);
             return;
         }
         self.exit_requested = true;
