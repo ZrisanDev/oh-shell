@@ -1803,8 +1803,9 @@ impl Shell {
             .and_then(|bar| bar.layout.clone())
     }
 
-    /// Toggles the control-center popout; the layer surface reconfigures to
-    /// 166px (exclusiveZone stays 40 so tiled windows never jump).
+    /// Toggles the control-center popout; the layer surface reconfigures
+    /// to the popout canvas height (F7 S4: bar + calendar = 336px).
+    /// exclusiveZone stays at the bar height so tiled windows never jump.
     fn set_popup_open(&mut self, open: bool) {
         if self.popup_open == open {
             return;

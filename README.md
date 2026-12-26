@@ -57,3 +57,28 @@ modules = ["workspaces"]
 Modules: `workspaces`, `focused_app`, `clock`, `tray`. Notifications are
 opt-in — `[notifications] enabled = true` — and skipped politely if
 another daemon already owns the bus name.
+
+### Behavior switches (`[behavior]`)
+
+```toml
+[behavior]
+auto_hide = true               # collapse to a 4px strip on full-width windows
+workspace_click_switch = true  # clicking a workspace chip switches to it
+```
+
+Click-to-switch takes the keyboard to that monitor's workspace (niri
+resolves the index against the focused output, so a click on any
+monitor's bar lands on that monitor's workspace). Both switches also
+live in the settings panel: auto-hide is not there (edit the file),
+the click switch is the **Cambio por click** toggle under
+**Comportamiento**.
+
+### What the chips show
+
+- **workspaces** — one chip per workspace; the focused one accented, a
+  red dot (`[tokens] urgent`) marks a workspace with a window asking
+  for attention.
+- **focused_app** — the focused app's icon + name; hovering swaps the
+  label for the window's full title (truncated at 40 chars).
+- **clock** — `HH:mm · day mon` + a mini month calendar in the popout
+  (today accented).
