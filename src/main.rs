@@ -7,6 +7,7 @@
 //! event-stream` in a child process triggers re-queries; the clock refreshes
 //! on a 10s cadence. No polling loops, no app-name text on the bar.
 
+mod config;
 mod render;
 
 mod raster;
