@@ -140,8 +140,6 @@ pub struct BarModel {
     pub focused_app_title: String,
     /// Resolved app icon for the focused app; `None` = text only.
     pub focused_app_icon: Option<Pixmap>,
-    /// Pointer over the app island (F7 S3): swaps the label for the title.
-    pub hover_app: bool,
     /// Today as (year, month, day) — the popout's calendar (F7 S4).
     pub today: Option<(i32, u32, u32)>,
     /// "HH:mm"
@@ -587,8 +585,6 @@ fn layout_frame(
 ) -> (Vec<IslandLayout>, BarLayout) {
     let theme = &config.theme;
     let spec = TextSpec::from_theme(theme);
-    let app_label =
-        app_island_label(&model.focused_app, &model.focused_app_title, model.hover_app);
     let state = layout::BarState {
         workspaces: model
             .workspaces
@@ -603,8 +599,9 @@ fn layout_frame(
                 output: String::new(),
             })
             .collect(),
-        focused_app: (!app_label.is_empty()).then_some(app_label),
+        focused_app: (!model.focused_app.is_empty()).then(|| model.focused_app.clone()),
         focused_app_has_icon: model.focused_app_icon.is_some(),
+        focused_app_title: model.focused_app_title.clone(),
         clock_text: clock_text(model),
         tray: model.tray.iter().map(|chip| chip.key.clone()).collect(),
         output: None,
@@ -707,28 +704,6 @@ fn layout_popup(bar_w: f32, engine: &mut TextEngine, model: &BarModel, time_pill
     }
 }
 
-/// Renders the full frame: transparent canvas, centered island cluster and
-/// (when open) the control-center popout. Returns the hit-test layout.
-/// F7 S3: the app island's label — the app name, or the full window title
-/// while hovered. Empty input stays empty (hide_empty drops the island).
-pub fn app_island_label(app: &str, title: &str, hovered: bool) -> String {
-    if hovered && !title.is_empty() {
-        truncate_title(title, APP_TITLE_MAX_CHARS)
-    } else {
-        app.to_string()
-    }
-}
-
-/// Long titles collapse with an ellipsis so the island never floods the bar.
-fn truncate_title(title: &str, max_chars: usize) -> String {
-    if title.chars().count() <= max_chars {
-        title.to_string()
-    } else {
-        let cut: String = title.chars().take(max_chars - 1).collect();
-        format!("{cut}…")
-    }
-}
-
 /// One month's calendar rows: leading `None` blanks for the first week's
 /// gaps, then days 1..=last. Weeks start on Monday (es locale).
 pub fn calendar_grid(year: i32, month: u32) -> Vec<Vec<Option<u32>>> {
@@ -791,9 +766,8 @@ fn layout_calendar(x: f32, y: f32, year: i32, month: u32, day: u32) -> CalendarL
     }
 }
 
-/// F7 S3 hover-swap ceiling, in characters.
-const APP_TITLE_MAX_CHARS: usize = 40;
-
+/// F7: the focused-app label mode lives in the module (`show_title`) —
+/// icon-only by default, page title when enabled. No hover swap.
 pub fn draw_bar(
     pixmap: &mut Pixmap,
     engine: &mut TextEngine,
@@ -1536,7 +1510,7 @@ pub fn draw_menu(
 /// Requested panel size in logical pixels; the layout clamps it to the
 /// output so the surface never asks for more than the compositor can show.
 pub const SETTINGS_PANEL_WIDTH: f32 = 360.0;
-pub const SETTINGS_PANEL_HEIGHT: f32 = 516.0;
+pub const SETTINGS_PANEL_HEIGHT: f32 = 552.0;
 
 /// Total panel height with the "Monitores" section for `output_count`
 /// connected outputs (F6): the fixed v1 panel plus one toggle row per
@@ -1672,13 +1646,16 @@ pub enum ToggleControl {
     TrayMenu,
     /// F7 S2: whether workspace chips switch on click.
     ClickSwitch,
+    /// F7: always show the focused window's page title (vs icon-only).
+    ShowTitle,
 }
 
 impl ToggleControl {
-    pub const ALL: [ToggleControl; 3] = [
+    pub const ALL: [ToggleControl; 4] = [
         ToggleControl::Notifications,
         ToggleControl::TrayMenu,
         ToggleControl::ClickSwitch,
+        ToggleControl::ShowTitle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1686,6 +1663,7 @@ impl ToggleControl {
             ToggleControl::Notifications => "Notificaciones",
             ToggleControl::TrayMenu => "Menú del tray",
             ToggleControl::ClickSwitch => "Cambio por click",
+            ToggleControl::ShowTitle => "Título de la página",
         }
     }
 
@@ -1695,6 +1673,7 @@ impl ToggleControl {
             ToggleControl::Notifications => "notifications",
             ToggleControl::TrayMenu => "module.tray",
             ToggleControl::ClickSwitch => "behavior",
+            ToggleControl::ShowTitle => "module.focused_app",
         }
     }
 
@@ -1704,6 +1683,7 @@ impl ToggleControl {
             ToggleControl::Notifications => "enabled",
             ToggleControl::TrayMenu => "menu",
             ToggleControl::ClickSwitch => "workspace_click_switch",
+            ToggleControl::ShowTitle => "show_title",
         }
     }
 
@@ -1712,6 +1692,7 @@ impl ToggleControl {
             ToggleControl::Notifications => state.notifications_enabled,
             ToggleControl::TrayMenu => state.tray_menu,
             ToggleControl::ClickSwitch => state.workspace_click_switch,
+            ToggleControl::ShowTitle => state.show_title,
         }
     }
 
@@ -1720,6 +1701,7 @@ impl ToggleControl {
             ToggleControl::Notifications => state.notifications_enabled = value,
             ToggleControl::TrayMenu => state.tray_menu = value,
             ToggleControl::ClickSwitch => state.workspace_click_switch = value,
+            ToggleControl::ShowTitle => state.show_title = value,
         }
     }
 }
@@ -2241,7 +2223,6 @@ mod tests {
             focused_app: String::new(),
             focused_app_title: String::new(),
             focused_app_icon: None,
-            hover_app: false,
             today: None,
             time_text: "10:30".into(),
             date_text: "lun 25 dic".into(),
@@ -2343,20 +2324,6 @@ mod tests {
         };
         assert!(dot_area(chip2_x, chip_y) > 4, "expected urgent dot pixels in chip 2");
         assert_eq!(dot_area(chip1_x, chip_y), 0, "chip 1 must stay dot-free");
-    }
-
-    #[test]
-    fn app_island_label_swaps_and_truncates() {
-        // No hover (or no title): the app name.
-        assert_eq!(app_island_label("Nvim", "~/Work/file.rs - nvim", false), "Nvim");
-        assert_eq!(app_island_label("Nvim", "", true), "Nvim");
-        // Hover with a title: the full title.
-        assert_eq!(app_island_label("Nvim", "file.rs", true), "file.rs");
-        // Over-long titles truncate with an ellipsis, on the char limit.
-        let long = "x".repeat(50);
-        let label = app_island_label("Nvim", &long, true);
-        assert_eq!(label.chars().count(), 40);
-        assert!(label.ends_with('…'));
     }
 
     #[test]

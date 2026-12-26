@@ -37,6 +37,9 @@ type = "workspaces"
 [module.focused_app]
 type = "focused_app"
 hide_empty = true
+# show_title = true  # always show the focused window's page title
+#                    # (default: icon only — the settings panel has this
+#                    # toggle as "Título de la página")
 
 [module.clock]
 type = "clock"

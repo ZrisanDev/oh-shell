@@ -36,6 +36,8 @@ pub struct SettingsState {
     pub tray_menu: bool,
     /// `[behavior] workspace_click_switch` (F7 S2): chips switch on click.
     pub workspace_click_switch: bool,
+    /// `[module.focused_app] show_title` (F7): page title vs icon-only.
+    pub show_title: bool,
     pub bar_height: f64,
     pub tray_icon_size: f64,
     pub font_size: f64,
@@ -80,6 +82,7 @@ pub fn settings_from_document(document: &Document) -> SettingsState {
         notifications_enabled: document.notifications.enabled,
         tray_menu: bool_param("tray", "menu", DEFAULT_TRAY_MENU),
         workspace_click_switch: document.behavior.workspace_click_switch,
+        show_title: bool_param("focused_app", "show_title", false),
         bar_height: f64::from(document.bar.height),
         tray_icon_size: number_param("tray", "icon_size", DEFAULT_TRAY_ICON_SIZE),
         font_size,
@@ -151,6 +154,7 @@ const BOOL_CONTROLS: &[(&str, &str)] = &[
     ("notifications", "enabled"),
     ("module.tray", "menu"),
     ("behavior", "workspace_click_switch"),
+    ("module.focused_app", "show_title"),
 ];
 
 /// The v1 numeric controls: bar height/gap, tray icon size and font size.
@@ -414,6 +418,7 @@ enabled = false # daemon off
                 notifications_enabled: false,
                 tray_menu: true,
                 workspace_click_switch: true,
+                show_title: false,
                 bar_height: 40.0,
                 tray_icon_size: 18.0,
                 font_size: 12.0,
@@ -487,6 +492,23 @@ enabled = false # daemon off
         let bare = parse("[bar]\nheight = 40\n");
         assert!(bare.behavior.workspace_click_switch);
         assert!(settings_from_document(&bare).workspace_click_switch);
+    }
+
+    #[test]
+    fn set_bool_writes_show_title_and_document_reads_it() {
+        // The panel's "Título de la página" toggle round-trips through
+        // [module.focused_app] show_title.
+        let text = "[module.focused_app]\ntype = \"focused_app\"\nhide_empty = true\n";
+        let out = set_bool(text, "module.focused_app", "show_title", true).expect("edit applies");
+        assert!(out.contains("show_title = true"));
+        assert!(settings_from_document(&parse(&out)).show_title);
+        // Default is off (icon-only island).
+        assert!(!settings_from_document(&parse(text)).show_title);
+        // Flipping back keeps the pre-existing lines untouched.
+        let again =
+            set_bool(&out, "module.focused_app", "show_title", false).expect("edit applies");
+        assert!(again.contains("hide_empty = true"));
+        assert!(!settings_from_document(&parse(&again)).show_title);
     }
 
     #[test]
@@ -647,6 +669,7 @@ enabled = false # daemon off
                 notifications_enabled: true,
                 tray_menu: false,
                 workspace_click_switch: true,
+                show_title: false,
                 bar_height: 48.0,
                 tray_icon_size: 22.0,
                 font_size: 13.0,

@@ -117,6 +117,9 @@ pub struct BarState {
     /// The focused-app island resolved an icon (F7 S3): the layout
     /// reserves the icon slot before the text.
     pub focused_app_has_icon: bool,
+    /// The focused window's title, as pushed by the event stream (F7:
+    /// shown when `[module.focused_app] show_title` is on).
+    pub focused_app_title: String,
     /// The clock island's full text (for example "21:27  ·  vie 25 dic").
     pub clock_text: String,
     /// Tray item identities in display order; empty hides the tray island.
@@ -315,11 +318,14 @@ pub const APP_ICON_PAD: f32 = 8.0;
 pub struct FocusedAppModule {
     id: String,
     hide_empty: bool,
+    /// Always show the focused window's title (the "page name") instead
+    /// of icon-only. Default off (F7 user request).
+    show_title: bool,
 }
 
 impl FocusedAppModule {
-    pub fn new(id: impl Into<String>, hide_empty: bool) -> Self {
-        Self { id: id.into(), hide_empty }
+    pub fn new(id: impl Into<String>, hide_empty: bool, show_title: bool) -> Self {
+        Self { id: id.into(), hide_empty, show_title }
     }
 }
 
@@ -338,17 +344,24 @@ impl Module for FocusedAppModule {
         theme: &Theme,
         measure: &mut dyn TextMeasure,
     ) -> Option<ModuleContent> {
-        let text = state.focused_app.clone().unwrap_or_default();
-        if text.is_empty() && self.hide_empty {
+        let app = state.focused_app.clone().unwrap_or_default();
+        if app.is_empty() && self.hide_empty {
             return None;
         }
-        let text_width = measure.measure(&text, theme.text.size);
+        // F7: icon-only by default; show_title swaps in the page title
+        // (app name as fallback) until the window closes.
+        let text = if self.show_title {
+            if state.focused_app_title.is_empty() { app } else { truncate_title(&state.focused_app_title, FOCUSED_APP_TITLE_MAX) }
+        } else {
+            String::new()
+        };
+        let text_width = if text.is_empty() { 0.0 } else { measure.measure(&text, theme.text.size) };
         let icon_w =
             if state.focused_app_has_icon { APP_ICON_DRAW + APP_ICON_GAP } else { 0.0 };
         let y = (theme.island.height - theme.text.line_height) / 2.0;
-        Some(ModuleContent {
-            width: icon_w + text_width + theme.island.text_padding * 2.0,
-            items: vec![IslandItem::Text {
+        let mut items = Vec::new();
+        if !text.is_empty() {
+            items.push(IslandItem::Text {
                 rect: Rect::new(
                     theme.island.text_padding + icon_w,
                     y,
@@ -357,10 +370,27 @@ impl Module for FocusedAppModule {
                 ),
                 text,
                 color: theme.fg,
-            }],
+            });
+        }
+        Some(ModuleContent {
+            width: icon_w + text_width + theme.island.text_padding * 2.0,
+            items,
         })
     }
 }
+
+/// Long titles collapse with an ellipsis so the island never floods the bar.
+fn truncate_title(title: &str, max_chars: usize) -> String {
+    if title.chars().count() <= max_chars {
+        title.to_string()
+    } else {
+        let cut: String = title.chars().take(max_chars - 1).collect();
+        format!("{cut}…")
+    }
+}
+
+/// Title display ceiling (F7 S3), in characters.
+const FOCUSED_APP_TITLE_MAX: usize = 40;
 
 /// Tray: one square icon slot per SNI item, hidden when the tray is empty.
 #[derive(Clone, Debug)]
@@ -452,7 +482,22 @@ impl ModuleSet {
                         }
                         None => true,
                     };
-                    Box::new(FocusedAppModule::new(decl.id.clone(), hide_empty))
+                    let show_title = match decl
+                        .param(&ctx, "show_title")
+                        .map_err(LayoutError::Eval)?
+                    {
+                        Some(Value::Bool(flag)) => flag,
+                        Some(other) => {
+                            return Err(LayoutError::ParamType {
+                                module: decl.id.clone(),
+                                param: "show_title".to_string(),
+                                expected: "bool",
+                                found: other.type_name(),
+                            });
+                        }
+                        None => false,
+                    };
+                    Box::new(FocusedAppModule::new(decl.id.clone(), hide_empty, show_title))
                 }
                 ModuleKind::Tray => {
                     let icon_size = match decl.param(&ctx, "icon_size").map_err(LayoutError::Eval)? {
@@ -651,6 +696,7 @@ mod tests {
             ],
             focused_app: Some("Firefox".into()),
             focused_app_has_icon: false,
+            focused_app_title: String::new(),
             clock_text: "21:27  ·  vie 25 dic".into(),
             tray: Vec::new(),
             output: None,
@@ -691,17 +737,8 @@ mod tests {
             .find(|i| i.modules.iter().any(|m| m == "focused_app"))
             .expect("app island");
         assert_eq!(island.rect.width, base.rect.width + APP_ICON_DRAW + APP_ICON_GAP);
-        let (Some(IslandItem::Text { rect, .. }), Some(IslandItem::Text { rect: base_rect, .. })) =
-            (island.items.first(), base.items.first())
-        else {
-            unreachable!("focused_app island is a text item")
-        };
-        // The cluster re-centers, so compare the text offset WITHIN each
-        // island, not absolute x.
-        assert_eq!(
-            rect.x - island.rect.x,
-            base_rect.x - base.rect.x + APP_ICON_DRAW + APP_ICON_GAP
-        );
+        // Icon-only by default: no text items in either island.
+        assert!(island.items.is_empty() && base.items.is_empty());
     }
 
     #[test]
@@ -735,9 +772,9 @@ mod tests {
         // workspaces: chips (26 each + 4 gap) + 10 padding each side.
         assert_eq!(islands[0].rect.width, 2.0 * 26.0 + 4.0 + 20.0);
 
-        // text islands: measured text + 14 padding each side.
-        let app_width = "Firefox".chars().count() as f32 * 7.0;
-        assert_eq!(islands[1].rect.width, app_width + 28.0);
+        // text islands: F7 default is icon-only for focused_app (28 =
+        // padding only); the clock keeps text + 14 padding each side.
+        assert_eq!(islands[1].rect.width, 28.0);
         let clock_width = state.clock_text.chars().count() as f32 * 7.0;
         assert_eq!(islands[2].rect.width, clock_width + 28.0);
         assert_eq!(theme.island.text_padding * 2.0, 28.0);
@@ -774,13 +811,63 @@ mod tests {
 
     #[test]
     fn text_items_start_after_the_text_padding() {
+        // F7: the focused_app island is ICON-ONLY by default (show_title
+        // off) — the clock island carries the text-position invariant now.
         let islands = layout(&state());
-        let IslandItem::Text { rect, text, .. } = &islands[1].items[0] else {
-            panic!("expected text");
+        assert!(islands[1].items.is_empty(), "icon-only app island has no text");
+        let IslandItem::Text { rect, text, .. } = &islands[2].items[0] else {
+            panic!("expected clock text");
+        };
+        assert_eq!(text, "21:27  ·  vie 25 dic");
+        assert_eq!(rect.x, islands[2].rect.x + 14.0);
+        assert_eq!(rect.y, 5.0 + (30.0 - 16.0) / 2.0);
+    }
+
+    #[test]
+    fn focused_app_show_title_modes() {
+        let theme = default_theme().expect("default theme");
+        let mut s = state();
+        s.focused_app_title = "(5) ¿VUELVE SKARNER? | League of Legends".into();
+
+        // Default (icon-only): no text items, island is just the padding.
+        let module = FocusedAppModule::new("focused_app", true, false);
+        let content = module
+            .content(&s, &theme, &mut measure())
+            .expect("island");
+        assert!(content.items.is_empty());
+        assert_eq!(content.width, 28.0);
+
+        // show_title: the page title; over-long titles truncate at 40
+        // chars with an ellipsis, exactly-40 pass through untouched.
+        let module = FocusedAppModule::new("focused_app", true, true);
+        let content = module
+            .content(&s, &theme, &mut measure())
+            .expect("island");
+        let IslandItem::Text { text, .. } = &content.items[0] else {
+            panic!("expected title text");
+        };
+        assert_eq!(text, "(5) ¿VUELVE SKARNER? | League of Legends");
+
+        let long = "x".repeat(50);
+        s.focused_app_title = long;
+        let content = module
+            .content(&s, &theme, &mut measure())
+            .expect("island");
+        let IslandItem::Text { text, .. } = &content.items[0] else {
+            panic!("expected truncated text");
+        };
+        assert_eq!(text.chars().count(), 40);
+        assert!(text.ends_with('…'));
+
+        // Empty title falls back to the app name.
+        s.focused_app_title = String::new();
+        let content = module
+            .content(&s, &theme, &mut measure())
+            .expect("island");
+        let IslandItem::Text { text, .. } = &content.items[0] else {
+            panic!("expected fallback text");
         };
         assert_eq!(text, "Firefox");
-        assert_eq!(rect.x, islands[1].rect.x + 14.0);
-        assert_eq!(rect.y, 5.0 + (30.0 - 16.0) / 2.0);
     }
 
     #[test]

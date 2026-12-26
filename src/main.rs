@@ -312,7 +312,6 @@ fn main() -> Result<()> {
         slider_drag: false,
         pressed_button: None,
         hover_hora: false,
-        hover_app: false,
         hover_button: None,
         last_focus: None,
         focused_app_title: String::new(),
@@ -1415,8 +1414,6 @@ struct Shell {
     slider_drag: bool,
     pressed_button: Option<usize>,
     hover_hora: bool,
-    /// Pointer over the app island (F7 S3): label swaps to the title.
-    hover_app: bool,
     hover_button: Option<usize>,
     /// Last focused window id (niri), for close-on-focus-change.
     last_focus: Option<u64>,
@@ -1504,7 +1501,6 @@ impl Shell {
                 .unwrap_or_default(),
             focused_app_title: title,
             focused_app_icon,
-            hover_app: self.hover_app,
             today: {
                 let now = Local::now();
                 Some((now.year(), now.month(), now.day()))
@@ -1998,18 +1994,13 @@ impl Shell {
         }
 
         let new_hover_hora = render::rect_contains(layout.time_pill, x, y) && !self.slider_drag;
-        let new_hover_app = layout.app_pill.is_some_and(|r| render::rect_contains(r, x, y));
         let new_hover_button = if self.popup_open {
             layout.popup.and_then(|p| p.button_at(x, y))
         } else {
             None
         };
-        if new_hover_hora != self.hover_hora
-            || new_hover_app != self.hover_app
-            || new_hover_button != self.hover_button
-        {
+        if new_hover_hora != self.hover_hora || new_hover_button != self.hover_button {
             self.hover_hora = new_hover_hora;
-            self.hover_app = new_hover_app;
             self.hover_button = new_hover_button;
             self.mark_active_dirty();
         }
@@ -2545,7 +2536,6 @@ impl Shell {
         self.popup_open = false;
         self.hover_button = None;
         self.hover_hora = false;
-        self.hover_app = false;
         self.settings.open = true;
         self.settings.drag = None;
         self.refresh_settings_view();

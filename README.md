@@ -78,7 +78,8 @@ the click switch is the **Cambio por click** toggle under
 - **workspaces** — one chip per workspace; the focused one accented, a
   red dot (`[tokens] urgent`) marks a workspace with a window asking
   for attention.
-- **focused_app** — the focused app's icon + name; hovering swaps the
-  label for the window's full title (truncated at 40 chars).
+- **focused_app** — the focused app's icon (icon-only by default); the
+  page title shows always when `[module.focused_app] show_title = true`
+  — also the **Título de la página** toggle in the settings panel.
 - **clock** — `HH:mm · day mon` + a mini month calendar in the popout
   (today accented).
