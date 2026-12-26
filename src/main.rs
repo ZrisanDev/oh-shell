@@ -877,6 +877,7 @@ fn create_bar(
         dirty: true,
         frame_pending: false,
         auto_hidden: false,
+        revealed: false,
         layout: None,
     });
     Ok(())
@@ -932,6 +933,9 @@ fn auto_hide_wanted(tile_width: Option<f64>, workspace_width: f64) -> bool {
         None => false,
     }
 }
+
+/// Height of the reveal strip a hidden bar collapses to (F6 S3).
+const AUTO_HIDE_STRIP_PX: u32 = 4;
 
 /// Focused app for ONE output: that output's focused workspace's active
 /// window, resolved through the windows map (F5 T4). `None` = the output
@@ -1025,14 +1029,13 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
         | niri::NiriEvent::FocusedOutputChanged(_)
         | niri::NiriEvent::OutputsChanged(_) => {}
     }
-    // Auto-hide is driven by the same typed events as everything else.
+    // Auto-hide is driven by the same typed events as everything else; a
+    // transition re-negotiates the surface (the configure callback draws).
     let count = state.bars.len();
-    let mut auto_changed = false;
     for idx in 0..count {
-        auto_changed |= state.update_auto_hidden(idx);
-    }
-    if auto_changed {
-        state.dirty_all();
+        if state.update_auto_hidden(idx) {
+            state.sync_bar_geometry(idx);
+        }
     }
     state.dirty_all();
     if !state.any_frame_pending() {
@@ -1183,6 +1186,8 @@ struct BarState {
     frame_pending: bool,
     /// F6 auto-hide: the bar is collapsed to the reveal strip.
     auto_hidden: bool,
+    /// Pointer is over the strip/bar: the rule is overridden until leave.
+    revealed: bool,
     /// Hit-test layout of the frame currently on screen.
     layout: Option<render::BarLayout>,
 }
@@ -1512,14 +1517,21 @@ impl Shell {
 
         let mut pixmap =
             tiny_skia::Pixmap::new(width, height).expect("failed to allocate pixmap");
-        let layout = render::draw_bar(
-            &mut pixmap,
-            &mut self.engine,
-            &model,
-            &self.bar_config,
-            scale as f32,
-        );
-        bar.layout = Some(layout);
+        if bar.auto_hidden {
+            // Reveal strip: a fully transparent canvas — the bar hides by
+            // shrinking, never by an invisible full-height surface that
+            // would steal the window's clicks (F6 S3). No hit-test layout.
+            bar.layout = None;
+        } else {
+            let layout = render::draw_bar(
+                &mut pixmap,
+                &mut self.engine,
+                &model,
+                &self.bar_config,
+                scale as f32,
+            );
+            bar.layout = Some(layout);
+        }
         render::rgba_to_bgra(pixmap.data(), canvas);
 
         // Spike debug: OH_SHELL_DUMP=/path.png saves the raw render and exits.
@@ -1658,7 +1670,8 @@ impl Shell {
             return false;
         }
         let suppressed = (self.popup_open || self.settings.open) && self.popup_bar == idx;
-        let want = if suppressed {
+        let revealed = self.bars.get(idx).is_some_and(|bar| bar.revealed);
+        let want = if suppressed || revealed {
             false
         } else {
             let (output_name, bar_width) = match self.bars.get(idx) {
@@ -1699,6 +1712,57 @@ impl Shell {
             }
         }
         changed
+    }
+
+    /// Applies the target surface height + exclusive zone for one bar from
+    /// its current mode (settings panel, popout, hidden strip, normal).
+    /// The configure callback is authoritative for bar.height, so an equal
+    /// target needs no round-trip.
+    fn sync_bar_geometry(&mut self, idx: usize) {
+        let mut apply: Option<(u32, i32)> = None;
+        if let Some(bar) = self.bars.get(idx) {
+            let target = if self.settings.open && self.popup_bar == idx {
+                render::BAR_HEIGHT_SETTINGS
+            } else if self.popup_open && self.popup_bar == idx {
+                render::BAR_HEIGHT_POPUP
+            } else if bar.auto_hidden {
+                AUTO_HIDE_STRIP_PX
+            } else {
+                self.bar_height
+            };
+            let exclusive = if bar.auto_hidden {
+                0
+            } else {
+                self.bar_height as i32
+            };
+            if bar.height != target {
+                apply = Some((target, exclusive));
+            }
+        }
+        if let Some((target, exclusive)) = apply {
+            if let Some(bar) = self.bars.get(idx) {
+                bar.layer.set_size(0, target);
+                bar.layer.set_exclusive_zone(exclusive);
+                bar.layer.commit();
+            }
+        }
+    }
+
+    /// Recomputes + applies auto-hide for one bar; the configure callback
+    /// redraws.
+    fn refresh_auto_hidden(&mut self, idx: usize) {
+        if self.update_auto_hidden(idx) {
+            self.sync_bar_geometry(idx);
+        }
+    }
+
+    /// Pointer entered the reveal strip: the bar shows regardless of the
+    /// full-width rule until the pointer leaves again (F6 S3).
+    fn reveal_bar(&mut self, idx: usize) {
+        if let Some(bar) = self.bars.get_mut(idx) {
+            bar.revealed = true;
+        }
+        self.refresh_auto_hidden(idx);
     }
 
     fn handle_move(&mut self, x: f32, y: f32) {
@@ -2644,7 +2708,13 @@ impl PointerHandler for Shell {
             };
             self.active_bar = bar_idx;
             match event.kind {
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                PointerEventKind::Enter { .. } => {
+                    if self.bars.get(self.active_bar).is_some_and(|bar| bar.auto_hidden) {
+                        self.reveal_bar(self.active_bar);
+                    }
+                    self.handle_move(event.position.0 as f32, event.position.1 as f32);
+                }
+                PointerEventKind::Motion { .. } => {
                     self.handle_move(event.position.0 as f32, event.position.1 as f32);
                 }
                 PointerEventKind::Press { button, .. } => match button {
@@ -2668,6 +2738,17 @@ impl PointerHandler for Shell {
                         self.hover_button = None;
                         self.mark_active_dirty();
                         self.maybe_draw_active();
+                    }
+                    // Left the revealed bar: re-evaluate the hide rule.
+                    if self
+                        .bars
+                        .get(self.active_bar)
+                        .is_some_and(|bar| bar.revealed)
+                    {
+                        if let Some(bar) = self.bars.get_mut(self.active_bar) {
+                            bar.revealed = false;
+                        }
+                        self.refresh_auto_hidden(self.active_bar);
                     }
                 }
                 _ => {}
