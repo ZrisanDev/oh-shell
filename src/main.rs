@@ -217,23 +217,17 @@ impl ReloadDebounce {
     }
 }
 
-/// The settings panel surface and its interaction state (F4 T3).
+/// The settings panel interaction state (F4 T3).
 ///
-/// The panel edits the config FILE only; the running bar changes through the
-/// existing live-reload path. `view` is what the panel shows: the running
-/// config values with any local edit that has not been applied yet merged on
-/// top, so a slider never snaps back to the old value while the watcher is
-/// still parsing.
+/// The panel renders INSIDE the bar surface (the proven popout mechanism),
+/// so it owns no surface of its own. It edits the config FILE only; the
+/// running bar changes through the existing live-reload path. `view` is what
+/// the panel shows: the running config values with any local edit that has
+/// not been applied yet merged on top, so a slider never snaps back to the
+/// old value while the watcher is still parsing.
 #[derive(Default)]
 struct SettingsPanel {
     open: bool,
-    /// The layer surface, created on first use and reused afterwards.
-    layer: Option<LayerSurface>,
-    pool: Option<SlotPool>,
-    pool_size: usize,
-    /// Size the surface last configured; invalidated on close.
-    configured: Option<(u32, u32)>,
-    layout: Option<render::SettingsLayout>,
     /// Displayed values (running config + pending local edits).
     view: settings::SettingsState,
     /// Selected theme preset index, pending-aware.
@@ -280,7 +274,7 @@ fn main() -> Result<()> {
     // the real layer surface replaces it once a target output is chosen.
 
     let pool = SlotPool::new(
-        (MAX_POOL_WIDTH * render::BAR_HEIGHT * 4 * POOL_SLOTS * scale) as usize,
+        (MAX_POOL_WIDTH * render::BAR_HEIGHT_SETTINGS * 4 * POOL_SLOTS * scale) as usize,
         &shm,
     )
     .context("failed to create shm pool")?;
@@ -330,6 +324,7 @@ fn main() -> Result<()> {
         tray_activator: spawn_tray_activator(),
         menu_worker,
         menu_requested: false,
+        test_panel_step: 0,
         menu_origin: (0.0, 0.0),
         menu: None,
         menu_hover: None,
@@ -514,6 +509,49 @@ fn main() -> Result<()> {
             },
         )
         .map_err(|e| anyhow::anyhow!("failed to register settings save timer: {e}"))?;
+
+    // OH_SHELL_TEST_PANEL: self-drive open/close/open to debug the panel
+    // reopen path without manual input.
+    if std::env::var("OH_SHELL_TEST_MENU").is_ok() {
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(Duration::from_secs(8)), |_, (), state| {
+                // Debug: open the real tray menu through the same lazy path
+                // the tray icon uses, to compare layer placement.
+                let key = state
+                    .tray_items
+                    .iter()
+                    .find(|item| item.menu.is_some())
+                    .map(|item| item.key.clone());
+                if let Some(key) = key {
+                    eprintln!("oh-shell dbg: TEST menu open for {key}");
+                    state.open_tray_menu(&key);
+                }
+                TimeoutAction::Drop
+            })
+            .map_err(|e| anyhow::anyhow!("failed to register test menu timer: {e}"))?;
+    }
+    if std::env::var("OH_SHELL_TEST_PANEL").is_ok() {
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(Duration::from_secs(2)), |_, (), state| {
+                state.test_panel_step += 1;
+                match state.test_panel_step {
+                    1 | 3 | 5 => {
+                        eprintln!("oh-shell dbg: TEST open step {}", state.test_panel_step);
+                        state.open_settings_panel();
+                        TimeoutAction::ToDuration(Duration::from_secs(2))
+                    }
+                    2 | 4 => {
+                        eprintln!("oh-shell dbg: TEST close step {}", state.test_panel_step);
+                        state.close_settings_panel();
+                        TimeoutAction::ToDuration(Duration::from_secs(2))
+                    }
+                    _ => TimeoutAction::Drop,
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("failed to register test panel timer: {e}"))?;
+    }
 
     // Live reload (F3 S2): only a file-backed config is watched. Raw inotify
     // events feed a quiet-window debounce; the timer then re-reads the file and
@@ -971,7 +1009,7 @@ struct Shell {
     source_path: Option<String>,
     /// Whether the F3 watcher is armed for the config file.
     config_watched: bool,
-    /// Settings panel surface + interaction state (F4 T3).
+    /// Settings panel interaction state (F4 T3); it renders in the bar.
     settings: SettingsPanel,
     /// Quiet-window debounce for config file changes.
     reload: ReloadDebounce,
@@ -1010,6 +1048,7 @@ struct Shell {
     menu_requested: bool,
     /// Click point the open menu is placed near.
     menu_origin: (f32, f32),
+    test_panel_step: u32,
     /// Latest menu layout; `None` until the first fetch answers.
     menu: Option<render::MenuLayout>,
     /// Id of the hovered menu row.
@@ -1069,6 +1108,10 @@ impl Shell {
                     icon_name: item.icon_name.clone(),
                 })
                 .collect(),
+            settings: self.settings.open.then(|| render::SettingsModel {
+                state: self.settings.view,
+                selected_theme: self.settings.selected_theme,
+            }),
         }
     }
 
@@ -1256,8 +1299,11 @@ impl Shell {
             return;
         }
         if open {
-            // The panel and the popout are both top-layer popups: never both.
-            self.close_settings_panel();
+            // The panel and the popout share this surface: never both. Clear
+            // the panel state without committing an intermediate height; the
+            // popout height below is the final one.
+            self.settings.open = false;
+            self.settings.drag = None;
         }
         self.popup_open = open;
         self.hover_button = None;
@@ -1268,6 +1314,12 @@ impl Shell {
 
     fn handle_move(&mut self, x: f32, y: f32) {
         self.pointer_pos = (x, y);
+        if self.settings.open {
+            if self.settings.drag.is_some() {
+                self.settings_move(x);
+            }
+            return;
+        }
         let Some(layout) = self.layout.clone() else { return };
 
         if self.slider_drag {
@@ -1298,8 +1350,18 @@ impl Shell {
     }
 
     fn handle_press(&mut self) {
+        let (x, y) = self.pointer_pos;
         if self.settings.open {
-            // Any click outside the panel closes it, like the tray menu.
+            // The panel is part of this surface: clicks inside its rect go to
+            // the panel controls first; anything else consumes the click and
+            // closes it (the bar shrinks back to its running height).
+            let panel = self.layout.as_ref().and_then(|l| l.settings.clone());
+            if let Some(panel) = panel {
+                if render::rect_contains(panel.rect(), x, y) {
+                    self.settings_press(x, y);
+                    return;
+                }
+            }
             self.close_settings_panel();
             return;
         }
@@ -1308,7 +1370,6 @@ impl Shell {
             self.close_menu();
             return;
         }
-        let (x, y) = self.pointer_pos;
         let Some(layout) = self.layout.clone() else { return };
 
         if self.popup_open {
@@ -1369,6 +1430,10 @@ impl Shell {
     }
 
     fn handle_release(&mut self) {
+        if self.settings.open {
+            self.settings_release();
+            return;
+        }
         if self.slider_drag {
             self.slider_drag = false;
             self.brightness_pending = true; // trailing gammastep spawn
@@ -1427,7 +1492,9 @@ impl Shell {
         if height_changed {
             // The surface size is part of the config: reconfigure and let the
             // compositor's configure redraw at the new height.
-            let height = if self.popup_open {
+            let height = if self.settings.open {
+                render::BAR_HEIGHT_SETTINGS
+            } else if self.popup_open {
                 render::BAR_HEIGHT_POPUP
             } else {
                 self.bar_height
@@ -1442,7 +1509,7 @@ impl Shell {
         // values so a pending edit clears once the running config caught up.
         if self.settings.open {
             self.refresh_settings_view();
-            self.draw_settings_panel();
+            self.redraw_bar();
         }
     }
 
@@ -1655,6 +1722,9 @@ impl Shell {
         }
         self.menu_worker.close();
         if let Some(layer) = &self.menu_layer {
+            // Park 1x1 so the next open is always a state change for the
+            // compositor.
+            layer.set_size(1, 1);
             layer.wl_surface().attach(None, 0, 0);
             layer.commit();
         }
@@ -1685,6 +1755,8 @@ impl Shell {
     /// Right button: a tray icon opens its menu, anywhere else closes one.
     fn handle_right_press(&mut self) {
         if self.settings.open {
+            // Outside/inside the panel, a right click dismisses it and is
+            // consumed, like the popout.
             self.close_settings_panel();
             return;
         }
@@ -1704,185 +1776,45 @@ impl Shell {
 
     // --- settings panel (F4 T3) ---
 
-    /// Opens the settings panel from the popout gear, closing the popout.
+    /// Opens the settings panel from the popout gear, growing the bar surface
+    /// to strip + panel (the same set_size/commit path a bar-height change
+    /// uses; the exclusive zone stays at the running bar height).
     fn open_settings_panel(&mut self) {
         self.close_menu();
-        self.set_popup_open(false);
+        self.popup_open = false;
+        self.hover_button = None;
+        self.hover_hora = false;
         self.settings.open = true;
         self.settings.drag = None;
-        self.show_settings_panel();
+        self.refresh_settings_view();
+        self.dirty = true;
+        self.layer.set_size(0, render::BAR_HEIGHT_SETTINGS);
+        self.layer.commit();
     }
 
-    /// Unmaps the panel and invalidates its configured size.
-    ///
-    /// After an unmap the compositor forgets the configured size: the next
-    /// open must re-negotiate it or its first commit is a width-0 protocol
-    /// error that kills the event loop (F3 lesson, same as the tray menu).
+    /// Closes the panel; the bar surface shrinks back to the running height.
     fn close_settings_panel(&mut self) {
         if !self.settings.open {
             return;
         }
         self.settings.open = false;
         self.settings.drag = None;
-        self.settings.layout = None;
-        self.settings.configured = None;
-        if let Some(layer) = &self.settings.layer {
-            layer.wl_surface().attach(None, 0, 0);
-            layer.commit();
+        self.dirty = true;
+        self.layer.set_size(0, self.bar_height);
+        self.layer.commit();
+    }
+
+    /// Repaints the bar frame (the panel is part of it) after a panel edit.
+    fn redraw_bar(&mut self) {
+        self.dirty = true;
+        if !self.frame_pending {
+            self.draw();
         }
     }
 
-    /// Lays the panel out, ensures its surface and asks for a configure when
-    /// the size changed; draws directly when it did not.
-    fn show_settings_panel(&mut self) {
-        if !self.settings.open {
-            return;
-        }
-        self.refresh_settings_view();
-        let layout = render::layout_settings_panel(self.output_size());
-        let size = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
-        if size.0 == 0 || size.1 == 0 {
-            return;
-        }
-        let origin = (layout.origin.0.round(), layout.origin.1.round());
-        self.settings.layout = Some(layout);
-        if !self.ensure_settings_surface() {
-            return;
-        }
-        let Some(layer) = self.settings.layer.as_ref() else {
-            return;
-        };
-        layer.set_margin(origin.1 as i32, 0, 0, origin.0 as i32);
-        if self.settings.configured != Some(size) {
-            layer.set_size(size.0, size.1);
-            layer.commit(); // the compositor answers with a configure
-        } else {
-            self.draw_settings_panel();
-        }
-    }
-
-    /// Creates the panel layer surface and its shm pool on first use.
-    ///
-    /// Like the tray menu, sctk offers no way to destroy a layer surface, so
-    /// it is created once and reused (unmapped on close). Anchor, keyboard
-    /// interactivity and exclusive zone are re-asserted on every open: an
-    /// unmap makes the compositor forget them.
-    fn ensure_settings_surface(&mut self) -> bool {
-        let (width, height) = match self.settings.layout.as_ref() {
-            Some(layout) => (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32),
-            None => return false,
-        };
-        if width == 0 || height == 0 {
-            return false;
-        }
-        if self.settings.layer.is_none() {
-            let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell)
-            else {
-                return false;
-            };
-            let surface = compositor.create_surface(&self.qh);
-            let layer = layer_shell.create_layer_surface(
-                &self.qh,
-                surface,
-                Layer::Top,
-                Some("oh-shell-settings"),
-                self.target_output.as_ref(),
-            );
-            self.settings.layer = Some(layer);
-        }
-        if let Some(layer) = self.settings.layer.as_ref() {
-            layer.set_anchor(Anchor::TOP | Anchor::LEFT);
-            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-            layer.set_exclusive_zone(-1);
-        }
-        let needed = width as usize
-            * height as usize
-            * 4
-            * MENU_POOL_SLOTS as usize
-            * self.scale as usize;
-        if self.settings.pool.is_none() || self.settings.pool_size < needed {
-            match SlotPool::new(needed, &self.shm) {
-                Ok(pool) => {
-                    self.settings.pool = Some(pool);
-                    self.settings.pool_size = needed;
-                }
-                Err(err) => {
-                    eprintln!("oh-shell settings: cannot create panel pool: {err}");
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    /// Renders the panel into its own shm pool and commits it.
-    fn draw_settings_panel(&mut self) {
-        if !self.settings.open {
-            // A configure can race a close: never remap a closed panel.
-            return;
-        }
-        let Some(layout) = self.settings.layout.clone() else {
-            return;
-        };
-        let Some(layer) = self.settings.layer.clone() else {
-            return;
-        };
-        let wanted = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
-        if self
-            .settings
-            .configured
-            .is_some_and(|configured| configured != wanted)
-        {
-            // A configure for the new size is on its way and will draw.
-            return;
-        }
-        let (logical_w, logical_h) = self.settings.configured.unwrap_or(wanted);
-        let scale = self.scale;
-        let width = logical_w * scale;
-        let height = logical_h * scale;
-        let stride = (width * 4) as i32;
-        let model = render::SettingsModel {
-            state: self.settings.view,
-            selected_theme: self.settings.selected_theme,
-        };
-        let theme = self.bar_config.theme.clone();
-        let Some(pool) = self.settings.pool.as_mut() else {
-            return;
-        };
-        let (buffer, canvas) = match pool.create_buffer(
-            width as i32,
-            height as i32,
-            stride,
-            wl_shm::Format::Argb8888,
-        ) {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                eprintln!("oh-shell settings: cannot create panel buffer: {err}");
-                return;
-            }
-        };
-        let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
-            return;
-        };
-        render::draw_settings_panel(
-            &mut pixmap,
-            &mut self.engine,
-            &layout,
-            &model,
-            &theme,
-            scale as f32,
-        );
-        render::rgba_to_bgra(pixmap.data(), canvas);
-
-        layer.wl_surface().set_buffer_scale(scale as i32);
-        layer
-            .wl_surface()
-            .damage_buffer(0, 0, width as i32, height as i32);
-        if let Err(err) = buffer.attach_to(layer.wl_surface()) {
-            eprintln!("oh-shell settings: cannot attach panel buffer: {err}");
-            return;
-        }
-        layer.commit();
+    /// Panel geometry from the last bar frame, in bar-canvas coordinates.
+    fn settings_layout(&self) -> Option<render::SettingsLayout> {
+        self.layout.as_ref()?.settings.clone()
     }
 
     /// Drag update: the visual value follows the pointer immediately and the
@@ -1891,7 +1823,7 @@ impl Shell {
         let Some(index) = self.settings.drag else {
             return;
         };
-        let Some(layout) = self.settings.layout.clone() else {
+        let Some(layout) = self.settings_layout() else {
             return;
         };
         let Some(value) = layout.slider_value_at(index, x) else {
@@ -1899,7 +1831,7 @@ impl Shell {
         };
         self.set_pending_slider(index, value as f64);
         self.settings.save.changed(Instant::now());
-        self.draw_settings_panel();
+        self.redraw_bar();
     }
 
     /// Records a slider value locally: the panel shows it until the running
@@ -1915,7 +1847,7 @@ impl Shell {
     /// Left click inside the panel: flip a toggle (immediate write), pick a
     /// theme (immediate write) or start a slider drag.
     fn settings_press(&mut self, x: f32, y: f32) {
-        let Some(layout) = self.settings.layout.clone() else {
+        let Some(layout) = self.settings_layout() else {
             return;
         };
         if layout.close_at(x, y) {
@@ -1929,7 +1861,7 @@ impl Shell {
             let value = !control.value(&self.settings.view);
             control.set(&mut self.settings.view, value);
             self.settings.pending_toggles[index] = Some(value);
-            self.draw_settings_panel();
+            self.redraw_bar();
             self.write_toggle(control, value);
             return;
         }
@@ -1942,7 +1874,7 @@ impl Shell {
             if let Some(value) = layout.slider_value_at(index, x) {
                 self.set_pending_slider(index, value as f64);
                 self.settings.save.changed(Instant::now());
-                self.draw_settings_panel();
+                self.redraw_bar();
             }
         }
     }
@@ -1962,7 +1894,7 @@ impl Shell {
         };
         self.settings.selected_theme = Some(index);
         self.settings.pending_theme = Some(index);
-        self.draw_settings_panel();
+        self.redraw_bar();
         let pairs = themes::token_pairs(&preset);
         self.write_settings(|text| settings::apply_theme(text, &pairs));
     }
@@ -1999,7 +1931,7 @@ impl Shell {
                 eprintln!("oh-shell settings: {err}");
                 self.discard_settings_pending();
                 self.refresh_settings_view();
-                self.draw_settings_panel();
+                self.redraw_bar();
                 return;
             }
         };
@@ -2007,21 +1939,21 @@ impl Shell {
             // Idempotent edit (e.g. a debounced slider re-flush of a value the
             // file already has): no write, so no spurious watcher reload.
             self.refresh_settings_view();
-            self.draw_settings_panel();
+            self.redraw_bar();
             return;
         }
         if let Err(err) = std::fs::write(&path, edited) {
             eprintln!("oh-shell settings: cannot write {path}: {err}");
             self.discard_settings_pending();
             self.refresh_settings_view();
-            self.draw_settings_panel();
+            self.redraw_bar();
             return;
         }
         if !self.config_watched {
             self.reload_config();
         }
         self.refresh_settings_view();
-        self.draw_settings_panel();
+        self.redraw_bar();
     }
 
     /// The config file the panel edits: OH_SHELL_CONFIG when known, else
@@ -2249,31 +2181,6 @@ impl PointerHandler for Shell {
                 }
                 continue;
             }
-            let on_settings = self
-                .settings
-                .layer
-                .as_ref()
-                .is_some_and(|panel| panel.wl_surface().id() == event.surface.id());
-            if on_settings {
-                match event.kind {
-                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        self.settings_move(event.position.0 as f32);
-                    }
-                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                        self.settings_press(event.position.0 as f32, event.position.1 as f32);
-                    }
-                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-                        self.settings_release();
-                    }
-                    PointerEventKind::Leave { .. } => {
-                        // A drag that leaves the surface never sees its
-                        // release: end it here so the write still commits.
-                        self.settings_release();
-                    }
-                    _ => {}
-                }
-                continue;
-            }
             let on_menu = self
                 .menu_layer
                 .as_ref()
@@ -2313,6 +2220,11 @@ impl PointerHandler for Shell {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
+                    // A drag that leaves the surface never sees its release:
+                    // end it here so the debounced write still commits.
+                    if self.settings.drag.is_some() {
+                        self.settings_release();
+                    }
                     if self.hover_hora || self.hover_button.is_some() {
                         self.hover_hora = false;
                         self.hover_button = None;
@@ -2340,15 +2252,6 @@ impl OutputHandler for Shell {
 
 impl LayerShellHandler for Shell {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
-        if self.settings.layer.as_ref() == Some(layer) {
-            self.settings.layer = None;
-            self.settings.open = false;
-            self.settings.layout = None;
-            self.settings.pool = None;
-            self.settings.pool_size = 0;
-            self.settings.configured = None;
-            return;
-        }
         if self.menu_layer.as_ref() == Some(layer) {
             self.menu_layer = None;
             self.menu_requested = false;
@@ -2376,23 +2279,6 @@ impl LayerShellHandler for Shell {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        if self.settings.layer.as_ref() == Some(layer) {
-            if !self.settings.open {
-                // A configure from the commit that was just unmapped: ignore
-                // it so a closed panel is never remapped.
-                return;
-            }
-            let width = NonZeroU32::new(configure.new_size.0).map_or(1, NonZeroU32::get);
-            let height = NonZeroU32::new(configure.new_size.1).map_or(1, NonZeroU32::get);
-            self.settings.configured = Some((width, height));
-            // Follow the compositor if it sized the surface differently from
-            // the request: the buffer must match the surface.
-            if let Some(layout) = &mut self.settings.layout {
-                layout.size = (width as f32, height as f32);
-            }
-            self.draw_settings_panel();
-            return;
-        }
         if self.menu_layer.as_ref() == Some(layer) {
             let width = NonZeroU32::new(configure.new_size.0).map_or(1, NonZeroU32::get);
             let height = NonZeroU32::new(configure.new_size.1).map_or(1, NonZeroU32::get);

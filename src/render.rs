@@ -137,6 +137,9 @@ pub struct BarModel {
     pub hover_button: Option<usize>,
     /// SNI tray icons, in display order.
     pub tray: Vec<TrayChip>,
+    /// Settings panel state; `Some` while the panel is open, so the bar grows
+    /// to [`BAR_HEIGHT_SETTINGS`] and the panel draws inside the bar canvas.
+    pub settings: Option<SettingsModel>,
 }
 
 /// One tray icon to draw: the SNI item identity plus its icon sources.
@@ -172,6 +175,8 @@ pub struct BarLayout {
     /// Tray icon hit rects with the SNI item key, left to right.
     pub tray_icons: Vec<(Rect, String)>,
     pub popup: Option<PopupLayout>,
+    /// In-bar settings panel geometry, in bar-canvas coordinates.
+    pub settings: Option<SettingsLayout>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -598,8 +603,18 @@ fn layout_frame(
     } else {
         None
     };
+    // The settings panel lives in this same surface, below the strip. Its
+    // geometry is in bar-canvas coordinates so pointer handling needs no
+    // surface-local translation.
+    let settings = model
+        .settings
+        .as_ref()
+        .map(|_| layout_settings_panel((bar_w, f32::INFINITY)));
 
-    (islands, BarLayout { ws_pill, app_pill, time_pill, tray_icons, popup })
+    (
+        islands,
+        BarLayout { ws_pill, app_pill, time_pill, tray_icons, popup, settings },
+    )
 }
 
 fn layout_popup(bar_w: f32, engine: &mut TextEngine, model: &BarModel, time_pill: Rect) -> PopupLayout {
@@ -713,6 +728,9 @@ pub fn draw_bar(
     // --- popout: still the F0 control center, out of S5 scope ---
     if let Some(popup) = layout.popup {
         draw_popup(pixmap, engine, model, popup, TOKYO_NIGHT, s);
+    }
+    if let (Some(panel), Some(settings)) = (layout.settings.as_ref(), model.settings.as_ref()) {
+        draw_settings_panel(pixmap, engine, panel, settings, theme, s);
     }
 
     layout
@@ -1318,6 +1336,8 @@ pub fn draw_menu(
 /// output so the surface never asks for more than the compositor can show.
 pub const SETTINGS_PANEL_WIDTH: f32 = 360.0;
 pub const SETTINGS_PANEL_HEIGHT: f32 = 480.0;
+/// Bar canvas height while the panel is open: the strip plus the panel.
+pub const BAR_HEIGHT_SETTINGS: u32 = BAR_HEIGHT + SETTINGS_PANEL_HEIGHT as u32;
 /// Gap kept between the panel and the output edges when clamping.
 const PANEL_MARGIN: f32 = 8.0;
 const PANEL_PADDING: f32 = 16.0;
@@ -1502,13 +1522,17 @@ pub struct ToggleRow {
     pub control: ToggleControl,
 }
 
-/// Geometry of the settings panel in panel-local coordinates, plus the
-/// surface origin in output coordinates.
+/// Geometry of the settings panel in BAR-CANVAS coordinates.
+///
+/// The panel renders inside the bar surface (the same mechanism as the popout),
+/// so every rect here is already offset by the panel origin: `origin.1` is the
+/// strip height and controls can be hit-tested with raw pointer coordinates
+/// from the bar surface, with no per-surface translation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsLayout {
-    /// Surface position in output coordinates, already clamped to the output.
+    /// Panel position in bar-canvas coordinates (x clamped to the output).
     pub origin: (f32, f32),
-    /// Surface size in logical pixels.
+    /// Panel size in logical pixels.
     pub size: (f32, f32),
     /// Close affordance in the top-right corner.
     pub close: Rect,
@@ -1520,10 +1544,9 @@ pub struct SettingsLayout {
 }
 
 impl SettingsLayout {
-    /// The panel rect in panel-local coordinates.
-    #[cfg(test)]
+    /// The panel rect in bar-canvas coordinates.
     pub fn rect(&self) -> Rect {
-        (0.0, 0.0, self.size.0, self.size.1)
+        (self.origin.0, self.origin.1, self.size.0, self.size.1)
     }
 
     /// Whether the close affordance was clicked.
@@ -1531,7 +1554,7 @@ impl SettingsLayout {
         rect_contains(self.close, px, py)
     }
 
-    /// Index of the theme swatch under a panel-local pointer position.
+    /// Index of the theme swatch under a bar-canvas pointer position.
     pub fn swatch_at(&self, px: f32, py: f32) -> Option<usize> {
         self.swatches
             .iter()
@@ -1559,17 +1582,14 @@ impl SettingsLayout {
     }
 }
 
-/// Lays out the panel centered in `bounds` (the output size in logical pixels)
-/// and clamps its 360x480 request inside it.
+/// Lays the panel out centered horizontally in `bounds` (the output size in
+/// logical pixels), directly below the bar strip, and clamps its 360px width
+/// to the output. Vertical placement is always `BAR_HEIGHT`: the panel rides
+/// inside the bar surface, whose height grows to [`BAR_HEIGHT_SETTINGS`].
 pub fn layout_settings_panel(bounds: (f32, f32)) -> SettingsLayout {
     let max_w = (bounds.0 - PANEL_MARGIN * 2.0).max(1.0);
-    let max_h = if bounds.1.is_finite() {
-        (bounds.1 - PANEL_MARGIN * 2.0).max(1.0)
-    } else {
-        SETTINGS_PANEL_HEIGHT
-    };
     let width = SETTINGS_PANEL_WIDTH.min(max_w);
-    let height = SETTINGS_PANEL_HEIGHT.min(max_h);
+    let height = SETTINGS_PANEL_HEIGHT;
     let x = ((bounds.0 - width) / 2.0).clamp(0.0, (bounds.0 - width).max(0.0));
 
     let left = PANEL_PADDING;
@@ -1651,24 +1671,40 @@ pub fn layout_settings_panel(bounds: (f32, f32)) -> SettingsLayout {
         }
     }
 
+    // Re-home the panel-local geometry into the bar canvas: the panel starts
+    // just below the strip. Everything main hit-tests is already absolute.
+    let ox = x;
+    let oy = BAR_HEIGHT as f32;
+    let shift = |r: Rect| (r.0 + ox, r.1 + oy, r.2, r.3);
     SettingsLayout {
-        origin: (x, y_for_origin(bounds, height)),
+        origin: (ox, oy),
         size: (width, height),
-        close: (width - PANEL_PADDING - 18.0, PANEL_PADDING, 18.0, 18.0),
-        headers,
-        swatches,
-        sliders,
-        toggles,
-    }
-}
-
-/// The panel's y origin: centered when the output height is known, else just
-/// below the top edge.
-fn y_for_origin(bounds: (f32, f32), height: f32) -> f32 {
-    if bounds.1.is_finite() {
-        ((bounds.1 - height) / 2.0).clamp(0.0, (bounds.1 - height).max(0.0))
-    } else {
-        PANEL_MARGIN
+        close: shift((width - PANEL_PADDING - 18.0, PANEL_PADDING, 18.0, 18.0)),
+        headers: headers
+            .into_iter()
+            .map(|((hx, hy), title)| ((hx + ox, hy + oy), title))
+            .collect(),
+        swatches: swatches
+            .into_iter()
+            .map(|chip| SwatchChip { rect: shift(chip.rect), preset: chip.preset })
+            .collect(),
+        sliders: sliders
+            .into_iter()
+            .map(|row| SliderRow {
+                rect: shift(row.rect),
+                hit: shift(row.hit),
+                track: shift(row.track),
+                control: row.control,
+            })
+            .collect(),
+        toggles: toggles
+            .into_iter()
+            .map(|row| ToggleRow {
+                rect: shift(row.rect),
+                switch: shift(row.switch),
+                control: row.control,
+            })
+            .collect(),
     }
 }
 
@@ -1681,7 +1717,7 @@ fn preset_color(hex: &str) -> [u8; 4] {
     }
 }
 
-/// Draws the panel on a transparent canvas exactly `layout.size` big.
+/// Draws the panel into the bar canvas at `layout.origin`.
 pub fn draw_settings_panel(
     pixmap: &mut Pixmap,
     engine: &mut TextEngine,
@@ -1691,12 +1727,13 @@ pub fn draw_settings_panel(
     scale: f32,
 ) {
     let s = scale;
+    let (ox, oy) = (layout.origin.0 * s, layout.origin.1 * s);
     let (w, h) = (layout.size.0 * s, layout.size.1 * s);
-    fill_rounded(pixmap, 0.0, 0.0, w, h, PANEL_RADIUS * s, rgba(theme.hover));
+    fill_rounded(pixmap, ox, oy, w, h, PANEL_RADIUS * s, rgba(theme.hover));
     fill_rounded(
         pixmap,
-        s,
-        s,
+        ox + s,
+        oy + s,
         w - 2.0 * s,
         h - 2.0 * s,
         (PANEL_RADIUS - 1.0) * s,
@@ -1888,6 +1925,7 @@ mod tests {
             hover_hora: false,
             hover_button: None,
             tray: Vec::new(),
+            settings: None,
         }
     }
 
@@ -2479,7 +2517,7 @@ mod tests {
     fn settings_panel_fits_and_clamps_inside_the_output() {
         let layout = panel_layout();
         assert_eq!(layout.size, (SETTINGS_PANEL_WIDTH, SETTINGS_PANEL_HEIGHT));
-        assert_eq!(layout.origin, ((1440.0 - 360.0) / 2.0, (900.0 - 480.0) / 2.0));
+        assert_eq!(layout.origin, ((1440.0 - 360.0) / 2.0, BAR_HEIGHT as f32));
 
         // All three sections and every control fit inside the panel.
         let panel = layout.rect();
@@ -2510,17 +2548,32 @@ mod tests {
             assert!(inside(row.rect), "toggle outside panel: {:?}", row.rect);
         }
         let last = layout.toggles.last().expect("toggles").rect;
-        assert!(last.1 + last.3 <= panel.3, "toggles overflow the panel");
+        assert!(
+            last.1 + last.3 <= panel.1 + panel.3,
+            "toggles overflow the panel"
+        );
 
-        // A small output clamps the panel instead of overflowing it.
+        // A narrow output clamps the panel width instead of overflowing it.
         let small = layout_settings_panel((300.0, 400.0));
-        assert!(small.size.0 <= 300.0 && small.size.1 <= 400.0);
+        assert_eq!(small.size.0, 300.0 - PANEL_MARGIN * 2.0);
+        assert_eq!(small.size.1, SETTINGS_PANEL_HEIGHT);
         assert!(small.origin.0 >= 0.0 && small.origin.0 + small.size.0 <= 300.0);
-        assert!(small.origin.1 >= 0.0 && small.origin.1 + small.size.1 <= 400.0);
+        assert_eq!(small.origin.1, BAR_HEIGHT as f32);
+    }
 
-        // Unknown output height: pin to the top edge instead of centering.
-        let tall = layout_settings_panel((1440.0, f32::INFINITY));
-        assert_eq!(tall.origin.1, PANEL_MARGIN);
+    #[test]
+    fn settings_panel_sits_under_the_strip() {
+        let layout = panel_layout();
+        let panel = layout.rect();
+        // The panel starts exactly at the strip's bottom edge and the whole
+        // thing fits in the grown bar canvas.
+        assert_eq!(panel.1, BAR_HEIGHT as f32);
+        assert!(panel.1 + panel.3 <= BAR_HEIGHT_SETTINGS as f32);
+        // Every control lives below the strip too, never over the bar.
+        for row in &layout.toggles {
+            assert!(row.rect.1 >= BAR_HEIGHT as f32);
+        }
+        assert!(layout.close.1 >= BAR_HEIGHT as f32);
     }
 
     #[test]
@@ -2588,11 +2641,16 @@ mod tests {
             state: SettingsState::default(),
             selected_theme: Some(0),
         };
-        let mut pixmap = Pixmap::new(layout.size.0 as u32, layout.size.1 as u32).expect("pixmap");
+        let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_SETTINGS).expect("pixmap");
         draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
 
         // Inside the rounded panel, clear of the controls: the bg token.
-        let bg = pixmap.pixel(4, 240).expect("pixel");
+        let bg = pixmap
+            .pixel(
+                layout.origin.0 as u32 + 4,
+                layout.origin.1 as u32 + 240,
+            )
+            .expect("pixel");
         assert_eq!([bg.red(), bg.green(), bg.blue()], [theme.bg.r, theme.bg.g, theme.bg.b]);
 
         // The selected swatch has the accent outline on its top edge, the
