@@ -22,7 +22,9 @@ mod watch;
 use std::io::{BufRead, BufReader};
 use std::num::NonZeroU32;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use calloop::channel::{channel, Event, Sender};
@@ -58,9 +60,13 @@ use wayland_client::{
 
 /// Left mouse button (linux input-event-codes).
 const BTN_LEFT: u32 = 0x110;
+/// Right mouse button (linux input-event-codes).
+const BTN_RIGHT: u32 = 0x111;
 
 /// Two full-width slots so one frame can be in flight while the other draws.
 const POOL_SLOTS: u32 = 2;
+/// Slots for the tray-menu popup pool (one frame in flight while drawing).
+const MENU_POOL_SLOTS: u32 = 2;
 const MAX_POOL_WIDTH: u32 = 4096;
 /// Buffer scale. On a scale-1 output, rendering at 2x and letting the
 /// compositor downscale produces visible blur (bilinear resample); native 1x
@@ -73,30 +79,9 @@ const MESES_ABBR: [&str; 12] = [
     "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
 ];
 
-/// The embedded default document.
-fn default_document() -> config::Document {
-    theme::default_document().expect("embedded default config parses")
-}
-
+/// The embedded default document plus its notification gate.
 fn default_config_pair() -> (config::Document, theme::NotificationsConfig) {
     theme::parse_source(theme::DEFAULT_CONFIG).expect("embedded default config parses")
-}
-
-/// Parses an already-read config source, falling back to the default on any
-/// parse error: a user file must never take the bar down.
-fn document_from_source(
-    source: Option<&str>,
-) -> (config::Document, theme::NotificationsConfig) {
-    let Some(source) = source else {
-        return default_config_pair();
-    };
-    match theme::parse_source(source) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            eprintln!("oh-shell: invalid config: {err}; using the built-in config");
-            default_config_pair()
-        }
-    }
 }
 
 fn default_bar_config() -> render::BarConfig {
@@ -107,35 +92,123 @@ fn default_bar_config() -> render::BarConfig {
     config
 }
 
+/// Parses, evaluates and validates one config source.
+///
+/// This is the whole candidate pipeline, shared by startup and live reload so
+/// the two can never diverge: either the complete document resolves or the
+/// caller keeps what it had (never a partial application).
+fn eval_bar_config(source: &str) -> Result<render::BarConfig, String> {
+    let (document, notifications) =
+        theme::parse_source(source).map_err(|err| format!("invalid config: {err}"))?;
+    let mut config =
+        render::BarConfig::new(document).map_err(|err| format!("invalid theme: {err}"))?;
+    config.theme.notifications = notifications;
+    if let Err(err) = layout::ModuleSet::from_document(&config.document) {
+        return Err(format!("invalid modules: {err}"));
+    }
+    Ok(config)
+}
+
+/// `OH_SHELL_CONFIG`, when set to a non-empty path.
+fn config_path() -> Option<String> {
+    std::env::var("OH_SHELL_CONFIG")
+        .ok()
+        .filter(|path| !path.is_empty())
+}
+
+/// Where the running config came from: a file that can be watched, or the
+/// embedded default (S2: no file, no watcher).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConfigSource {
+    File(String),
+    Embedded,
+}
+
+fn config_source(path: Option<&str>) -> ConfigSource {
+    match path {
+        Some(path) if !path.is_empty() => ConfigSource::File(path.to_string()),
+        _ => ConfigSource::Embedded,
+    }
+}
+
 /// Resolves the bar config from `OH_SHELL_CONFIG` when set, else the
 /// embedded default. Broken files (unreadable, invalid TOML, bad theme or
 /// module parameters) warn on stderr and fall back instead of failing.
-fn load_bar_config() -> render::BarConfig {
-    let source = match std::env::var("OH_SHELL_CONFIG") {
-        Ok(path) => match std::fs::read_to_string(&path) {
-            Ok(source) => Some(source),
-            Err(err) => {
-                eprintln!("oh-shell: cannot read {path}: {err}; using the built-in config");
-                None
-            }
-        },
-        Err(_) => None,
+fn load_bar_config(path: Option<&str>) -> render::BarConfig {
+    let Some(path) = path else {
+        return default_bar_config();
     };
-    let (document, notifications) = document_from_source(source.as_deref());
-
-    let mut config = match render::BarConfig::new(document) {
-        Ok(config) => config,
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
         Err(err) => {
-            eprintln!("oh-shell: invalid theme: {err}; using the built-in config");
+            eprintln!("oh-shell: cannot read {path}: {err}; using the built-in config");
             return default_bar_config();
         }
     };
-    config.theme.notifications = notifications;
-    if let Err(err) = layout::ModuleSet::from_document(&config.document) {
-        eprintln!("oh-shell: invalid modules: {err}; using the built-in config");
-        return default_bar_config();
+    match eval_bar_config(&source) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("oh-shell: {err}; using the built-in config");
+            default_bar_config()
+        }
     }
-    config
+}
+
+/// Quiet window after the last config change before a reload runs. Editors
+/// emit a burst of inotify events per save, so one save means one reload.
+const RELOAD_QUIET: Duration = Duration::from_millis(300);
+/// Period of the repeating reload timer (the gammastep debounce pattern).
+const RELOAD_TICK: Duration = Duration::from_millis(300);
+
+/// What the reload timer should do on one tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadTick {
+    /// No change is pending.
+    Idle,
+    /// A change is pending but the quiet window has not elapsed yet.
+    Waiting(Duration),
+    /// The window elapsed: run the reload now.
+    Fire,
+}
+
+/// Quiet-window debounce for live config reloads.
+///
+/// Every change restarts the window, so a burst of writes (or an editor's
+/// write-then-rename) collapses into a single reload. This is the gammastep
+/// pending-flag pattern with a deadline instead of a bare flag: the timer
+/// keeps the flag and the last change time, and only fires once the file has
+/// been quiet for the whole window.
+#[derive(Debug, Default)]
+struct ReloadDebounce {
+    last_change: Option<Instant>,
+}
+
+impl ReloadDebounce {
+    /// Records a change, restarting the quiet window.
+    fn changed(&mut self, now: Instant) {
+        self.last_change = Some(now);
+    }
+
+    /// Whether a change is waiting for its quiet window (asserted by tests).
+    #[cfg(test)]
+    fn is_pending(&self) -> bool {
+        self.last_change.is_some()
+    }
+
+    /// Consumes one timer tick: fire when the window elapsed, else report how
+    /// long is left so the timer can re-arm exactly on the deadline.
+    fn tick(&mut self, now: Instant, quiet: Duration) -> ReloadTick {
+        let Some(last) = self.last_change else {
+            return ReloadTick::Idle;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed >= quiet {
+            self.last_change = None;
+            ReloadTick::Fire
+        } else {
+            ReloadTick::Waiting(quiet - elapsed)
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -147,8 +220,12 @@ fn main() -> Result<()> {
 
     // One parse of the config at startup; the draw path consumes the same
     // document and theme for every frame.
-    let bar_config = load_bar_config();
+    let config_path = config_path();
+    let bar_config = load_bar_config(config_path.as_deref());
     let bar_height = bar_config.theme.bar_height;
+    // DBusMenu work runs off the event loop, like the tray's activation.
+    let (menu_tx, menu_rx) = channel::<menu::MenuEvent>();
+    let menu_worker = spawn_menu_worker(menu_tx);
 
     let conn = Connection::connect_to_env().context("failed to connect to the Wayland display")?;
     let (globals, mut event_queue) = registry_queue_init(&conn).context("registry init failed")?;
@@ -188,7 +265,13 @@ fn main() -> Result<()> {
         date_text: String::new(),
         engine: render::TextEngine::new(),
         bar_config,
+        bar_height,
+        config_path: None,
+        reload: ReloadDebounce::default(),
         qh: qh.clone(),
+        compositor: None,
+        layer_shell: None,
+        target_output: None,
         seat_state: SeatState::new(&globals, &qh),
         pointer: None,
         pointer_pos: (0.0, 0.0),
@@ -203,6 +286,15 @@ fn main() -> Result<()> {
         layout: None,
         tray_items: Vec::new(),
         tray_activator: spawn_tray_activator(),
+        menu_worker,
+        menu_requested: false,
+        menu_origin: (0.0, 0.0),
+        menu: None,
+        menu_hover: None,
+        menu_layer: None,
+        menu_pool: None,
+        menu_pool_size: 0,
+        menu_configured: None,
         banner_layer: None,
         banner_pool: None,
         banner: None,
@@ -283,6 +375,11 @@ fn main() -> Result<()> {
     refresh_niri_state(&mut state);
     update_clock(&mut state);
 
+    // Kept for surfaces created after startup: the tray menu popup.
+    state.target_output = chosen;
+    state.compositor = Some(compositor);
+    state.layer_shell = Some(layer_shell);
+
     let mut event_loop = EventLoop::try_new().context("failed to create calloop event loop")?;
     WaylandSource::new(conn, event_queue)
         .insert(event_loop.handle())
@@ -354,6 +451,80 @@ fn main() -> Result<()> {
             TimeoutAction::ToDuration(Duration::from_millis(500))
         })
         .map_err(|e| anyhow::anyhow!("failed to register brightness timer: {e}"))?;
+
+    // Live reload (F3 S2): only a file-backed config is watched. Raw inotify
+    // events feed a quiet-window debounce; the timer then re-reads the file and
+    // runs the same parse+eval pipeline as startup, swapping only on success.
+    match config_source(config_path.as_deref()) {
+        ConfigSource::File(path) => {
+            let (watch_tx, watch_rx) = channel::<watch::WatchEvent>();
+            match watch::spawn(path.clone(), watch_tx) {
+                Ok(()) => {
+                    state.config_path = Some(path);
+                    event_loop
+                        .handle()
+                        .insert_source(watch_rx, |event, (), state: &mut Shell| match event {
+                            Event::Msg(watch::WatchEvent::Changed) => state.config_changed(),
+                            Event::Msg(watch::WatchEvent::Removed) => {
+                                eprintln!(
+                                    "oh-shell: config file removed; keeping the running config"
+                                );
+                                state.config_changed();
+                            }
+                            Event::Msg(watch::WatchEvent::Error(err)) => {
+                                eprintln!(
+                                    "oh-shell: config watch ended: {err}; live reload disabled"
+                                );
+                                // One last reload covers a change that arrived
+                                // just before the watch ended.
+                                state.reload_config();
+                                state.config_path = None;
+                            }
+                            Event::Closed => {}
+                        })
+                        .map_err(|e| anyhow::anyhow!("failed to register config watch: {e}"))?;
+                    event_loop
+                        .handle()
+                        .insert_source(
+                            Timer::from_duration(RELOAD_TICK),
+                            |deadline, (), state: &mut Shell| {
+                                if state.config_path.is_none() {
+                                    // The watch ended: nothing can change anymore.
+                                    return TimeoutAction::ToDuration(Duration::from_secs(3600));
+                                }
+                                match state.reload.tick(deadline, RELOAD_QUIET) {
+                                    ReloadTick::Fire => state.reload_config(),
+                                    ReloadTick::Waiting(remaining) => {
+                                        return TimeoutAction::ToDuration(
+                                            remaining.max(Duration::from_millis(10)),
+                                        );
+                                    }
+                                    ReloadTick::Idle => {}
+                                }
+                                TimeoutAction::ToDuration(RELOAD_TICK)
+                            },
+                        )
+                        .map_err(|e| anyhow::anyhow!("failed to register reload timer: {e}"))?;
+                }
+                Err(err) => {
+                    eprintln!("oh-shell: cannot watch {path}: {err}; live reload disabled");
+                }
+            }
+        }
+        ConfigSource::Embedded => {
+            eprintln!("oh-shell: embedded config; live reload disabled");
+        }
+    }
+
+    // Tray menu events: layout refreshes and activation requests.
+    event_loop
+        .handle()
+        .insert_source(menu_rx, |event, (), state| {
+            if let Event::Msg(menu_event) = event {
+                state.handle_menu_event(menu_event);
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register menu feed: {e}"))?;
 
     loop {
         event_loop
@@ -445,6 +616,112 @@ fn spawn_tray_activator() -> std::sync::mpsc::Sender<ActivateRequest> {
     tx
 }
 
+/// One command for the tray-menu worker.
+enum MenuCommand {
+    /// Open the menu of the SNI item at `service`+`path`.
+    Open { service: String, path: String },
+    /// Send a DBusMenu `clicked` event for item `id`.
+    Click(u32),
+    /// The popup closed: stop the signal watch.
+    Close,
+}
+
+/// Handle to the tray-menu worker, kept by the event loop state.
+#[derive(Clone)]
+struct MenuHandle(std::sync::mpsc::Sender<MenuCommand>);
+
+impl MenuHandle {
+    fn open(&self, service: String, path: String) {
+        let _ = self.0.send(MenuCommand::Open { service, path });
+    }
+
+    fn click(&self, id: u32) {
+        let _ = self.0.send(MenuCommand::Click(id));
+    }
+
+    fn close(&self) {
+        let _ = self.0.send(MenuCommand::Close);
+    }
+}
+
+/// Spawns the DBusMenu worker and returns its handle.
+///
+/// Like the tray activator, all D-Bus work (opening a menu, fetching its
+/// layout, dispatching clicks) happens on this thread with its own blocking
+/// session connection: the event loop never blocks on the bus.
+fn spawn_menu_worker(events: Sender<menu::MenuEvent>) -> MenuHandle {
+    let (tx, rx) = std::sync::mpsc::channel::<MenuCommand>();
+    std::thread::spawn(move || {
+        let mut connection: Option<zbus::blocking::Connection> = None;
+        let mut current: Option<menu::MenuClient> = None;
+        // Generation of the open menu: a watch thread stops once it changes.
+        let generation = Arc::new(AtomicU64::new(0));
+        while let Ok(command) = rx.recv() {
+            match command {
+                MenuCommand::Open { service, path } => {
+                    let Some(conn) = menu_connection(&mut connection) else {
+                        continue;
+                    };
+                    let client = menu::MenuClient::new(&conn, service, path);
+                    current = Some(client.clone());
+                    let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    spawn_menu_watch(client, events.clone(), generation.clone(), mine);
+                }
+                MenuCommand::Click(id) => {
+                    if let Some(client) = &current {
+                        if let Err(err) = client.click(id) {
+                            eprintln!("oh-shell menu: {err:#}");
+                        }
+                    }
+                }
+                MenuCommand::Close => {
+                    generation.fetch_add(1, Ordering::SeqCst);
+                    current = None;
+                }
+            }
+        }
+    });
+    MenuHandle(tx)
+}
+
+/// One reusable blocking session connection for the menu worker.
+fn menu_connection(
+    slot: &mut Option<zbus::blocking::Connection>,
+) -> Option<zbus::blocking::Connection> {
+    if slot.is_none() {
+        match zbus::blocking::Connection::session() {
+            Ok(conn) => *slot = Some(conn),
+            Err(err) => {
+                eprintln!("oh-shell menu: cannot connect to the session bus: {err:#}");
+                return None;
+            }
+        }
+    }
+    slot.clone()
+}
+
+/// Keeps one menu's signal watch alive while its popup is open.
+///
+/// `menu::watch` ends when the bus connection drops or the event channel
+/// closes (it does not reconnect itself, F3 L2), so the wiring respawns it as
+/// long as this menu is the current one. A short pause between respawns keeps
+/// a dead menu from spinning the thread.
+fn spawn_menu_watch(
+    client: menu::MenuClient,
+    events: Sender<menu::MenuEvent>,
+    generation: Arc<AtomicU64>,
+    mine: u64,
+) {
+    std::thread::spawn(move || {
+        while generation.load(Ordering::SeqCst) == mine {
+            if let Err(err) = menu::watch(client.clone(), events.clone()) {
+                eprintln!("oh-shell menu: watch ended: {err:#}");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+}
+
 #[derive(Deserialize)]
 struct NiriWorkspace {
     #[serde(default)]
@@ -483,11 +760,13 @@ fn refresh_niri_state(state: &mut Shell) {
         match serde_json::from_slice::<Option<NiriFocusedWindow>>(&output.stdout) {
             Ok(Some(win)) => {
                 state.focused_app = win.app_id.unwrap_or_default();
-                // Focus change closes the popout (quickshell behavior).
+                // Focus change closes the popout and the tray menu
+                // (quickshell behavior).
                 if win.id != state.last_focus {
                     if state.last_focus.is_some() && state.popup_open {
                         state.set_popup_open(false);
                     }
+                    state.close_menu();
                     state.last_focus = win.id;
                 }
             }
@@ -496,6 +775,7 @@ fn refresh_niri_state(state: &mut Shell) {
                 if state.last_focus.is_some() && state.popup_open {
                     state.set_popup_open(false);
                 }
+                state.close_menu();
                 state.last_focus = None;
             }
             Err(_) => {}
@@ -582,8 +862,19 @@ struct Shell {
     engine: render::TextEngine,
     /// Parsed config + resolved theme used by the draw path.
     bar_config: render::BarConfig,
+    /// Bar height of the running config; a reload may change it.
+    bar_height: u32,
+    /// Path of the watched config file, when live reload is armed.
+    config_path: Option<String>,
+    /// Quiet-window debounce for config file changes.
+    reload: ReloadDebounce,
     scale: u32,
     qh: QueueHandle<Shell>,
+    /// Kept so the tray menu surface can be created on demand.
+    compositor: Option<CompositorState>,
+    layer_shell: Option<LayerShell>,
+    /// Output the bar lives on; the menu targets the same one.
+    target_output: Option<wl_output::WlOutput>,
 
     // Pointer + popout state (T9-T11).
     seat_state: SeatState,
@@ -606,6 +897,23 @@ struct Shell {
     tray_items: Vec<tray::TrayItem>,
     /// Request channel of the tray-activation worker (D-Bus off the loop).
     tray_activator: std::sync::mpsc::Sender<ActivateRequest>,
+    /// Command handle of the tray-menu worker (DBusMenu off the loop).
+    menu_worker: MenuHandle,
+    /// A menu session is active (from right-click until close).
+    menu_requested: bool,
+    /// Click point the open menu is placed near.
+    menu_origin: (f32, f32),
+    /// Latest menu layout; `None` until the first fetch answers.
+    menu: Option<render::MenuLayout>,
+    /// Id of the hovered menu row.
+    menu_hover: Option<u32>,
+    /// The popup layer surface, created on first use and reused afterwards.
+    menu_layer: Option<LayerSurface>,
+    menu_pool: Option<SlotPool>,
+    /// Size (bytes) of the menu pool, so a bigger menu can grow it.
+    menu_pool_size: usize,
+    /// Size the menu surface last configured.
+    menu_configured: Option<(u32, u32)>,
 
     // Notification banner (only when `[notifications] enabled = true`).
     banner_layer: Option<LayerSurface>,
@@ -842,7 +1150,7 @@ impl Shell {
         }
         self.popup_open = open;
         self.hover_button = None;
-        let h = if open { render::BAR_HEIGHT_POPUP } else { render::BAR_HEIGHT };
+        let h = if open { render::BAR_HEIGHT_POPUP } else { self.bar_height };
         self.layer.set_size(0, h);
         self.layer.commit();
     }
@@ -879,6 +1187,11 @@ impl Shell {
     }
 
     fn handle_press(&mut self) {
+        if self.menu_requested {
+            // A click outside the menu closes it, like the popout.
+            self.close_menu();
+            return;
+        }
         let (x, y) = self.pointer_pos;
         let Some(layout) = self.layout.clone() else { return };
 
@@ -956,6 +1269,314 @@ impl Shell {
                 run_power_action(i);
             }
         }
+    }
+
+    /// Records a config file change; the reload timer fires after the quiet
+    /// window.
+    fn config_changed(&mut self) {
+        self.reload.changed(Instant::now());
+    }
+
+    /// Re-reads the watched config and swaps it in atomically.
+    ///
+    /// A candidate that fails to parse or evaluate is rejected whole: the
+    /// running config stays (never blank, never partial, never a crash).
+    fn reload_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(err) => {
+                eprintln!("oh-shell: cannot read {path}: {err}; keeping the running config");
+                return;
+            }
+        };
+        match watch::try_reload(&source, eval_bar_config) {
+            Ok(config) => self.apply_config(config),
+            Err(err) => eprintln!("oh-shell: {err}; keeping the running config"),
+        }
+    }
+
+    /// Swaps a fully evaluated config in and repaints at once.
+    fn apply_config(&mut self, config: render::BarConfig) {
+        let height_changed = config.theme.bar_height != self.bar_height;
+        self.bar_config = config;
+        self.bar_height = self.bar_config.theme.bar_height;
+        self.dirty = true;
+        if height_changed {
+            // The surface size is part of the config: reconfigure and let the
+            // compositor's configure redraw at the new height.
+            let height = if self.popup_open {
+                render::BAR_HEIGHT_POPUP
+            } else {
+                self.bar_height
+            };
+            self.layer.set_size(0, height);
+            self.layer.set_exclusive_zone(self.bar_height as i32);
+            self.layer.commit();
+        } else if !self.frame_pending {
+            self.draw();
+        }
+    }
+
+    /// Applies one DBusMenu event (push-driven from the menu worker).
+    fn handle_menu_event(&mut self, event: menu::MenuEvent) {
+        if !self.menu_requested {
+            return; // a closed menu's watch may still emit
+        }
+        match event {
+            menu::MenuEvent::Updated(tree) => self.show_menu(&tree),
+            menu::MenuEvent::Clicked(id) => {
+                // The app asked to activate an item (accessibility/keyboard):
+                // forward it as a click and close, like a pointer click.
+                self.menu_worker.click(id);
+                self.close_menu();
+            }
+        }
+    }
+
+    /// Lays out `tree` near the click point, clamps it to the output and shows
+    /// the popup, reconfiguring only when its size changed.
+    fn show_menu(&mut self, tree: &menu::MenuTree) {
+        let bounds = self.output_size();
+        let layout = render::layout_menu(
+            &mut self.engine,
+            tree,
+            self.menu_origin,
+            bounds,
+            &self.bar_config.theme,
+        );
+        let size = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
+        if size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        let origin = (layout.origin.0.round(), layout.origin.1.round());
+        self.menu = Some(layout);
+        if !self.ensure_menu_surface() {
+            return;
+        }
+        let Some(layer) = self.menu_layer.as_ref() else {
+            return;
+        };
+        layer.set_margin(origin.1 as i32, 0, 0, origin.0 as i32);
+        let needs_configure = self.menu_configured != Some(size);
+        if needs_configure {
+            layer.set_size(size.0, size.1);
+            layer.commit(); // the compositor answers with a configure
+        }
+        if !needs_configure {
+            self.draw_menu();
+        }
+    }
+
+    /// Creates the menu layer surface and its shm pool on first use.
+    ///
+    /// sctk offers no way to destroy a layer surface, so it is created once and
+    /// reused (unmapped on close) for the life of the process.
+    fn ensure_menu_surface(&mut self) -> bool {
+        let (width, height) = match self.menu.as_ref() {
+            Some(layout) => (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32),
+            None => return false,
+        };
+        if self.menu_layer.is_none() {
+            let (Some(compositor), Some(layer_shell)) =
+                (&self.compositor, &self.layer_shell)
+            else {
+                return false;
+            };
+            let surface = compositor.create_surface(&self.qh);
+            let layer = layer_shell.create_layer_surface(
+                &self.qh,
+                surface,
+                Layer::Top,
+                Some("oh-shell-menu"),
+                self.target_output.as_ref(),
+            );
+            layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_exclusive_zone(-1);
+            self.menu_layer = Some(layer);
+        }
+        let needed = width as usize
+            * height as usize
+            * 4
+            * MENU_POOL_SLOTS as usize
+            * self.scale as usize;
+        if self.menu_pool.is_none() || self.menu_pool_size < needed {
+            match SlotPool::new(needed, &self.shm) {
+                Ok(pool) => {
+                    self.menu_pool = Some(pool);
+                    self.menu_pool_size = needed;
+                }
+                Err(err) => {
+                    eprintln!("oh-shell menu: cannot create menu pool: {err}");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Renders the open menu into its own shm pool and commits it.
+    fn draw_menu(&mut self) {
+        let Some(layout) = self.menu.clone() else {
+            return;
+        };
+        let Some(layer) = self.menu_layer.clone() else {
+            return;
+        };
+        let Some(pool) = self.menu_pool.as_mut() else {
+            return;
+        };
+
+        let scale = self.scale;
+        let wanted = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
+        if self
+            .menu_configured
+            .is_some_and(|configured| configured != wanted)
+        {
+            // The surface still has the old size: a configure for the new one
+            // is on its way and will draw.
+            return;
+        }
+        // The compositor's configure is authoritative for the surface size;
+        // the layout size is the fallback before the first configure.
+        let (logical_w, logical_h) = self.menu_configured.unwrap_or(wanted);
+        let width = logical_w * scale;
+        let height = logical_h * scale;
+        let stride = (width * 4) as i32;
+        let (buffer, canvas) = match pool.create_buffer(
+            width as i32,
+            height as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                eprintln!("oh-shell menu: cannot create menu buffer: {err}");
+                return;
+            }
+        };
+        let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
+            return;
+        };
+        render::draw_menu(
+            &mut pixmap,
+            &mut self.engine,
+            &layout,
+            self.menu_hover,
+            &self.bar_config.theme,
+            scale as f32,
+        );
+        render::rgba_to_bgra(pixmap.data(), canvas);
+
+        layer.wl_surface().set_buffer_scale(scale as i32);
+        layer
+            .wl_surface()
+            .damage_buffer(0, 0, width as i32, height as i32);
+        if let Err(err) = buffer.attach_to(layer.wl_surface()) {
+            eprintln!("oh-shell menu: cannot attach menu buffer: {err}");
+            return;
+        }
+        layer.commit();
+    }
+
+    /// Highlights the menu row under the pointer.
+    fn menu_move(&mut self, x: f32, y: f32) {
+        let hover = self
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.row_at(x, y))
+            .map(|row| row.id);
+        if hover != self.menu_hover {
+            self.menu_hover = hover;
+            self.draw_menu();
+        }
+    }
+
+    /// Activates the menu row under the pointer: a leaf sends its DBusMenu
+    /// click and closes the popup, a submenu parent only shows its children.
+    fn menu_press(&mut self, x: f32, y: f32) {
+        let Some(row) = self.menu.as_ref().and_then(|menu| menu.row_at(x, y)).cloned()
+        else {
+            return;
+        };
+        if !row.enabled || row.submenu {
+            return;
+        }
+        self.menu_worker.click(row.id);
+        self.close_menu();
+    }
+
+    /// Closes the tray menu popup and stops its signal watch.
+    fn close_menu(&mut self) {
+        let was_open = self.menu_requested || self.menu.is_some();
+        self.menu_requested = false;
+        self.menu = None;
+        self.menu_hover = None;
+        if !was_open {
+            return;
+        }
+        self.menu_worker.close();
+        if let Some(layer) = &self.menu_layer {
+            layer.wl_surface().attach(None, 0, 0);
+            layer.commit();
+        }
+    }
+
+    /// Right-click on a tray icon: opens its DBusMenu, when it has one.
+    fn open_tray_menu(&mut self, key: &str) {
+        self.close_menu();
+        let Some(item) = self.tray_items.iter().find(|item| item.key == key) else {
+            return;
+        };
+        let Some(path) = item.menu.clone() else {
+            return;
+        };
+        let service = item.service.clone();
+        // The popout and the menu are both top-layer popups: never both.
+        self.set_popup_open(false);
+        self.menu_origin = self.pointer_pos;
+        self.menu_requested = true;
+        self.menu_hover = None;
+        self.menu_worker.open(service, path);
+    }
+
+    /// Right button: a tray icon opens its menu, anywhere else closes one.
+    fn handle_right_press(&mut self) {
+        let (x, y) = self.pointer_pos;
+        let tray_key = self.layout.as_ref().and_then(|layout| {
+            layout
+                .tray_icons
+                .iter()
+                .find(|(rect, _)| render::rect_contains(*rect, x, y))
+                .map(|(_, key)| key.clone())
+        });
+        match tray_key {
+            Some(key) => self.open_tray_menu(&key),
+            None => self.close_menu(),
+        }
+    }
+
+    /// Logical size of the output the bar lives on, for popup clamping.
+    ///
+    /// The height is unknown only before the output reports its mode; the menu
+    /// then clamps horizontally and keeps the click's y.
+    fn output_size(&self) -> (f32, f32) {
+        let wanted = self.bar_output.as_deref();
+        for output in self.output_state.outputs() {
+            let Some(info) = self.output_state.info(&output) else {
+                continue;
+            };
+            if wanted.is_some() && info.name.as_deref() != wanted {
+                continue;
+            }
+            if let Some((width, height)) = info.logical_size {
+                return (width as f32, height as f32);
+            }
+        }
+        (self.width as f32, f32::INFINITY)
     }
 }
 
@@ -1068,6 +1689,27 @@ impl PointerHandler for Shell {
                 }
                 continue;
             }
+            let on_menu = self
+                .menu_layer
+                .as_ref()
+                .is_some_and(|menu| menu.wl_surface().id() == event.surface.id());
+            if on_menu {
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        self.menu_move(event.position.0 as f32, event.position.1 as f32);
+                    }
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        self.menu_press(event.position.0 as f32, event.position.1 as f32);
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if self.menu_hover.take().is_some() {
+                            self.draw_menu();
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if event.surface.id() != self.layer.wl_surface().id() {
                 continue;
             }
@@ -1075,11 +1717,11 @@ impl PointerHandler for Shell {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.handle_move(event.position.0 as f32, event.position.1 as f32);
                 }
-                PointerEventKind::Press { button, .. } => {
-                    if button == BTN_LEFT {
-                        self.handle_press();
-                    }
-                }
+                PointerEventKind::Press { button, .. } => match button {
+                    BTN_LEFT => self.handle_press(),
+                    BTN_RIGHT => self.handle_right_press(),
+                    _ => {}
+                },
                 PointerEventKind::Release { button, .. } => {
                     if button == BTN_LEFT {
                         self.handle_release();
@@ -1113,6 +1755,16 @@ impl OutputHandler for Shell {
 
 impl LayerShellHandler for Shell {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.menu_layer.as_ref() == Some(layer) {
+            self.menu_layer = None;
+            self.menu_requested = false;
+            self.menu = None;
+            self.menu_hover = None;
+            self.menu_pool = None;
+            self.menu_pool_size = 0;
+            self.menu_configured = None;
+            return;
+        }
         if self.banner_layer.as_ref() == Some(layer) {
             self.banner_layer = None;
             self.banner = None;
@@ -1130,6 +1782,18 @@ impl LayerShellHandler for Shell {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        if self.menu_layer.as_ref() == Some(layer) {
+            let width = NonZeroU32::new(configure.new_size.0).map_or(1, NonZeroU32::get);
+            let height = NonZeroU32::new(configure.new_size.1).map_or(1, NonZeroU32::get);
+            self.menu_configured = Some((width, height));
+            // Follow the compositor if it sized the surface differently from
+            // the request: the buffer must match the surface.
+            if let Some(layout) = &mut self.menu {
+                layout.size = (width as f32, height as f32);
+            }
+            self.draw_menu();
+            return;
+        }
         if self.banner_layer.as_ref() == Some(layer) {
             let fallback = self.banner.as_ref().map(|banner| banner.size).unwrap_or((1, 1));
             let width = NonZeroU32::new(configure.new_size.0)
@@ -1174,16 +1838,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn broken_config_source_falls_back_to_the_default_document() {
-        let (document, notifications) = document_from_source(Some("[tokens]\nbg = "));
-        assert_eq!(document, default_document());
-        assert!(!notifications.enabled);
+    fn broken_config_source_is_rejected_whole() {
+        // Invalid TOML, a bad token, and an unknown module all reject the
+        // candidate: the caller keeps the running config.
+        assert!(eval_bar_config("[tokens]\nbg = ").is_err());
+        assert!(eval_bar_config("[tokens]\nbg = #[not a color\n").is_err());
+        assert!(eval_bar_config("[[slot]]\nmodules = [\"missing\"]\n").is_err());
     }
 
     #[test]
     fn valid_config_source_is_used() {
-        let (document, _) = document_from_source(Some("[tokens]\nbg = \"#000000\"\n"));
-        let ctx = document.eval_context().expect("tokens resolve");
+        let config = eval_bar_config("[tokens]\nbg = \"#000000\"\n").expect("valid config");
+        let ctx = config.document.eval_context().expect("tokens resolve");
         assert_eq!(
             ctx.token("bg"),
             Some(&config::Value::Color(config::Color::rgb(0, 0, 0)))
@@ -1198,11 +1864,76 @@ mod tests {
 
     #[test]
     fn notifications_gate_is_read_from_the_source() {
-        let (_, notifications) = document_from_source(Some(
+        let config = eval_bar_config(
             "[notifications]\nenabled = true\n\n[tokens]\nbg = \"#000000\"\n",
-        ));
-        assert!(notifications.enabled);
-        let (_, notifications) = document_from_source(Some("[notifications]\nenabled = false\n"));
-        assert!(!notifications.enabled);
+        )
+        .expect("valid config");
+        assert!(config.theme.notifications.enabled);
+        let config =
+            eval_bar_config("[notifications]\nenabled = false\n").expect("valid config");
+        assert!(!config.theme.notifications.enabled);
+    }
+
+    #[test]
+    fn reload_debounce_fires_only_after_a_quiet_window() {
+        let base = Instant::now();
+        let mut debounce = ReloadDebounce::default();
+        assert_eq!(debounce.tick(base, RELOAD_QUIET), ReloadTick::Idle);
+
+        debounce.changed(base);
+        assert!(debounce.is_pending());
+        assert_eq!(
+            debounce.tick(base, RELOAD_QUIET),
+            ReloadTick::Waiting(RELOAD_QUIET)
+        );
+        assert_eq!(
+            debounce.tick(base + Duration::from_millis(299), RELOAD_QUIET),
+            ReloadTick::Waiting(Duration::from_millis(1))
+        );
+        assert_eq!(
+            debounce.tick(base + RELOAD_QUIET, RELOAD_QUIET),
+            ReloadTick::Fire
+        );
+        assert!(!debounce.is_pending());
+        assert_eq!(
+            debounce.tick(base + RELOAD_QUIET * 2, RELOAD_QUIET),
+            ReloadTick::Idle
+        );
+
+        // A new change inside the window restarts it.
+        debounce.changed(base);
+        debounce.changed(base + Duration::from_millis(200));
+        assert_eq!(
+            debounce.tick(base + RELOAD_QUIET, RELOAD_QUIET),
+            ReloadTick::Waiting(Duration::from_millis(200))
+        );
+        assert_eq!(
+            debounce.tick(base + Duration::from_millis(500), RELOAD_QUIET),
+            ReloadTick::Fire
+        );
+    }
+
+    #[test]
+    fn config_source_decides_between_file_watch_and_embedded() {
+        assert_eq!(
+            config_source(Some("/tmp/oh.toml")),
+            ConfigSource::File("/tmp/oh.toml".to_string())
+        );
+        assert_eq!(config_source(None), ConfigSource::Embedded);
+        assert_eq!(config_source(Some("")), ConfigSource::Embedded);
+    }
+
+    #[test]
+    fn a_rejected_reload_keeps_the_running_config() {
+        // The reload path only yields a config when the whole candidate
+        // resolves; on error the caller keeps what it had.
+        assert!(watch::try_reload("[tokens]\nbg = ", eval_bar_config).is_err());
+        let config =
+            watch::try_reload("[tokens]\nbg = \"#000000\"\n", eval_bar_config).expect("reload");
+        let ctx = config.document.eval_context().expect("tokens resolve");
+        assert_eq!(
+            ctx.token("bg"),
+            Some(&config::Value::Color(config::Color::rgb(0, 0, 0)))
+        );
     }
 }

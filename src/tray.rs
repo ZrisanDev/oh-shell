@@ -16,7 +16,9 @@
 //! Bounded coverage: item disappearance is detected from the bus-visible
 //! `NameOwnerChanged` for either the item's well-known name or its unique owner
 //! (the watcher-visible equivalent of `NameLost`). Ownership hand-offs are not
-//! re-resolved, and DBusMenu, tooltips and SVG icons remain out of v1 scope.
+//! re-resolved, and tooltips and SVG icons remain out of v1 scope. Each item
+//! also exposes its SNI `Menu` object path, which `menu.rs` turns into the
+//! right-click context menu.
 //!
 //! No tokio runtime is involved: zbus is built with its `async-io` runtime and
 //! this module only uses the blocking API.
@@ -122,6 +124,8 @@ pub struct TrayItem {
     pub icon_pixmap: Vec<IconPixmap>,
     /// SNI `IconName` property.
     pub icon_name: String,
+    /// SNI `Menu` property: object path of this item's DBusMenu, if it has one.
+    pub menu: Option<String>,
 }
 
 /// Raw, typed view of the SNI properties we consume.
@@ -131,6 +135,8 @@ pub struct ItemProperties {
     pub title: Option<String>,
     pub status: Option<String>,
     pub icon_name: Option<String>,
+    /// `Menu` object path. The SNI spec types it `o`, but some apps send `s`.
+    pub menu: Option<String>,
     /// `(width, height, argb32-network-order bytes)` as received from D-Bus.
     pub icon_pixmap: Vec<(i32, i32, Vec<u8>)>,
 }
@@ -147,6 +153,7 @@ impl ItemProperties {
             title: string_property(map, "Title"),
             status: string_property(map, "Status"),
             icon_name: string_property(map, "IconName"),
+            menu: path_property(map, "Menu"),
             icon_pixmap: pixmap_property(map),
         }
     }
@@ -163,6 +170,7 @@ impl ItemProperties {
                 .filter_map(|(w, h, data)| parse_argb_pixmap(*w, *h, data))
                 .collect(),
             icon_name: self.icon_name.unwrap_or_default(),
+            menu: self.menu,
             key,
             service,
             owner,
@@ -831,6 +839,20 @@ fn string_property(map: &HashMap<String, OwnedValue>, key: &str) -> Option<Strin
     String::try_from(value).ok()
 }
 
+/// Reads a property that apps type either as a string or as an object path.
+///
+/// SNI `Menu` is an object path (`o`) in the spec, but several tray apps send a
+/// plain string (`s`); both name the same D-Bus object.
+fn path_property(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+    let value = map.get(key)?.try_clone().ok()?;
+    if let Ok(text) = String::try_from(value.try_clone().ok()?) {
+        return Some(text);
+    }
+    zbus::zvariant::ObjectPath::try_from(value)
+        .ok()
+        .map(|path| path.to_string())
+}
+
 fn pixmap_property(map: &HashMap<String, OwnedValue>) -> Vec<(i32, i32, Vec<u8>)> {
     map.get("IconPixmap")
         .and_then(|value| value.try_clone().ok())
@@ -973,6 +995,36 @@ mod tests {
             item.icon_pixmap,
             vec![IconPixmap::new(1, 1, vec![0xff, 0x00, 0x00, 0x00]).unwrap()]
         );
+    }
+
+    #[test]
+    fn menu_object_path_is_typed_from_either_signature() {
+        // The spec types `Menu` as an object path (`o`).
+        let mut map = HashMap::new();
+        let path = zbus::zvariant::ObjectPath::from_static_str("/MenuBar").expect("path");
+        map.insert(
+            "Menu".to_string(),
+            OwnedValue::try_from(Value::ObjectPath(path)).expect("owned value"),
+        );
+        assert_eq!(ItemProperties::from_map(&map).menu.as_deref(), Some("/MenuBar"));
+
+        // Several apps send a plain string instead.
+        let mut map = HashMap::new();
+        map.insert("Menu".to_string(), string_value("/org/ayatana/Menu"));
+        assert_eq!(
+            ItemProperties::from_map(&map).menu.as_deref(),
+            Some("/org/ayatana/Menu")
+        );
+
+        // No menu advertised: the item simply has none.
+        assert_eq!(ItemProperties::from_map(&HashMap::new()).menu, None);
+        let item = ItemProperties::default().into_item(
+            ":1.4".to_string(),
+            ":1.4".to_string(),
+            ":1.4".to_string(),
+            ITEM_PATH.to_string(),
+        );
+        assert_eq!(item.menu, None);
     }
 
     #[test]

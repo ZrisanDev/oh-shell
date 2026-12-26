@@ -15,6 +15,7 @@ use tiny_skia::{Color, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, T
 use crate::config::{Document, ModuleKind};
 use crate::icons::{self, IconPixmap};
 use crate::layout::{self, IslandItem, IslandLayout, TextMeasure};
+use crate::menu::MenuTree;
 use crate::notifications::{Notification, Urgency};
 use crate::raster::HintedRaster;
 use crate::theme::{self, Rgba, Theme, ThemeError};
@@ -1047,6 +1048,225 @@ fn draw_power_icon(
     }
 }
 
+// --- tray menu popup (F3 T4) ---
+
+/// Height of one tray-menu row, in logical pixels.
+pub const MENU_ROW_HEIGHT: f32 = 22.0;
+const MENU_PADDING: f32 = 6.0;
+const MENU_TEXT_PADDING: f32 = 10.0;
+/// Extra left offset per nesting level.
+const MENU_INDENT: f32 = 14.0;
+const MENU_MIN_WIDTH: f32 = 120.0;
+const MENU_RADIUS: f32 = 8.0;
+const MENU_ROW_RADIUS: f32 = 4.0;
+/// Gap kept between the menu and the output edges when clamping.
+const MENU_MARGIN: f32 = 4.0;
+/// Room reserved at the right of a submenu row for its arrow.
+const MENU_ARROW: f32 = 14.0;
+
+/// One visible tray-menu entry, before it is placed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub id: u32,
+    pub label: String,
+    pub enabled: bool,
+    /// The entry has children, rendered indented right below it.
+    pub submenu: bool,
+    /// 0 for top-level entries, 1 for submenu children.
+    pub depth: usize,
+}
+
+/// One rendered tray-menu row with its hit rectangle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuRow {
+    /// Hit rect in menu-local logical pixels.
+    pub rect: Rect,
+    /// Left edge of the label, already indented by `depth`.
+    pub text_x: f32,
+    pub id: u32,
+    pub label: String,
+    pub enabled: bool,
+    pub submenu: bool,
+    pub depth: usize,
+}
+
+/// Geometry of the tray-menu popup: where the surface goes and one hit rect
+/// per rendered row.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuLayout {
+    /// Surface position in output coordinates, already clamped to the output.
+    pub origin: (f32, f32),
+    /// Surface size in logical pixels; the popup surface is exactly this big.
+    pub size: (f32, f32),
+    /// Rows in menu-local coordinates.
+    pub rows: Vec<MenuRow>,
+}
+
+impl MenuLayout {
+    /// The row under a menu-local pointer position.
+    pub fn row_at(&self, px: f32, py: f32) -> Option<&MenuRow> {
+        self.rows.iter().find(|row| rect_contains(row.rect, px, py))
+    }
+
+    /// The row with DBusMenu item id `id` (asserted by tests).
+    #[cfg(test)]
+    pub fn row(&self, id: u32) -> Option<&MenuRow> {
+        self.rows.iter().find(|row| row.id == id)
+    }
+}
+
+/// Flattens a tray menu into the entries v1 renders.
+///
+/// Top-level entries come first; a submenu's children follow it indented one
+/// level (S3 v1 renders exactly one nesting level). Separators (no label, no
+/// children) are skipped: v1 draws no separator lines.
+pub fn visible_menu_entries(tree: &MenuTree) -> Vec<MenuEntry> {
+    fn entry(node: &MenuTree, depth: usize) -> MenuEntry {
+        MenuEntry {
+            id: node.id,
+            label: node.label.clone(),
+            enabled: node.enabled,
+            submenu: node.opens_submenu(),
+            depth,
+        }
+    }
+    fn separator(node: &MenuTree) -> bool {
+        node.label.is_empty() && node.children.is_empty()
+    }
+
+    let mut entries = Vec::new();
+    for child in &tree.children {
+        if separator(child) {
+            continue;
+        }
+        entries.push(entry(child, 0));
+        if child.opens_submenu() {
+            for grandchild in &child.children {
+                if separator(grandchild) {
+                    continue;
+                }
+                entries.push(entry(grandchild, 1));
+            }
+        }
+    }
+    entries
+}
+
+/// Lays out the tray menu near `origin` (the click point) and clamps it inside
+/// `bounds` (the output size in logical pixels).
+pub fn layout_menu(
+    engine: &mut TextEngine,
+    tree: &MenuTree,
+    origin: (f32, f32),
+    bounds: (f32, f32),
+    theme: &Theme,
+) -> MenuLayout {
+    let spec = TextSpec::from_theme(theme);
+    let entries = visible_menu_entries(tree);
+
+    let mut width = MENU_MIN_WIDTH;
+    for entry in &entries {
+        let arrow = if entry.submenu { MENU_ARROW } else { 0.0 };
+        let text = engine.measure(&entry.label, spec, 1.0);
+        let row_width =
+            MENU_TEXT_PADDING * 2.0 + MENU_INDENT * entry.depth as f32 + text + arrow;
+        width = width.max(row_width);
+    }
+    // Never wider than the output (minus the clamp margin on both sides).
+    let max_width = (bounds.0 - MENU_MARGIN * 2.0).max(1.0);
+    width = width.min(max_width).max(MENU_MIN_WIDTH.min(max_width));
+    let height = MENU_PADDING * 2.0 + entries.len() as f32 * MENU_ROW_HEIGHT;
+
+    let x = origin.0.clamp(0.0, (bounds.0 - width - MENU_MARGIN).max(0.0));
+    let y = origin.1.clamp(0.0, (bounds.1 - height - MENU_MARGIN).max(0.0));
+
+    let rows = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, entry)| MenuRow {
+            rect: (
+                MENU_PADDING,
+                MENU_PADDING + i as f32 * MENU_ROW_HEIGHT,
+                width - MENU_PADDING * 2.0,
+                MENU_ROW_HEIGHT,
+            ),
+            text_x: MENU_PADDING + MENU_TEXT_PADDING + MENU_INDENT * entry.depth as f32,
+            id: entry.id,
+            label: entry.label,
+            enabled: entry.enabled,
+            submenu: entry.submenu,
+            depth: entry.depth,
+        })
+        .collect();
+
+    MenuLayout { origin: (x, y), size: (width, height), rows }
+}
+
+/// Draws the tray menu on a transparent canvas exactly `layout.size` big.
+///
+/// Enabled rows use the foreground token, disabled rows a dimmed foreground,
+/// the hovered enabled row the hover token, and submenu arrows the accent.
+pub fn draw_menu(
+    pixmap: &mut Pixmap,
+    engine: &mut TextEngine,
+    layout: &MenuLayout,
+    hover: Option<u32>,
+    theme: &Theme,
+    scale: f32,
+) {
+    let s = scale;
+    let (w, h) = (layout.size.0 * s, layout.size.1 * s);
+    fill_rounded(pixmap, 0.0, 0.0, w, h, MENU_RADIUS * s, rgba(theme.hover));
+    fill_rounded(
+        pixmap,
+        s,
+        s,
+        w - 2.0 * s,
+        h - 2.0 * s,
+        (MENU_RADIUS - 1.0) * s,
+        rgba(theme.bg),
+    );
+
+    let spec = TextSpec::from_theme(theme);
+    let dimmed = mix(rgba(theme.fg), rgba(theme.bg), 0.45);
+    for row in &layout.rows {
+        let hovered = row.enabled && hover == Some(row.id);
+        if hovered {
+            fill_rounded(
+                pixmap,
+                row.rect.0 * s,
+                row.rect.1 * s,
+                row.rect.2 * s,
+                (row.rect.3 - 2.0) * s,
+                MENU_ROW_RADIUS * s,
+                rgba(theme.hover),
+            );
+        }
+        let color = if row.enabled { rgba(theme.fg) } else { dimmed };
+        let ty = row.rect.1 + (MENU_ROW_HEIGHT - spec.line_height) / 2.0;
+        engine.draw_text(pixmap, &row.label, row.text_x * s, ty * s, spec, s, color);
+        if row.submenu {
+            let arrow = "\u{203a}";
+            let arrow_w = engine.measure(arrow, spec, s);
+            let ax = row.rect.0 + row.rect.2 - MENU_TEXT_PADDING - arrow_w;
+            let color = if row.enabled { rgba(theme.accent) } else { dimmed };
+            engine.draw_text(pixmap, arrow, ax, ty * s, spec, s, color);
+        }
+    }
+}
+
+/// Linear blend of two colors; `t` 0 keeps `a`, 1 gives `b`.
+fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8;
+    [
+        channel(a[0], b[0]),
+        channel(a[1], b[1]),
+        channel(a[2], b[2]),
+        255,
+    ]
+}
+
 /// Converts a premultiplied RGBA8 tiny-skia canvas into little-endian
 /// ARGB8888 byte order (B, G, R, A) for wl_shm buffers. Alpha is preserved.
 pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
@@ -1363,6 +1583,156 @@ mod tests {
             [center.red(), center.green(), center.blue()],
             [TOKYO_NIGHT.bg[0], TOKYO_NIGHT.bg[1], TOKYO_NIGHT.bg[2]]
         );
+    }
+
+    fn menu_node(id: u32, label: &str, enabled: bool, children: Vec<MenuTree>) -> MenuTree {
+        MenuTree {
+            id,
+            label: label.to_string(),
+            enabled,
+            submenu: !children.is_empty(),
+            children,
+        }
+    }
+
+    /// A cachy-update-style menu: header, a packages submenu with one disabled
+    /// child, a separator, and an actionable entry.
+    fn menu_fixture() -> MenuTree {
+        menu_node(
+            0,
+            "",
+            true,
+            vec![
+                menu_node(9, "9 actualizaciones disponibles", true, vec![]),
+                menu_node(
+                    10,
+                    "Paquetes (9)",
+                    true,
+                    vec![
+                        menu_node(11, "rust 1:1.100.1-2 -> 1:1.101.0-1", true, vec![]),
+                        menu_node(13, "lazygit 0.68.0-1.1 -> 0.69.0-1.1", false, vec![]),
+                    ],
+                ),
+                menu_node(20, "", true, vec![]),
+                menu_node(24, "Ejecutar Cachy-Update", true, vec![]),
+            ],
+        )
+    }
+
+    #[test]
+    fn menu_rows_are_hit_tested_per_entry() {
+        let mut engine = TextEngine::new();
+        let theme = config().theme;
+        let layout = layout_menu(
+            &mut engine,
+            &menu_fixture(),
+            (100.0, 40.0),
+            (1440.0, 900.0),
+            &theme,
+        );
+
+        // One row per renderable entry: the separator is skipped and the
+        // submenu children follow their parent.
+        assert_eq!(
+            layout.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![9, 10, 11, 13, 24]
+        );
+        assert_eq!(layout.size.1, MENU_PADDING * 2.0 + 5.0 * MENU_ROW_HEIGHT);
+        assert_eq!(layout.origin, (100.0, 40.0));
+
+        // Every row hit-tests at its center, and only there.
+        for row in &layout.rows {
+            let (x, y, w, h) = row.rect;
+            assert_eq!(
+                layout.row_at(x + w / 2.0, y + h / 2.0).map(|hit| hit.id),
+                Some(row.id)
+            );
+        }
+        assert_eq!(layout.row_at(1.0, 1.0), None, "padding is not a row");
+        let last = layout.rows.last().expect("rows");
+        assert_eq!(
+            layout.row_at(50.0, last.rect.1 + last.rect.3 + 1.0),
+            None,
+            "below the last row"
+        );
+
+        // enabled/disabled/submenu state survives the flatten.
+        assert!(layout.row(9).expect("header").enabled);
+        assert!(!layout.row(9).expect("header").submenu);
+        assert!(layout.row(10).expect("packages").submenu);
+        assert!(!layout.row(13).expect("nested update").enabled);
+        assert!(layout.row(24).expect("action").enabled);
+
+        // Submenu children are indented one level below their parent.
+        assert_eq!(layout.row(10).expect("parent").depth, 0);
+        assert_eq!(layout.row(11).expect("child").depth, 1);
+        assert!(
+            layout.row(11).expect("child").text_x > layout.row(10).expect("parent").text_x,
+            "nested entries must indent"
+        );
+    }
+
+    #[test]
+    fn menu_is_clamped_inside_the_output() {
+        let mut engine = TextEngine::new();
+        let theme = config().theme;
+        let bounds = (1440.0, 900.0);
+
+        // Bottom-right click: the menu flips back inside the output.
+        let layout = layout_menu(&mut engine, &menu_fixture(), (1439.0, 899.0), bounds, &theme);
+        assert!(layout.origin.0 + layout.size.0 <= bounds.0, "{:?}", layout.origin);
+        assert!(layout.origin.1 + layout.size.1 <= bounds.1, "{:?}", layout.origin);
+
+        // A click with room around it stays exactly at the click point.
+        let layout = layout_menu(&mut engine, &menu_fixture(), (10.0, 20.0), bounds, &theme);
+        assert_eq!(layout.origin, (10.0, 20.0));
+
+        // Narrow output: the menu shrinks to fit instead of overflowing.
+        let layout = layout_menu(&mut engine, &menu_fixture(), (0.0, 0.0), (80.0, 900.0), &theme);
+        assert!(layout.size.0 <= 80.0, "width {}", layout.size.0);
+    }
+
+    #[test]
+    fn menu_draws_panel_and_hover() {
+        let mut engine = TextEngine::new();
+        let theme = config().theme;
+        let layout = layout_menu(&mut engine, &menu_fixture(), (0.0, 0.0), (1440.0, 900.0), &theme);
+        let mut pixmap =
+            Pixmap::new(layout.size.0 as u32, layout.size.1 as u32).expect("pixmap");
+        draw_menu(&mut pixmap, &mut engine, &layout, Some(9), &theme, 1.0);
+
+        // Inside the rounded panel (clear of the corners): the background token.
+        let panel = pixmap.pixel((layout.size.0 / 2.0) as u32, 2).expect("pixel");
+        assert_eq!(
+            [panel.red(), panel.green(), panel.blue()],
+            [theme.bg.r, theme.bg.g, theme.bg.b]
+        );
+
+        // The hovered row is filled with the hover token clear of its text.
+        let row = layout.row(9).expect("hovered row");
+        let hover = pixmap
+            .pixel(
+                (row.rect.0 + row.rect.2 - 2.0) as u32,
+                (row.rect.1 + row.rect.3 / 2.0) as u32,
+            )
+            .expect("pixel");
+        assert_eq!(
+            [hover.red(), hover.green(), hover.blue()],
+            [theme.hover.r, theme.hover.g, theme.hover.b]
+        );
+    }
+
+    #[test]
+    fn disabled_menu_entries_are_dimmed() {
+        let fg = TOKYO_NIGHT.fg;
+        let bg = TOKYO_NIGHT.bg;
+        let dim = mix(fg, bg, 0.45);
+        for channel in 0..3 {
+            assert!(dim[channel] < fg[channel], "dimmer than the foreground");
+            assert!(dim[channel] > bg[channel], "lighter than the background");
+        }
+        assert_eq!(mix(fg, bg, 0.0), fg);
+        assert_eq!(mix(fg, bg, 1.0), bg);
     }
 
     fn notification(body: &str, icon: &str) -> Notification {
