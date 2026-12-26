@@ -1728,6 +1728,11 @@ impl Shell {
             bar.layer.set_size(0, h);
             bar.layer.commit();
         }
+        if !open {
+            // Popout closed: its auto-hide suppression ends — re-evaluate so
+            // a full-width focused window re-hides the bar immediately.
+            self.refresh_auto_hidden(self.popup_bar);
+        }
     }
 
     /// Recomputes one bar's auto-hidden state from its output's focused
@@ -2433,6 +2438,13 @@ impl Shell {
             let idx = self.popup_bar;
             self.remove_bar(idx, false);
         }
+        // Ending the panel also ends its auto-hide suppression: re-evaluate
+        // every bar now, or a bar over a full-width window stays visible
+        // until the next niri event happens to arrive.
+        let count = self.bars.len();
+        for idx in 0..count {
+            self.refresh_auto_hidden(idx);
+        }
     }
 
     /// Repaints the bar frame (the panel is part of it) after a panel edit.
@@ -2666,13 +2678,14 @@ impl Shell {
             }
         }
         self.settings.view = view;
-        // Per-output bar toggles: every connected output, enabled from the
-        // running document (absent = enabled). Replaces the list wholesale —
-        // a connected/disconnected output reflows the section.
+        // Per-output bar toggles: every CONNECTED output (not just bars
+        // alive — a disabled output must keep its toggle so the panel can
+        // re-enable it), enabled from the running document (absent =
+        // enabled).
         let mut names: Vec<String> = self
-            .bars
-            .iter()
-            .filter_map(|bar| bar.output_name.clone())
+            .output_state
+            .outputs()
+            .filter_map(|output| self.output_state.info(&output).and_then(|info| info.name))
             .collect();
         names.sort();
         names.dedup();
