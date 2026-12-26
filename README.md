@@ -24,3 +24,29 @@ context menus on right-click**; notifications daemon v1 ships opt-in
 `docs/f2-benchmark.md`, F1 in `docs/f1-benchmark.md`, F0 in
 `docs/spike/`). Next: F4 theme gallery, F5 deep niri. See
 `odd/tasks/f3-live-reload-dbusmenu.md`.
+
+## Configuration
+
+oh-shell reads a TOML document: the embedded Tokyo Night default, or
+`OH_SHELL_CONFIG` (typically `~/.config/oh-shell/config.toml`). The file
+**live-reloads**: save it and the bar redraws instantly — a broken file
+keeps the running bar and logs the parse error, no restart ever.
+
+```toml
+[tokens]                # theme values every module can reference
+bg = "#1a1b26"
+accent = "#7aa2f7"
+
+[module.tray]
+type = "tray"
+icon_size = 18          # px per item icon
+menu = true             # right-click opens the item's DBusMenu popup
+                        # set false if you never use it (default: true)
+
+[[slot]]                # one island per slot, laid out left to right
+modules = ["workspaces"]
+```
+
+Modules: `workspaces`, `focused_app`, `clock`, `tray`. Notifications are
+opt-in — `[notifications] enabled = true` — and skipped politely if
+another daemon already owns the bus name.
