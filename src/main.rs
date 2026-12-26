@@ -2784,6 +2784,7 @@ mod tests {
                 workspace_id: Some(1),
                 is_focused: true,
                 is_urgent: false,
+                layout: None,
             },
         );
         windows.insert(
@@ -2796,6 +2797,7 @@ mod tests {
                 workspace_id: Some(1),
                 is_focused: true,
                 is_urgent: false,
+                layout: None,
             },
         );
         assert_eq!(

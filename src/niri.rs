@@ -44,6 +44,16 @@ pub struct Window {
     pub is_focused: bool,
     #[serde(default)]
     pub is_urgent: bool,
+    /// Scrolling-layout geometry, trimmed to the tile size in workspace
+    /// view coordinates — the input for the F6 auto-hide full-width rule.
+    #[serde(default)]
+    pub layout: Option<WindowLayout>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct WindowLayout {
+    #[serde(default)]
+    pub tile_size: Option<(f64, f64)>,
 }
 
 /// Keyboard layouts as configured in niri (consumed by a later task).
@@ -204,7 +214,7 @@ mod tests {
         // Verbatim shape; long titles truncated for brevity.
         let line = concat!(
             r#"{"WindowsChanged":{"windows":[{"id":8,"title":"Llegó sin camisa · En busca de la felicidad - YouTube - Brave Origin","#,
-            r#""app_id":"brave-origin","pid":8066,"workspace_id":1,"is_focused":false,"is_floating":false,"is_urgent":false,"layout":{},"focus_timestamp":null},"#,
+            r#""app_id":"brave-origin","pid":8066,"workspace_id":1,"is_focused":false,"is_floating":false,"is_urgent":false,"layout":{"pos_in_scrolling_layout":[1,1],"tile_size":[1680.0,1011.0],"window_size":[1680,1011],"tile_pos_in_workspace_view":null,"window_offset_in_tile":[0.0,0.0]},"focus_timestamp":{"secs":9480,"nanos":367063897}},"#,
             r#"{"id":2,"title":"Gentle Shell","app_id":"dev.gentle-shell.gpui","pid":3719,"workspace_id":2,"is_focused":true,"is_floating":false,"is_urgent":false,"layout":{},"focus_timestamp":null}]}}"#,
         );
         let Some(NiriEvent::WindowsChanged(windows)) = parse_event(line) else {
@@ -215,6 +225,8 @@ mod tests {
         assert_eq!(windows[0].workspace_id, Some(1));
         assert!(windows[1].is_focused);
         assert_eq!(windows[1].pid, Some(3719));
+        // tile_size drives the F6 auto-hide rule (full-width detection).
+        assert_eq!(windows[0].layout.as_ref().and_then(|l| l.tile_size), Some((1680.0, 1011.0)));
     }
 
     #[test]
