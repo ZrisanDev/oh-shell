@@ -16,6 +16,7 @@ mod render;
 mod raster;
 mod theme;
 mod tray;
+mod watch;
 
 use std::io::{BufRead, BufReader};
 use std::num::NonZeroU32;
