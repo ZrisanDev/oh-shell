@@ -280,6 +280,14 @@ fn main() -> Result<()> {
     // Bar surfaces are created after the output-discovery roundtrip below:
     // one per connected output (F5 S2).
 
+    // F10: the audio event channel exists for the whole session and is
+    // registered once; spawns and respawns (live reload) reuse it, so the
+    // backend gate never needs event-loop access. Events carry the spawn
+    // generation so a disabled or superseded backend's in-flight
+    // snapshots can never be applied, whatever order the channel
+    // delivers them in.
+    let (audio_tx, audio_rx) = channel::<(u64, audio::AudioEvent)>();
+
     let mut state = Shell {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -338,6 +346,10 @@ fn main() -> Result<()> {
         banner: None,
         banner_configure: BannerConfigure::default(),
         notification_commands: None,
+        audio_events: audio_tx,
+        audio_commands: None,
+        audio_state: audio::AudioState::default(),
+        audio_generation: 0,
         notif_history: std::collections::VecDeque::new(),
         notif_unseen: 0,
         notif_dnd: false,
@@ -480,11 +492,26 @@ fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("failed to register notification feed: {e}"))?;
     }
 
+    // F10: audio backend events, mirrored into the shared feed like tray's.
+    let audio_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(audio_rx, move |event, (), _state| {
+            if let Event::Msg(audio_event) = event {
+                let _ = audio_feed.send(FeedMsg::AudioEvent(audio_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register audio feed: {e}"))?;
+    // One audio backend, spawned only while a slot actually composes the
+    // audio module (F10 S5); live reloads re-run this gate.
+    state.sync_audio_backend();
+
     event_loop
         .handle()
         .insert_source(feed_rx, |event, (), state| match event {
             Event::Msg(FeedMsg::NiriEvent(event)) => apply_niri_event(state, event),
             Event::Msg(FeedMsg::TrayEvent(tray_event)) => state.handle_tray_event(tray_event),
+            Event::Msg(FeedMsg::AudioEvent(audio_event)) => state.handle_audio_event(audio_event),
             Event::Msg(FeedMsg::EventStreamEnded) => { /* compositor gone; keep last frame */ }
             Event::Closed => {}
         })
@@ -719,6 +746,47 @@ enum FeedMsg {
     NiriEvent(niri::NiriEvent),
     EventStreamEnded,
     TrayEvent(tray::TrayEvent),
+    /// F10: audio backend snapshots and stream-loss notices, tagged with
+    /// the spawn generation (mirrors the tray feed: one event-loop
+    /// thread, one shared feed channel).
+    AudioEvent((u64, audio::AudioEvent)),
+}
+
+/// F10: whether an audio event may apply. A snapshot carries the
+/// generation of the backend that produced it; only the currently
+/// running generation may apply. This is what makes disable → re-enable
+/// across the one shared channel deterministic: a stopped backend's
+/// in-flight snapshot can never resurrect, no matter whether the new
+/// backend's first snapshot overtakes it in the channel.
+fn audio_event_is_current(event_generation: u64, current_generation: u64) -> bool {
+    event_generation == current_generation
+}
+
+/// F10: tags one backend's events with its spawn generation on the way
+/// into the shared channel. The backend sends into a fresh, never-
+/// registered calloop channel; this thread blocks on [`Channel::recv`]
+/// (no event loop involved) and re-sends every event tagged. It exits
+/// when the backend stops (the last sender drops) — one live forwarder
+/// per generation, nothing to reap. The tag has to be added outside
+/// `audio::spawn`: the backend sends plain events on the sender it is
+/// given, and re-registering the calloop source per spawn is impossible
+/// (the loop handle cannot be stored in `Shell`).
+fn spawn_audio_feed_thread(
+    generation: u64,
+    events: Sender<(u64, audio::AudioEvent)>,
+) -> Sender<audio::AudioEvent> {
+    let (tx, rx) = channel::<audio::AudioEvent>();
+    std::thread::Builder::new()
+        .name(format!("oh-shell-audio-feed-{generation}"))
+        .spawn(move || {
+            while let Ok(event) = rx.recv() {
+                if events.send((generation, event)).is_err() {
+                    break; // session over: the shared channel is gone
+                }
+            }
+        })
+        .expect("spawn audio feed thread");
+    tx
 }
 
 /// One left-click on a tray icon, routed to the activation worker.
@@ -1509,6 +1577,20 @@ struct Shell {
     banner_configure: BannerConfigure,
     /// Command channel to the notification D-Bus worker.
     notification_commands: Option<std::sync::mpsc::Sender<notifications::Command>>,
+    /// F10: event channel of the audio backend. Registered once for the
+    /// whole session; spawns and respawns reuse it, so the module gate
+    /// never needs event-loop access. Events arrive generation-tagged.
+    audio_events: Sender<(u64, audio::AudioEvent)>,
+    /// F10 S5: owning audio command handle; `None` while no slot composes
+    /// the audio module — the backend exists exactly while the indicators
+    /// do, and live reloads spawn/stop it in place.
+    audio_commands: Option<audio::AudioHandle>,
+    /// F10 S4: latest audio snapshot feeding the two bar indicators.
+    audio_state: audio::AudioState,
+    /// F10: generation of the running audio backend. Bumped on every
+    /// spawn and stop; snapshots from any other generation are stragglers
+    /// of a stopped backend and are dropped unapplied.
+    audio_generation: u64,
     /// Notification center history (F9 S1): newest first, capped.
     notif_history: std::collections::VecDeque<NotifEntry>,
     /// Notifications arrived since the center was last open (bell badge).
@@ -1672,6 +1754,7 @@ impl Shell {
                     icon_name: item.icon_name.clone(),
                 })
                 .collect(),
+            audio: self.audio_state.clone(),
             output_bars: self.settings.output_bars.clone(),
             settings: self.settings.open.then(|| render::SettingsModel {
                 state: self.settings.view,
@@ -1782,6 +1865,66 @@ impl Shell {
             let _ = commands.send(notifications::Command::SetDnd(on));
         }
         self.mark_active_dirty();
+    }
+
+    /// Applies one audio backend event (push-driven, F10 S4). Snapshots
+    /// feed the two indicators; a lost stream never triggers a resync
+    /// loop — revival stays on-demand (the panel's Refresh, slice B),
+    /// and the last snapshot keeps showing until then.
+    fn handle_audio_event(&mut self, (generation, event): (u64, audio::AudioEvent)) {
+        // A snapshot from any other generation is a straggler of a
+        // disabled or superseded backend — drop it unapplied, deterministically,
+        // whatever order the shared channel delivered it in.
+        if !audio_event_is_current(generation, self.audio_generation) {
+            return;
+        }
+        match event {
+            audio::AudioEvent::State(state) => {
+                self.audio_state = state;
+                self.dirty_all();
+                if !self.any_frame_pending() {
+                    self.draw();
+                }
+            }
+            audio::AudioEvent::StreamLost(reason) => {
+                eprintln!(
+                    "oh-shell audio: event stream lost: {reason}; \
+                     keeping the last snapshot until the next refresh"
+                );
+            }
+            audio::AudioEvent::WriteFailed { device, reason } => {
+                eprintln!("oh-shell audio: write failed on {device:?}: {reason}");
+            }
+        }
+    }
+
+    /// Spawns or stops the single audio backend so it exists exactly while
+    /// a slot composes the audio module (F10 S5: the embedded default
+    /// includes it; custom module lists opt in, their layout untouched).
+    /// Runs at startup and on every live reload — no restart needed. The
+    /// event channel is registered once, so this never touches the loop.
+    fn sync_audio_backend(&mut self) {
+        let wanted = self.bar_config.document.uses_kind(config::ModuleKind::Audio);
+        match (wanted, self.audio_commands.is_some()) {
+            (true, false) => {
+                self.audio_generation += 1;
+                let generation = self.audio_generation;
+                let backend_events = spawn_audio_feed_thread(generation, self.audio_events.clone());
+                self.audio_commands = Some(audio::spawn(backend_events));
+            }
+            (false, true) => {
+                if let Some(handle) = self.audio_commands.take() {
+                    // Stragglers of this backend become stale immediately:
+                    // its generation dies here, before any re-spawn. The
+                    // indicators reset to unavailable — device truth comes
+                    // from the next backend's first snapshot.
+                    self.audio_generation += 1;
+                    self.audio_state = audio::AudioState::default();
+                    handle.shutdown();
+                }
+            }
+            (true, true) | (false, false) => {}
+        }
     }
 
     /// Shows (or replaces) the banner. The surface is committed only when its
@@ -2319,6 +2462,14 @@ impl Shell {
             }
         }
 
+        // F10: the audio chips are routed BEFORE any island-wide hit rect.
+        // Modules can share an island ([clock, audio] in a custom list),
+        // and time_pill/ws_pill cover the whole island — an audio click
+        // there must open the audio panel (slice B), never toggle the
+        // clock popout or switch a workspace.
+        if layout.audio.iter().any(|(rect, _)| render::rect_contains(*rect, x, y)) {
+            return;
+        }
         if render::rect_contains(layout.time_pill, x, y) {
             self.set_popup_open(!self.popup_open);
             return;
@@ -2445,6 +2596,9 @@ impl Shell {
         let height_changed = config.theme.bar_height != self.bar_height;
         self.bar_config = config;
         self.bar_height = self.bar_config.theme.bar_height;
+        // F10: a reload may add or remove the audio module; the backend
+        // follows the slots (spawn/stop live, no restart).
+        self.sync_audio_backend();
         // Live behavior switch (F6 T4): flipping it off must restore every
         // hidden bar now — update_auto_hidden short-circuits when disabled
         // and would otherwise leave bars collapsed forever.
@@ -3550,6 +3704,30 @@ fn tray_menu_enabled(document: &config::Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_events_from_old_generations_never_apply() {
+        // Startup: generation 1 spawns and its snapshots apply.
+        let mut generation = 1;
+        assert!(audio_event_is_current(1, generation));
+
+        // Config drops the audio module: the backend stops, but its
+        // in-flight snapshot may still sit in the shared channel. The
+        // generation moved on, so it must never apply.
+        generation += 1;
+        assert!(
+            !audio_event_is_current(1, generation),
+            "stale snapshot after disable"
+        );
+
+        // Re-enable: a new generation spawns; ordering in the channel is
+        // unspecified, so BOTH straggler generations must be rejected and
+        // only the running one accepted — deterministically.
+        generation += 1;
+        assert!(audio_event_is_current(3, generation));
+        assert!(!audio_event_is_current(1, generation), "gen-1 straggler after re-enable");
+        assert!(!audio_event_is_current(2, generation), "disabled-generation straggler");
+    }
 
     #[test]
     fn auto_hide_rule_matches_full_width_tiles() {

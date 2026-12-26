@@ -295,6 +295,8 @@ pub enum ModuleKind {
     Tray,
     /// F9: the notification-center bell (unseen badge, click opens it).
     Notifications,
+    /// F10: the audio indicators (speaker + mic, live state).
+    Audio,
 }
 
 impl ModuleKind {
@@ -305,6 +307,7 @@ impl ModuleKind {
             Self::FocusedApp => "focused_app",
             Self::Tray => "tray",
             Self::Notifications => "notifications",
+            Self::Audio => "audio",
         }
     }
 
@@ -315,12 +318,13 @@ impl ModuleKind {
             "focused_app" => Some(Self::FocusedApp),
             "tray" => Some(Self::Tray),
             "notifications" => Some(Self::Notifications),
+            "audio" => Some(Self::Audio),
             _ => None,
         }
     }
 
     fn valid_list() -> &'static str {
-        "workspaces, clock, focused_app, tray"
+        "workspaces, clock, focused_app, notifications, tray, audio"
     }
 }
 
@@ -545,6 +549,18 @@ impl Document {
     /// Resolves every declared token into an evaluation context.
     pub fn eval_context(&self) -> Result<EvalContext, EvalError> {
         EvalContext::from_document(self)
+    }
+
+    /// Whether any slot actually composes a module of `kind`.
+    ///
+    /// Usage is the contract, not declarations (F10 S5): a declared but
+    /// never-slotted module must not spawn backend work, so the audio
+    /// backend exists exactly while some slot shows the indicators.
+    pub fn uses_kind(&self, kind: ModuleKind) -> bool {
+        self.slots
+            .iter()
+            .flat_map(|slot| slot.modules.iter())
+            .any(|id| self.modules.get(id).is_some_and(|decl| decl.kind == kind))
     }
 }
 
@@ -1789,6 +1805,34 @@ enabled = true
         assert_eq!(doc.modules["tray"].kind, ModuleKind::Tray);
         assert_eq!(doc.modules["tray"].params["icon_size"], Expr::Lit(Lit::Num(20.0)));
         assert_eq!(doc.slots, vec![Slot { modules: vec!["tray".into()] }]);
+    }
+
+    #[test]
+    fn audio_module_type_is_accepted() {
+        let doc = parse_ok(
+            "[module.audio]\ntype = \"audio\"\n\n[[slot]]\nmodules = [\"audio\"]\n",
+        );
+        assert_eq!(doc.modules["audio"].kind, ModuleKind::Audio);
+        assert_eq!(doc.slots, vec![Slot { modules: vec!["audio".into()] }]);
+    }
+
+    #[test]
+    fn uses_kind_reports_actual_slot_usage() {
+        // Declared but never slotted: no usage, so no backend work (F10
+        // gates the backend on slots, not declarations).
+        let declared = parse_ok(
+            "[module.clock]\ntype = \"clock\"\n[module.audio]\ntype = \"audio\"\n\n\
+             [[slot]]\nmodules = [\"clock\"]\n",
+        );
+        assert!(declared.uses_kind(ModuleKind::Clock));
+        assert!(!declared.uses_kind(ModuleKind::Audio));
+
+        // Slotted: usage.
+        let slotted = parse_ok(
+            "[module.audio]\ntype = \"audio\"\n\n[[slot]]\nmodules = [\"audio\"]\n",
+        );
+        assert!(slotted.uses_kind(ModuleKind::Audio));
+        assert!(!slotted.uses_kind(ModuleKind::Tray));
     }
 
     #[test]

@@ -12,6 +12,7 @@
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, SwashCache};
 use tiny_skia::{Color, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
 
+use crate::audio::{self, Device};
 use crate::config::{Document, ModuleKind};
 use crate::icons::{self, IconPixmap};
 use crate::layout::{self, IslandItem, IslandLayout, TextMeasure};
@@ -159,6 +160,8 @@ pub struct BarModel {
     pub hover_button: Option<usize>,
     /// SNI tray icons, in display order.
     pub tray: Vec<TrayChip>,
+    /// F10 S4: live audio snapshot for the speaker + mic indicators.
+    pub audio: audio::AudioState,
     /// Per-output bar toggles: (output name, enabled) — the panel's
     /// "Monitores" section (F6).
     pub output_bars: Vec<(String, bool)>,
@@ -203,6 +206,9 @@ pub struct BarLayout {
     pub tray_icons: Vec<(Rect, String)>,
     /// F9: the notification bell chip — click target for the center.
     pub bell: Option<Rect>,
+    /// F10: the audio indicator hit rects with their device, left to
+    /// right (the panel they open lands in slice B).
+    pub audio: Vec<(Rect, Device)>,
     /// F9: the notification center panel, when open.
     pub center: Option<CenterLayout>,
     pub popup: Option<PopupLayout>,
@@ -613,6 +619,7 @@ fn layout_frame(
         notif_unseen: model.notif_unseen,
         clock_text: clock_text(model),
         tray: model.tray.iter().map(|chip| chip.key.clone()).collect(),
+        audio: model.audio.clone(),
         output: None,
     };
 
@@ -633,6 +640,7 @@ fn layout_frame(
     let mut time_pill = (0.0, 0.0, 0.0, 0.0);
     let mut tray_icons = Vec::new();
     let mut bell = None;
+    let mut audio = Vec::new();
     for island in &islands {
         let kinds = island_kinds(&config.document, island);
         let rect = rect_tuple(island.rect);
@@ -651,6 +659,9 @@ fn layout_frame(
                     tray_icons.push((rect_tuple(*rect), key.clone()));
                 }
                 IslandItem::Bell { rect } => bell = Some(rect_tuple(*rect)),
+                IslandItem::Audio { rect, device } => {
+                    audio.push((rect_tuple(*rect), *device));
+                }
                 _ => {}
             }
         }
@@ -682,6 +693,7 @@ fn layout_frame(
             time_pill,
             tray_icons,
             bell,
+            audio,
             center,
             popup,
             settings,
@@ -918,15 +930,31 @@ pub fn draw_bar(
         if island_kinds(&config.document, island).contains(&ModuleKind::FocusedApp) {
             if let Some(icon) = &model.focused_app_icon {
                 // F7: with text the icon sits in the reserved slot before
-                // it; icon-only pills CENTER the icon.
+                // it; icon-only pills CENTER the icon. F10: both anchors
+                // are module-local — the focused-app region from the
+                // layout — so island-mates (the audio chips) are never
+                // overlaid. Standalone islands have region == island, so
+                // the old centered placement is preserved exactly.
                 let has_text = island
                     .items
                     .iter()
                     .any(|item| matches!(item, IslandItem::Text { .. }));
+                let anchor = island
+                    .module_rects
+                    .iter()
+                    .find(|(id, _)| {
+                        config
+                            .document
+                            .modules
+                            .get(id)
+                            .is_some_and(|decl| decl.kind == ModuleKind::FocusedApp)
+                    })
+                    .map(|(_, region)| *region)
+                    .unwrap_or(island.rect);
                 let icon_x = if has_text {
-                    island.rect.x + theme.island.text_padding
+                    anchor.x + theme.island.text_padding
                 } else {
-                    island.rect.x + (island.rect.width - layout::APP_ICON_DRAW) / 2.0
+                    anchor.x + (anchor.width - layout::APP_ICON_DRAW) / 2.0
                 };
                 let icon_rect = layout::Rect::new(
                     icon_x,
@@ -1007,6 +1035,35 @@ pub fn draw_bar(
                         continue;
                     };
                     draw_icon(pixmap, &icon, *rect, s);
+                }
+                IslandItem::Audio { rect, device } => {
+                    // F10 S4: the two live indicators — speaker and mic
+                    // glyphs, muted slash, unavailable drawn dimmed.
+                    let device_state = match device {
+                        Device::Output => &model.audio.output,
+                        Device::Mic => &model.audio.mic,
+                    };
+                    let cx = (rect.x + rect.width / 2.0) * s;
+                    let cy = (rect.y + rect.height / 2.0) * s;
+                    let color = if device_state.available {
+                        rgba(theme.fg)
+                    } else {
+                        dimmed(theme.fg)
+                    };
+                    match device {
+                        Device::Output => draw_speaker_icon(
+                            pixmap,
+                            cx,
+                            cy,
+                            s,
+                            color,
+                            device_state.volume,
+                            device_state.muted,
+                        ),
+                        Device::Mic => {
+                            draw_mic_icon(pixmap, cx, cy, s, color, device_state.muted)
+                        }
+                    }
                 }
             }
         }
@@ -1553,6 +1610,97 @@ fn draw_bell_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4])
     );
     // Clapper.
     fill_circle(pixmap, cx, (cy + 6.5) * s, 1.8 * s, color);
+}
+
+/// F10: audio indicators draw at ~40% alpha while a device is unavailable
+/// (missing `wpctl`, PipeWire down, unreadable output): the glyph keeps its
+/// shape so the slot never looks empty, it only loses contrast.
+fn dimmed(color: Rgba) -> [u8; 4] {
+    rgba(Rgba { a: 96, ..color })
+}
+
+/// F10: speaker glyph — driver box + right-facing cone; the sound waves
+/// track volume (none at 0% or muted, one below half, two at half or
+/// more). Muted replaces the waves with a diagonal slash.
+fn draw_speaker_icon(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    color: [u8; 4],
+    volume: Option<f64>,
+    muted: bool,
+) {
+    let w = 2.0 * s;
+    // Driver box, then the cone facing right.
+    fill_rounded(pixmap, cx - 7.0 * s, cy - 3.5 * s, 3.5 * s, 7.0 * s, 1.2 * s, color);
+    stroke_polyline(
+        pixmap,
+        &[(cx - 3.5 * s, cy - 3.5 * s), (cx - 0.5 * s, cy - 6.5 * s)],
+        w,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[(cx - 3.5 * s, cy + 3.5 * s), (cx - 0.5 * s, cy + 6.5 * s)],
+        w,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[(cx - 0.5 * s, cy - 6.5 * s), (cx - 0.5 * s, cy + 6.5 * s)],
+        w,
+        color,
+    );
+    if muted {
+        stroke_polyline(
+            pixmap,
+            &[(cx - 7.0 * s, cy - 7.0 * s), (cx + 7.0 * s, cy + 7.0 * s)],
+            2.2 * s,
+            color,
+        );
+        return;
+    }
+    // Waves fan out right of the cone mouth, scaled with volume.
+    let waves = match volume.unwrap_or(0.0) {
+        v if v <= 0.0 => 0,
+        v if v < 0.5 => 1,
+        _ => 2,
+    };
+    let mouth_cx = cx - 0.5 * s;
+    if waves >= 1 {
+        stroke_arc(pixmap, mouth_cx, cy, 3.5 * s, -50.0, 50.0, w, color);
+    }
+    if waves >= 2 {
+        stroke_arc(pixmap, mouth_cx, cy, 6.5 * s, -50.0, 50.0, w, color);
+    }
+}
+
+/// F10: microphone glyph — capsule, cradle arc, stem and base; muted
+/// draws a diagonal slash across it. Mic volume is not surfaced on the
+/// chip (only the speaker waves carry it), mirroring the backend's
+/// per-device independence.
+fn draw_mic_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4], muted: bool) {
+    let w = 2.0 * s;
+    // Capsule.
+    fill_rounded(pixmap, cx - 2.0 * s, cy - 7.0 * s, 4.0 * s, 8.0 * s, 2.0 * s, color);
+    // Cradle (bottom half arc), stem and base.
+    stroke_arc(pixmap, cx, cy + 0.5 * s, 4.5 * s, 0.0, 180.0, w, color);
+    stroke_polyline(pixmap, &[(cx, cy + 5.0 * s), (cx, cy + 7.0 * s)], w, color);
+    stroke_polyline(
+        pixmap,
+        &[(cx - 3.5 * s, cy + 7.0 * s), (cx + 3.5 * s, cy + 7.0 * s)],
+        w,
+        color,
+    );
+    if muted {
+        stroke_polyline(
+            pixmap,
+            &[(cx - 7.0 * s, cy - 7.0 * s), (cx + 7.0 * s, cy + 7.0 * s)],
+            2.2 * s,
+            color,
+        );
+    }
 }
 
 fn draw_gear_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
@@ -2560,6 +2708,7 @@ mod tests {
             hover_hora: false,
             hover_button: None,
             tray: Vec::new(),
+            audio: audio::AudioState::default(),
             output_bars: Vec::new(),
             settings: None,
         }
@@ -2577,6 +2726,219 @@ mod tests {
         assert_eq!(dst, [3, 2, 1, 4, 50, 100, 200, 255, 30, 20, 10, 128]);
     }
 
+    // --- F10 audio indicator glyphs ---
+
+    /// Draws the default bar with the given audio snapshot at scale 1.
+    fn draw_audio(model_audio: audio::AudioState) -> (Pixmap, BarLayout) {
+        let mut engine = TextEngine::new();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let mut model = test_model();
+        model.audio = model_audio;
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
+        (pixmap, layout)
+    }
+
+    /// Both devices available: speaker at 75%, mic at 60%, unmuted.
+    fn live() -> audio::AudioState {
+        audio::AudioState {
+            output: audio::DeviceState {
+                volume: Some(0.75),
+                muted: false,
+                available: true,
+                ..Default::default()
+            },
+            mic: audio::DeviceState {
+                volume: Some(0.6),
+                muted: false,
+                available: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// One logical point inside a 16px chip rect, rounded to a pixel.
+    fn at(rect: Rect, dx: f32, dy: f32) -> (u32, u32) {
+        ((rect.0 + dx) as u32, (rect.1 + dy) as u32)
+    }
+
+    #[test]
+    fn audio_indicators_draw_two_distinct_live_glyphs() {
+        let (pixmap, layout) = draw_audio(live());
+        assert_eq!(layout.audio.len(), 2);
+        assert_eq!(layout.audio[0].1, Device::Output);
+        assert_eq!(layout.audio[1].1, Device::Mic);
+        let fg = rgba(config().theme.fg);
+        let is_fg = |x: u32, y: u32| {
+            pixmap
+                .pixel(x, y)
+                .is_some_and(|p| [p.red(), p.green(), p.blue()] == [fg[0], fg[1], fg[2]])
+        };
+        // Solid glyph pixels: speaker driver box, mic capsule.
+        let (sx, sy) = at(layout.audio[0].0, 3.0, 8.0);
+        assert!(is_fg(sx, sy), "expected speaker glyph pixels");
+        let (mx, my) = at(layout.audio[1].0, 8.0, 5.0);
+        assert!(is_fg(mx, my), "expected mic glyph pixels");
+        // Unmuted mic: the slash corner stays clean.
+        let (nx, ny) = at(layout.audio[1].0, 3.0, 3.0);
+        assert!(!is_fg(nx, ny), "unmuted mic must not draw a slash");
+
+        // The two glyphs are distinct: their 16x16 chip windows differ.
+        let stride = pixmap.width() as usize * 4;
+        let data = pixmap.data();
+        let window = |r: Rect| -> Vec<u8> {
+            let x0 = r.0 as usize * 4;
+            (r.1 as usize..r.1 as usize + 16)
+                .flat_map(|y| &data[y * stride + x0..y * stride + x0 + 64])
+                .copied()
+                .collect()
+        };
+        assert_ne!(
+            window(layout.audio[0].0),
+            window(layout.audio[1].0),
+            "speaker and mic glyphs must differ"
+        );
+    }
+
+    #[test]
+    fn speaker_glyph_waves_track_volume() {
+        let fg = rgba(config().theme.fg);
+        let fg = [fg[0], fg[1], fg[2]];
+        let has_wave = |volume: f64, probe_dx: f32| {
+            let mut s = live();
+            s.output.volume = Some(volume);
+            let (pixmap, layout) = draw_audio(s);
+            let (x, y) = at(layout.audio[0].0, probe_dx, 8.0);
+            pixmap
+                .pixel(x, y)
+                .is_some_and(|p| [p.red(), p.green(), p.blue()] == fg)
+        };
+        // Inner wave right of the cone mouth (stroke centerline), outer
+        // wave further right.
+        assert!(has_wave(0.75, 11.0), "inner wave above half volume");
+        assert!(has_wave(0.75, 14.0), "outer wave above half volume");
+        assert!(has_wave(0.2, 11.0), "inner wave at low volume");
+        assert!(!has_wave(0.2, 14.0), "no outer wave at low volume");
+        assert!(!has_wave(0.0, 11.0), "no waves at zero volume");
+        assert!(!has_wave(0.0, 14.0), "no waves at zero volume");
+    }
+
+    #[test]
+    fn muted_audio_glyphs_draw_a_slash() {
+        let fg = rgba(config().theme.fg);
+        let fg = [fg[0], fg[1], fg[2]];
+        let pixel_is_fg = |p: &Pixmap, x: u32, y: u32| {
+            p.pixel(x, y)
+                .is_some_and(|px| [px.red(), px.green(), px.blue()] == fg)
+        };
+
+        // Muted mic: the slash crosses the chip's diagonal corner.
+        let mut s = live();
+        s.mic.muted = true;
+        let (pixmap, layout) = draw_audio(s);
+        let (x, y) = at(layout.audio[1].0, 3.0, 3.0);
+        assert!(pixel_is_fg(&pixmap, x, y), "expected a slash on the muted mic");
+
+        // Unmuted: the same corner stays clean.
+        let (pixmap, layout) = draw_audio(live());
+        let (x, y) = at(layout.audio[1].0, 3.0, 3.0);
+        assert!(!pixel_is_fg(&pixmap, x, y), "unmuted mic must stay slash-free");
+
+        // Muted speaker: waves are replaced by the slash.
+        let mut s = live();
+        s.output.muted = true;
+        let (pixmap, layout) = draw_audio(s);
+        let chip = layout.audio[0].0;
+        let (x, y) = at(chip, 14.0, 8.0);
+        assert!(!pixel_is_fg(&pixmap, x, y), "muted speaker draws no waves");
+        let (x, y) = at(chip, 12.0, 12.0);
+        assert!(pixel_is_fg(&pixmap, x, y), "expected a slash on the muted speaker");
+    }
+
+    #[test]
+    fn unavailable_audio_glyphs_draw_dimmed() {
+        // Default snapshot: both devices unavailable. The glyphs composite
+        // over the opaque island pill, so "dimmed" is a blended color: it
+        // must be neither the full-strength fg nor the bare background.
+        let theme = config().theme;
+        let fg = rgba(theme.fg);
+        let bg = rgba(theme.bg);
+        let rgb = |p: tiny_skia::PremultipliedColorU8| [p.red(), p.green(), p.blue()];
+        let fg3 = [fg[0], fg[1], fg[2]];
+        let bg3 = [bg[0], bg[1], bg[2]];
+        let (pixmap, layout) = draw_audio(audio::AudioState::default());
+        let (x, y) = at(layout.audio[0].0, 3.0, 8.0);
+        let dim = pixmap.pixel(x, y).expect("pixel");
+        assert_eq!(dim.alpha(), 255, "glyph composites over the opaque pill");
+        assert_ne!(rgb(dim), fg3, "dimmed glyph is not the opaque fg");
+        assert_ne!(rgb(dim), bg3, "unavailable glyph must still draw");
+        let (x, y) = at(layout.audio[1].0, 8.0, 5.0);
+        let dim = pixmap.pixel(x, y).expect("pixel");
+        assert_ne!(rgb(dim), fg3, "dimmed mic is not the opaque fg");
+        assert_ne!(rgb(dim), bg3, "unavailable mic must still draw");
+
+        // Available: the same probes are the full-strength fg.
+        let (pixmap, layout) = draw_audio(live());
+        let (x, y) = at(layout.audio[0].0, 3.0, 8.0);
+        let p = pixmap.pixel(x, y).expect("pixel");
+        assert_eq!(rgb(p), fg3);
+    }
+
+    #[test]
+    fn focused_app_icon_stays_off_the_audio_chips_in_shared_islands() {
+        // [audio, focused_app] sharing an island with an icon-only app:
+        // the icon centers in the app module's region, never over the
+        // audio chips. Standalone islands keep the centered draw (tested
+        // by draw_bar_draws_focused_app_icon_in_its_slot).
+        let mut engine = TextEngine::new();
+        let doc = Document::parse(
+            "[module.snd]\ntype = \"audio\"\n[module.app]\ntype = \"focused_app\"\n\n\
+             [[slot]]\nmodules = [\"snd\", \"app\"]\n",
+        )
+        .expect("document");
+        let config = BarConfig::new(doc).expect("config");
+        let mut model = test_model();
+        model.focused_app = "Firefox".into();
+        let mut icon = Pixmap::new(4, 4).expect("icon");
+        icon.data_mut().fill(255);
+        model.focused_app_icon = Some(icon);
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        let (islands, hit) = layout_frame(400.0, &mut engine, &model, &config);
+        draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+
+        assert_eq!(islands.len(), 1);
+        let (_, app_region) = islands[0]
+            .module_rects
+            .iter()
+            .find(|(id, _)| {
+                config
+                    .document
+                    .modules
+                    .get(id)
+                    .is_some_and(|decl| decl.kind == ModuleKind::FocusedApp)
+            })
+            .expect("app region");
+
+        let white = |p: tiny_skia::PremultipliedColorU8| p.red() >= 250 && p.alpha() > 200;
+        let white_in = |r: layout::Rect| -> u32 {
+            let mut n = 0;
+            for x in r.x as u32..(r.x + r.width) as u32 {
+                for y in r.y as u32..(r.y + r.height) as u32 {
+                    if pixmap.pixel(x, y).is_some_and(|p| white(p)) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        // Icon pixels live inside the app region…
+        assert!(white_in(*app_region) > 8, "expected the icon inside the app region");
+        // …and never inside either audio chip.
+        for (chip, _) in &hit.audio {
+            let r = layout::Rect::new(chip.0, chip.1, chip.2, chip.3);
+            assert_eq!(white_in(r), 0, "icon must not overlay an audio chip");
+        }
+    }
+
     #[test]
     fn draw_bar_keeps_empty_areas_transparent() {
         let mut engine = TextEngine::new();
@@ -2584,14 +2946,18 @@ mod tests {
         let layout = draw_bar(&mut pixmap, &mut engine, &test_model(), &config(), 1.0);
 
         // Cluster sane and centered (F9: the bell island rides on the
-        // right, so compare against the bell's right edge).
+        // right; F10: the audio chips follow it, so the cluster's right
+        // edge is the last audio chip + island padding — falling back to
+        // the bell island when a config has no audio module).
         assert_eq!((layout.time_pill.1), 5.0);
         let centered_left = layout.ws_pill.0;
-        let centered_right = 400.0
-            - layout
-                .bell
-                .map(|b| b.0 + b.2 + 14.0) // + island right padding
-                .unwrap_or(layout.time_pill.0 + layout.time_pill.2);
+        let right_edge = layout
+            .audio
+            .last()
+            .map(|(r, _)| r.0 + r.2 + 14.0) // + island right padding
+            .or(layout.bell.map(|b| b.0 + b.2 + 14.0))
+            .unwrap_or(layout.time_pill.0 + layout.time_pill.2);
+        let centered_right = 400.0 - right_edge;
         assert!(
             (centered_left - centered_right).abs() < 2.0,
             "not centered: ws {:?} time {:?}",
@@ -2951,8 +3317,12 @@ mod tests {
         // Two chips (26 + 4 gap) plus 10px padding on each side.
         assert_eq!(islands[0].rect.width, 2.0 * 26.0 + 4.0 + 20.0);
         assert_eq!(islands[1].rect.x, islands[0].rect.right() + 10.0);
-        // The bell island: 16px icon + 2×14 padding.
-        assert_eq!(islands[2].rect.width, 16.0 + 28.0);
+        // The right island: bell chip + padding, then speaker chip, gap,
+        // mic chip, padding (F10: the audio chips joined the bell's island).
+        assert_eq!(
+            islands[2].rect.width,
+            16.0 + 28.0 + (16.0 + 6.0 + 16.0 + 28.0)
+        );
 
         // Hit-test rects: pills are the islands; the bell is its icon chip
         // (the click target).
@@ -2962,6 +3332,11 @@ mod tests {
             panic!("expected the bell item");
         };
         assert_eq!(hit.bell, Some(rect_tuple(*rect)));
+        // F10: the audio chips follow the bell, speaker then mic.
+        assert_eq!(hit.audio.len(), 2);
+        assert_eq!(hit.audio[0].1, Device::Output);
+        assert_eq!(hit.audio[1].1, Device::Mic);
+        assert!(hit.audio[0].0 .0 < hit.audio[1].0 .0, "speaker left of mic");
         assert_eq!(hit.app_pill, None);
 
         // Chip at (island + padding, vertically centered, 26x20).

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::audio::{AudioState, Device};
 use crate::config::{Document, EvalError, ModuleKind, Value};
 use crate::theme::{Rgba, Theme};
 
@@ -126,6 +127,9 @@ pub struct BarState {
     pub clock_text: String,
     /// Tray item identities in display order; empty hides the tray island.
     pub tray: Vec<String>,
+    /// F10 S4: live audio snapshot for the speaker + mic indicators;
+    /// unavailable devices still draw (dimmed), they never hide.
+    pub audio: AudioState,
     /// When set, only workspaces on this output are shown.
     pub output: Option<String>,
 }
@@ -161,6 +165,9 @@ pub enum IslandItem {
     /// F9: the notification-center bell chip (click opens the center;
     /// the renderer draws the unseen badge from the bar model).
     Bell { rect: Rect },
+    /// F10: one audio indicator chip (speaker or mic); the renderer draws
+    /// the live glyph from the bar model's audio snapshot.
+    Audio { rect: Rect, device: Device },
     /// One tray icon slot. `key` identifies the SNI item so the renderer can
     /// resolve its icon and the bar can route clicks back to it.
     Icon {
@@ -182,6 +189,10 @@ impl IslandItem {
             },
             Self::Bell { rect } => Self::Bell {
                 rect: rect.translated(dx, dy),
+            },
+            Self::Audio { rect, device } => Self::Audio {
+                rect: rect.translated(dx, dy),
+                device,
             },
             Self::Text { rect, text, color } => Self::Text {
                 rect: rect.translated(dx, dy),
@@ -359,11 +370,70 @@ impl Module for NotificationsModule {
     }
 }
 
+/// F10 S4: the control-center audio indicators — speaker + mic chips,
+/// always visible while the module is in a slot (even unavailable, the
+/// renderer draws the glyph dimmed). The live state comes from
+/// `BarState::audio`; the click that opens the panel lands in slice B.
+#[derive(Clone, Debug)]
+pub struct AudioModule {
+    id: String,
+}
+
+impl AudioModule {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into() }
+    }
+}
+
+impl Module for AudioModule {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Audio
+    }
+
+    fn content(
+        &self,
+        _state: &BarState,
+        theme: &Theme,
+        _measure: &mut dyn TextMeasure,
+    ) -> Option<ModuleContent> {
+        // S4: both indicators are always visible — the live state only
+        // changes what the glyphs draw (unavailable renders dimmed), so
+        // the module never hides its slot.
+        let y = (theme.island.height - APP_ICON_DRAW) / 2.0;
+        let items = vec![
+            IslandItem::Audio {
+                rect: Rect::new(theme.island.text_padding, y, APP_ICON_DRAW, APP_ICON_DRAW),
+                device: Device::Output,
+            },
+            IslandItem::Audio {
+                rect: Rect::new(
+                    theme.island.text_padding + APP_ICON_DRAW + AUDIO_ICON_GAP,
+                    y,
+                    APP_ICON_DRAW,
+                    APP_ICON_DRAW,
+                ),
+                device: Device::Mic,
+            },
+        ];
+        Some(ModuleContent {
+            width: APP_ICON_DRAW * 2.0 + AUDIO_ICON_GAP + theme.island.text_padding * 2.0,
+            items,
+        })
+    }
+}
+
 /// F7 S3: app icon slot inside the focused-app island (layout geometry +
 /// the renderer draw at the same coordinates).
 pub const APP_ICON_DRAW: f32 = 16.0;
 pub const APP_ICON_GAP: f32 = 6.0;
 pub const APP_ICON_PAD: f32 = 8.0;
+
+/// F10: gap between the speaker and mic chips inside the audio island.
+pub const AUDIO_ICON_GAP: f32 = 6.0;
 
 #[derive(Clone, Debug)]
 pub struct FocusedAppModule {
@@ -525,6 +595,7 @@ impl ModuleSet {
                 ModuleKind::Notifications => {
                     Box::new(NotificationsModule::new(decl.id.clone()))
                 }
+                ModuleKind::Audio => Box::new(AudioModule::new(decl.id.clone())),
                 ModuleKind::Clock => Box::new(ClockModule::new(decl.id.clone())),
                 ModuleKind::FocusedApp => {
                     let hide_empty = match decl
@@ -611,6 +682,11 @@ pub struct IslandLayout {
     pub slot: usize,
     /// Module ids that contributed content, in slot order.
     pub modules: Vec<String>,
+    /// Each contributing module's own region inside the island, in slot
+    /// order (absolute rect). Module-local geometry lets the renderer
+    /// place per-module art — the focused-app icon — without overlaying
+    /// island-mates like the audio chips.
+    pub module_rects: Vec<(String, Rect)>,
     pub rect: Rect,
     pub radius: f32,
     pub bg: Rgba,
@@ -674,8 +750,15 @@ fn layout_with_modules(
     for (slot, ids, contents) in pending {
         let width: f32 = contents.iter().map(|content| content.width).sum();
         let mut items = Vec::new();
+        let mut module_rects = Vec::with_capacity(ids.len());
         let mut offset = 0.0;
-        for content in &contents {
+        for (id, content) in ids.iter().zip(&contents) {
+            // Module-local region: the island-relative rect this module's
+            // own content occupies, recorded before the offset advances.
+            module_rects.push((
+                id.clone(),
+                Rect::new(x + offset, theme.island.y, content.width, theme.island.height),
+            ));
             items.extend(
                 content
                     .items
@@ -687,6 +770,7 @@ fn layout_with_modules(
         islands.push(IslandLayout {
             slot,
             modules: ids,
+            module_rects,
             rect: Rect::new(x, theme.island.y, width, theme.island.height),
             radius: theme.island.radius,
             bg: theme.bg,
@@ -740,6 +824,7 @@ impl From<EvalError> for LayoutError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio;
     use crate::theme::{default_document, default_theme};
 
     const BAR_WIDTH: f32 = 1440.0;
@@ -760,6 +845,20 @@ mod tests {
             notif_unseen: 0,
             clock_text: "21:27  ·  vie 25 dic".into(),
             tray: Vec::new(),
+            audio: audio::AudioState {
+                output: audio::DeviceState {
+                    volume: Some(0.75),
+                    muted: false,
+                    available: true,
+                    ..Default::default()
+                },
+                mic: audio::DeviceState {
+                    volume: Some(0.6),
+                    muted: true,
+                    available: true,
+                    ..Default::default()
+                },
+            },
             output: None,
         }
     }
@@ -780,11 +879,17 @@ mod tests {
     #[test]
     fn default_config_lays_out_islands_in_slot_order() {
         let islands = layout(&state());
-        // F9: the bell joined the tray slot, so the tray island never drops.
+        // F9: the bell joined the tray slot; F10: the audio chips follow,
+        // so the right island never drops (bell and audio always render).
         assert_eq!(islands.len(), 4);
         assert_eq!(
             ids(&islands),
-            vec!["workspaces", "focused_app", "clock", "notifications"]
+            vec![
+                "workspaces",
+                "focused_app",
+                "clock",
+                "notifications,audio"
+            ]
         );
         assert_eq!(islands.iter().map(|island| island.slot).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
     }
@@ -891,6 +996,112 @@ mod tests {
     }
 
     #[test]
+    fn audio_module_renders_the_speaker_and_mic_chips() {
+        let islands = layout(&state());
+        let island = islands
+            .iter()
+            .find(|i| i.modules.iter().any(|m| m == "audio"))
+            .expect("audio island");
+        let mut chips = island.items.iter().filter_map(|item| match item {
+            IslandItem::Audio { rect, device } => Some((*device, *rect)),
+            _ => None,
+        });
+        let Some((Device::Output, speaker)) = chips.next() else {
+            panic!("expected the speaker chip");
+        };
+        let Some((Device::Mic, mic)) = chips.next() else {
+            panic!("expected the mic chip");
+        };
+        assert!(chips.next().is_none(), "exactly two audio chips");
+        assert_eq!((speaker.width, speaker.height), (APP_ICON_DRAW, APP_ICON_DRAW));
+        assert_eq!((mic.width, mic.height), (APP_ICON_DRAW, APP_ICON_DRAW));
+        assert_eq!(mic.x, speaker.x + APP_ICON_DRAW + AUDIO_ICON_GAP);
+        assert_eq!(mic.y, speaker.y);
+        let theme = default_theme().expect("theme");
+        // Three chips (bell + speaker + mic), one gap, four paddings.
+        assert_eq!(
+            island.rect.width,
+            APP_ICON_DRAW * 3.0 + AUDIO_ICON_GAP + theme.island.text_padding * 4.0
+        );
+    }
+
+    #[test]
+    fn audio_indicators_stay_visible_when_devices_are_unavailable() {
+        // S4: both indicators are always visible — unavailable devices
+        // draw dimmed, the island never drops.
+        let mut s = state();
+        s.audio = audio::AudioState::default();
+        let islands = layout(&s);
+        let island = islands
+            .iter()
+            .find(|i| i.modules.iter().any(|m| m == "audio"))
+            .expect("audio island must not hide when unavailable");
+        assert_eq!(island.modules, vec!["notifications", "audio"]);
+    }
+
+    #[test]
+    fn audio_joins_custom_slot_lists_only_when_declared() {
+        // S5: a custom module list keeps its layout untouched; the audio
+        // indicators appear only where the document slots them.
+        let doc = Document::parse(
+            "[module.clock]\ntype = \"clock\"\n\n[[slot]]\nmodules = [\"clock\"]\n",
+        )
+        .expect("document");
+        let theme = default_theme().expect("theme");
+        let islands =
+            layout_bar(&doc, &theme, &state(), BAR_WIDTH, &mut measure()).expect("layout");
+        assert_eq!(ids(&islands), vec!["clock"]);
+
+        let doc = Document::parse(
+            "[module.clock]\ntype = \"clock\"\n[module.snd]\ntype = \"audio\"\n\n\
+             [[slot]]\nmodules = [\"clock\"]\n\n[[slot]]\nmodules = [\"snd\"]\n",
+        )
+        .expect("document");
+        let islands =
+            layout_bar(&doc, &theme, &state(), BAR_WIDTH, &mut measure()).expect("layout");
+        assert_eq!(ids(&islands), vec!["clock", "snd"]);
+    }
+
+    #[test]
+    fn module_rects_are_module_local() {
+        // [audio, focused_app] in one island: each module's region covers
+        // only its own content, so island-mates can never overlay each
+        // other. Standalone islands keep region == island.
+        let doc = Document::parse(
+            "[module.snd]\ntype = \"audio\"\n[module.app]\ntype = \"focused_app\"\n\n\
+             [[slot]]\nmodules = [\"snd\", \"app\"]\n",
+        )
+        .expect("document");
+        let theme = default_theme().expect("theme");
+        let mut s = state();
+        s.focused_app_has_icon = true;
+        let islands =
+            layout_bar(&doc, &theme, &s, BAR_WIDTH, &mut measure()).expect("layout");
+        assert_eq!(islands.len(), 1);
+        let island = &islands[0];
+        assert_eq!(
+            island.module_rects.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec!["snd", "app"]
+        );
+        let (snd, app) = (island.module_rects[0].1, island.module_rects[1].1);
+        assert_eq!(snd.x, island.rect.x, "first module starts at the island origin");
+        assert_eq!(app.x, snd.x + snd.width, "app region starts after audio");
+        assert_eq!(app.x + app.width, island.rect.right(), "regions tile the island");
+        // Icon-only app region: 16px icon slot + padding, never wider.
+        assert_eq!(app.width, APP_ICON_DRAW + theme.island.text_padding * 2.0);
+
+        // Standalone: the app region is the whole island, so the old
+        // island-centered placement is preserved exactly.
+        let doc = Document::parse(
+            "[module.app]\ntype = \"focused_app\"\n\n[[slot]]\nmodules = [\"app\"]\n",
+        )
+        .expect("document");
+        let islands =
+            layout_bar(&doc, &theme, &s, BAR_WIDTH, &mut measure()).expect("layout");
+        assert_eq!(islands[0].module_rects[0].1, islands[0].rect);
+    }
+
+    #[test]
     fn notifications_module_renders_the_bell_chip() {
         let islands = layout(&state());
         // The default config composes the bell into the tray slot; the
@@ -903,9 +1114,11 @@ mod tests {
             panic!("expected a bell item");
         };
         assert_eq!(rect.width, APP_ICON_DRAW);
+        // F10: the audio chips share the island now, so its width is the
+        // bell chip plus the speaker/mic pair, with padding around both.
         assert_eq!(
             tray_island.rect.width,
-            APP_ICON_DRAW + default_theme().unwrap().island.text_padding * 2.0
+            APP_ICON_DRAW * 3.0 + AUDIO_ICON_GAP + default_theme().unwrap().island.text_padding * 4.0
         );
     }
 
@@ -962,7 +1175,7 @@ mod tests {
         state.focused_app = None;
         let islands = layout(&state);
         assert_eq!(islands.len(), 3);
-        assert_eq!(ids(&islands), vec!["workspaces", "clock", "notifications"]);
+        assert_eq!(ids(&islands), vec!["workspaces", "clock", "notifications,audio"]);
         // Still centered after the drop.
         let first = islands[0].rect;
         let last = islands[2].rect;
@@ -973,7 +1186,10 @@ mod tests {
     fn empty_focused_app_string_also_hides_the_island() {
         let mut state = state();
         state.focused_app = Some(String::new());
-        assert_eq!(ids(&layout(&state)), vec!["workspaces", "clock", "notifications"]);
+        assert_eq!(
+            ids(&layout(&state)),
+            vec!["workspaces", "clock", "notifications,audio"]
+        );
     }
 
     #[test]

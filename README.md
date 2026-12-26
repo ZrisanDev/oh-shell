@@ -54,10 +54,36 @@ menu = true             # right-click opens the item's DBusMenu popup
 modules = ["workspaces"]
 ```
 
-Modules: `workspaces`, `focused_app`, `clock`, `notifications`, `tray`.
-Notifications are opt-in — `[notifications] enabled = true`, also the
-**Notificaciones** toggle in the settings panel — and skipped politely if
-another daemon already owns the bus name.
+Modules: `workspaces`, `focused_app`, `clock`, `notifications`, `audio`,
+`tray`. Notifications are opt-in — `[notifications] enabled = true`, also
+the **Notificaciones** toggle in the settings panel — and skipped politely
+if another daemon already owns the bus name.
+
+### Audio indicators
+
+The `audio` module adds two always-visible chips to its island — speaker
+and microphone — with live state: sound waves on the speaker track the
+volume (none at 0%, one below half, two at half or more), a diagonal
+slash marks a muted device, and an unavailable device (PipeWire down, or
+`wpctl` missing) draws dimmed instead of hiding — a missing `pactl`
+alone only costs the device names, the chips stay lit. Updates are
+event-driven: a single long-lived `pactl subscribe` child is the only
+source (no polling), and the backend exists exactly while a slot
+actually composes the module — the embedded default includes it, so new
+bars show the chips with no setup, while bars with a custom module list
+opt in without their layout changing:
+
+```toml
+[module.audio]
+type = "audio"
+
+[[slot]]
+modules = ["notifications", "audio", "tray"]
+```
+
+If the event stream dies, the chips keep the last state — revival is
+on-demand, never a retry loop. The volume/mute panel behind the chips
+lands in the next slice.
 
 ### Notification center
 

@@ -313,11 +313,15 @@ mod tests {
     }
 
     #[test]
-    fn embedded_default_config_declares_the_four_bar_modules_and_slots() {
+    fn embedded_default_config_declares_the_six_bar_modules_and_slots() {
         let doc = default_doc();
         assert_eq!(doc.modules["workspaces"].kind, ModuleKind::Workspaces);
         assert_eq!(doc.modules["focused_app"].kind, ModuleKind::FocusedApp);
         assert_eq!(doc.modules["clock"].kind, ModuleKind::Clock);
+        assert_eq!(doc.modules["notifications"].kind, ModuleKind::Notifications);
+        // F10: the audio indicators join the right island by default, so
+        // every new bar shows the two live chips without user setup.
+        assert_eq!(doc.modules["audio"].kind, ModuleKind::Audio);
         assert_eq!(doc.modules["tray"].kind, ModuleKind::Tray);
 
         let slots: Vec<Vec<&str>> = doc
@@ -331,7 +335,7 @@ mod tests {
                 vec!["workspaces"],
                 vec!["focused_app"],
                 vec!["clock"],
-                vec!["notifications", "tray"],
+                vec!["notifications", "audio", "tray"],
             ]
         );
     }
