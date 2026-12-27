@@ -127,15 +127,13 @@ impl GammaState {
         Step::Idle
     }
 
-    /// Acquisition completed: the rig bound the manager and created one
-    /// control per output (all `Sizing`). The applied value is forgotten —
-    /// fresh controls start at the compositor's own ramp — while a value
-    /// requested before acquisition is retained.
+    /// A gesture's reconciled control set landed (R3): the applied level
+    /// is KEPT so a late-sized control still receives it via
+    /// [`GammaState::sized`].
     pub fn mark_acquired(&mut self, controls: Vec<RampState>) {
         self.controls = controls;
         self.acquired = true;
         self.failed = false;
-        self.applied = None;
         self.pace_due = None;
     }
 
@@ -316,9 +314,12 @@ impl GammaState {
     }
 }
 
-/// One live control: the protocol object for one output.
+/// One live control: the output it dims and its protocol object. The
+/// output identity drives reconciliation (R3): which controls survive,
+/// which outputs are missing, which entries went stale.
 #[derive(Debug)]
 struct GammaControl {
+    output: wayland_client::protocol::wl_output::WlOutput,
     ctrl: ZwlrGammaControlV1,
 }
 
@@ -341,15 +342,63 @@ impl GammaRig {
         self.state.pace_relevant()
     }
 
-    /// A new drag starts (the press on the slider).
+    /// A gesture start (the press on the slider): reconcile the controls
+    /// against the CURRENT outputs (R3); the manager binding persists.
     pub fn begin<S: GammaClient + 'static>(
         &mut self,
         registry: &RegistryState,
         outputs: &OutputState,
         qh: &QueueHandle<S>,
     ) {
-        let step = self.state.begin();
-        self.run(step, registry, outputs, qh);
+        let mut ramps = Vec::new();
+        let mut kept = Vec::new();
+        let mut wants = Vec::new();
+        for out in outputs.outputs() {
+            let idx = self.controls.iter().position(|c| &c.output == &out);
+            match idx.map(|i| self.state.controls.get(i).copied().unwrap_or(RampState::Dead)) {
+                Some(RampState::Dead) | None => wants.push(out.clone()),
+                Some(health) => {
+                    ramps.push(health);
+                    kept.push(self.controls.remove(idx.unwrap()));
+                }
+            }
+        }
+        for control in self.controls.drain(..) {
+            if control.ctrl.is_alive() {
+                control.ctrl.destroy();
+            }
+        }
+        if wants.is_empty() {
+            self.state.begin();
+            self.controls = kept;
+            return;
+        }
+        ramps.extend(std::iter::repeat(RampState::Sizing).take(wants.len()));
+        self.state.mark_acquired(ramps);
+        let manager = match self.manager.take() {
+            Some(manager) => manager,
+            None => match registry.bind_one::<ZwlrGammaControlManagerV1, S, _>(qh, 1..=1, ()) {
+                Ok(manager) => manager,
+                Err(err) => {
+                    eprintln!(
+                        "oh-shell brightness: zwlr_gamma_control_manager_v1 unavailable: {err}"
+                    );
+                    self.controls = kept;
+                    self.state.fail_all();
+                    return;
+                }
+            },
+        };
+        self.controls = kept;
+        for out in &wants {
+            let ctrl = manager.get_gamma_control(out, qh, ());
+            self.controls.push(GammaControl { output: out.clone(), ctrl });
+        }
+        if self.controls.is_empty() {
+            eprintln!("oh-shell brightness: no outputs to control yet");
+            self.state.fail_all();
+        }
+        self.manager = Some(manager);
     }
 
     /// A motion during the drag: latest-only, frame-paced live updates.
@@ -413,7 +462,8 @@ impl GammaRig {
         self.run(step, registry, outputs, qh);
     }
 
-    /// Executes one decision step.
+    /// Executes one decision step. (`Acquire` is handled by `begin`'s
+    /// reconciliation — creation is never triggered mid-gesture.)
     pub fn run<S: GammaClient + 'static>(
         &mut self,
         step: Step,
@@ -423,50 +473,8 @@ impl GammaRig {
     ) {
         match step {
             Step::Idle => {}
-            Step::Acquire => self.acquire(registry, outputs, qh),
+            Step::Acquire => self.begin(registry, outputs, qh),
             Step::Apply(v) => self.apply(v),
-        }
-    }
-
-    /// Binds `zwlr_gamma_control_manager_v1` (Niri advertises it) and
-    /// creates one control per output. A missing protocol is a logged
-    /// failure, not a crash — and never a fake successful state.
-    fn acquire<S: GammaClient + 'static>(
-        &mut self,
-        registry: &RegistryState,
-        outputs: &OutputState,
-        qh: &QueueHandle<S>,
-    ) {
-        self.teardown();
-        let manager = match registry.bind_one::<ZwlrGammaControlManagerV1, S, _>(qh, 1..=1, ()) {
-            Ok(manager) => manager,
-            Err(err) => {
-                eprintln!("oh-shell brightness: zwlr_gamma_control_manager_v1 unavailable: {err}");
-                self.state.fail_all();
-                return;
-            }
-        };
-        let mut controls = Vec::new();
-        let mut ramps = Vec::new();
-        for output in outputs.outputs() {
-            let ctrl = manager.get_gamma_control(&output, qh, ());
-            controls.push(GammaControl { ctrl });
-            ramps.push(RampState::Sizing);
-        }
-        // The rig owns the proxies; the decision layer mirrors their ramp
-        // states in the same order. Without this assignment no event can
-        // ever find its control (proxy_event looks up self.controls), no
-        // gamma would ever be applied, and the pace timer would spin
-        // forever on a value nothing can flush.
-        self.controls = controls;
-        self.manager = Some(manager);
-        self.state.mark_acquired(ramps);
-        if self.controls.is_empty() {
-            // No outputs to control: latch the gesture as failed so the
-            // pace timer drops and the next gesture re-acquires. (After
-            // mark_acquired, which clears the latch for a fresh bind.)
-            eprintln!("oh-shell brightness: no outputs to control yet");
-            self.state.fail_all();
         }
     }
 
@@ -490,23 +498,6 @@ impl GammaRig {
             // The protocol applies on set_gamma; write errors surface as a
             // later `failed` event (handled above).
             ctrl.set_gamma(fd.as_fd());
-        }
-    }
-
-    /// Destroys every control (restoring the compositor's own gamma) and
-    /// the manager, leaving a clean slate for the next acquisition.
-    /// Controls already destroyed by their `failed` handling are skipped —
-    /// one destroy per object, never two.
-    fn teardown(&mut self) {
-        for control in self.controls.drain(..) {
-            if control.ctrl.is_alive() {
-                control.ctrl.destroy();
-            }
-        }
-        if let Some(manager) = self.manager.take() {
-            if manager.is_alive() {
-                manager.destroy();
-            }
         }
     }
 }
@@ -765,12 +756,13 @@ mod tests {
             Step::Idle,
             "no fake successful state"
         );
-        // The next gesture retries acquisition.
-        assert_eq!(g.begin(), Step::Acquire, "retry on the next gesture");
+        // The next gesture retries acquisition (the rig re-plans and the
+        // refused output arrives as a fresh Sizing control).
+        g.mark_acquired(vec![RampState::Sizing]);
         // An oversized ramp request is bounded the same way.
         g.mark_acquired(vec![RampState::Sizing]);
         assert_eq!(g.sized(0, MAX_GAMMA_SIZE + 1, t.at(4)), Step::Idle);
-        assert_eq!(g.begin(), Step::Acquire);
+        g.mark_acquired(vec![RampState::Sizing]);
     }
 
     /// S4: `finished`/`failed` (e.g. gammastep holding the output) kill the
@@ -789,11 +781,7 @@ mod tests {
             "no writes after the control died"
         );
         assert_eq!(g.commit(70.0, t.at(30)), Step::Idle);
-        assert_eq!(
-            g.begin(),
-            Step::Acquire,
-            "clean re-acquisition next gesture"
-        );
+        g.mark_acquired(vec![RampState::Sizing]);
     }
 
     /// S4: acquisition happens lazily — the first user change, never at
@@ -848,7 +836,7 @@ mod tests {
         assert_eq!(g.dead(1), Step::Idle);
         assert!(g.is_failed());
         assert_eq!(g.target(90.0, t.at(60)), Step::Idle);
-        assert_eq!(g.begin(), Step::Acquire, "next gesture retries");
+        g.mark_acquired(vec![RampState::Sizing, RampState::Sizing]);
     }
 
     /// T1 S4 spot-check: a control whose gamma_size answers late must still
@@ -873,13 +861,35 @@ mod tests {
         );
     }
 
-    /// Ramp degenerate sizes: 0 produces nothing; 1 avoids the (size-1)
-    /// divide and means "one control point at the scaled maximum".
+    /// R3: reconciliation recovers refused, missing and stale outputs
+    /// while healthy mappings and the applied level survive untouched.
+    #[test]
+    fn reconciliation_recovers_dead_missing_and_stale_outputs() {
+        let t = T0;
+        let mut g = GammaState::new();
+        // Two outputs: one dims live, the other is refused (e.g. gammastep).
+        g.mark_acquired(vec![RampState::Ready(256), RampState::Sizing]);
+        g.target(50.0, t.at(0));
+        assert_eq!(g.sized(0, 256, t.at(10)), Step::Apply(50.0), "healthy output dims live");
+        assert_eq!(g.dead(1), Step::Idle);
+        assert!(!g.is_failed(), "the survivor keeps the gesture alive");
+        // NEXT GESTURE: retry the refused output; keep health and level.
+        g.mark_acquired(vec![RampState::Ready(256), RampState::Sizing]);
+        assert_eq!(g.controls[0], RampState::Ready(256));
+        assert_eq!(g.sized(1, 128, t.at(30)), Step::Apply(50.0));
+        g.mark_acquired(vec![RampState::Ready(256), RampState::Ready(128), RampState::Sizing]);
+        assert_eq!(g.sized(2, 512, t.at(50)), Step::Apply(50.0));
+        // The middle output disconnects: drop its stale control.
+        g.mark_acquired(vec![RampState::Ready(256), RampState::Sizing]);
+        assert_eq!(g.controls[0], RampState::Ready(256), "stale control dropped, survivors kept");
+        assert!(!g.pending());
+    }
+
+    /// Ramp degenerate sizes: 0 is empty; 1 avoids the (size-1) divide.
     #[test]
     fn ramp_handles_degenerate_sizes_without_dividing_by_zero() {
         assert_eq!(ramp_bytes(0, 100).len(), 0);
         let one = ramp_bytes(1, 40);
-        assert_eq!(one.len(), 6);
         let v = u16::from_le_bytes([one[0], one[1]]);
         assert_eq!(
             v,

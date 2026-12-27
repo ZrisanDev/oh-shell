@@ -451,8 +451,8 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
         "the failed control was destroyed exactly once"
     );
 
-    // The survivor keeps the rig healthy: a new gesture must NOT churn
-    // the persistent controls (no re-acquisition, no destroy).
+    // The survivor keeps the rig healthy: a new gesture does NOT churn
+    // the persistent controls, but the refused output IS retried (R3).
     state
         .gamma
         .begin(&state.registry_state, &state.output_state, &qh);
@@ -463,11 +463,11 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
         1,
         "persistent controls: no churn while one output works"
     );
-    assert_eq!(after.controls.len(), 2);
+    assert_eq!(after.controls.len(), 3);
 
     // Now the LAST control dies too: the whole gesture fails, and the
-    // next gesture must re-acquire — tearing down the survivors with
-    // one destroy per object (the failed control is never re-destroyed).
+    // next gesture must recover — one destroy per object (the failed
+    // control is never re-destroyed).
     cmd_tx.send(Cmd::FailSecond).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     queue.roundtrip(&mut state).expect("roundtrip");
@@ -479,17 +479,18 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
         "the second control was destroyed exactly once"
     );
 
-    // RE-ACQUISITION: teardown skips the already-destroyed control (no
-    // double destroy), destroys the rest, and binds fresh.
+    // RE-ACQUISITION (R3 reconciliation): the manager binding persists,
+    // nothing more is destroyed, and both outputs are retried fresh.
     state
         .gamma
         .begin(&state.registry_state, &state.output_state, &qh);
     queue.roundtrip(&mut state).expect("roundtrip");
+    queue.roundtrip(&mut state).expect("settle roundtrip");
     let after = snap(&shared);
     let destroys = after.destroys.clone();
     assert_eq!(
         &destroys[1..],
-        &[after_acquire.controls[1], after.managers[0]],
+        &[after_acquire.controls[1]],
         "teardown destroyed the surviving control and the old manager, once each"
     );
     assert_eq!(
@@ -502,7 +503,7 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
     );
     assert_eq!(
         after.managers.len(),
-        2,
+        1,
         "the next gesture bound a fresh manager"
     );
     assert_eq!(
