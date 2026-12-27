@@ -9,6 +9,7 @@
 
 #[allow(dead_code)] // API consumed starting T2 (control center panel)
 mod audio;
+mod brightness;
 #[allow(dead_code)] // consumed starting T4 (panel artwork on open)
 mod artwork;
 mod config;
@@ -337,7 +338,6 @@ fn main() -> Result<()> {
         pointer_pos: (0.0, 0.0),
         popup_open: false,
         brightness: 100.0,
-        brightness_pending: false,
         slider_drag: false,
         pressed_button: None,
         hover_hora: false,
@@ -385,6 +385,11 @@ fn main() -> Result<()> {
         center_bar: 0,
         osd: osd::Osd::new(),
         osd_overlay: None,
+        // F13 T1 S4: the live gamma rig — persistent per-output controls,
+        // acquired lazily on the first user change.
+        gamma: brightness::GammaRig::new(),
+        gamma_pace: None,
+        loop_handle: None,
     };
 
     // Discover outputs first: one bar per connected output (F5 S2).
@@ -508,10 +513,13 @@ fn main() -> Result<()> {
     state.compositor = Some(compositor);
     state.layer_shell = Some(layer_shell);
 
-    let mut event_loop = EventLoop::try_new().context("failed to create calloop event loop")?;
+    let mut event_loop: EventLoop<'static, Shell> =
+        EventLoop::try_new().context("failed to create calloop event loop")?;
     WaylandSource::new(conn, event_queue)
         .insert(event_loop.handle())
         .map_err(|e| anyhow::anyhow!("failed to register wayland source: {e}"))?;
+    // Kept for surfaces/timers created after startup: the gamma pace timer.
+    state.loop_handle = Some(event_loop.handle());
 
     // Push feed: typed niri events update state in place — no subprocess.
     let (feed_tx, feed_rx) = channel::<FeedMsg>();
@@ -609,16 +617,14 @@ fn main() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("failed to register clock timer: {e}"))?;
 
-    // Brightness debounce: 500ms after the last change, apply via gammastep.
-    // F13 T3: the same 500ms cadence hides the OSD — one shared timer, no
-    // extra polling and no extra wakeups.
+    // F13 T3: a 500ms tick that only CHECKS the OSD's expiry — the pill is
+    // hidden by the OSD's own window (osd::OSD_VISIBLE, 1.5s), exactly once,
+    // at its deadline. One shared timer, no extra polling and no extra
+    // wakeups. (F13 T1 S4 moved brightness itself to the live gamma rig;
+    // there is no trailing spawn anymore.)
     event_loop
         .handle()
         .insert_source(Timer::from_duration(Duration::from_millis(500)), |_, (), state| {
-            if state.brightness_pending {
-                state.brightness_pending = false;
-                spawn_brightness(state.brightness);
-            }
             state.osd_tick();
             TimeoutAction::ToDuration(Duration::from_millis(500))
         })
@@ -1321,14 +1327,13 @@ where
     }
 }
 
-/// F13 S3: the single write path for a shell brightness change — free so
+/// F13 S3/T1: the single write path for a shell brightness change — free so
 /// the pipeline test drives the exact function the Shell method wraps:
-/// stores the value, arms the gammastep debounce flag and feeds the OSD
-/// (the dispatch decision rides [`osd_dispatch`]). Returns whether the
-/// value actually moved (the caller redraws when it did).
+/// stores the value and feeds the OSD (the dispatch decision rides
+/// [`osd_dispatch`]). Returns whether the value actually moved (the caller
+/// redraws when it did). The live gamma push is the Shell wrapper's job.
 fn store_brightness<S>(
     brightness: &mut f32,
-    pending: &mut bool,
     osd: &mut osd::Osd,
     v: f32,
     now: Instant,
@@ -1341,7 +1346,6 @@ where
         return false;
     }
     *brightness = v;
-    *pending = true;
     let changed = osd.observe_brightness(v, now);
     // The dispatch is the point: without it the state machine flips while
     // the pill never appears (the verified blocker this seam pins).
@@ -2157,18 +2161,6 @@ fn run_power_action(i: usize) {
     }
 }
 
-/// Brightness via the user's exact gammastep pattern (shell.qml
-/// brightDebounce): kill the previous resident daemon, start a new one.
-fn spawn_brightness(value: f32) {
-    let v = format!("{:.2}", value / 100.0);
-    let _ = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "pkill gammastep 2>/dev/null; setsid gammastep -b {v}:{v} -t 6500:6500 -l -34.61:-58.38 >/dev/null 2>&1 < /dev/null &"
-        ))
-        .spawn();
-}
-
 /// Reads the config file for a settings edit, materializing the embedded
 /// default first when the file does not exist yet (S2: the panel is the first
 /// writer on a fresh install).
@@ -2300,8 +2292,6 @@ struct Shell {
     pointer_pos: (f32, f32),
     popup_open: bool,
     brightness: f32,
-    /// Set when brightness changed; the 500ms debounce timer spawns gammastep.
-    brightness_pending: bool,
     slider_drag: bool,
     pressed_button: Option<usize>,
     hover_hora: bool,
@@ -2406,6 +2396,14 @@ struct Shell {
     /// `None` after the compositor destroyed it (shows then no-op, like
     /// the banner's surface lifecycle).
     osd_overlay: Option<osd::window::OsdOverlay>,
+    /// F13 T1 S4: the live gamma rig — persistent per-output
+    /// zwlr_gamma_control_v1 objects, acquired lazily on the first user
+    /// change, driven by the drag timer while a value is pending.
+    gamma: brightness::GammaRig,
+    /// Registration of the 16ms pace timer; `None` when idle (dropped).
+    gamma_pace: Option<calloop::RegistrationToken>,
+    /// Set once after the event loop exists: dynamic timer registration.
+    loop_handle: Option<calloop::LoopHandle<'static, Shell>>,
 }
 
 /// The notification currently displayed by the banner surface.
@@ -2939,15 +2937,15 @@ impl Shell {
         }
     }
 
-    /// F13 S3: the single write path for a shell brightness change — the
+    /// F13 S3/T1: the single write path for a shell brightness change — the
     /// real fields and the real overlay show sink wrapped around the free
-    /// [`store_brightness`] seam the pipeline test drives. Returns whether
-    /// the value actually moved (the caller redraws when it did).
+    /// [`store_brightness`] seam the pipeline test drives, plus the live
+    /// gamma push (lazy acquisition on the first change, latest-only writes
+    /// paced by the drag timer). Returns whether the value moved.
     fn store_brightness(&mut self, v: f32) -> bool {
         let mut overlay = self.osd_overlay.as_mut();
-        store_brightness(
+        let changed = store_brightness(
             &mut self.brightness,
-            &mut self.brightness_pending,
             &mut self.osd,
             v,
             Instant::now(),
@@ -2956,7 +2954,53 @@ impl Shell {
                     overlay.show(kind);
                 }
             },
-        )
+        );
+        let (registry, outputs) = (&self.registry_state, &self.output_state);
+        self.gamma.target(v, registry, outputs, &self.qh);
+        self.arm_gamma_pace();
+        changed
+    }
+
+    /// F13 T1 S4: a new drag starts — clear the failure latch so the rig
+    /// retries acquisition this gesture.
+    fn gamma_begin(&mut self) {
+        let (registry, outputs) = (&self.registry_state, &self.output_state);
+        self.gamma.begin(registry, outputs, &self.qh);
+    }
+
+    /// F13 T1 S2/S4: release — the final value applies immediately.
+    fn gamma_commit(&mut self) {
+        let v = self.brightness;
+        let (registry, outputs) = (&self.registry_state, &self.output_state);
+        self.gamma.commit(v, registry, outputs, &self.qh);
+        self.arm_gamma_pace();
+    }
+
+    /// F13 T1 S4: the 16ms pace timer exists only while a value is pending
+    /// on a READY control (a live drag) — no idle wakeups; a value retained
+    /// solely for async sizing is served by the sized event, and the timer
+    /// drops itself at the first idle tick.
+    fn arm_gamma_pace(&mut self) {
+        if self.gamma_pace.is_some() || !self.gamma.pace_relevant() {
+            return;
+        }
+        let Some(handle) = &self.loop_handle else {
+            return;
+        };
+        let pace = handle.insert_source(
+            Timer::from_duration(brightness::PACE),
+            |_, (), state: &mut Shell| {
+                let (registry, outputs) = (&state.registry_state, &state.output_state);
+                state.gamma.pace_tick(registry, outputs, &state.qh);
+                if state.gamma.pace_relevant() {
+                    TimeoutAction::ToDuration(brightness::PACE)
+                } else {
+                    state.gamma_pace = None;
+                    TimeoutAction::Drop
+                }
+            },
+        );
+        self.gamma_pace = pace.ok();
     }
 
     /// F13 T3: live reload may swap the theme — rebuild the pill's colors
@@ -3618,7 +3662,8 @@ impl Shell {
         if self.slider_drag {
             if let Some(popup) = &layout.popup {
                 let v = popup.slider_value_at(x);
-                // F13 S3: the shared brightness path also feeds the OSD.
+                // F13 S3/T1: the shared brightness path also feeds the OSD
+                // and pushes the live gamma value (latest-only, paced).
                 if self.store_brightness(v) {
                     self.mark_active_dirty();
                 }
@@ -3768,8 +3813,11 @@ impl Shell {
                 let band = popup.handle_r + 4.0;
                 if x >= gx && x <= gx + gw && y >= gy - band && y <= gy + gh + band {
                     self.slider_drag = true;
+                    // F13 T1 S4: a new gesture — the rig may re-acquire.
+                    self.gamma_begin();
                     let v = popup.slider_value_at(x);
-                    // F13 S3: the shared brightness path also feeds the OSD.
+                    // F13 S3/T1: the shared brightness path also feeds the
+                    // OSD and pushes the live gamma value.
                     if self.store_brightness(v) {
                         self.mark_active_dirty();
                         self.maybe_draw_active();
@@ -3892,7 +3940,10 @@ impl Shell {
         }
         if self.slider_drag {
             self.slider_drag = false;
-            self.brightness_pending = true; // trailing gammastep spawn
+            // F13 T1 S2/S4: the final value applies immediately at release
+            // (the old code only re-armed the gammastep debounce flag, so
+            // the release value landed up to a tick late — or duplicated).
+            self.gamma_commit();
             return;
         }
         if let Some(i) = self.pressed_button.take() {
@@ -7158,10 +7209,11 @@ mod osd_pipeline {
         // brightness OSD was absent while the previous indicator stayed up.
         // This drives the exact free seam the Shell's store_brightness
         // method wraps, with a fake show sink, so the observe→dispatch
-        // chain is pinned for real, not just the model underneath it.
+        // chain is pinned for real, not just the model underneath it. (F13
+        // T1 S4: the gammastep debounce flag is gone; the live gamma push
+        // lives in the Shell wrapper, not in this seam.)
         let c = Clock(Instant::now());
         let mut brightness = 100.0_f32;
-        let mut pending = false;
         let mut osd = osd::Osd::new();
         let mut shown: Vec<osd::OsdKind> = Vec::new();
         // Production seeds the OSD's brightness baseline at startup (main);
@@ -7170,25 +7222,22 @@ mod osd_pipeline {
         // A same-value write is unchanged: silent, and nothing dispatches.
         assert!(!store_brightness(
             &mut brightness,
-            &mut pending,
             &mut osd,
             100.0,
             c.at(0),
             &mut |kind| shown.push(kind),
         ));
         assert!(shown.is_empty(), "an unchanged write must not dispatch");
-        // A real drag: value moves, the gammastep debounce arms, AND the
-        // overlay's show receives the brightness kind.
+        // A real drag: value moves AND the overlay's show receives the
+        // brightness kind.
         assert!(store_brightness(
             &mut brightness,
-            &mut pending,
             &mut osd,
             70.0,
             c.at(100),
             &mut |kind| shown.push(kind),
         ));
         assert_eq!(brightness, 70.0);
-        assert!(pending, "the gammastep debounce must arm");
         assert_eq!(
             shown,
             vec![osd::OsdKind::Brightness { value: 70.0 }],
@@ -7198,7 +7247,6 @@ mod osd_pipeline {
         let mut shown_again: Vec<osd::OsdKind> = Vec::new();
         assert!(!store_brightness(
             &mut brightness,
-            &mut pending,
             &mut osd,
             70.0,
             c.at(200),

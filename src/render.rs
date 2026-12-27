@@ -263,12 +263,13 @@ pub struct CalendarLayout {
 }
 
 impl PopupLayout {
-    /// Slider value (20..=100, snapped to 5) for a pointer x position.
+    /// Slider value (20..=100, continuous) for a pointer x position. The
+    /// drag follows the pointer outside the track too (clamped), with no
+    /// coarse step snapping (F13 T1 S1).
     pub fn slider_value_at(&self, px: f32) -> f32 {
         let frac =
             ((px - self.groove.0) / self.groove.2).clamp(0.0, 1.0);
-        let raw = SLIDER_MIN + frac * (SLIDER_MAX - SLIDER_MIN);
-        (raw / 5.0).round() * 5.0
+        SLIDER_MIN + frac * (SLIDER_MAX - SLIDER_MIN)
     }
 
     pub fn button_at(&self, px: f32, py: f32) -> Option<usize> {
@@ -4408,13 +4409,21 @@ mod tests {
         // Slider at 100%: handle sits at the right end of the groove.
         assert!(popup.handle_cx > popup.groove.0 + popup.groove.2 * 0.9);
 
-        // Slider value mapping: groove start -> 20, end -> 100, snapped to 5.
+        // Slider value mapping: groove start -> 20, end -> 100, continuous
+        // (F13 T1 S1: the old coarse 5% steps are gone). Compare with an
+        // epsilon: pure f32 arithmetic near the groove ends carries ~1e-5
+        // division noise, which the old snapping used to mask.
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
         let gx = popup.groove.0;
         let gw = popup.groove.2;
-        assert_eq!(popup.slider_value_at(gx), 20.0);
-        assert_eq!(popup.slider_value_at(gx + gw), 100.0);
-        assert_eq!(popup.slider_value_at(gx + gw * 0.5), 60.0);
-        assert_eq!(popup.slider_value_at(gx + gw * 0.13), 30.0, "snaps to step 5");
+        assert!(near(popup.slider_value_at(gx), 20.0));
+        assert!(near(popup.slider_value_at(gx + gw), 100.0));
+        assert!(near(popup.slider_value_at(gx + gw * 0.5), 60.0));
+        assert!(near(popup.slider_value_at(gx + gw * 0.13), 30.4), "continuous, no 5% steps");
+        // The drag survives pointer movement outside the track: clamped,
+        // never a wrong value from stale coordinates.
+        assert!(near(popup.slider_value_at(gx - 50.0), 20.0));
+        assert!(near(popup.slider_value_at(gx + gw + 50.0), 100.0));
 
         // Buttons: five in one row (four power actions + gear), centered;
         // hit test inside first, last and the gear.
