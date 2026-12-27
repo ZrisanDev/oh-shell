@@ -169,7 +169,10 @@ pub struct LauncherView {
     query: String,
     /// Byte index into `query`, always on a char boundary.
     caret: usize,
-    results: Vec<AppEntry>,
+    /// Matched entries as indices into `catalog.entries` (same order
+    /// `Catalog::search` would return): refresh re-scores instead of
+    /// deep-cloning every matched entry on each keystroke.
+    results: Vec<usize>,
     selected: usize,
     scroll: usize,
     error: Option<String>,
@@ -277,7 +280,9 @@ impl LauncherView {
 
     /// The entry a launch would target right now (F12 T2/T4 glue).
     pub fn selected_entry(&self) -> Option<&AppEntry> {
-        self.results.get(self.selected)
+        self.results
+            .get(self.selected)
+            .map(|&index| &self.catalog.entries[index])
     }
 
     /// Shows the transient launch-error banner (F12 T2 reports here).
@@ -294,14 +299,12 @@ impl LauncherView {
     }
 
     /// Re-runs `Catalog::search` for the current query; selection and scroll
-    /// clamp to whatever survives.
+    /// clamp to whatever survives. The index buffer is reused across
+    /// queries so keystrokes stop growing allocations after warm-up.
     fn refresh_results(&mut self) {
-        self.results = self
-            .catalog
-            .search(&self.query)
-            .into_iter()
-            .cloned()
-            .collect();
+        let mut results = std::mem::take(&mut self.results);
+        self.catalog.search_indices_into(&self.query, &mut results);
+        self.results = results;
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
         self.scroll = self.scroll.min(self.results.len().saturating_sub(1));
         self.ensure_selection_visible();
@@ -347,7 +350,7 @@ impl LauncherView {
 
         let mut rows = Vec::with_capacity(end - start);
         for index in start..end {
-            let entry = &self.results[index];
+            let entry = &self.catalog.entries[self.results[index]];
             let y = list_top + (index - start) as f32 * style.row_height;
             // Generic name first: capped at 40% of the text area, then the
             // name takes the rest; both elide independently.
@@ -504,7 +507,7 @@ impl LauncherView {
             let [icon_x, icon_y, icon_w, icon_h] = row.icon_rect;
             let icon_device = (icon_w * scale).round() as u32;
             if row.icon_found {
-                let entry = &self.results[row.index];
+                let entry = &self.catalog.entries[self.results[row.index]];
                 if let Some(icon) = self.icons.get(&entry.icon, icon_device) {
                     // draw_pixmap applies its transform to the position too,
                     // so draw at the origin with scale + translate composed

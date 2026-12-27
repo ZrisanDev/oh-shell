@@ -207,6 +207,70 @@ fn set_query_clamps_selection_to_new_results() {
     assert_eq!(launcher.selected_entry(), None);
 }
 
+/// Equal-score ties break alphabetically by name even when the catalog was
+/// built with entries in an unsorted (fixture) order — the search never
+/// relies on the base order being pre-sorted.
+#[test]
+fn ties_break_alphabetically_on_unsorted_catalog() {
+    let fixture_entries = [
+        ("zeta-1", "Zeta App"),
+        ("alpha-1", "Alpha App"),
+        ("beta-1", "Beta App"),
+        ("gamma-1", "Gamma App"),
+    ]
+    .into_iter()
+    .map(|(id, name)| AppEntry {
+        id: id.to_string(),
+        name: name.to_string(),
+        icon: String::new(),
+        desktop_path: PathBuf::from(format!("/tmp/oh-launcher-view-fixtures/{id}.desktop")),
+        generic: None,
+        keywords: Vec::new(),
+    })
+    .collect();
+    let mut launcher = view(fixture_entries);
+    // "app" is an exact word of every name → all four tie → alphabetical.
+    launcher.set_query("app");
+    assert_eq!(launcher.results_len(), 4);
+    let mut names = Vec::new();
+    for row in 0..4 {
+        launcher.move_selection(-(launcher.selected() as isize));
+        launcher.move_selection(row as isize);
+        names.push(
+            launcher
+                .selected_entry()
+                .expect("selection in range")
+                .name
+                .clone(),
+        );
+    }
+    assert_eq!(
+        names,
+        vec!["Alpha App", "Beta App", "Gamma App", "Zeta App"]
+    );
+
+    // A blank query lists every entry, alphabetically again, not in the
+    // unsorted fixture order.
+    launcher.set_query("");
+    assert_eq!(launcher.results_len(), 4);
+    let mut names = Vec::new();
+    for row in 0..4 {
+        launcher.move_selection(-(launcher.selected() as isize));
+        launcher.move_selection(row as isize);
+        names.push(
+            launcher
+                .selected_entry()
+                .expect("selection in range")
+                .name
+                .clone(),
+        );
+    }
+    assert_eq!(
+        names,
+        vec!["Alpha App", "Beta App", "Gamma App", "Zeta App"]
+    );
+}
+
 #[test]
 fn selection_scrolls_into_view_at_bottom() {
     let mut launcher = view(entries("App", 30, ""));

@@ -34,6 +34,8 @@
 //! against isolated fixtures built under `/tmp` (never the real config).
 //! Keep each behavior next to the test that pins it.
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
@@ -153,6 +155,27 @@ pub struct Catalog {
     pub entries: Vec<AppEntry>,
 }
 
+// Per-thread scoring scratch: reused lowercase buffers and the scored
+// candidate list, so repeated searches (every keystroke) avoid per-entry
+// allocations after a warm-up query (Σ fields re-allocate their buffer per
+// search; a handful of small allocations per query remain). The launcher
+// (and the tests) never search re-entrantly, so the cell is never
+// double-borrowed.
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
+/// Scores every entry against `tokens`, keeping matches in
+/// `scratch.scored` (cleared first).
+fn scored_matches(catalog: &Catalog, tokens: &[Cow<'_, str>], scratch: &mut Scratch) {
+    scratch.scored.clear();
+    for (index, entry) in catalog.entries.iter().enumerate() {
+        if let Some(total) = relevance(entry, tokens, scratch) {
+            scratch.scored.push((total, index));
+        }
+    }
+}
+
 impl Catalog {
     /// Discover using the process environment: `XDG_DATA_HOME`,
     /// `XDG_DATA_DIRS`, `PATH` and the locale vars. Thin glue over the pure
@@ -201,29 +224,82 @@ impl Catalog {
     /// ranked exact word > prefix > substring > fuzzy subsequence, with
     /// name weighted above id above generic above keywords and ties broken
     /// alphabetically by name then id.
+    // The binary itself searches through `search_indices_into`; `search` and
+    // `search_indices` stay for the catalog tests and external harnesses.
+    #[allow(dead_code)]
     pub fn search(&self, query: &str) -> Vec<&AppEntry> {
-        let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        let mut scored: Vec<(u32, usize)> = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate() {
-            if let Some(total) = relevance(entry, &tokens) {
-                scored.push((total, index));
-            }
-        }
-        // Total order (score, name, id) → identical queries, identical order.
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| {
-                    self.entries[a.1]
-                        .name
-                        .to_lowercase()
-                        .cmp(&self.entries[b.1].name.to_lowercase())
-                })
-                .then_with(|| self.entries[a.1].id.cmp(&self.entries[b.1].id))
-        });
-        scored
+        self.search_indices(query)
             .into_iter()
-            .map(|(_, index)| &self.entries[index])
+            .map(|index| &self.entries[index])
             .collect()
+    }
+
+    /// Same ranking as [`search`], returning indices into [`Self::entries`]
+    /// so callers can hold results without cloning entries.
+    #[allow(dead_code)]
+    pub fn search_indices(&self, query: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.search_indices_into(query, &mut out);
+        out
+    }
+
+    /// [`search_indices`] writing into `out` (cleared first): a caller that
+    /// reuses the same buffer across queries — the launcher view does per
+    /// keystroke — pays no allocation in steady state.
+    pub fn search_indices_into(&self, query: &str, out: &mut Vec<usize>) {
+        out.clear();
+        // Tokens are borrowed when a piece is already fully lowercase
+        // (per-char lowercase maps are identity, so `to_lowercase` cannot
+        // change it): the common typing case allocates nothing. Any other
+        // piece is lowercased exactly as before.
+        let mut tokens: Vec<Cow<'_, str>> = Vec::new();
+        for piece in query.split_whitespace() {
+            let identity = piece.chars().all(|c| {
+                let mut lower = c.to_lowercase();
+                lower.next() == Some(c) && lower.next().is_none()
+            });
+            tokens.push(if identity {
+                Cow::Borrowed(piece)
+            } else {
+                Cow::Owned(piece.to_lowercase())
+            });
+        }
+        // Scratch buffers lower each field exactly once per entry and live
+        // for the thread, so scoring avoids per-entry allocations per query
+        // once warm (Σ fields re-allocate; see `lower_into`).
+        SCRATCH.with_borrow_mut(|scratch| {
+            scored_matches(self, &tokens, scratch);
+            // Score first (stable), then tie-break. Entries sit in base
+            // order, which `discover` sorts by (lowercased name, id); while
+            // that holds, ascending indices are exactly the alphabetical tie
+            // order and the runs need no work at all. Catalogs built
+            // literally (tests, fixtures) may be unsorted, so a run that
+            // would otherwise depend on base order is sorted by the same key
+            // the comparator used before — once per element instead of once
+            // per comparison. Equal (key, index-stable) leftovers keep input
+            // order either way.
+            scratch.scored.sort_by(|a, b| b.0.cmp(&a.0));
+            let mut base_sorted: Option<bool> = None;
+            let mut start = 0;
+            while start < scratch.scored.len() {
+                let score = scratch.scored[start].0;
+                let mut end = start + 1;
+                while end < scratch.scored.len() && scratch.scored[end].0 == score {
+                    end += 1;
+                }
+                if end - start > 1 {
+                    let sorted = *base_sorted.get_or_insert_with(|| name_id_sorted(&self.entries));
+                    if !sorted {
+                        scratch.scored[start..end].sort_by_cached_key(|(_, index)| {
+                            let entry = &self.entries[*index];
+                            (entry.name.to_lowercase(), entry.id.clone())
+                        });
+                    }
+                }
+                start = end;
+            }
+            out.extend(scratch.scored.iter().map(|(_, index)| *index));
+        });
     }
 }
 
@@ -506,19 +582,81 @@ const Q_PREFIX: u32 = 70;
 const Q_SUBSTRING: u32 = 50;
 const Q_FUZZY: u32 = 30;
 
+/// Per-thread reusable lowercase buffers plus the scored candidate list:
+/// reused across entries and queries so scoring avoids per-entry
+/// allocations once warm.
+#[derive(Default)]
+struct Scratch {
+    name: String,
+    id: String,
+    generic: String,
+    keywords: Vec<String>,
+    scored: Vec<(u32, usize)>,
+}
+
+/// Lowers `s` into `buf` (cleared first), reusing the buffer. Produces
+/// bytes identical to `s.to_lowercase()` while keeping `buf`'s capacity:
+/// ASCII lowers via `make_ascii_lowercase` (the mapping is per-byte there,
+/// no context rules); strings containing Σ lower as a whole (word-final Σ
+/// is the one context-dependent mapping, so the exact `to_lowercase` runs
+/// once — no double work); everything else takes the per-char path, which
+/// matches `str::to_lowercase` for Σ-free text.
+fn lower_into(buf: &mut String, s: &str) {
+    buf.clear();
+    if s.is_ascii() {
+        buf.push_str(s);
+        buf.make_ascii_lowercase();
+    } else if s.contains('Σ') {
+        let lowered = s.to_lowercase();
+        buf.push_str(&lowered);
+    } else {
+        buf.extend(s.chars().flat_map(char::to_lowercase));
+    }
+}
+
+/// Are the entries already in (lowercased name, id) order — the tie-break
+/// order? Zero-allocation check over consecutive pairs.
+fn name_id_sorted(entries: &[AppEntry]) -> bool {
+    let mut prev = String::new();
+    let mut cur = String::new();
+    for pair in entries.windows(2) {
+        lower_into(&mut prev, &pair[0].name);
+        lower_into(&mut cur, &pair[1].name);
+        if prev.cmp(&cur).then_with(|| pair[0].id.cmp(&pair[1].id)) == Ordering::Greater {
+            return false;
+        }
+    }
+    true
+}
+
 /// `None` = the entry is out (some token matched nothing).
-fn relevance(entry: &AppEntry, tokens: &[String]) -> Option<u32> {
-    let name = entry.name.to_lowercase();
-    let id = entry.id.to_lowercase();
-    let generic = entry.generic.as_deref().unwrap_or("").to_lowercase();
-    let keywords: Vec<String> = entry.keywords.iter().map(|k| k.to_lowercase()).collect();
+fn relevance(entry: &AppEntry, tokens: &[Cow<'_, str>], scratch: &mut Scratch) -> Option<u32> {
+    lower_into(&mut scratch.name, &entry.name);
+    lower_into(&mut scratch.id, &entry.id);
+    match entry.generic.as_deref() {
+        Some(generic) => lower_into(&mut scratch.generic, generic),
+        None => scratch.generic.clear(),
+    }
+    // Lower the keywords once, reusing per-slot buffers across entries
+    // (slots past this entry's count keep stale bytes but are never read).
+    let keyword_count = entry.keywords.len();
+    while scratch.keywords.len() < keyword_count {
+        scratch.keywords.push(String::new());
+    }
+    for (buf, keyword) in scratch.keywords[..keyword_count]
+        .iter_mut()
+        .zip(&entry.keywords)
+    {
+        lower_into(buf, keyword);
+    }
     let mut total = 0;
     for token in tokens {
-        let best = field_score(&name, W_NAME, token)
-            .max(field_score(&id, W_ID, token))
-            .max(field_score(&generic, W_GENERIC, token))
+        let token: &str = token;
+        let best = field_score(&scratch.name, W_NAME, token)
+            .max(field_score(&scratch.id, W_ID, token))
+            .max(field_score(&scratch.generic, W_GENERIC, token))
             .max(
-                keywords
+                scratch.keywords[..keyword_count]
                     .iter()
                     .map(|k| field_score(k, W_KEYWORD, token))
                     .max()
