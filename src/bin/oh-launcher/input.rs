@@ -108,6 +108,49 @@ pub fn handle_key(
     Action::None
 }
 
+/// Whether one synthesized repeat of this (already-held) key may run
+/// through the normal mapping. Deletion, navigation and text keys repeat;
+/// activation/dismiss (Return, KP_Enter, Escape) must never fire twice — a
+/// held key may launch one app and dismiss once, not many — and keys the
+/// launcher cannot act on (modifiers, function keys, dead keys, control
+/// characters) have nothing to repeat.
+pub fn repeatable(keysym: Keysym, utf8: Option<&str>) -> bool {
+    if matches!(keysym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
+        return false;
+    }
+    match keysym {
+        Keysym::BackSpace
+        | Keysym::Delete
+        | Keysym::Left
+        | Keysym::Right
+        | Keysym::Home
+        | Keysym::End
+        | Keysym::Up
+        | Keysym::Down => true,
+        _ => utf8.is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control)),
+    }
+}
+
+/// Applies one synthesized repeat of an already-held key. Returns `None`
+/// when the repeat is blocked — activation/dismiss keys (no double
+/// launch/dismiss), modifier combos (shortcuts, not repeated text), and
+/// keys with no repeating effect — meaning the caller must neither execute
+/// an action nor repaint. `Some(action)` mirrors [`handle_key`].
+pub fn handle_repeat(
+    view: &mut LauncherView,
+    keysym: Keysym,
+    utf8: Option<&str>,
+    mods: Modifiers,
+) -> Option<Action> {
+    if !repeatable(keysym, utf8) {
+        return None;
+    }
+    if mods.ctrl || mods.alt {
+        return None;
+    }
+    Some(handle_key(view, keysym, utf8, mods))
+}
+
 /// Splices `text` in at the caret and parks the caret after it.
 fn insert_at_caret(view: &mut LauncherView, text: &str) {
     let caret = view.caret();
@@ -162,7 +205,7 @@ fn delete_at_caret(view: &mut LauncherView) {
 
 #[cfg(test)]
 mod tests {
-    use super::{handle_key, Action, Modifiers};
+    use super::{handle_key, handle_repeat, repeatable, Action, Modifiers};
     use crate::catalog::{AppEntry, Catalog};
     use crate::view::LauncherView;
     use smithay_client_toolkit::seat::keyboard::Keysym;
@@ -189,6 +232,128 @@ mod tests {
 
     fn press(view: &mut LauncherView, keysym: Keysym, utf8: Option<&str>, ctrl: bool) -> Action {
         handle_key(view, keysym, utf8, Modifiers { ctrl, alt: false })
+    }
+
+    fn repeat(view: &mut LauncherView, keysym: Keysym, utf8: Option<&str>) -> Option<Action> {
+        handle_repeat(view, keysym, utf8, Modifiers::default())
+    }
+
+    // -- Key repeat policy -------------------------------------------------
+
+    #[test]
+    fn repeat_of_printable_chars_inserts_each_one() {
+        let mut view = view(&[]);
+        for _ in 0..3 {
+            assert_eq!(
+                repeat(&mut view, Keysym::from_char('a'), Some("a")),
+                Some(Action::None)
+            );
+        }
+        assert_eq!(view.query(), "aaa");
+        assert_eq!(view.caret(), 3);
+    }
+
+    #[test]
+    fn repeat_of_backspace_and_delete_edits_the_query() {
+        let mut view = view(&[]);
+        for ch in ['a', 'b', 'c'] {
+            press(&mut view, Keysym::from_char(ch), Some(&ch.to_string()), false);
+        }
+        assert_eq!(view.query(), "abc");
+        assert_eq!(repeat(&mut view, Keysym::BackSpace, None), Some(Action::None));
+        assert_eq!(view.query(), "ab");
+        assert_eq!(repeat(&mut view, Keysym::Delete, None), Some(Action::None));
+        assert_eq!(view.query(), "ab", "delete at the end edits nothing");
+        assert_eq!(repeat(&mut view, Keysym::Home, None), Some(Action::None));
+        assert_eq!(repeat(&mut view, Keysym::Delete, None), Some(Action::None));
+        assert_eq!(view.query(), "b");
+    }
+
+    #[test]
+    fn repeats_of_navigation_move_caret_and_selection() {
+        let mut view = view(&[entry("a", "Alpha"), entry("b", "Beta"), entry("c", "Gamma")]);
+        press(&mut view, Keysym::from_char('a'), Some("a"), false); // matches all 3
+        for _ in 0..2 {
+            assert_eq!(repeat(&mut view, Keysym::Down, None), Some(Action::None));
+        }
+        assert_eq!(view.selected(), 2);
+        assert_eq!(repeat(&mut view, Keysym::Up, None), Some(Action::None));
+        assert_eq!(view.selected(), 1);
+        assert_eq!(repeat(&mut view, Keysym::Home, None), Some(Action::None));
+        assert_eq!(view.caret(), 0);
+        assert_eq!(repeat(&mut view, Keysym::Right, None), Some(Action::None));
+        assert_eq!(view.caret(), 1, "right stops at the end of \"a\"");
+        assert_eq!(repeat(&mut view, Keysym::End, None), Some(Action::None));
+        assert_eq!(view.caret(), 1);
+        assert_eq!(repeat(&mut view, Keysym::Left, None), Some(Action::None));
+        assert_eq!(view.caret(), 0);
+    }
+
+    #[test]
+    fn repeats_of_escape_return_and_kp_enter_are_blocked() {
+        let mut view = view(&[entry("a", "Alpha")]);
+        press(&mut view, Keysym::from_char('a'), Some("a"), false);
+        assert_eq!(
+            repeat(&mut view, Keysym::Return, None),
+            None,
+            "a held Return must not launch twice"
+        );
+        assert_eq!(repeat(&mut view, Keysym::KP_Enter, None), None);
+        assert_eq!(
+            repeat(&mut view, Keysym::Escape, None),
+            None,
+            "a held Escape must not dismiss"
+        );
+        assert_eq!(view.selected_entry().map(|e| e.name.as_str()), Some("Alpha"));
+    }
+
+    #[test]
+    fn repeatable_table_pins_the_allowed_keysyms() {
+        // Deletion, navigation and text keys repeat.
+        assert!(repeatable(Keysym::BackSpace, None));
+        assert!(repeatable(Keysym::Delete, None));
+        assert!(repeatable(Keysym::Left, None));
+        assert!(repeatable(Keysym::Right, None));
+        assert!(repeatable(Keysym::Up, None));
+        assert!(repeatable(Keysym::Down, None));
+        assert!(repeatable(Keysym::Home, None));
+        assert!(repeatable(Keysym::End, None));
+        assert!(repeatable(Keysym::from_char('q'), Some("q")));
+        // Activation/dismiss never repeats.
+        assert!(!repeatable(Keysym::Escape, None));
+        assert!(!repeatable(Keysym::Return, None));
+        assert!(!repeatable(Keysym::KP_Enter, None));
+        // Neither do keys the launcher cannot act on.
+        assert!(!repeatable(Keysym::Shift_L, None));
+        assert!(!repeatable(Keysym::Control_L, None));
+        assert!(!repeatable(Keysym::Alt_L, None));
+        assert!(!repeatable(Keysym::F5, None));
+        assert!(!repeatable(Keysym::Tab, None));
+        assert!(!repeatable(Keysym::from_char('x'), Some("\t")));
+    }
+
+    #[test]
+    fn repeats_with_ctrl_or_alt_held_are_blocked() {
+        let mut view = view(&[]);
+        assert_eq!(
+            handle_repeat(
+                &mut view,
+                Keysym::from_char('a'),
+                Some("a"),
+                Modifiers { ctrl: true, alt: false }
+            ),
+            None
+        );
+        assert_eq!(
+            handle_repeat(
+                &mut view,
+                Keysym::from_char('a'),
+                Some("a"),
+                Modifiers { ctrl: false, alt: true }
+            ),
+            None
+        );
+        assert_eq!(view.query(), "");
     }
 
     // -- Text entry safety ------------------------------------------------

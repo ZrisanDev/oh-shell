@@ -8,8 +8,16 @@
 //! events).
 //!
 //! [`run`] owns the whole session: it connects, maps the surface, and blocks
-//! in `blocking_dispatch` until the launcher dismisses itself (Escape, a
-//! launch, focus loss, or the compositor closing the layer).
+//! in a single-threaded calloop loop — the Wayland queue registered as a
+//! `WaylandSource` — until the launcher dismisses itself (Escape, a launch,
+//! focus loss, or the compositor closing the layer). Held keys repeat on
+//! that same loop: the keyboard is created with SCTK's client-side
+//! repetition (delay/rate from the compositor's `repeat_info`, timers stop
+//! on release and focus loss), and compositors that repeat themselves
+//! (KWin ≥ 6.8, for wl_keyboard ≥ 7 clients) send `KeyState::Repeated`
+//! events instead — those arrive through `repeat_key` without utf8, which
+//! is recovered from the held-key snapshot before the same repeat policy
+//! applies.
 //!
 //! No anchor is set, so the compositor centers the surface; [`Layer::Overlay`]
 //! plus [`KeyboardInteractivity::Exclusive`] keeps every key on it while it
@@ -19,13 +27,18 @@
 use std::path::Path;
 
 use anyhow::Context;
+use calloop::{EventLoop, LoopHandle};
+use calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
-    seat::{keyboard::KeyboardHandler, Capability, SeatHandler, SeatState},
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler},
+        Capability, SeatHandler, SeatState,
+    },
     shell::{
         wlr_layer::{
             KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
@@ -73,6 +86,13 @@ struct App {
     /// compositor closing the layer; `run` breaks and returns.
     exit: bool,
     mods: input::Modifiers,
+    /// Handle to the single-threaded calloop loop `run` blocks in; SCTK's
+    /// client-side key repetition schedules its timers through it.
+    loop_handle: LoopHandle<'static, App>,
+    /// The most recent still-held press, kept so synthesized repeats can
+    /// recover the text: SCTK computes utf8 only for real presses, and
+    /// compositor-synthesized `Repeated` events arrive without it.
+    held_key: Option<KeyEvent>,
 }
 
 /// Session scale: integer override like the bar's `OH_SHELL_SCALE` (1–4),
@@ -91,6 +111,12 @@ pub fn run() -> anyhow::Result<()> {
     let conn = Connection::connect_to_env().context("failed to connect to the Wayland display")?;
     let (globals, mut event_queue) = registry_queue_init(&conn).context("registry init failed")?;
     let qh = event_queue.handle();
+
+    // One single-threaded event loop: the Wayland queue is dispatched from
+    // a calloop `WaylandSource`, and SCTK's key repetition schedules its
+    // repeat timers on this same loop — no extra thread.
+    let mut event_loop = EventLoop::try_new().context("failed to create calloop event loop")?;
+    let loop_handle = event_loop.handle();
 
     let compositor = CompositorState::bind(&globals, &qh).context("wl_compositor unavailable")?;
     let layer_shell = LayerShell::bind(&globals, &qh).context("wlr-layer-shell unavailable")?;
@@ -112,6 +138,8 @@ pub fn run() -> anyhow::Result<()> {
         scale,
         exit: false,
         mods: input::Modifiers::default(),
+        loop_handle: loop_handle.clone(),
+        held_key: None,
     };
 
     // Unanchored overlay surface: the compositor centers it and, with
@@ -136,16 +164,21 @@ pub fn run() -> anyhow::Result<()> {
         .context("initial roundtrip failed")?;
     app.draw();
 
+    // Hand the queue to the loop: it reads events and flushes requests
+    // after every dispatch, like the bar.
+    WaylandSource::new(conn, event_queue)
+        .insert(loop_handle)
+        .map_err(|e| anyhow::anyhow!("failed to register wayland source: {e}"))?;
+
     loop {
-        event_queue.flush().context("flush failed")?;
+        // Blocks until events (or a held key's repeat timer) arrive: zero
+        // wakeups while the launcher sits open waiting for keys.
+        event_loop
+            .dispatch(None, &mut app)
+            .context("event dispatch failed")?;
         if app.exit {
             break;
         }
-        // Blocks until events arrive: zero wakeups while the launcher sits
-        // open waiting for keys.
-        event_queue
-            .blocking_dispatch(&mut app)
-            .context("event dispatch failed")?;
     }
     Ok(())
 }
@@ -213,13 +246,47 @@ impl App {
     }
 
     /// Runs the key through the input mapping and executes its action.
-    fn press_key(&mut self, event: &smithay_client_toolkit::seat::keyboard::KeyEvent) {
+    fn press_key(&mut self, event: &KeyEvent) {
+        self.held_key = Some(event.clone());
         match input::handle_key(
             &mut self.view,
             event.keysym,
             event.utf8.as_deref(),
             self.mods,
         ) {
+            Action::None => {}
+            Action::Dismiss => self.exit = true,
+            Action::Launch => self.launch_selected(),
+        }
+        self.draw();
+    }
+
+    /// Applies one synthesized repeat of an already-held key through the
+    /// repeat policy, then executes its action like a fresh press. Text is
+    /// recovered from the held-key snapshot: synthesized repeats arrive
+    /// without utf8 (SCTK computes it only for real presses, and it is the
+    /// missing utf8 that made held keys drop their repeats before).
+    fn apply_repeat(&mut self, event: &KeyEvent) {
+        if self.exit {
+            // Dismissed or launched while the key was still held: a
+            // straggler repeat tick must not act past the end of the
+            // session.
+            return;
+        }
+        let utf8 = match self.held_key.as_ref() {
+            Some(held) if held.raw_code == event.raw_code => {
+                event.utf8.clone().or_else(|| held.utf8.clone())
+            }
+            _ => event.utf8.clone(),
+        };
+        let Some(action) =
+            input::handle_repeat(&mut self.view, event.keysym, utf8.as_deref(), self.mods)
+        else {
+            // Blocked repeat (double activation/dismiss, modifier combos,
+            // inert keys): nothing changed, no repaint.
+            return;
+        };
+        match action {
             Action::None => {}
             Action::Dismiss => self.exit = true,
             Action::Launch => self.launch_selected(),
@@ -320,7 +387,10 @@ impl KeyboardHandler for App {
         _surface: &wl_surface::WlSurface,
         _serial: u32,
     ) {
-        // Focus loss dismisses the launcher (spec: on-demand overlay).
+        // Focus loss dismisses the launcher (spec: on-demand overlay) and
+        // stops every repetition (SCTK drops its pending repeat; ours goes
+        // with the held key).
+        self.held_key = None;
         self.exit = true;
     }
 
@@ -330,7 +400,7 @@ impl KeyboardHandler for App {
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
-        event: smithay_client_toolkit::seat::keyboard::KeyEvent,
+        event: KeyEvent,
     ) {
         self.press_key(&event);
     }
@@ -341,11 +411,11 @@ impl KeyboardHandler for App {
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
-        event: smithay_client_toolkit::seat::keyboard::KeyEvent,
+        event: KeyEvent,
     ) {
-        // Held keys repeat through the same mapping once a repeat source is
-        // wired; today this fires only for compositors that synthesize it.
-        self.press_key(&event);
+        // The compositor synthesizes this repeat itself (KWin ≥ 6.8 does
+        // for wl_keyboard ≥ 7 clients); apply it through the shared policy.
+        self.apply_repeat(&event);
     }
 
     fn release_key(
@@ -354,8 +424,15 @@ impl KeyboardHandler for App {
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
-        _event: smithay_client_toolkit::seat::keyboard::KeyEvent,
+        event: KeyEvent,
     ) {
+        if self
+            .held_key
+            .as_ref()
+            .is_some_and(|held| held.raw_code == event.raw_code)
+        {
+            self.held_key = None;
+        }
     }
 
     fn update_modifiers(
@@ -392,7 +469,16 @@ impl SeatHandler for App {
         // Exclusive keyboard focus is the launcher's whole interface; the
         // handle itself is dropped, events keep flowing via the queue.
         if capability == Capability::Keyboard {
-            let _ = self.seat_state.get_keyboard(qh, &seat, None);
+            // Client-side repetition on the same single-threaded calloop
+            // loop: SCTK schedules the compositor's delay/rate and cancels
+            // on release/focus loss; repeats arrive in the callback below.
+            let _ = self.seat_state.get_keyboard_with_repeat(
+                qh,
+                &seat,
+                None,
+                self.loop_handle.clone(),
+                Box::new(|app: &mut App, _keyboard, event| app.apply_repeat(&event)),
+            );
         }
     }
 
