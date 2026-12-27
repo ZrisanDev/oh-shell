@@ -16,6 +16,7 @@ use crate::audio::{self, Device};
 use crate::config::{Document, ModuleKind};
 use crate::icons::{self, IconPixmap};
 use crate::layout::{self, IslandItem, IslandLayout, TextMeasure};
+use crate::media_panel::MediaCardModel;
 use crate::media;
 use crate::menu::MenuTree;
 use crate::notifications::{Notification, Urgency};
@@ -219,6 +220,10 @@ pub struct BarLayout {
     /// F10: the audio indicator hit rects with their device, left to
     /// right (the panel they open lands in slice B).
     pub audio: Vec<(Rect, Device)>,
+    /// F11 T4: the media island's click rects — each opens the same
+    /// control center. Per-item rects (never the whole island): modules
+    /// can share an island with the clock or workspaces.
+    pub media: Vec<Rect>,
     /// F9: the notification center panel, when open.
     pub center: Option<CenterLayout>,
     /// F10: the shared audio panel, when open.
@@ -654,6 +659,7 @@ fn layout_frame(
     let mut tray_icons = Vec::new();
     let mut bell = None;
     let mut audio = Vec::new();
+    let mut media_islands = Vec::new();
     for island in &islands {
         let kinds = island_kinds(&config.document, island);
         let rect = rect_tuple(island.rect);
@@ -674,6 +680,9 @@ fn layout_frame(
                 IslandItem::Bell { rect } => bell = Some(rect_tuple(*rect)),
                 IslandItem::Audio { rect, device } => {
                     audio.push((rect_tuple(*rect), *device));
+                }
+                IslandItem::Media { rect, .. } => {
+                    media_islands.push(rect_tuple(*rect));
                 }
                 _ => {}
             }
@@ -715,6 +724,7 @@ fn layout_frame(
             tray_icons,
             bell,
             audio,
+            media: media_islands,
             center,
             audio_panel,
             popup,
@@ -1017,6 +1027,12 @@ pub fn draw_bar(
                     }
                 }
                 IslandItem::Text { rect, text, color } => {
+                    engine.draw_text(pixmap, text, rect.x * s, rect.y * s, spec, s, rgba(*color));
+                }
+                // F11 T4: the media island's text draws exactly like a
+                // plain text item; the dedicated kind only gives the bar
+                // its per-item click rect (opens the control center).
+                IslandItem::Media { rect, text, color } => {
                     engine.draw_text(pixmap, text, rect.x * s, rect.y * s, spec, s, rgba(*color));
                 }
                 IslandItem::Bell { rect } => {
@@ -2232,15 +2248,24 @@ pub fn center_surface_height(row_count: usize) -> u32 {
 /// narrower canvas (three control rows vs six history rows).
 const AUDIO_PANEL_W: f32 = 320.0;
 /// Fixed panel height: header + volume row + two mute rows + the always
-/// reserved status line, with the section gaps. Fixed on purpose: a
-/// write-failure line must never resize the surface mid-failure.
-const AUDIO_PANEL_H: f32 = 186.0;
+/// reserved status line + the media card, with the section gaps. Fixed on
+/// purpose: a write-failure line must never resize the surface
+/// mid-failure, and T4's card reserves its geometry the same way — the
+/// card's PRESENCE varies with the displayed player, the surface never
+/// does.
+const AUDIO_PANEL_H: f32 = 290.0;
 const AUDIO_ROW_H: f32 = 30.0;
 const AUDIO_SLIDER_ROW_H: f32 = 32.0;
 const AUDIO_SLIDER_HANDLE_R: f32 = 7.0;
 /// Percentage label column at the volume row's right end.
 const AUDIO_PCT_W: f32 = 40.0;
 const AUDIO_STATUS_H: f32 = 18.0;
+/// F11 T4: the media card — artwork square + title/artists column, then
+/// the three transport buttons (previous · play/pause · next).
+const MEDIA_ART: f32 = 56.0;
+const MEDIA_BTN_W: f32 = 64.0;
+const MEDIA_BTN_H: f32 = 30.0;
+const MEDIA_BTN_GAP: f32 = 16.0;
 
 /// F10: the shared audio panel model, present while it is open. The audio
 /// state itself travels in [`BarModel::audio`]; this carries the panel's
@@ -2255,6 +2280,15 @@ pub struct AudioPanelModel {
     /// backend emits after the failure clears it, so it never outlives
     /// its cause.
     pub status: Option<String>,
+    /// F11 T4 (verification): the media card's transport-failure line.
+    /// Separate state from [`Self::status`]: when present it takes the
+    /// reserved row (the newest transport outcome wins), and media state
+    /// events clear only this one — never the audio line.
+    pub media_status: Option<String>,
+    /// F11 T4: the media card exactly as this frame renders it — the
+    /// player snapshot commands target (identity + owner verbatim, L6)
+    /// plus whatever artwork has loaded. `None` = the placeholder draws.
+    pub media: Option<MediaCardModel>,
 }
 
 /// F10: the audio panel's geometry, laid out exactly like the
@@ -2278,6 +2312,15 @@ pub struct AudioPanelLayout {
     pub mute_mic_switch: Rect,
     /// Write-failure status line (always reserved; empty draws nothing).
     pub status: Rect,
+    /// F11 T4: the media card — artwork square, title/artists column and
+    /// the three transport buttons. Reserved unconditionally (fixed
+    /// surface), drawn live only while a card is displayed.
+    pub artwork: Rect,
+    pub media_title: Rect,
+    pub media_artists: Rect,
+    pub btn_previous: Rect,
+    pub btn_play: Rect,
+    pub btn_next: Rect,
 }
 
 /// What a pointer press inside the audio panel means (pure, testable).
@@ -2286,6 +2329,10 @@ pub enum AudioPanelHit {
     Slider,
     MuteOutput,
     MuteMic,
+    /// F11 T4: the media card's transport buttons.
+    MediaPrevious,
+    MediaPlayPause,
+    MediaNext,
     None,
 }
 
@@ -2302,6 +2349,17 @@ pub fn audio_panel_hit(layout: &AudioPanelLayout, x: f32, y: f32) -> AudioPanelH
     }
     if rect_contains(layout.mute_mic, x, y) {
         return AudioPanelHit::MuteMic;
+    }
+    // F11 T4: the card's buttons; artwork, title and artists are
+    // display-only.
+    if rect_contains(layout.btn_previous, x, y) {
+        return AudioPanelHit::MediaPrevious;
+    }
+    if rect_contains(layout.btn_play, x, y) {
+        return AudioPanelHit::MediaPlayPause;
+    }
+    if rect_contains(layout.btn_next, x, y) {
+        return AudioPanelHit::MediaNext;
     }
     AudioPanelHit::None
 }
@@ -2354,6 +2412,25 @@ pub fn layout_audio_panel(bounds: (f32, f32)) -> AudioPanelLayout {
     // reconfigure mid-failure); empty draws nothing.
     let status = (px, y_cursor + 6.0, inner_w, AUDIO_STATUS_H);
 
+    // F11 T4: the media card, reserved like the status line — fixed
+    // geometry the card's presence cannot change (the F10 convention).
+    y_cursor += AUDIO_STATUS_H + PANEL_SECTION_GAP;
+    let artwork = (px, y_cursor, MEDIA_ART, MEDIA_ART);
+    let media_text_w = inner_w - MEDIA_ART - 10.0;
+    let media_title = (px + MEDIA_ART + 10.0, y_cursor + 4.0, media_text_w, 20.0);
+    let media_artists = (px + MEDIA_ART + 10.0, y_cursor + 28.0, media_text_w, 20.0);
+    y_cursor += MEDIA_ART + 6.0;
+    let btn_total = MEDIA_BTN_W * 3.0 + MEDIA_BTN_GAP * 2.0;
+    let btn_x = px + (inner_w - btn_total) / 2.0;
+    let btn_previous = (btn_x, y_cursor, MEDIA_BTN_W, MEDIA_BTN_H);
+    let btn_play = (btn_x + MEDIA_BTN_W + MEDIA_BTN_GAP, y_cursor, MEDIA_BTN_W, MEDIA_BTN_H);
+    let btn_next = (
+        btn_x + (MEDIA_BTN_W + MEDIA_BTN_GAP) * 2.0,
+        y_cursor,
+        MEDIA_BTN_W,
+        MEDIA_BTN_H,
+    );
+
     AudioPanelLayout {
         rect: (x, y, width, AUDIO_PANEL_H),
         title,
@@ -2364,6 +2441,12 @@ pub fn layout_audio_panel(bounds: (f32, f32)) -> AudioPanelLayout {
         mute_mic,
         mute_mic_switch,
         status,
+        artwork,
+        media_title,
+        media_artists,
+        btn_previous,
+        btn_play,
+        btn_next,
     }
 }
 
@@ -2477,9 +2560,12 @@ fn draw_audio_panel(
         s,
     );
 
-    // Transient write-failure line (cleared by the forced resync
+    // Transient failure line: the MEDIA transport line takes the row
+    // when present (the newest outcome wins — verification), otherwise
+    // the F10 audio write-failure line (cleared by the forced resync
     // snapshot the backend emits after the failure).
-    if let Some(status) = &panel.status {
+    let status_line = panel.media_status.as_ref().or(panel.status.as_ref());
+    if let Some(status) = status_line {
         engine.draw_text(
             pixmap,
             status,
@@ -2490,6 +2576,212 @@ fn draw_audio_panel(
             rgba(theme.urgent),
         );
     }
+
+    // F11 T4: the media card. The geometry is reserved unconditionally
+    // (the F10 fixed-surface convention); live content draws only while
+    // a player is displayed — an idle card says so in one dimmed line and
+    // dimmed buttons (no claim, never an invented state).
+    match &panel.media {
+        Some(card) => {
+            // Artwork: the decoded image scaled into the square (a
+            // shared Arc — the pixels are never copied per frame), or a
+            // dimmed note while nothing has loaded (fallback, S3).
+            let (ax, ay, aw, ah) = layout.artwork;
+            match &card.art {
+                Some(art) => draw_icon(pixmap, art, layout::Rect::new(ax, ay, aw, ah), s),
+                None => draw_note_placeholder(pixmap, ax, ay, aw, ah, dimmed(theme.fg), s),
+            }
+            // Title + artists, fitted to the MEASURED text column (the
+            // verification round: the 40-char bound bounds the STRING,
+            // not the DRAWN width — same class as the L9 island finding).
+            // The fit runs against the same engine the line draws with,
+            // so the drawn width cannot exceed the column for ANY font.
+            // An empty artists line draws nothing, and a line too narrow
+            // for even the ellipsis draws nothing (no overflow, no
+            // invented text).
+            let mut measure = RenderMeasure { engine: &mut *engine, spec, scale: 1.0 };
+            let title = crate::media_ui::fit_to_width(
+                &card.title,
+                layout.media_title.2,
+                theme.text.size,
+                &mut measure,
+            );
+            let artists = crate::media_ui::fit_to_width(
+                &card.artists,
+                layout.media_artists.2,
+                theme.text.size,
+                &mut measure,
+            );
+            drop(measure);
+            let title_color = rgba(theme.fg);
+            if let Some(title) = title {
+                engine.draw_text(
+                    pixmap,
+                    &title,
+                    layout.media_title.0 * s,
+                    (layout.media_title.1 + (layout.media_title.3 - spec.line_height) / 2.0) * s,
+                    spec,
+                    s,
+                    title_color,
+                );
+            }
+            if let Some(artists) = artists.filter(|line| !line.is_empty()) {
+                engine.draw_text(
+                    pixmap,
+                    &artists,
+                    layout.media_artists.0 * s,
+                    (layout.media_artists.1
+                        + (layout.media_artists.3 - spec.line_height) / 2.0)
+                        * s,
+                    spec,
+                    s,
+                    dimmed(theme.fg),
+                );
+            }
+            // Transport: previous · play/pause · next. A capability the
+            // player does not advertise draws dimmed; the press is inert
+            // on the Shell side. Playing pauses (pause glyph), paused
+            // plays (play glyph).
+            draw_media_button(
+                pixmap,
+                layout.btn_previous,
+                card.can_go_previous,
+                MediaGlyph::Previous,
+                theme,
+                s,
+            );
+            let glyph = if card.status == crate::media::PlaybackStatus::Playing {
+                MediaGlyph::Pause
+            } else {
+                MediaGlyph::Play
+            };
+            let enabled = match glyph {
+                MediaGlyph::Pause => card.can_pause,
+                _ => card.can_play,
+            };
+            draw_media_button(pixmap, layout.btn_play, enabled, glyph, theme, s);
+            draw_media_button(
+                pixmap,
+                layout.btn_next,
+                card.can_go_next,
+                MediaGlyph::Next,
+                theme,
+                s,
+            );
+        }
+        None => {
+            let (ax, ay, _, ah) = layout.artwork;
+            engine.draw_text(
+                pixmap,
+                "Sin reproducción activa",
+                ax * s,
+                (ay + (ah - spec.line_height) / 2.0) * s,
+                spec,
+                s,
+                dimmed(theme.fg),
+            );
+            for rect in [layout.btn_previous, layout.btn_play, layout.btn_next] {
+                draw_media_button(pixmap, rect, false, MediaGlyph::Play, theme, s);
+            }
+        }
+    }
+}
+
+/// One transport glyph of the media card.
+#[derive(Clone, Copy)]
+enum MediaGlyph {
+    Play,
+    Pause,
+    Previous,
+    Next,
+}
+
+/// One media button: a rounded chip with the glyph centered. Disabled
+/// buttons draw dimmed (the same no-claim convention as the mute rows).
+fn draw_media_button(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    enabled: bool,
+    glyph: MediaGlyph,
+    theme: &Theme,
+    s: f32,
+) {
+    let (x, y, w, h) = rect;
+    let bg = if enabled { rgba(theme.hover) } else { dimmed(theme.hover) };
+    fill_rounded(pixmap, x * s, y * s, w * s, h * s, (h / 2.0) * s, bg);
+    let color = if enabled { rgba(theme.fg) } else { dimmed(theme.fg) };
+    let cx = (x + w / 2.0) * s;
+    let cy = (y + h / 2.0) * s;
+    match glyph {
+        MediaGlyph::Play => draw_play_glyph(pixmap, cx, cy, s, color),
+        MediaGlyph::Pause => draw_pause_glyph(pixmap, cx, cy, s, color),
+        MediaGlyph::Previous => draw_previous_glyph(pixmap, cx, cy, s, color),
+        MediaGlyph::Next => draw_next_glyph(pixmap, cx, cy, s, color),
+    }
+}
+
+fn draw_play_glyph(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    let r = 8.0 * s;
+    fill_triangle(pixmap, [(cx - r * 0.6, cy - r), (cx - r * 0.6, cy + r), (cx + r, cy)], color);
+}
+
+fn draw_pause_glyph(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    let r = 7.0 * s;
+    let w = 4.0 * s;
+    fill_rounded(pixmap, cx - r, cy - r, w, 2.0 * r, 1.5 * s, color);
+    fill_rounded(pixmap, cx + r - w, cy - r, w, 2.0 * r, 1.5 * s, color);
+}
+
+fn draw_previous_glyph(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    let r = 8.0 * s;
+    let bar_w = 3.0 * s;
+    fill_rounded(pixmap, cx - r, cy - r, bar_w, 2.0 * r, 1.5 * s, color);
+    fill_triangle(
+        pixmap,
+        [
+            (cx - r + bar_w + 1.0 * s, cy),
+            (cx + r, cy - r),
+            (cx + r, cy + r),
+        ],
+        color,
+    );
+}
+
+fn draw_next_glyph(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    let r = 8.0 * s;
+    let bar_w = 3.0 * s;
+    fill_rounded(pixmap, cx + r - bar_w, cy - r, bar_w, 2.0 * r, 1.5 * s, color);
+    fill_triangle(
+        pixmap,
+        [
+            (cx + r - bar_w - 1.0 * s, cy),
+            (cx - r, cy - r),
+            (cx - r, cy + r),
+        ],
+        color,
+    );
+}
+
+/// Dimmed note placeholder in the artwork square while nothing has
+/// loaded for the displayed source (the S3 fallback — the card never
+/// shows a stale or invented image).
+fn draw_note_placeholder(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [u8; 4],
+    s: f32,
+) {
+    let head_r = 6.0 * s;
+    let cx = x + w / 2.0 - 4.0 * s;
+    let cy = y + h / 2.0 + 5.0 * s;
+    fill_circle(pixmap, cx, cy, head_r, color);
+    let stem_x = cx + head_r - 1.5 * s;
+    let stem_y = y + h / 2.0 - 14.0 * s;
+    fill_rounded(pixmap, stem_x, stem_y, 3.0 * s, (cy - stem_y) + head_r, 1.5 * s, color);
+    fill_rounded(pixmap, stem_x, stem_y, 12.0 * s, 3.0 * s, 1.5 * s, color);
 }
 
 /// One mute row: label + switch. `muted: None` (unknown) draws the
@@ -3409,6 +3701,314 @@ mod tests {
     }
 
     #[test]
+    fn media_card_geometry_hit_tests_and_reserved_surface() {
+        // F11 T4: the card's reserved geometry sits below the status line,
+        // inside the panel's fixed rect — the card's PRESENCE varies with
+        // the displayed player, the surface never does (F10 convention).
+        let layout = layout_audio_panel((1440.0, 40.0));
+        for rect in [
+            layout.artwork,
+            layout.media_title,
+            layout.media_artists,
+            layout.btn_previous,
+            layout.btn_play,
+            layout.btn_next,
+        ] {
+            let (x, y, w, h) = rect;
+            assert!(
+                x >= layout.rect.0 && x + w <= layout.rect.0 + layout.rect.2,
+                "card column inside the panel"
+            );
+            assert!(
+                y >= layout.status.1 + AUDIO_STATUS_H,
+                "card sits below the reserved status line"
+            );
+            assert!(y + h <= layout.rect.1 + layout.rect.3, "card inside the fixed height");
+        }
+        // Three distinct buttons on one row.
+        assert_eq!(layout.btn_previous.1, layout.btn_play.1);
+        assert_eq!(layout.btn_play.1, layout.btn_next.1);
+        assert_ne!(layout.btn_previous, layout.btn_play);
+        assert_ne!(layout.btn_play, layout.btn_next);
+
+        // Hit tests: the three buttons hit; artwork, title and artists
+        // are display-only.
+        let (px, py) = at(layout.btn_previous, 8.0, 8.0);
+        assert_eq!(audio_panel_hit(&layout, px as f32, py as f32), AudioPanelHit::MediaPrevious);
+        let (px, py) = at(layout.btn_play, 8.0, 8.0);
+        assert_eq!(
+            audio_panel_hit(&layout, px as f32, py as f32),
+            AudioPanelHit::MediaPlayPause
+        );
+        let (px, py) = at(layout.btn_next, 8.0, 8.0);
+        assert_eq!(audio_panel_hit(&layout, px as f32, py as f32), AudioPanelHit::MediaNext);
+        let (ax, ay) = at(layout.artwork, 20.0, 20.0);
+        assert_eq!(
+            audio_panel_hit(&layout, ax as f32, ay as f32),
+            AudioPanelHit::None,
+            "the artwork square is display-only"
+        );
+        let (tx, ty) = at(layout.media_title, 4.0, 8.0);
+        assert_eq!(
+            audio_panel_hit(&layout, tx as f32, ty as f32),
+            AudioPanelHit::None,
+            "the title line is display-only"
+        );
+    }
+
+    /// Counts pixels of one (r,g,b) triple inside a logical rect.
+    fn ink_in(pixmap: &Pixmap, rect: Rect, rgb: [u8; 3]) -> usize {
+        let (x, y, w, h) = rect;
+        (x as u32..(x + w) as u32)
+            .flat_map(|px| (y as u32..(y + h) as u32).map(move |py| (px, py)))
+            .filter(|(px, py)| {
+                pixmap.pixel(*px, *py).is_some_and(|p| {
+                    [p.red(), p.green(), p.blue()] == rgb && p.alpha() > 0
+                })
+            })
+            .count()
+    }
+
+    /// Counts pixels that differ from the panel background inside a
+    /// logical rect (text and dimmed glyphs blend over the pill, so an
+    /// exact triple would never match — the same predicate the status
+    /// line test uses).
+    fn any_ink(pixmap: &Pixmap, rect: Rect, bg: [u8; 3]) -> usize {
+        let (x, y, w, h) = rect;
+        (x as u32..(x + w) as u32)
+            .flat_map(|px| (y as u32..(y + h) as u32).map(move |py| (px, py)))
+            .filter(|(px, py)| {
+                pixmap
+                    .pixel(*px, *py)
+                    .is_some_and(|p| [p.red(), p.green(), p.blue()] != bg)
+            })
+            .count()
+    }
+
+    fn media_card() -> crate::media_panel::MediaCardModel {
+        let mut art = Pixmap::new(8, 8).expect("pixmap");
+        art.data_mut().fill(255);
+        crate::media_panel::MediaCardModel {
+            identity: "spotify".into(),
+            owner: ":1.42".into(),
+            status: crate::media::PlaybackStatus::Playing,
+            title: "Song".into(),
+            artists: "Artist".into(),
+            art_url: "https://cdn.example/cover.png".into(),
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+            art: Some(std::sync::Arc::new(art)),
+        }
+    }
+
+    #[test]
+    fn media_card_draws_artwork_controls_and_the_placeholder() {
+        let theme = config().theme;
+        let fg = rgba(theme.fg);
+        let fg3 = [fg[0], fg[1], fg[2]];
+        let bg = rgba(theme.bg);
+        let bg3 = [bg[0], bg[1], bg[2]];
+
+        // A displayed card draws its artwork, both text lines and every
+        // enabled glyph in the card's reserved rects.
+        let (pixmap, layout) = draw_audio_panel_of(
+            live(),
+            AudioPanelModel { slider_drag: None, status: None, media_status: None, media: Some(media_card()) },
+            false,
+        );
+        let panel = layout.audio_panel.expect("panel");
+        assert!(ink_in(&pixmap, panel.artwork, [255, 255, 255]) > 0, "decoded artwork draws");
+        assert!(any_ink(&pixmap, panel.media_title, bg3) > 0, "title draws");
+        assert!(any_ink(&pixmap, panel.media_artists, bg3) > 0, "artists draw dimmed");
+        for rect in [panel.btn_previous, panel.btn_play, panel.btn_next] {
+            assert!(ink_in(&pixmap, rect, fg3) > 0, "enabled glyph draws");
+        }
+
+        // The same card with nothing loaded: ink in the square WITHOUT
+        // the decoded image — the dimmed note placeholder — never a
+        // stale or invented image (S3).
+        let fallback = crate::media_panel::MediaCardModel { art: None, ..media_card() };
+        let (pixmap, layout) = draw_audio_panel_of(
+            live(),
+            AudioPanelModel { slider_drag: None, status: None, media_status: None, media: Some(fallback) },
+            false,
+        );
+        let panel = layout.audio_panel.expect("panel");
+        assert_eq!(
+            ink_in(&pixmap, panel.artwork, [255, 255, 255]),
+            0,
+            "no decoded image may appear"
+        );
+        assert!(any_ink(&pixmap, panel.artwork, bg3) > 0, "the placeholder note draws");
+
+        // A capability the player does not advertise draws a dimmed glyph
+        // (no full-bright claim) on its chip.
+        let mut limited = media_card();
+        limited.can_go_previous = false;
+        let (pixmap, layout) = draw_audio_panel_of(
+            live(),
+            AudioPanelModel { slider_drag: None, status: None, media_status: None, media: Some(limited) },
+            false,
+        );
+        let panel = layout.audio_panel.expect("panel");
+        assert_eq!(
+            ink_in(&pixmap, panel.btn_previous, fg3),
+            0,
+            "a missing capability never draws the full-bright glyph"
+        );
+        assert!(any_ink(&pixmap, panel.btn_previous, bg3) > 0, "the chip still draws, dimmed");
+
+        // No card: the dimmed placeholder line draws where the artwork
+        // would be; buttons draw dimmed chips with no full-bright glyph.
+        let (pixmap, layout) =
+            draw_audio_panel_of(live(), AudioPanelModel { slider_drag: None, status: None, media_status: None, media: None }, false);
+        let panel = layout.audio_panel.expect("panel");
+        assert!(
+            any_ink(&pixmap, panel.artwork, bg3) > 0,
+            "the «Sin reproducción activa» line draws"
+        );
+        for rect in [panel.btn_previous, panel.btn_play, panel.btn_next] {
+            assert_eq!(ink_in(&pixmap, rect, fg3), 0, "idle buttons claim nothing");
+        }
+    }
+
+    #[test]
+    fn media_status_line_takes_the_row_over_the_audio_line() {
+        // Verification: the single reserved row shows whichever transport
+        // outcome failed MOST RECENTLY — with both lines set the drawn
+        // row is exactly the media line's (the audio line was replaced,
+        // never mixed), and the audio line still draws when alone.
+        let row_pixels = |panel_model: AudioPanelModel| -> Vec<u8> {
+            let (pixmap, layout) = draw_audio_panel_of(live(), panel_model, false);
+            let (sx, sy, sw, sh) = layout.audio_panel.expect("panel").status;
+            let mut bytes = Vec::new();
+            for y in sy as u32..(sy + sh) as u32 {
+                for x in sx as u32..(sx + sw) as u32 {
+                    if let Some(p) = pixmap.pixel(x, y) {
+                        bytes.extend_from_slice(&[p.red(), p.green(), p.blue(), p.alpha()]);
+                    }
+                }
+            }
+            bytes
+        };
+        let media_only = AudioPanelModel {
+            slider_drag: None,
+            status: None,
+            media_status: Some("media failed".into()),
+            media: None,
+        };
+        let both = AudioPanelModel {
+            slider_drag: None,
+            status: Some("audio failed".into()),
+            media_status: Some("media failed".into()),
+            media: None,
+        };
+        let audio_only = AudioPanelModel {
+            slider_drag: None,
+            status: Some("audio failed".into()),
+            media_status: None,
+            media: None,
+        };
+        let empty = AudioPanelModel { slider_drag: None, status: None, media_status: None, media: None };
+        assert_eq!(
+            row_pixels(both.clone()),
+            row_pixels(media_only),
+            "with both lines set the row IS the media line"
+        );
+        assert_ne!(
+            row_pixels(both),
+            row_pixels(audio_only.clone()),
+            "the row is not the audio line when the media line is present"
+        );
+        assert_ne!(row_pixels(audio_only), row_pixels(empty), "the audio line still draws when alone");
+    }
+
+    #[test]
+    fn media_card_texts_fit_the_measured_column() {
+        // Verification: the 40-char bound bounds the STRING, not the
+        // DRAWN width (the L9 island finding, same class). The card's
+        // text column ends at the panel's inner right edge — a wide
+        // title or artists line must be fitted to the MEASURED column,
+        // never overflow it. The predicate diffs against a CONTROL
+        // frame drawn with empty texts: any pixel that changes when the
+        // texts are added, right of the column edge, is text ink (this
+        // isolates the text from the pill background, border and the
+        // transparent canvas alike).
+        let bg = rgba(config().theme.bg);
+        let bg3 = [bg[0], bg[1], bg[2]];
+        let panel_of = |texts: (String, String)| {
+            let mut card = media_card();
+            card.title = texts.0;
+            card.artists = texts.1;
+            draw_audio_panel_of(
+                live(),
+                AudioPanelModel {
+                    slider_drag: None,
+                    status: None,
+                    media_status: None,
+                    media: Some(card),
+                },
+                false,
+            )
+        };
+        let (text_pixmap, layout) = panel_of(("M".repeat(40), "M".repeat(40)));
+        let (control_pixmap, _) = panel_of((String::new(), String::new()));
+        let panel = layout.audio_panel.expect("panel");
+        // The fitted lines still draw inside the column.
+        assert!(any_ink(&text_pixmap, panel.media_title, bg3) > 0, "the fitted title draws");
+        assert!(any_ink(&text_pixmap, panel.media_artists, bg3) > 0, "the fitted artists draw");
+        let right_edge = (panel.media_title.0 + panel.media_title.2) as u32;
+        for (row, rect) in [
+            ("title", panel.media_title),
+            ("artists", panel.media_artists),
+        ] {
+            for y in rect.1 as u32..(rect.1 + rect.3) as u32 {
+                for x in (right_edge + 2)..(right_edge + 100).min(text_pixmap.width()) {
+                    let tp = text_pixmap.pixel(x, y);
+                    let cp = control_pixmap.pixel(x, y);
+                    assert!(
+                        tp == cp,
+                        "{row} text overflows the measured column at {x},{y} (text {tp:?} vs control {cp:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn media_island_gives_the_bar_a_per_item_click_rect() {
+        // F11 T4: the media item lands in BarLayout::media — the control
+        // center opener. Per-item rects, never the whole island: modules
+        // can share an island with the clock or workspaces.
+        let config = config();
+        let mut engine = TextEngine::new();
+        let mut playing = test_model();
+        playing.media = vec![media::PlayerState {
+            identity: "spotify".into(),
+            status: media::PlaybackStatus::Playing,
+            track: media::TrackMeta { title: "Song".into(), ..Default::default() },
+            ..Default::default()
+        }];
+        let (islands, hit) = layout_frame(800.0, &mut engine, &playing, &config);
+        let island = islands
+            .iter()
+            .find(|i| i.modules == vec!["media"])
+            .expect("playing player shows the island");
+        let IslandItem::Media { rect, .. } = &island.items[0] else {
+            panic!("expected the media item");
+        };
+        assert_eq!(hit.media.len(), 1);
+        let r = hit.media[0];
+        assert_eq!((r.0, r.1, r.2, r.3), (rect.x, rect.y, rect.width, rect.height));
+
+        // Idle bar: no island, no click rect (nothing opens).
+        let (_, idle_hit) = layout_frame(800.0, &mut engine, &test_model(), &config);
+        assert!(idle_hit.media.is_empty());
+    }
+
+    #[test]
     fn audio_panel_disabled_rows_carry_no_state() {
         // Unavailable output: slider and row disabled, no value, no claim.
         assert_eq!(slider_display(false, Some(0.5), None), (false, None));
@@ -3452,7 +4052,7 @@ mod tests {
         s.output.muted = true;
         let (pixmap, layout) = draw_audio_panel_of(
             s,
-            AudioPanelModel { slider_drag: None, status: None },
+            AudioPanelModel { slider_drag: None, status: None, media_status: None, media: None },
             false,
         );
         let panel = layout.audio_panel.expect("open panel gets a layout");
@@ -3468,7 +4068,7 @@ mod tests {
         gone.output = audio::DeviceState::default();
         let (pixmap, layout) = draw_audio_panel_of(
             gone,
-            AudioPanelModel { slider_drag: None, status: None },
+            AudioPanelModel { slider_drag: None, status: None, media_status: None, media: None },
             false,
         );
         let panel = layout.audio_panel.expect("panel");
@@ -3484,7 +4084,7 @@ mod tests {
         s.mic.muted = true;
         let (pixmap, layout) = draw_audio_panel_of(
             s,
-            AudioPanelModel { slider_drag: None, status: None },
+            AudioPanelModel { slider_drag: None, status: None, media_status: None, media: None },
             true,
         );
         let panel = layout.audio_panel.expect("panel");
@@ -3516,6 +4116,8 @@ mod tests {
         model.audio_panel = Some(AudioPanelModel {
             slider_drag: None,
             status: Some("No se pudo aplicar a salida: boom".into()),
+            media_status: None,
+            media: None,
         });
         let mut pixmap = Pixmap::new(1440, audio_panel_surface_height(40)).expect("pixmap");
         let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
@@ -3975,8 +4577,8 @@ mod tests {
             .iter()
             .find(|i| i.modules == vec!["media"])
             .expect("playing player shows the media island");
-        let IslandItem::Text { text, .. } = &island.items[0] else {
-            panic!("expected the track text");
+        let IslandItem::Media { text, .. } = &island.items[0] else {
+            panic!("expected the media item");
         };
         // BLOCK (review): the 400px fixture strip cannot hold the full
         // track text next to the other islands — the island must be FITTED

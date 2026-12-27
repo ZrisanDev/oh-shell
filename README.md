@@ -82,18 +82,47 @@ modules = ["notifications", "audio", "tray"]
 ```
 
 If the event stream dies, the chips keep the last state — revival is
-on-demand, never a retry loop. Both chips open one shared panel on their
-bar (it replaces the notification center, the popout or the settings
-panel there): a volume slider for the default output and mute switches
-for output and microphone.
+on-demand, never a retry loop. Both chips — and the media island — open
+one shared Control Center panel on their bar (it replaces the
+notification center, the popout or the settings panel there): a media
+card with cover art and transport controls above a volume slider for
+the default output and mute switches for output and microphone. The
+panel works even with no audio stack at all: the volume and mute rows
+draw disabled while the media card keeps working over MPRIS alone.
 
 | Action | Result |
 |--------|--------|
-| Click either chip | Opens the panel (one refresh; revival of a lost stream happens here, never by polling) |
+| Click either chip, or the media island | Opens the panel (one refresh; revival of a lost stream happens here, never by polling) |
 | Volume slider | Follows the pointer live; commits exactly **one** command when the drag ends — unless a snapshot made the output unavailable mid-drag, in which case the pending value is cancelled (never a retry) |
 | **Silenciar salida / micrófono** | Toggles mute for that device |
 | Unavailable device | Controls draw disabled and consume the press; never a retry |
 | Write failure | A transient status line in the panel; the next snapshot clears it |
+| Media card: **⏮ ▶ ⏭** | Previous / play-pause / next for the displayed player; a control the player does not advertise (`Can*` flags) draws dimmed and ignores presses |
+| Media card while paused | Shows the paused track; play-pause resumes it |
+| Nothing playing | The card shows a dimmed «Sin reproducción activa» line — no invented state |
+| Failed transport command | The card's status line shows why; the next player state event clears it |
+
+The card always commands the exact player it displays: identity and bus
+owner travel with the click, and a player that was replaced in the
+meantime rejects the command instead of the replacement silently
+obeying a click meant for its predecessor.
+
+#### Cover art & privacy
+
+Cover art loads only while the panel is open — one request per distinct
+source, superseded on track change and cancelled on close; nothing
+loads for a closed panel, and a failed or missing cover falls back to a
+dimmed note placeholder. Sources follow a strict default policy with no
+configuration surface:
+
+| Rule | Behavior |
+|--------|----------|
+| Allowed sources | Local files (`file://`) and HTTPS — nothing else |
+| Plain HTTP and other schemes | Rejected before any network traffic |
+| Private/special address ranges | Blocked — loopback, LAN, link-local, and every embedded-IPv4 family, so a "cover" URL can never probe your network (DNS rebinding is screened at every hop) |
+| Redirects | Each hop re-classified and re-screened; a redirect can never downgrade to HTTP, carry credentials, or exceed three hops |
+| Bounds | 4 MiB transfer, 4096 px / 4 M pixels decoded, 10 s total — enforced before decode, from the image header |
+| System store / proxies | Not used — a bundled CA set, no ambient proxy or cookies |
 
 Opening the panel forces one `wpctl` refresh (the single on-demand data
 load; closing releases the panel's surface back to the bar). While the
@@ -111,8 +140,8 @@ actively playing, discovered over MPRIS (D-Bus) — Spotify, Firefox,
 mpv, and any compatible player. It exists **only while something plays**:
 when playback stops, the island disappears completely and the bar looks
 exactly like it did before — no reserved space, ever. Paused players are
-tracked internally for the Control Center's playback panel (upcoming);
-they take no space in the bar.
+tracked internally for the Control Center's media card, which shows the
+paused track with its controls.
 
 Updates are event-driven — one blocking D-Bus subscription, no polling —
 and the backend exists exactly while a slot composes the module: the
@@ -137,9 +166,11 @@ modules = ["media"]
 | Bus dies mid-playback | The island clears immediately (a stale song must not keep "playing"); it returns when the backend reconnects and re-proves playback |
 | Multiple monitors | Same island on every bar (global state, like the clock) |
 | Live reload | Adding/removing `[module.media]` spawns/stops the backend in place — no restart |
+| Click | Opens the same Control Center panel as the audio chips — media card, volume and mutes in one place |
 
-Playback controls, cover art, and the Control Center player arrive in
-the next slices (S3/S4); the island itself stays read-only for now.
+The island itself stays read-only; transport controls live in the
+Control Center panel (see the audio section above, including the cover
+art privacy rules).
 
 ### Notification center
 

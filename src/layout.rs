@@ -192,6 +192,15 @@ pub enum IslandItem {
     /// F10: one audio indicator chip (speaker or mic); the renderer draws
     /// the live glyph from the bar model's audio snapshot.
     Audio { rect: Rect, device: Device },
+    /// F11 T4: one media-island text item. Its own kind so the renderer
+    /// can hand the bar a per-item click rect (opens the control center):
+    /// modules can share an island, and a shared island's other items
+    /// (clock, workspaces) must never inherit the media click.
+    Media {
+        rect: Rect,
+        text: String,
+        color: Rgba,
+    },
     /// One tray icon slot. `key` identifies the SNI item so the renderer can
     /// resolve its icon and the bar can route clicks back to it.
     Icon {
@@ -217,6 +226,11 @@ impl IslandItem {
             Self::Audio { rect, device } => Self::Audio {
                 rect: rect.translated(dx, dy),
                 device,
+            },
+            Self::Media { rect, text, color } => Self::Media {
+                rect: rect.translated(dx, dy),
+                text,
+                color,
             },
             Self::Text { rect, text, color } => Self::Text {
                 rect: rect.translated(dx, dy),
@@ -1253,8 +1267,8 @@ mod tests {
             "media takes its slotted position (tray empty in this fixture)"
         );
         let island = islands.iter().find(|i| i.modules == vec!["media"]).expect("media island");
-        let IslandItem::Text { text, .. } = &island.items[0] else {
-            panic!("expected the track text");
+        let IslandItem::Media { text, .. } = &island.items[0] else {
+            panic!("expected the media item");
         };
         assert_eq!(text, "Fake Song · Fake Artist");
     }
@@ -1341,8 +1355,8 @@ mod tests {
         let islands = layout_bar(&default_document().expect("doc"), &theme, &s, 1600.0, &mut wide)
             .expect("layout");
         let media = islands.iter().find(|i| i.modules == vec!["media"]).expect("media island");
-        let IslandItem::Text { text, .. } = &media.items[0] else {
-            panic!("expected the track text");
+        let IslandItem::Media { text, .. } = &media.items[0] else {
+            panic!("expected the media item");
         };
         assert_eq!(text, "Fake Song · Fake Artist");
         assert!(media.rect.right() <= 1600.0);
@@ -1360,8 +1374,8 @@ mod tests {
             );
         }
         let media_narrow = narrow.iter().find(|i| i.modules == vec!["media"]).expect("still fits");
-        let IslandItem::Text { text, .. } = &media_narrow.items[0] else {
-            panic!("expected the fitted text");
+        let IslandItem::Media { text, .. } = &media_narrow.items[0] else {
+            panic!("expected the fitted media item");
         };
         assert!(text.ends_with('…'), "refitted text is marked: {text}");
         assert!(media_narrow.rect.width < media.rect.width, "narrower than the wide bar's island");
@@ -1415,13 +1429,13 @@ mod tests {
         let islands = layout_bar(&doc, &theme, &s, 100.0, &mut measure).expect("layout");
         assert_eq!(islands.len(), 1, "the mixed island survives the refit");
         assert_eq!(islands[0].modules, vec!["notif", "media"], "media fits only once-only");
-        let IslandItem::Text { text, .. } = islands[0]
+        let IslandItem::Media { text, .. } = islands[0]
             .items
             .iter()
-            .find(|item| matches!(item, IslandItem::Text { .. }))
-            .expect("track text")
+            .find(|item| matches!(item, IslandItem::Media { .. }))
+            .expect("media item")
         else {
-            panic!("expected the fitted track text");
+            panic!("expected the fitted media item");
         };
         assert_eq!(text, "S…");
         assert_eq!(islands[0].rect.width, 92.0);
@@ -1432,13 +1446,13 @@ mod tests {
         // would fit only 7 kept chars — a visibly shorter text.
         let islands = layout_bar(&doc, &theme, &s, 200.0, &mut measure).expect("layout");
         assert_eq!(islands.len(), 1);
-        let IslandItem::Text { text, .. } = islands[0]
+        let IslandItem::Media { text, .. } = islands[0]
             .items
             .iter()
-            .find(|item| matches!(item, IslandItem::Text { .. }))
-            .expect("track text")
+            .find(|item| matches!(item, IslandItem::Media { .. }))
+            .expect("media item")
         else {
-            panic!("expected the fitted track text");
+            panic!("expected the fitted media item");
         };
         assert_eq!(text, "Song · Arti…", "the longest text the strip actually holds");
         assert_eq!(islands[0].rect.width, 192.0, "exact once-only width");
@@ -1489,8 +1503,8 @@ mod tests {
         }];
         let theme = default_theme().expect("theme");
         let content = module.content(&s, &theme, &mut measure(), BAR_WIDTH).expect("playing");
-        let IslandItem::Text { text, .. } = &content.items[0] else {
-            panic!("expected text");
+        let IslandItem::Media { text, .. } = &content.items[0] else {
+            panic!("expected the media item");
         };
         assert!(text.ends_with('…'), "expected an ellipsis, got {text}");
         assert!(

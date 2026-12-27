@@ -17,6 +17,8 @@ mod layout;
 #[allow(dead_code)] // commands + panel API still consumed in T3/T4; the
                    // island consumes PlayerState/MediaEvent/handle since T2
 mod media;
+#[allow(dead_code)] // consumed by the control-center press arms + panel model
+mod media_panel;
 mod media_ui;
 mod menu;
 #[allow(dead_code)] // events consumed starting T2 (typed IPC wiring)
@@ -298,6 +300,10 @@ fn main() -> Result<()> {
     // reason as the audio one — the backend gate never touches the loop.
     let (media_tx, media_rx) = channel::<(u64, media::MediaEvent)>();
 
+    // F11 T4: the panel artwork loader's event channel, registered once
+    // for the same reason; requests and cancels never need the loop.
+    let (artwork_tx, artwork_rx) = channel::<(u64, artwork::ArtworkEvent)>();
+
     let mut state = Shell {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -367,6 +373,10 @@ fn main() -> Result<()> {
         audio_mic_stale: false,
         media_events: media_tx,
         media: MediaLifecycle::new(),
+        artwork_events: artwork_tx,
+        artwork: ArtworkPanel::new(),
+        audio_panel_card: None,
+        media_status: None,
         notif_history: std::collections::VecDeque::new(),
         notif_unseen: 0,
         notif_dnd: false,
@@ -529,6 +539,16 @@ fn main() -> Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("failed to register media feed: {e}"))?;
+    // F11 T4: the panel artwork loader's events, mirrored the same way.
+    let artwork_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(artwork_rx, move |event, (), _state| {
+            if let Event::Msg(artwork_event) = event {
+                let _ = artwork_feed.send(FeedMsg::ArtworkEvent(artwork_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register artwork feed: {e}"))?;
     // One audio backend, spawned only while a slot actually composes the
     // audio module (F10 S5); live reloads re-run this gate.
     state.sync_audio_backend();
@@ -542,6 +562,9 @@ fn main() -> Result<()> {
             Event::Msg(FeedMsg::TrayEvent(tray_event)) => state.handle_tray_event(tray_event),
             Event::Msg(FeedMsg::AudioEvent(audio_event)) => state.handle_audio_event(audio_event),
             Event::Msg(FeedMsg::MediaEvent(media_event)) => state.handle_media_event(media_event),
+            Event::Msg(FeedMsg::ArtworkEvent(artwork_event)) => {
+                state.handle_artwork_event(artwork_event)
+            }
             Event::Msg(FeedMsg::EventStreamEnded) => { /* compositor gone; keep last frame */ }
             Event::Closed => {}
         })
@@ -784,6 +807,10 @@ enum FeedMsg {
     /// feed so a disabled or superseded backend's in-flight events are
     /// dropped unapplied, whatever order the shared channel delivered them.
     MediaEvent((u64, media::MediaEvent)),
+    /// F11 T4: the audio panel's artwork loader events, generation-tagged
+    /// the same way; the loader exists only while the panel is open, so
+    /// anything arriving after a close is dropped at the gate.
+    ArtworkEvent((u64, artwork::ArtworkEvent)),
 }
 
 /// F10: whether an audio event may apply. A snapshot carries the
@@ -815,6 +842,63 @@ enum MediaSync {
     None,
 }
 
+/// F11 T4 (L19 blocker 1): WHAT a frame does to the press-target
+/// snapshot. The snapshot may only move when a HOST panel frame was
+/// actually SUBMITTED — a model build for a bar that never drew (first
+/// configure still pending, auto-hidden strip) must never decide what a
+/// click means, and a NON-HOST draw must never TOUCH it (host A
+/// submits, B redraws, A's press must stay live). Clearing belongs
+/// exclusively to actual closure and explicit switches
+/// (`close_audio_panel`, `reset_panel_state` for the removed-host death
+/// and the popout takeover, `open_audio_panel`'s re-host) — a surviving
+/// host keeps its submitted target even when a removal reindexes it.
+fn bind_panel_card(
+    frame_submitted: bool,
+    panel_visible_on_host: bool,
+    model_card: Option<media_panel::MediaCardModel>,
+    current: &mut Option<media_panel::MediaCardModel>,
+) -> bool {
+    if !panel_visible_on_host || !frame_submitted {
+        // A non-host draw or a model build that never drew: no-op.
+        return false;
+    }
+    let changed = *current != model_card;
+    *current = model_card;
+    changed
+}
+
+/// F11 T4 (L19 blocker 2): what an APPLIED media event does to the
+/// panel's status row. Media events manage ONLY the media line — each
+/// failure line lives until ITS OWN recovery: the audio write-failure
+/// line is not this function's parameter at all (media events never
+/// touch it, not even to clear), and the audio backend's resync never
+/// touches the media one. The renderer draws the media line over the
+/// audio line while both exist.
+fn status_row_after_media_event(
+    failure: Option<(String, String)>,
+    media_status: &mut Option<String>,
+) -> bool {
+    match failure {
+        Some((identity, reason)) => {
+            // L19 blocker 2: the media failure gets its OWN line (never
+            // mistaken for an F10 audio write failure) and must NOT
+            // delete the audio failure — the audio line survives the
+            // media failure and every following media event until AUDIO
+            // recovery (the audio backend's own resync). The renderer's
+            // precedence draws the media line while both exist.
+            *media_status = Some(format!("No se pudo enviar a {identity}: {reason}"));
+            true
+        }
+        None => {
+            // A media STATE event (Applied/Appeared/Updated/Removed/
+            // Seeked/Lost) clears ONLY the media line — never the audio
+            // write-failure line, which the audio backend's own resync
+            // owns.
+            media_status.take().is_some()
+        }
+    }
+}
+
 fn media_sync(wanted: bool, running: bool) -> MediaSync {
     match (wanted, running) {
         (true, false) => MediaSync::Spawn,
@@ -829,13 +913,19 @@ fn media_sync(wanted: bool, running: bool) -> MediaSync {
 /// session bus (BLOCK: no manually simulated reload effects).
 trait MediaBackendHandle {
     /// The owning stop path ([`media::MediaHandle::shutdown`] in
-    /// production; T4 will extend the seam with command sends).
+    /// production).
     fn shutdown(self);
+    /// One transport command, nonblocking (T4: the panel's media card).
+    fn send(&self, command: media::MediaCommand);
 }
 
 impl MediaBackendHandle for media::MediaHandle {
     fn shutdown(self) {
         media::MediaHandle::shutdown(self);
+    }
+
+    fn send(&self, command: media::MediaCommand) {
+        media::MediaHandle::send(self, command);
     }
 }
 
@@ -922,6 +1012,160 @@ impl<B: MediaBackendHandle> Drop for MediaLifecycle<B> {
         if let Some(backend) = self.backend.take() {
             backend.shutdown();
         }
+    }
+}
+
+/// F11 T4: the panel artwork handle seam. Production stores the T3
+/// [`artwork::ArtworkLoader`] (owning: drop/cancel invalidates in-flight
+/// work); tests inject a recording fake, so the PRODUCTION decision logic
+/// runs without any transport, thread or network.
+trait ArtworkHandle {
+    /// Classifies and queues one source; `Err` = refused before any
+    /// network (L11 policy). Returns the request generation.
+    fn request(&self, art_url: &str) -> Result<u64, artwork::ArtworkError>;
+    /// Invalidates everything in flight; results already queued die at
+    /// the next delivery gate.
+    fn cancel(&self);
+    /// The generation every event must carry to be current.
+    fn current_generation(&self) -> u64;
+}
+
+impl ArtworkHandle for artwork::ArtworkLoader {
+    fn request(&self, art_url: &str) -> Result<u64, artwork::ArtworkError> {
+        artwork::ArtworkLoader::request(self, art_url)
+    }
+
+    fn cancel(&self) {
+        artwork::ArtworkLoader::cancel(self);
+    }
+
+    fn current_generation(&self) -> u64 {
+        artwork::ArtworkLoader::current_generation(self)
+    }
+}
+
+/// F11 T4: the audio panel's artwork state — exactly the Shell's panel
+/// artwork fields — driven by the production decision logic:
+/// [`media_panel::artwork_plan`] picks the arm, [`ArtworkHandle`] is the
+/// injected boundary, [`artwork::artwork_event_is_current`] is the
+/// delivery gate. The LOADER is the Shell session's: created lazily on
+/// the first real request and then only ever CANCELLED (verification
+/// blocker) — dropping and recreating it would restart its generation
+/// clock at 1, and a stale `Loaded(1)`/`Failed(1)` of an earlier request
+/// could pass the reopened panel's gate and repaint it. Close and every
+/// other hide path cancel, so no fetch ever outlives the panel's source
+/// (L14); a cancelled loader costs at most one parked worker thread for
+/// the session, like the feed threads.
+struct ArtworkPanel<B: ArtworkHandle> {
+    /// The session's lazy loader: `None` only before the first real
+    /// request (no worker exists yet, so no event can exist either).
+    loader: Option<B>,
+    /// The source an outstanding request or loaded image refers to.
+    requested: Option<String>,
+    /// The latest accepted artwork, shared with the renderer by `Arc`.
+    art: Option<media_panel::SharedArt>,
+}
+
+impl<B: ArtworkHandle> ArtworkPanel<B> {
+    fn new() -> Self {
+        Self { loader: None, requested: None, art: None }
+    }
+
+    /// One sync for one displayed source (panel open, media event or
+    /// open/close tail): runs [`media_panel::artwork_plan`]'s arm through
+    /// the injected boundary. `spawn` lazily creates the handle on the
+    /// first real request. Returns whether the image state changed (the
+    /// caller redraws when it did).
+    fn sync(&mut self, wanted: Option<&str>, spawn: impl FnOnce() -> B) -> bool {
+        match media_panel::artwork_plan(wanted, self.requested.as_deref()) {
+            media_panel::ArtworkPlan::Hold => false,
+            media_panel::ArtworkPlan::Cancel => {
+                // The displayed source disappeared or turned invalid:
+                // nothing outstanding may survive it (L14). The loader
+                // STAYS (verification): dropping it would restart its
+                // generation clock for the next open.
+                if let Some(loader) = &self.loader {
+                    loader.cancel();
+                }
+                self.requested = None;
+                self.art.take().is_some()
+            }
+            media_panel::ArtworkPlan::Request(url) => {
+                // A distinct new source: the old image must not label the
+                // new track even for the instant until the new load lands.
+                self.art = None;
+                let loader = self.loader.get_or_insert_with(spawn);
+                match loader.request(&url) {
+                    // In flight; a Failed event later keeps this recorded
+                    // (one attempt per source, never a per-frame retry).
+                    Ok(_) => {
+                        self.requested = Some(url);
+                        true
+                    }
+                    // Refused before any network (L11 classification):
+                    // nothing outstanding, the placeholder draws. The
+                    // loader stays — recreation would restart its clock.
+                    Err(_) => {
+                        loader.cancel();
+                        self.requested = None;
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    /// One loader event from the channel: only the open panel's CURRENT
+    /// generation may apply (the artwork_event_is_current gate over the
+    /// live loader; a closed panel drops everything). Returns whether the
+    /// image state changed (the caller redraws when it did).
+    fn handle_event(&mut self, (generation, event): (u64, artwork::ArtworkEvent)) -> bool {
+        // A closed panel has no loader: nothing may apply. The generation
+        // gate is the second lock (artwork_event_is_current) over the
+        // live loader's own current generation.
+        let Some(loader) = &self.loader else {
+            return false;
+        };
+        if !artwork::artwork_event_is_current(generation, loader.current_generation()) {
+            return false;
+        }
+        match event {
+            artwork::ArtworkEvent::Loaded(pixmap) => {
+                self.art = Some(std::sync::Arc::new(pixmap));
+                true
+            }
+            // One attempt per source: the request stays recorded (no
+            // retry storm); the placeholder draws until the source
+            // changes or the panel reopens.
+            artwork::ArtworkEvent::Failed(_) => {
+                self.art = None;
+                true
+            }
+        }
+    }
+
+    /// The panel closed: cancel everything in flight (L14) and drop the
+    /// state. Returns whether the image state changed.
+    fn close(&mut self) -> bool {
+        if self.requested.is_none() && self.art.is_none() {
+            return false;
+        }
+        // Cancel-on-close (L14): the generation bumps FIRST (via
+        // cancel), so in-flight chains abort at the next hop boundary
+        // and any racing result is undeliverable. The loader itself is
+        // KEPT (verification blocker): recreation would restart its
+        // generation clock and let an earlier request's queued result
+        // pass the reopened panel's gate.
+        if let Some(loader) = &self.loader {
+            loader.cancel();
+        }
+        self.requested = None;
+        self.art.take().is_some()
+    }
+
+    /// The artwork the renderer may draw (shared, never copied).
+    fn art(&self) -> Option<media_panel::SharedArt> {
+        self.art.clone()
     }
 }
 
@@ -1985,6 +2229,25 @@ struct Shell {
     /// the production [`MediaLifecycle`] logic (spawn/stop arms, straggler
     /// gate, reducer).
     media: MediaLifecycle<media::MediaHandle>,
+    /// F11 T4: the panel's artwork channel, registered once like the
+    /// other backend feeds; the loader itself exists only while the panel
+    /// is open.
+    artwork_events: Sender<(u64, artwork::ArtworkEvent)>,
+    /// F11 T4: the panel's artwork state — loader, requested source and
+    /// the loaded image — driven by the production [`ArtworkPanel`]
+    /// logic. Cancels on close, on a source change and whenever the
+    /// displayed source disappears (L14's consumer contract).
+    artwork: ArtworkPanel<artwork::ArtworkLoader>,
+    /// F11 T4: the media card the visible frame was drawn with. Presses
+    /// target identity + owner from THIS exact rendered state (L6's
+    /// no-retargeting contract), never from a recomputed snapshot.
+    audio_panel_card: Option<media_panel::MediaCardModel>,
+    /// F11 T4 (verification): the media card's transport-failure line —
+    /// SEPARATE from the F10 audio write-failure line: media events
+    /// (including Seeked) clear only this one, and a media failure must
+    /// never be mistaken for an audio one. The panel's single reserved
+    /// row shows whichever transport outcome failed most recently.
+    media_status: Option<String>,
     /// Notification center history (F9 S1): newest first, capped.
     notif_history: std::collections::VecDeque<NotifEntry>,
     /// Notifications arrived since the center was last open (bell badge).
@@ -2094,7 +2357,7 @@ impl Shell {
                 urgent: ws.urgent,
             })
             .collect();
-        render::BarModel {
+        let model = render::BarModel {
             workspaces: local,
             // Per-output focused app (T4): this output's focused workspace's
             // active window. A compositor-choice bar (output unknown yet)
@@ -2154,6 +2417,11 @@ impl Shell {
             audio_panel: self.audio_panel_open.then(|| render::AudioPanelModel {
                 slider_drag: self.audio_slider_drag,
                 status: self.audio_status.clone(),
+                media_status: self.media_status.clone(),
+                // T4: the card for the EXACT snapshot this frame renders,
+                // carrying whatever artwork has loaded for its source.
+                media: media_panel::panel_player(&self.media.players)
+                    .map(|p| media_panel::panel_card(p, self.artwork.art())),
             }),
             output_bars: self.settings.output_bars.clone(),
             settings: self.settings.open.then(|| render::SettingsModel {
@@ -2161,7 +2429,12 @@ impl Shell {
                 selected_theme: self.settings.selected_theme,
                 output_bars: self.settings.output_bars.clone(),
             }),
-        }
+        };
+        // T4 (verification): the press-target snapshot does NOT bind
+        // here — a model build may never be drawn (a bar waiting for its
+        // first configure). The bind happens on actual host frame
+        // submission in `draw_bar_surface`.
+        model
     }
 
     /// Applies one SNI tray event and redraws (push-driven, like niri's).
@@ -2263,9 +2536,14 @@ impl Shell {
         }
         self.audio_panel_open = true;
         self.audio_panel_bar = self.active_bar;
+        // L20: an explicit host switch clears the press target — the new
+        // host's submitted frame rebinds it immediately (the open tail
+        // draws before returning).
+        self.audio_panel_card = None;
         self.audio_slider_drag = None;
-        // A stale failure line must not greet a fresh open.
+        // A stale failure line must not greet a fresh open (either one).
         self.audio_status = None;
+        self.media_status = None;
         if let Some(bar) = self.bars.get_mut(self.audio_panel_bar) {
             bar.auto_hidden = false;
             bar.revealed = false;
@@ -2273,6 +2551,11 @@ impl Shell {
         self.set_audio_panel_surface_height();
         if let Some(commands) = &self.audio_commands {
             let _ = commands.send(audio::AudioCommand::Refresh);
+        }
+        // T4: the card's artwork loads on demand — one sync per open; the
+        // loader lives exactly as long as the panel (L14).
+        if self.sync_panel_artwork() {
+            self.dirty_all();
         }
         self.mark_active_dirty();
         self.maybe_draw_active();
@@ -2287,6 +2570,16 @@ impl Shell {
         self.audio_panel_open = false;
         self.audio_slider_drag = None;
         self.audio_status = None;
+        self.media_status = None;
+        // T4: cancel-on-close — the loader is cancelled (its generation
+        // bumps so in-flight chains abort at the next hop boundary) and
+        // the queued image dies with the panel (L14); the session loader
+        // itself is kept (verification: recreation would restart its
+        // generation clock).
+        if self.artwork.close() {
+            self.dirty_all();
+        }
+        self.audio_panel_card = None;
         // Verifier final block: height AND exclusive zone together, like
         // every other close.
         self.sync_bar_geometry(self.audio_panel_bar);
@@ -2382,7 +2675,10 @@ impl Shell {
                 // generic toast surface exists — the banner is the
                 // notification daemon's gated surface, tied to its Hide
                 // lifecycle — so the status line is the fallback (S2).
+                // Verification: the audio write failure reclaims the row
+                // from a lingering media line — the newest outcome wins.
                 self.audio_status = Some(audio_write_status(device, &reason));
+                self.media_status = None;
                 eprintln!("oh-shell audio: write failed on {device:?}: {reason}");
                 self.dirty_all();
                 if !self.any_frame_pending() {
@@ -2447,12 +2743,100 @@ impl Shell {
     /// layer is the pure [`apply_media_event`] reducer; this method only
     /// gates the generation and runs the draw tail.
     fn handle_media_event(&mut self, (generation, event): (u64, media::MediaEvent)) {
-        // The lifecycle gates the generation and runs the production
-        // reducer (apply_media_event); this method only runs the draw tail.
+        // Verification: staleness rejects BEFORE ANY EFFECT — a straggler
+        // of a stopped backend must not paint a status line, resync the
+        // panel artwork, or even dirty a bar. (The lifecycle re-checks
+        // the same gate around the reducer: defense in depth.)
+        if !media_event_is_current(generation, self.media.generation) {
+            return;
+        }
+        // The lifecycle runs the production reducer (apply_media_event);
+        // this method runs the draw tail and the open panel's follow-ups.
+        let failed = match &event {
+            media::MediaEvent::CommandFailed { identity, reason, .. } => {
+                Some((identity.clone(), reason.clone()))
+            }
+            _ => None,
+        };
         self.media.handle_event((generation, event));
+        if self.audio_panel_open {
+            // T4: a failed command surfaces on the panel's status line
+            // (like the audio write-failure line); the next applied state
+            // event re-proves the card and clears the line.
+            status_row_after_media_event(failed, &mut self.media_status);
+            // The displayed card may have changed (track change, source
+            // loss, pause): one artwork sync per applied event.
+            if self.sync_panel_artwork() {
+                self.dirty_all();
+            }
+        }
         self.dirty_all();
         if !self.any_frame_pending() {
             self.draw();
+        }
+    }
+
+    /// F11 T4: one artwork sync for the panel's displayed card. The card
+    /// (and its source) come from the SAME pure selection the renderer
+    /// uses ([`media_panel::panel_player`]), so the requested source is
+    /// always the displayed one. Returns whether the image changed.
+    fn sync_panel_artwork(&mut self) -> bool {
+        let wanted = media_panel::panel_player(&self.media.players)
+            .map(|p| p.track.art_url.as_str())
+            .filter(|url| !url.is_empty());
+        let events = self.artwork_events.clone();
+        self.artwork
+            .sync(wanted, || artwork::ArtworkLoader::new(events.clone()))
+    }
+
+    /// F11 T4 (verification): the artwork/card teardown that MUST
+    /// accompany every path that hides the panel without the surface
+    /// work of a real close — the popout takeover resets the raw flags
+    /// (no intermediate commit), and the removed-host path dies with the
+    /// surface. The loader and the press-target snapshot need the same
+    /// treatment either way: cancel everything outstanding, drop the
+    /// loaded image, clear the card and both status lines.
+    fn reset_panel_state(&mut self) {
+        self.audio_slider_drag = None;
+        self.audio_status = None;
+        self.media_status = None;
+        if self.artwork.close() {
+            self.dirty_all();
+        }
+        self.audio_panel_card = None;
+    }
+
+    /// F11 T4: applies one artwork loader event (push-driven).
+    /// [`ArtworkPanel::handle_event`] gates the generation against the
+    /// LIVE loader — a closed panel's stragglers drop unapplied — and the
+    /// draw tail mirrors the media feed's.
+    fn handle_artwork_event(&mut self, event: (u64, artwork::ArtworkEvent)) {
+        if self.artwork.handle_event(event) {
+            self.dirty_all();
+            if !self.any_frame_pending() {
+                self.draw();
+            }
+        }
+    }
+
+    /// F11 T4: one media-button press inside the panel. The command is
+    /// built from the card the visible frame rendered
+    /// (`audio_panel_card`) — identity and owner verbatim,
+    /// capability-gated — and sent to the running backend; the backend
+    /// rejects it if that owner no longer owns the player (L6). No card,
+    /// no backend or a missing capability = inert press.
+    fn media_panel_press(&mut self, button: media_panel::MediaButton) {
+        let Some(card) = self.audio_panel_card.clone() else {
+            return;
+        };
+        let Some(command) = media_panel::transport_command(&card, button) else {
+            return;
+        };
+        if let Some(backend) = &self.media.backend {
+            // Explicit trait call: the seam IS the contract (inherent
+            // method resolution would bypass it silently).
+            MediaBackendHandle::send(backend, command);
+            self.redraw_bar();
         }
     }
 
@@ -2472,6 +2856,17 @@ impl Shell {
             spawn_media_feed_thread(generation, events.clone())
                 .map(|backend_events| media::spawn(backend_events))
         });
+        // Verification: a reload that REMOVED the media module stopped
+        // the backend and reset the tracked players — with the panel
+        // open, the displayed source just disappeared and no media event
+        // will ever announce it: resync here (cancel, placeholder), and
+        // a media failure line about a dead player clears.
+        if self.audio_panel_open {
+            self.media_status = None;
+            if self.sync_panel_artwork() {
+                self.dirty_all();
+            }
+        }
     }
 
     /// Shows (or replaces) the banner. The surface is committed only when its
@@ -2617,11 +3012,13 @@ impl Shell {
 
         let mut pixmap =
             tiny_skia::Pixmap::new(width, height).expect("failed to allocate pixmap");
+        let frame_drawn;
         if bar.auto_hidden {
             // Reveal strip: a fully transparent canvas — the bar hides by
             // shrinking, never by an invisible full-height surface that
             // would steal the window's clicks (F6 S3). No hit-test layout.
             bar.layout = None;
+            frame_drawn = false;
         } else {
             let layout = render::draw_bar(
                 &mut pixmap,
@@ -2631,6 +3028,7 @@ impl Shell {
                 scale as f32,
             );
             bar.layout = Some(layout);
+            frame_drawn = true;
         }
         render::rgba_to_bgra(pixmap.data(), canvas);
 
@@ -2656,6 +3054,20 @@ impl Shell {
             .expect("failed to attach buffer");
         bar.layer.commit();
         bar.dirty = false;
+        // T4 (L19 blocker 1): the press-target snapshot binds ONLY on an
+        // actual HOST panel frame submission. Non-host draws are not
+        // involved at all — a non-host bar redrawing while host A's
+        // panel is open must never invalidate A's snapshot.
+        let panel_visible_on_host = self.audio_panel_open && self.audio_panel_bar == idx;
+        if panel_visible_on_host {
+            let model_card = model.audio_panel.as_ref().and_then(|p| p.media.clone());
+            bind_panel_card(
+                frame_drawn,
+                panel_visible_on_host,
+                model_card,
+                &mut self.audio_panel_card,
+            );
+        }
     }
 
     /// Marks every bar dirty (a global data change: clock, tray, niri event).
@@ -2723,11 +3135,22 @@ impl Shell {
             idx,
         ) {
             None => {
+                // Verification: the panel dies with the removed host —
+                // through the SAME teardown as a real close (artwork
+                // cancel, card, both status lines), not raw flag resets.
                 self.audio_panel_open = false;
-                self.audio_slider_drag = None;
-                self.audio_status = None;
+                self.reset_panel_state();
             }
-            Some(host) => self.audio_panel_bar = host,
+            Some(host) => {
+                // L20 residual: the host SURVIVED the removal — the same
+                // physical bar even when a lower-index removal reindexed
+                // it, same rendered frame, and no new submission is
+                // scheduled after a pure reindex. The submitted target is
+                // KEPT so the transport stays live; actual closure (the
+                // `None` arm above) and the explicit switch
+                // (`open_audio_panel`) are the only clears.
+                self.audio_panel_bar = host;
+            }
         }
         self.bars.remove(idx);
         if self.active_bar >= self.bars.len() {
@@ -2772,10 +3195,11 @@ impl Shell {
             self.settings.drag = None;
             // F10 (verifier advisory): the audio panel joins the same
             // exclusivity, same no-commit rule — the popout height below
-            // is the final one.
+            // is the final one. Verification: the artwork/card teardown
+            // rides along (this path intentionally bypasses
+            // close_audio_panel's surface work, not the state teardown).
             self.audio_panel_open = false;
-            self.audio_slider_drag = None;
-            self.audio_status = None;
+            self.reset_panel_state();
         }
         self.popup_open = open;
         self.hover_button = None;
@@ -3083,6 +3507,18 @@ impl Shell {
                         }
                     }
                     render::AudioPanelHit::None => self.close_audio_panel(),
+                    // F11 T4: the media card's transport buttons — each
+                    // command is built from the EXACT card the visible
+                    // frame rendered, capability-gated, never retargeted.
+                    render::AudioPanelHit::MediaPrevious => {
+                        self.media_panel_press(media_panel::MediaButton::Previous);
+                    }
+                    render::AudioPanelHit::MediaPlayPause => {
+                        self.media_panel_press(media_panel::MediaButton::PlayPause);
+                    }
+                    render::AudioPanelHit::MediaNext => {
+                        self.media_panel_press(media_panel::MediaButton::Next);
+                    }
                 }
             } else {
                 self.close_audio_panel();
@@ -3123,6 +3559,13 @@ impl Shell {
         // there must open the audio panel, never toggle the clock popout
         // or switch a workspace. Both indicators open the same panel (S4).
         if layout.audio.iter().any(|(rect, _)| render::rect_contains(*rect, x, y)) {
+            self.open_audio_panel();
+            return;
+        }
+        // F11 S4: the media island opens the SAME control center. Per-item
+        // rects, routed before the island-wide pills for the same
+        // shared-island reason as the audio chips.
+        if layout.media.iter().any(|rect| render::rect_contains(*rect, x, y)) {
             self.open_audio_panel();
             return;
         }
@@ -5193,6 +5636,8 @@ mod audio_pipeline {
                 audio_panel: self.panel_open.then(|| render::AudioPanelModel {
                     slider_drag: self.drag,
                     status: self.status.clone(),
+                    media_status: None,
+                    media: None,
                 }),
                 output_bars: Vec::new(),
                 settings: None,
@@ -5314,7 +5759,7 @@ mod audio_pipeline {
         let model = view.view();
         assert_eq!(
             model.audio_panel,
-            Some(render::AudioPanelModel { slider_drag: None, status: None })
+            Some(render::AudioPanelModel { slider_drag: None, status: None, media_status: None, media: None })
         );
 
         // Layout: the panel starts at the strip height, fills the grown
@@ -5578,7 +6023,7 @@ mod audio_pipeline {
         let model = view.view();
         assert_eq!(
             model.audio_panel,
-            Some(render::AudioPanelModel { slider_drag: None, status: None })
+            Some(render::AudioPanelModel { slider_drag: None, status: None, media_status: None, media: None })
         );
         assert_eq!(
             render::slider_display(model.audio.output.available, model.audio.output.volume, None),
@@ -5614,11 +6059,59 @@ mod media_pipeline {
     struct FakeBackend {
         generation: u64,
         shutdowns: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        sent: std::rc::Rc<std::cell::RefCell<Vec<media::MediaCommand>>>,
     }
 
     impl MediaBackendHandle for FakeBackend {
         fn shutdown(self) {
             self.shutdowns.borrow_mut().push(self.generation);
+        }
+
+        fn send(&self, command: media::MediaCommand) {
+            self.sent.borrow_mut().push(command);
+        }
+    }
+
+    /// The panel artwork seam's fake: records every request and cancel;
+    /// classification-refused URLs (the `bad:` scheme here) fail before
+    /// any network, exactly like the loader's L11 policy refusal.
+    struct FakeArtwork {
+        requests: std::cell::RefCell<Vec<String>>,
+        cancels: std::cell::Cell<usize>,
+        generation: std::cell::Cell<u64>,
+    }
+
+    impl FakeArtwork {
+        fn new() -> std::rc::Rc<Self> {
+            std::rc::Rc::new(Self {
+                requests: std::cell::RefCell::new(Vec::new()),
+                cancels: std::cell::Cell::new(0),
+                generation: std::cell::Cell::new(0),
+            })
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.borrow().clone()
+        }
+    }
+
+    impl ArtworkHandle for std::rc::Rc<FakeArtwork> {
+        fn request(&self, art_url: &str) -> Result<u64, artwork::ArtworkError> {
+            self.requests.borrow_mut().push(art_url.to_string());
+            if art_url.starts_with("bad:") {
+                return Err(artwork::ArtworkError::SchemeBlocked(art_url.to_string()));
+            }
+            self.generation.set(self.generation.get() + 1);
+            Ok(self.generation.get())
+        }
+
+        fn cancel(&self) {
+            self.cancels.set(self.cancels.get() + 1);
+            self.generation.set(self.generation.get() + 1);
+        }
+
+        fn current_generation(&self) -> u64 {
+            self.generation.get()
         }
     }
 
@@ -5781,7 +6274,7 @@ mod media_pipeline {
 
         // Config composes media: spawn at generation 1.
         let decision = lifecycle.sync(true, |generation| {
-            Some(FakeBackend { generation, shutdowns: record.clone() })
+            Some(FakeBackend { generation, shutdowns: record.clone(), sent: std::rc::Rc::default() })
         });
         assert_eq!(decision, MediaSync::Spawn);
         assert_eq!(lifecycle.generation, 1);
@@ -5813,7 +6306,7 @@ mod media_pipeline {
         // Re-add the module: a fresh generation spawns and applies.
         let record = shutdowns.clone();
         let decision = lifecycle.sync(true, |generation| {
-            Some(FakeBackend { generation, shutdowns: record.clone() })
+            Some(FakeBackend { generation, shutdowns: record.clone(), sent: std::rc::Rc::default() })
         });
         assert_eq!(decision, MediaSync::Spawn);
         assert_eq!(lifecycle.generation, 3);
@@ -5846,7 +6339,7 @@ mod media_pipeline {
         // Reload with the module still composed: retry the spawn.
         let record = shutdowns.clone();
         let decision = lifecycle.sync(true, |generation| {
-            Some(FakeBackend { generation, shutdowns: record.clone() })
+            Some(FakeBackend { generation, shutdowns: record.clone(), sent: std::rc::Rc::default() })
         });
         assert_eq!(decision, MediaSync::Spawn);
         assert_eq!(lifecycle.generation, 2);
@@ -5880,5 +6373,379 @@ mod media_pipeline {
                 "visible media pixels at {width}px, playing vs idle of the SAME width"
             );
         }
+    }
+
+    // --- F11 T4: the panel's artwork lifecycle (production ArtworkPanel
+    // logic through the injected seam — offline, no transport) ---
+
+    const COVER: &str = "https://cdn.example/cover.png";
+    const NEXT: &str = "https://cdn.example/next.png";
+
+    /// A small real pixmap for Loaded events (decoded pixels, no
+    /// fixtures): the artwork pipeline carries tiny_skia Pixmaps.
+    fn tiny_art() -> tiny_skia::Pixmap {
+        let mut pixmap = tiny_skia::Pixmap::new(3, 2).expect("pixmap");
+        pixmap.data_mut().fill(200);
+        pixmap
+    }
+
+    #[test]
+    fn panel_open_requests_artwork_once_per_source() {
+        let fake = FakeArtwork::new();
+        let mut panel = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+
+        // First open with a source: exactly one request, lazily spawned.
+        assert!(panel.sync(Some(COVER), || std::rc::Rc::clone(&fake)));
+        assert_eq!(fake.requests(), vec![COVER.to_string()]);
+
+        // Same source again (media event, re-open tail): hold — never a
+        // duplicate network fetch.
+        assert!(!panel.sync(Some(COVER), || std::rc::Rc::clone(&fake)));
+        assert_eq!(fake.requests().len(), 1);
+
+        // Never requested anything = never spawned a loader.
+        let mut idle = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+        assert!(!idle.sync(None, || panic!("no source, no loader")));
+    }
+
+    #[test]
+    fn loaded_artwork_applies_and_stale_events_never_do() {
+        let fake = FakeArtwork::new();
+        let mut panel = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+        panel.sync(Some(COVER), || std::rc::Rc::clone(&fake));
+        let generation = fake.generation.get();
+
+        // The current generation's Loaded applies (image stored).
+        assert!(panel.handle_event((generation, artwork::ArtworkEvent::Loaded(tiny_art()))));
+        assert!(panel.art().is_some());
+
+        // A straggler of an older generation drops unapplied.
+        assert!(!panel.handle_event((
+            generation.saturating_sub(1),
+            artwork::ArtworkEvent::Loaded(tiny_art())
+        )));
+
+        // Events after close never apply — the loader is gone.
+        panel.close();
+        assert!(!panel.handle_event((generation, artwork::ArtworkEvent::Loaded(tiny_art()))));
+        assert!(panel.art().is_none());
+    }
+
+    #[test]
+    fn changed_source_supersedes_and_clears_the_old_image() {
+        let fake = FakeArtwork::new();
+        let mut panel = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+        panel.sync(Some(COVER), || std::rc::Rc::clone(&fake));
+        panel.handle_event((1, artwork::ArtworkEvent::Loaded(tiny_art())));
+        assert!(panel.art().is_some());
+
+        // Track change: the OLD image must not label the NEW track —
+        // cleared immediately, one request for the new source.
+        assert!(panel.sync(Some(NEXT), || std::rc::Rc::clone(&fake)));
+        assert!(panel.art().is_none(), "stale artwork never labels a new track");
+        assert_eq!(fake.requests(), vec![COVER.to_string(), NEXT.to_string()]);
+    }
+
+    #[test]
+    fn missing_source_cancels_and_clears() {
+        let fake = FakeArtwork::new();
+        let mut panel = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+        panel.sync(Some(COVER), || std::rc::Rc::clone(&fake));
+        panel.handle_event((1, artwork::ArtworkEvent::Loaded(tiny_art())));
+
+        // The displayed source disappears (sourceless track, Lost): L14's
+        // cancel contract — nothing outstanding may survive.
+        assert!(panel.sync(None, || panic!("cancel must not spawn")));
+        assert_eq!(fake.cancels.get(), 1);
+        assert!(panel.art().is_none());
+
+        // Nothing outstanding: a second sync neither cancels nor spawns.
+        assert!(!panel.sync(None, || panic!("no source, no loader")));
+        assert_eq!(fake.cancels.get(), 1);
+    }
+
+    #[test]
+    fn close_cancels_and_drops_everything() {
+        let fake = FakeArtwork::new();
+        let mut panel = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+        panel.sync(Some(COVER), || std::rc::Rc::clone(&fake));
+        panel.handle_event((1, artwork::ArtworkEvent::Loaded(tiny_art())));
+
+        assert!(panel.close());
+        assert_eq!(fake.cancels.get(), 1, "cancel-on-close (L14)");
+        assert!(panel.art().is_none());
+
+        // Closing an already-closed panel: no double cancel, no change.
+        assert!(!panel.close());
+        assert_eq!(fake.cancels.get(), 1);
+    }
+
+    #[test]
+    fn failed_load_shows_placeholder_without_retrying() {
+        let fake = FakeArtwork::new();
+        let mut panel = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+
+        // Transport failure after an accepted request: the image stays
+        // absent (the placeholder draws) and the source is NOT retried
+        // per event — one attempt per source, like audio's no-retry
+        // contract; a close/open cycle starts fresh (user-triggered).
+        panel.sync(Some(COVER), || std::rc::Rc::clone(&fake));
+        assert!(panel.handle_event((1, artwork::ArtworkEvent::Failed(
+            artwork::ArtworkError::TransportFailed("boom".into())
+        ))));
+        assert!(panel.art().is_none());
+        assert!(!panel.sync(Some(COVER), || std::rc::Rc::clone(&fake)));
+        assert_eq!(fake.requests().len(), 1);
+
+        // A refused source (L11 policy) never reaches the network and
+        // leaves nothing requested: a later valid source still requests.
+        let refused = FakeArtwork::new();
+        let mut panel = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+        panel.sync(Some("bad:_scheme"), || std::rc::Rc::clone(&refused));
+        assert_eq!(refused.requests(), vec!["bad:_scheme".to_string()]);
+        assert!(panel.sync(Some(COVER), || std::rc::Rc::clone(&refused)));
+        assert_eq!(
+            refused.requests(),
+            vec!["bad:_scheme".to_string(), COVER.to_string()]
+        );
+        panel.handle_event((refused.generation.get(), artwork::ArtworkEvent::Loaded(tiny_art())));
+        assert!(panel.art().is_some());
+    }
+
+    // --- F11 T4 verification round: regressions for the independent
+    // review findings. Each pins the REQUIRED semantics; they fail on
+    // the current code by construction. ---
+
+    #[test]
+    fn close_reopen_never_reuses_a_generation() {
+        let fake = FakeArtwork::new();
+        let mut panel = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+        let spawn = || {
+            // Each RECREATED loader restarts its generation clock — the
+            // production property that made close+reopen accept a stale
+            // generation-1 result again.
+            fake.generation.set(0);
+            std::rc::Rc::clone(&fake)
+        };
+        panel.sync(Some(COVER), spawn);
+        let first = fake.generation.get();
+        panel.handle_event((first, artwork::ArtworkEvent::Loaded(tiny_art())));
+        assert!(panel.art().is_some());
+
+        // Close, then reopen on the SAME source: the session loader must
+        // be kept and cancelled, never dropped and recreated — a fresh
+        // clock would accept the FIRST request's queued Loaded(1) again.
+        panel.close();
+        panel.sync(Some(COVER), spawn);
+        assert!(
+            !panel.handle_event((1, artwork::ArtworkEvent::Loaded(tiny_art()))),
+            "a generation-1 result of the FIRST request is stale forever"
+        );
+        assert!(
+            panel.art().is_none(),
+            "stale artwork must not repaint the reopened panel"
+        );
+        let current = fake.generation.get();
+        assert!(panel.handle_event((current, artwork::ArtworkEvent::Loaded(tiny_art()))));
+        assert!(panel.art().is_some(), "the fresh request still applies");
+    }
+
+    #[test]
+    fn the_loader_is_created_once_and_never_recreated() {
+        let fake = FakeArtwork::new();
+        let spawns = std::cell::Cell::new(0);
+        let mut panel = ArtworkPanel::<std::rc::Rc<FakeArtwork>>::new();
+        {
+            let spawns = &spawns;
+            let mut spawn = || {
+                spawns.set(spawns.get() + 1);
+                fake.generation.set(0);
+                std::rc::Rc::clone(&fake)
+            };
+            // First real source: lazily created exactly once.
+            panel.sync(Some(COVER), &mut spawn);
+            assert_eq!(spawns.get(), 1);
+            // Sourceless display (absence): no spawn.
+            panel.sync(None, || panic!("absence must not spawn"));
+            // Refused source (L11): cancel, keep.
+            panel.sync(Some("bad:_scheme"), &mut spawn);
+            // Valid source: the same loader serves it.
+            panel.sync(Some(COVER), &mut spawn);
+            // Close (hide): cancel, keep.
+            panel.close();
+            // Reopen: the same loader again — recreation would restart
+            // its generation clock and let stale queued results through.
+            panel.sync(Some(COVER), &mut spawn);
+        }
+        assert_eq!(
+            spawns.get(),
+            1,
+            "close, absence, refusal and reopen must never recreate the loader"
+        );
+    }
+
+    #[test]
+    fn the_press_snapshot_binds_only_on_submitted_host_frames() {
+        let card = |identity: &str| crate::media_panel::MediaCardModel {
+            identity: identity.into(),
+            owner: ":1.x".into(),
+            status: media::PlaybackStatus::Paused,
+            title: "Song".into(),
+            artists: String::new(),
+            art_url: String::new(),
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+            art: None,
+        };
+        // L19 blocker 1 — corrected expectation: a NON-HOST draw is a
+        // NO-OP, never a clear (the L18 draft conflated non-host drawing
+        // with actual closure, so host A submits, B redraws, A's press
+        // went inert). Closure and host changes clear at their own paths.
+        // Test A pending / B drawing (the verification scenario): output
+        // A builds a model but its bar has no size yet — it never draws;
+        // output B submits a real non-host frame.
+        let mut snapshot = Some(card("a"));
+        // A: model build only, no submission — the snapshot must not move.
+        assert!(
+            !bind_panel_card(false, true, Some(card("a")), &mut snapshot),
+            "a pending bar's model build decides nothing"
+        );
+        assert_eq!(snapshot.as_ref().map(|c| c.identity.as_str()), Some("a"));
+        // B (non-host) submits a frame: NO-OP — the snapshot survives so
+        // A's visible panel stays pressable.
+        assert!(
+            !bind_panel_card(true, false, Some(card("b")), &mut snapshot),
+            "a non-host draw must not touch the snapshot"
+        );
+        assert_eq!(
+            snapshot.as_ref().map(|c| c.identity.as_str()),
+            Some("a"),
+            "host A's card survives B's redraw"
+        );
+        // Host A submits (same card): binds, no change.
+        assert!(!bind_panel_card(true, true, Some(card("a")), &mut snapshot));
+        assert_eq!(snapshot.as_ref().map(|c| c.identity.as_str()), Some("a"));
+        // Host A submits a changed card: binds.
+        assert!(bind_panel_card(true, true, Some(card("b")), &mut snapshot));
+        assert_eq!(snapshot.as_ref().map(|c| c.identity.as_str()), Some("b"));
+        // Host A submits with no displayed player: binds None.
+        assert!(bind_panel_card(true, true, None, &mut snapshot));
+        assert!(snapshot.is_none());
+    }
+
+    #[test]
+    fn lower_index_removal_preserves_the_submitted_target_for_immediate_commands() {
+        let card = |identity: &str| crate::media_panel::MediaCardModel {
+            identity: identity.into(),
+            owner: ":1.x".into(),
+            status: media::PlaybackStatus::Paused,
+            title: "Song".into(),
+            artists: String::new(),
+            art_url: String::new(),
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+            art: None,
+        };
+        // L20 residual (RED first): a lower-index removal REINDEXES the
+        // SAME physical host — the panel's rendered frame is unchanged
+        // and no new submission is scheduled, so the submitted target
+        // MUST survive and a command must fire immediately without any
+        // redraw. (The incumbent L19 gate did treat the reindex as a host
+        // change — the RED run failed exactly there; the gate is gone and
+        // this contract below is the pin.)
+        // Production decision logic: host 2, remove output 0 → the same
+        // host now at index 1.
+        assert_eq!(audio_panel_host_after_removal(Some(2), 0), Some(1));
+        // The host's panel frame submitted with the player displayed:
+        let mut snapshot = None;
+        assert!(bind_panel_card(true, true, Some(card("spotify")), &mut snapshot));
+        assert_eq!(snapshot.as_ref().map(|c| c.identity.as_str()), Some("spotify"));
+        // After the reindexing removal the target is still bound and a
+        // command fires immediately — no redraw, no rebind needed:
+        assert_eq!(
+            media_panel::transport_command(
+                snapshot.as_ref().expect("the target survived the reindex"),
+                media_panel::MediaButton::PlayPause,
+            ),
+            Some(media::MediaCommand::Play {
+                identity: "spotify".into(),
+                owner: ":1.x".into(),
+            })
+        );
+        // Unrelated removal: host unchanged, snapshot untouched — the
+        // same rule.
+        assert_eq!(audio_panel_host_after_removal(Some(1), 3), Some(1));
+        // Host death: the panel closes (the reset path clears the target).
+        assert_eq!(audio_panel_host_after_removal(Some(1), 1), None);
+    }
+
+    #[test]
+    fn media_failures_get_their_own_line_and_never_clear_the_audio_failure() {
+        let audio = Some("No se pudo aplicar a salida: boom".to_string());
+        let mut media_line: Option<String> = None;
+        // A media STATE event (any non-failure, incl. Seeked): clears
+        // only the media line — the F10 audio failure must survive.
+        assert!(!status_row_after_media_event(None, &mut media_line));
+        assert_eq!(
+            audio.as_deref(),
+            Some("No se pudo aplicar a salida: boom"),
+            "Seeked and every other media state event must not clear the audio failure"
+        );
+        // A media command failure gets its OWN line. L19 blocker 2 —
+        // corrected expectation: it must NOT delete the F10 audio
+        // failure; the audio line survives the media failure and every
+        // following media event until AUDIO recovery (the audio
+        // backend's own resync).
+        assert!(status_row_after_media_event(
+            Some(("spotify".to_string(), "player replaced: owner changed".to_string())),
+            &mut media_line,
+        ));
+        assert_eq!(
+            media_line.as_deref(),
+            Some("No se pudo enviar a spotify: player replaced: owner changed")
+        );
+        assert_eq!(
+            audio.as_deref(),
+            Some("No se pudo aplicar a salida: boom"),
+            "the audio failure survives a media failure until audio recovery"
+        );
+        // Following media events keep preserving the audio failure (the
+        // event's return value here is legitimately true: it clears the
+        // media line the failure just set — the ROW changed, the audio
+        // line did not).
+        status_row_after_media_event(None, &mut media_line);
+        assert_eq!(
+            audio.as_deref(),
+            Some("No se pudo aplicar a salida: boom"),
+            "preserved through following media events"
+        );
+        assert!(media_line.is_none(), "only the media line cleared");
+    }
+
+    #[test]
+    fn backend_send_extends_the_seam_with_commands() {
+        // The T4 command seam: sends record through the fake exactly as
+        // production forwards to MediaHandle::send (nonblocking).
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let backend = FakeBackend {
+            generation: 7,
+            shutdowns: std::rc::Rc::default(),
+            sent: std::rc::Rc::clone(&sent),
+        };
+        backend.send(media::MediaCommand::PlayPause {
+            identity: "spotify".into(),
+            owner: ":1.42".into(),
+        });
+        assert_eq!(
+            *sent.borrow(),
+            vec![media::MediaCommand::PlayPause {
+                identity: "spotify".into(),
+                owner: ":1.42".into(),
+            }]
+        );
     }
 }

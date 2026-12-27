@@ -104,7 +104,7 @@ impl layout::Module for MediaModule {
         let y = (theme.island.height - theme.text.line_height) / 2.0;
         Some(ModuleContent {
             width: text_width + theme.island.text_padding * 2.0,
-            items: vec![IslandItem::Text {
+            items: vec![IslandItem::Media {
                 rect: Rect::new(theme.island.text_padding, y, text_width, theme.text.line_height),
                 text,
                 color: theme.fg,
@@ -115,10 +115,11 @@ impl layout::Module for MediaModule {
 
 /// Longest char-safe prefix of `text` whose measured width — with a
 /// trailing ellipsis whenever anything is dropped — fits `max_width`.
-/// `None` when not even the bare ellipsis fits (the island omits itself).
-/// Binary search over the prefix length: O(log n) measured candidates,
-/// deterministic for any [`TextMeasure`] implementation.
-fn fit_to_width(
+/// `None` when not even the bare ellipsis fits (the island omits itself;
+/// the panel card draws nothing). Shared with the renderer: the control
+/// center's card fits its title/artists to the MEASURED text column,
+/// same class as the L9 island finding.
+pub(crate) fn fit_to_width(
     text: &str,
     max_width: f32,
     font_size: f32,
@@ -281,7 +282,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn content_is_one_text_item_with_clock_geometry() {
+    fn content_is_one_media_item_with_clock_geometry() {
         let module = MediaModule::new("media");
         let state = layout::BarState {
             media: vec![player("spotify", PlaybackStatus::Playing)],
@@ -292,8 +293,8 @@ mod tests {
             .content(&state, &theme, &mut measure(), f32::MAX)
             .expect("playing player yields content");
         assert_eq!(content.items.len(), 1);
-        let IslandItem::Text { rect, text, color } = &content.items[0] else {
-            panic!("expected a text item");
+        let IslandItem::Media { rect, text, color } = &content.items[0] else {
+            panic!("expected a media item");
         };
         assert_eq!(text, "Song · Artist");
         assert_eq!(*color, theme.fg);
@@ -336,8 +337,8 @@ mod tests {
         let content = module
             .content(&state, &theme, &mut measure(), 100.0)
             .expect("the text still fits truncated");
-        let IslandItem::Text { text, .. } = &content.items[0] else {
-            panic!("expected a text item");
+        let IslandItem::Media { text, .. } = &content.items[0] else {
+            panic!("expected a media item");
         };
         assert!(
             content.width <= 100.0,
@@ -350,8 +351,8 @@ mod tests {
         let content = module
             .content(&state, &theme, &mut measure(), 500.0)
             .expect("ample width");
-        let IslandItem::Text { text, .. } = &content.items[0] else {
-            panic!("expected a text item");
+        let IslandItem::Media { text, .. } = &content.items[0] else {
+            panic!("expected a media item");
         };
         assert_eq!(text, "Song · Artist");
     }
@@ -377,8 +378,8 @@ mod tests {
         let content = module
             .content(&state, &theme, &mut measure(), 35.0)
             .expect("the bare ellipsis fits");
-        let IslandItem::Text { text, .. } = &content.items[0] else {
-            panic!("expected a text item");
+        let IslandItem::Media { text, .. } = &content.items[0] else {
+            panic!("expected a media item");
         };
         assert_eq!(text, "…");
         assert_eq!(content.width, 35.0);
