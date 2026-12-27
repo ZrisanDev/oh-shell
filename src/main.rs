@@ -24,6 +24,7 @@ mod menu;
 #[allow(dead_code)] // events consumed starting T2 (typed IPC wiring)
 mod niri;
 mod notifications;
+mod osd;
 mod render;
 
 mod raster;
@@ -382,6 +383,8 @@ fn main() -> Result<()> {
         notif_dnd: false,
         center_open: false,
         center_bar: 0,
+        osd: osd::Osd::new(),
+        osd_overlay: None,
     };
 
     // Discover outputs first: one bar per connected output (F5 S2).
@@ -465,6 +468,33 @@ fn main() -> Result<()> {
             Err(err) => eprintln!("oh-shell notifications: cannot create banner pool: {err}"),
         }
     }
+
+    // F13 T3: the OSD's passive overlay — one pill, bottom center, painted
+    // with the active theme. Created once, uncommitted: it stays unmapped
+    // until the first indicator fires. Like the banner, it rides the first
+    // bar's output (the shell's primary display).
+    {
+        let osd_output = state.bars.first().and_then(|bar| bar.output.clone());
+        let osd_surface = compositor.create_surface(&qh);
+        let osd_layer = layer_shell.create_layer_surface(
+            &qh,
+            osd_surface,
+            Layer::Overlay,
+            Some("oh-shell-osd"),
+            osd_output.as_ref(),
+        );
+        state.osd_overlay = Some(osd::window::OsdOverlay::new(
+            &compositor,
+            osd_layer,
+            &state.shm,
+            osd_style(&state.bar_config.theme),
+            scale,
+        ));
+    }
+    // F13 S3: seed the OSD's brightness baseline with the shell's startup
+    // value so the first real change (a slider drag) pops the indicator
+    // instead of being eaten as the silent first observation.
+    state.osd.observe_brightness(state.brightness, Instant::now());
 
     // Initial data load, like quickshell's triggeredOnStart handlers.
     if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
@@ -580,6 +610,8 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to register clock timer: {e}"))?;
 
     // Brightness debounce: 500ms after the last change, apply via gammastep.
+    // F13 T3: the same 500ms cadence hides the OSD — one shared timer, no
+    // extra polling and no extra wakeups.
     event_loop
         .handle()
         .insert_source(Timer::from_duration(Duration::from_millis(500)), |_, (), state| {
@@ -587,6 +619,7 @@ fn main() -> Result<()> {
                 state.brightness_pending = false;
                 spawn_brightness(state.brightness);
             }
+            state.osd_tick();
             TimeoutAction::ToDuration(Duration::from_millis(500))
         })
         .map_err(|e| anyhow::anyhow!("failed to register brightness timer: {e}"))?;
@@ -1231,6 +1264,72 @@ fn mic_stale_transition(stale: &mut bool, event: &audio::AudioEvent) -> bool {
     let changed = *stale != next;
     *stale = next;
     changed
+}
+
+/// F13 T3: the OSD's view of one audio device — exactly the fields the
+/// state machine compares, straight from the real `DeviceState` (S2: any
+/// source's change rides this snapshot path, no new shortcuts).
+fn osd_snapshots(state: &audio::AudioState) -> (osd::DeviceSnapshot, osd::DeviceSnapshot) {
+    // An unavailable device's leftover fields collapse canonically right
+    // here, via the state machine's own constructor; `observe_device`
+    // normalizes again regardless (defense in depth, pinned by its tests).
+    let snap = |d: &audio::DeviceState| {
+        if d.available {
+            osd::DeviceSnapshot::available(d.volume, d.muted)
+        } else {
+            osd::DeviceSnapshot::default()
+        }
+    };
+    (snap(&state.output), snap(&state.mic))
+}
+
+/// F13 T3: feeds one full snapshot to the OSD (output, then mic). Returns
+/// whether any indicator (re)triggered — the caller shows `osd.active()`.
+fn osd_observe_audio(osd: &mut osd::Osd, state: &audio::AudioState, now: Instant) -> bool {
+    let (output, mic) = osd_snapshots(state);
+    let out_changed = osd.observe_device(osd::OsdDevice::Output, output, now);
+    let mic_changed = osd.observe_device(osd::OsdDevice::Mic, mic, now);
+    out_changed || mic_changed
+}
+
+/// F13 T3: `StreamLost` means the mic now reads unknown (R1-1) — re-baseline
+/// it silently so the revival snapshot never pops the OSD, even with a moved
+/// level. Availability transitions are not level changes (T1's rule).
+fn osd_observe_stream_lost(osd: &mut osd::Osd, now: Instant) {
+    osd_observe_unavailable(osd, osd::OsdDevice::Mic, now);
+}
+
+/// F13 T3: records one device as unavailable (silent re-baseline). Shared
+/// by `StreamLost` (mic) and the audio backend's stop arm (both devices).
+fn osd_observe_unavailable(osd: &mut osd::Osd, device: osd::OsdDevice, now: Instant) {
+    osd.observe_device(device, osd::DeviceSnapshot::default(), now);
+}
+
+/// F13 S3: the OSD pill painted with the shell's ACTIVE theme — every
+/// token it shows comes from the resolved `Theme` behind the bar. `dim`
+/// has no theme token: it is pre-blended secondary text (fg over bg, the
+/// launcher's `ViewStyle` convention), so the pill stays opaque per theme.
+fn osd_style(t: &theme::Theme) -> osd::view::OsdStyle {
+    let rgba = |c: &theme::Rgba| [c.r, c.g, c.b, c.a];
+    let blend = |a: [u8; 4], b: [u8; 4]| -> [u8; 4] {
+        const FG: f32 = 2.0 / 3.0;
+        [
+            ((a[0] as f32 * FG) + (b[0] as f32 * (1.0 - FG))).round() as u8,
+            ((a[1] as f32 * FG) + (b[1] as f32 * (1.0 - FG))).round() as u8,
+            ((a[2] as f32 * FG) + (b[2] as f32 * (1.0 - FG))).round() as u8,
+            0xff,
+        ]
+    };
+    osd::view::OsdStyle {
+        bg: rgba(&t.bg),
+        fg: rgba(&t.fg),
+        accent: rgba(&t.accent),
+        hover: rgba(&t.hover),
+        dim: blend(rgba(&t.fg), rgba(&t.bg)),
+        family: t.text.family.clone(),
+        // The label size stays the view's own default; only colors are themed.
+        ..osd::view::OsdStyle::default()
+    }
 }
 
 /// F10: the panel's transient status line for one failed volume/mute
@@ -2257,6 +2356,12 @@ struct Shell {
     /// F9: the notification center (open + hosting bar).
     center_open: bool,
     center_bar: usize,
+    /// F13 T3: the OSD state machine — what shows and when it expires.
+    osd: osd::Osd,
+    /// F13 T3: the passive overlay surface the OSD paints through.
+    /// `None` after the compositor destroyed it (shows then no-op, like
+    /// the banner's surface lifecycle).
+    osd_overlay: Option<osd::window::OsdOverlay>,
 }
 
 /// The notification currently displayed by the banner surface.
@@ -2652,6 +2757,10 @@ impl Shell {
                 // must have nothing stale to commit (S2: never retry).
                 self.audio_slider_drag =
                     audio_drag_commit(self.audio_slider_drag, &self.audio_state.output);
+                // F13 S2: the same snapshot feeds the OSD — any source's
+                // change (media keys, external apps, the panel's writes)
+                // pops the indicator; identical forced snapshots don't.
+                self.osd_sync_audio();
                 self.dirty_all();
                 if !self.any_frame_pending() {
                     self.draw();
@@ -2662,6 +2771,9 @@ impl Shell {
                     "oh-shell audio: event stream lost: {reason}; \
                      the microphone reads unknown until the next refresh"
                 );
+                // F13: the mic reads unknown now — re-baseline the OSD's
+                // mic memory silently so the revival refresh never pops it.
+                self.osd_observe_stream_lost();
                 if mic_went_stale {
                     self.dirty_all();
                     if !self.any_frame_pending() {
@@ -2709,6 +2821,11 @@ impl Shell {
                         // and the next live reload retries the spawn once.
                         self.audio_state = audio_feed_spawn_failure_state();
                         self.audio_mic_stale = false;
+                        // F13: same availability semantics as the stop arm —
+                        // both devices are unknown, re-baseline silently.
+                        let now = Instant::now();
+                        osd_observe_unavailable(&mut self.osd, osd::OsdDevice::Output, now);
+                        osd_observe_unavailable(&mut self.osd, osd::OsdDevice::Mic, now);
                         eprintln!(
                             "oh-shell audio: cannot spawn the feed thread; \
                              audio shows unavailable"
@@ -2729,10 +2846,72 @@ impl Shell {
                     self.audio_mic_stale = false;
                     self.audio_status = None;
                     self.audio_slider_drag = None;
+                    // F13: both devices are unknown now — re-baseline the
+                    // OSD silently, so the next backend's first snapshot is
+                    // a fresh startup baseline, never an indicator pop.
+                    let now = Instant::now();
+                    osd_observe_unavailable(&mut self.osd, osd::OsdDevice::Output, now);
+                    osd_observe_unavailable(&mut self.osd, osd::OsdDevice::Mic, now);
                     handle.shutdown();
                 }
             }
             (true, true) | (false, false) => {}
+        }
+    }
+
+    /// F13 T3: feeds the shell's current audio state to the OSD and shows
+    /// the indicator when a real change was accepted. The shown kind is
+    /// whatever the state machine decided ("the last accepted change wins").
+    fn osd_sync_audio(&mut self) {
+        if osd_observe_audio(&mut self.osd, &self.audio_state, Instant::now()) {
+            self.osd_show_active();
+        }
+    }
+
+    /// F13 T3: `StreamLost` — the mic reads unknown, re-baseline silently.
+    fn osd_observe_stream_lost(&mut self) {
+        osd_observe_stream_lost(&mut self.osd, Instant::now());
+    }
+
+    /// F13 T3: shows whatever the state machine currently has active.
+    fn osd_show_active(&mut self) {
+        if let Some(kind) = self.osd.active() {
+            if let Some(overlay) = &mut self.osd_overlay {
+                overlay.show(kind);
+            }
+        }
+    }
+
+    /// F13 T3: consumes the shared 500ms tick — hides the overlay exactly
+    /// once, at the expiry deadline. The shell's existing brightness-debounce
+    /// timer is the cadence; the OSD adds no polling of its own.
+    fn osd_tick(&mut self) {
+        if self.osd.tick(Instant::now()) {
+            if let Some(overlay) = &mut self.osd_overlay {
+                overlay.hide();
+            }
+        }
+    }
+
+    /// F13 S3: the single write path for a shell brightness change — stores
+    /// the value, arms the gammastep debounce and feeds the OSD. Returns
+    /// whether the value actually moved (the caller redraws when it did).
+    fn store_brightness(&mut self, v: f32) -> bool {
+        if v == self.brightness {
+            return false;
+        }
+        self.brightness = v;
+        self.brightness_pending = true;
+        self.osd.observe_brightness(v, Instant::now());
+        true
+    }
+
+    /// F13 T3: live reload may swap the theme — rebuild the pill's colors
+    /// from the now-active one. The next frame paints with it.
+    fn sync_osd_theme(&mut self) {
+        let style = osd_style(&self.bar_config.theme);
+        if let Some(overlay) = &mut self.osd_overlay {
+            overlay.restyle(style);
         }
     }
 
@@ -3386,9 +3565,8 @@ impl Shell {
         if self.slider_drag {
             if let Some(popup) = &layout.popup {
                 let v = popup.slider_value_at(x);
-                if v != self.brightness {
-                    self.brightness = v;
-                    self.brightness_pending = true;
+                // F13 S3: the shared brightness path also feeds the OSD.
+                if self.store_brightness(v) {
                     self.mark_active_dirty();
                 }
             }
@@ -3538,9 +3716,8 @@ impl Shell {
                 if x >= gx && x <= gx + gw && y >= gy - band && y <= gy + gh + band {
                     self.slider_drag = true;
                     let v = popup.slider_value_at(x);
-                    if v != self.brightness {
-                        self.brightness = v;
-                        self.brightness_pending = true;
+                    // F13 S3: the shared brightness path also feeds the OSD.
+                    if self.store_brightness(v) {
                         self.mark_active_dirty();
                         self.maybe_draw_active();
                     }
@@ -3719,6 +3896,9 @@ impl Shell {
         // F11: a reload may add or remove the media module too; the
         // backend follows the slots the same way (spawn/stop live).
         self.sync_media_backend();
+        // F13: a reload may swap the theme — the OSD pill repaints with the
+        // now-active one on its next frame.
+        self.sync_osd_theme();
         // Live behavior switch (F6 T4): flipping it off must restore every
         // hidden bar now — update_auto_hidden short-circuits when disabled
         // and would otherwise leave bars collapsed forever.
@@ -4738,6 +4918,14 @@ impl LayerShellHandler for Shell {
             self.banner_configure = BannerConfigure::default();
             return;
         }
+        // F13: the OSD's surface died (output removal); shows no-op until a
+        // reload path recreates it. The OSD state machine keeps running.
+        if let Some(overlay) = &mut self.osd_overlay {
+            if overlay.owns(layer) {
+                overlay.closed();
+                return;
+            }
+        }
         if let Some(idx) = self.bar_index_by_layer(layer) {
             self.remove_bar(idx, true);
             return;
@@ -4781,6 +4969,13 @@ impl LayerShellHandler for Shell {
                 BannerConfigureAction::Reconfigure | BannerConfigureAction::Ignore => {}
             }
             return;
+        }
+        // F13: the OSD paints through its own configure lifecycle.
+        if let Some(overlay) = &mut self.osd_overlay {
+            if overlay.owns(layer) {
+                overlay.configure(configure.new_size);
+                return;
+            }
         }
         let Some(idx) = self.bar_index_by_layer(layer) else {
             return;
@@ -6747,5 +6942,159 @@ mod media_pipeline {
                 owner: ":1.42".into(),
             }]
         );
+    }
+}
+
+/// F13 T3: integrated validation of the OSD wiring with fakes only —
+/// `audio::AudioEvent` → the exact pure helpers `handle_audio_event` and
+/// `sync_audio_backend` call (`osd_snapshots`, `osd_observe_audio`,
+/// `osd_observe_stream_lost`, `osd_observe_unavailable`) → `osd::Osd`.
+/// No backend thread runs, no real audio is touched, no Wayland surface
+/// exists (the overlay's lifecycle has its own tests in `osd/window.rs`).
+/// S2: an external mute is a plain State snapshot — the same path the
+/// shell's own writes ride — so the OSD sees it without new shortcuts.
+#[cfg(test)]
+mod osd_pipeline {
+    use super::*;
+
+    /// `Instant` anchor with offsets; the wiring never reads the clock.
+    struct Clock(Instant);
+
+    impl Clock {
+        fn at(&self, ms: u64) -> Instant {
+            self.0 + Duration::from_millis(ms)
+        }
+    }
+
+    fn device(volume: f64, muted: bool) -> audio::DeviceState {
+        audio::DeviceState {
+            volume: Some(volume),
+            muted,
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn audio_state(output: audio::DeviceState, mic: audio::DeviceState) -> audio::AudioState {
+        audio::AudioState { output, mic }
+    }
+
+    #[test]
+    fn snapshots_map_volume_mute_and_normalize_unavailable() {
+        let state = audio_state(device(0.75, false), device(0.6, true));
+        let (output, mic) = osd_snapshots(&state);
+        assert_eq!(output, osd::DeviceSnapshot::available(Some(0.75), false));
+        assert_eq!(mic, osd::DeviceSnapshot::available(Some(0.6), true));
+        // An unavailable device's zeroed/bogus fields collapse canonically
+        // at the mapping seam, so `name`/`reason` can never reach the OSD.
+        let bogus = audio::DeviceState {
+            volume: Some(1.0),
+            muted: true,
+            available: false,
+            ..Default::default()
+        };
+        let (output, mic) =
+            osd_snapshots(&audio_state(bogus, audio::DeviceState::default()));
+        assert_eq!(output, osd::DeviceSnapshot::default(), "unavailable output collapses");
+        assert_eq!(mic, osd::DeviceSnapshot::default(), "unavailable mic collapses");
+    }
+
+    #[test]
+    fn external_mute_via_plain_snapshot_triggers_output_osd() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        // Startup: the backend's first snapshot is the silent baseline.
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0)));
+        // An external app (or keyboard) muted the output: the change rides
+        // the same only-on-change snapshot path as any other event (S2).
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(0.75, true), device(0.6, false)), c.at(500)));
+        assert_eq!(
+            osd.active(),
+            Some(osd::OsdKind::Output { volume: Some(0.75), muted: true }),
+            "external mute pops the output indicator"
+        );
+    }
+
+    #[test]
+    fn forced_duplicate_neither_triggers_nor_refreshes_window() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0));
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(0.75, true), device(0.6, false)), c.at(0)));
+        // WriteFailed's forced resync re-sends identical state: forced does
+        // not mean changed — no retrigger, no window refresh.
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(0.75, true), device(0.6, false)), c.at(1000)));
+        assert!(!osd.tick(c.at(1000)), "duplicate must not push the deadline out");
+        assert!(osd.tick(c.at(osd::OSD_VISIBLE.as_millis() as u64)), "expires at 1.5s, not 2.5s");
+    }
+
+    #[test]
+    fn availability_transitions_never_trigger_and_rebaseline() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0));
+        // The output goes away: `DeviceState::unavailable` leaves zeroed
+        // fields behind — surfacing them would show a bogus 0%.
+        assert!(!osd_observe_audio(
+            &mut osd,
+            &audio_state(
+                audio::DeviceState { volume: None, muted: false, available: false, ..Default::default() },
+                device(0.6, false),
+            ),
+            c.at(100),
+        ));
+        assert_eq!(osd.active(), None);
+        // Its return is a silent re-baseline too, whatever it carried.
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(0.5, false), device(0.6, false)), c.at(200)));
+        assert_eq!(osd.active(), None);
+        // The NEXT real change after the re-baseline triggers normally.
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(0.5, true), device(0.6, false)), c.at(300)));
+        assert_eq!(osd.active(), Some(osd::OsdKind::Output { volume: Some(0.5), muted: true }));
+    }
+
+    #[test]
+    fn stream_lost_rebaselines_the_mic_so_revival_is_silent() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0));
+        // StreamLost: the mic now reads unknown (R1-1). Its memory must be
+        // re-baselined silently — the on-demand Refresh that revives the
+        // stream may report a moved level without popping the OSD.
+        osd_observe_stream_lost(&mut osd, c.at(100));
+        assert_eq!(osd.active(), None);
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.9, false)), c.at(200)),
+            "revival snapshot with a moved level is the silent re-baseline");
+        assert_eq!(osd.active(), None);
+        // The next real mic change after revival triggers normally.
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.9, true)), c.at(300)));
+        assert_eq!(osd.active(), Some(osd::OsdKind::Mic { volume: Some(0.9), muted: true }));
+    }
+
+    #[test]
+    fn backend_stop_rebaselines_both_devices_silently() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0));
+        // Live reload removed the audio module: both devices are unknown.
+        osd_observe_unavailable(&mut osd, osd::OsdDevice::Output, c.at(100));
+        osd_observe_unavailable(&mut osd, osd::OsdDevice::Mic, c.at(100));
+        // A re-enabled backend's first snapshot is a fresh silent baseline.
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(1.0, false), device(0.3, false)), c.at(200)));
+        assert_eq!(osd.active(), None);
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(1.0, false), device(0.3, true)), c.at(300)));
+    }
+
+    #[test]
+    fn brightness_seed_makes_the_first_real_change_trigger() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        // Startup seed: the shell's initial value is the silent baseline —
+        // seeding it is what makes the FIRST drag pop the indicator.
+        assert!(!osd.observe_brightness(100.0, c.at(0)));
+        assert_eq!(osd.active(), None);
+        assert!(osd.observe_brightness(70.0, c.at(100)));
+        assert_eq!(osd.active(), Some(osd::OsdKind::Brightness { value: 70.0 }));
+        // Duplicates (same value re-stored) never retrigger.
+        assert!(!osd.observe_brightness(70.0, c.at(200)));
     }
 }

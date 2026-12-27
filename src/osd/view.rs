@@ -83,6 +83,9 @@ pub struct OsdView {
 
 impl OsdView {
     /// A view in the default Tokyo Night style.
+    // Consumed by the `osd_view` integration harness (tests/osd_view.rs
+    // builds views at pinned scales); the binary only needs `new_with`.
+    #[allow(dead_code)]
     pub fn new(scale: f32) -> OsdView {
         Self::new_with(OsdStyle::default(), scale)
     }
@@ -93,6 +96,8 @@ impl OsdView {
     }
 
     /// Sets the output scale the next paint is rendered at.
+    // Same harness-only surface as [`OsdView::new`].
+    #[allow(dead_code)]
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
     }

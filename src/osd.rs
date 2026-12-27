@@ -25,6 +25,12 @@
 #[path = "osd/view.rs"]
 pub mod view;
 
+/// T3: the passive Wayland overlay (layer surface, configure lifecycle,
+/// pooled painting). Declared through `#[path]` so the `osd_view`
+/// integration harness compiles the same module tree as the binary.
+#[path = "osd/window.rs"]
+pub mod window;
+
 use std::time::{Duration, Instant};
 
 /// How long the indicator stays up after the last accepted change. Every
