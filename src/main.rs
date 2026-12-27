@@ -9,6 +9,8 @@
 
 #[allow(dead_code)] // API consumed starting T2 (control center panel)
 mod audio;
+#[allow(dead_code)] // consumed starting T4 (panel artwork on open)
+mod artwork;
 mod config;
 mod icons;
 mod layout;

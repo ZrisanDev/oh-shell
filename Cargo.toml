@@ -26,6 +26,16 @@ toml = "1.2.3"
 toml_edit = "0.25"
 wayland-client = "0.31.15"
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+# F11 T3: on-demand HTTPS cover-art fetch. default-features off: no gzip,
+# cookies, charset or SOCKS machinery; the `rustls` feature bundles the
+# webpki root store so TLS trust never reads ambient system config, and the
+# artwork resolver screens every resolved address before any socket opens.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+# F11 T3: bounded JPEG cover decoding (Spotify/YouTube). default-features off
+# drops the `scaled` decoding feature (unused); std + CPU intrinsics stay.
+# Header-first API: dimensions are read before any pixel buffer is allocated,
+# and the decoder's own width/height caps back the loader's bounds.
+zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86", "neon"] }
 
 [profile.release]
 lto = "fat"
