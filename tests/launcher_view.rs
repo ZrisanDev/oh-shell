@@ -87,12 +87,35 @@ fn count_diff(pixmap: &tiny_skia::Pixmap, rect: [f32; 4], base: [u8; 4], tol: u8
     count
 }
 
-/// Isolated icon-theme fixture root under /tmp.
+/// Isolated icon-theme fixture root under the private TMPDIR.
+///
+/// Created with one exclusive `mkdir` (mode 0700 via `DirBuilderExt`),
+/// retrying the leaf name on `AlreadyExists` collisions. Exclusive creation
+/// proves ownership, so the tests' `remove_dir_all` cleanup can never touch
+/// a pre-existing path.
 fn fixture_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oh-launcher-view-{}-{}", std::process::id(), tag));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("icons/hicolor/48x48/apps")).expect("fixture dirs");
-    dir
+    use std::os::unix::fs::DirBuilderExt;
+    let prefix = format!("oh-launcher-view-{}-{}", std::process::id(), tag);
+    let root = (0..64)
+        .find_map(|attempt| {
+            let candidate = std::env::temp_dir().join(if attempt == 0 {
+                prefix.clone()
+            } else {
+                format!("{}-{}", prefix, attempt)
+            });
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => Some(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => panic!("fixture root {}: {error}", candidate.display()),
+            }
+        })
+        .expect("no free fixture root after 64 attempts");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(root.join("icons/hicolor/48x48/apps"))
+        .expect("fixture theme dirs");
+    root
 }
 
 fn write_solid_png(path: &Path, size: u32, rgba: [u8; 4]) {
@@ -243,6 +266,22 @@ fn caret_x_follows_query_text() {
     );
 }
 
+#[test]
+fn caret_x_stays_logical_at_fractional_scales() {
+    let mut launcher = view(Vec::new());
+    launcher.set_query("ab");
+    let reference = launcher.compute_layout(300.0, 200.0).caret_x - 14.0;
+    for scale in [1.5, 2.0] {
+        launcher.set_scale(scale);
+        let caret_x = launcher.compute_layout(300.0, 200.0).caret_x;
+        let advance = caret_x - 14.0;
+        assert!(
+            (advance - reference).abs() < 2.0,
+            "caret advance must stay logical at scale {scale}: {advance} vs {reference}",
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Text fitting.
 // ---------------------------------------------------------------------------
@@ -295,6 +334,36 @@ fn error_banner_lifecycle() {
     let layout = launcher.compute_layout(300.0, 200.0);
     assert_eq!(layout.error_text, None);
     assert_eq!(launcher.error(), None);
+}
+
+// ---------------------------------------------------------------------------
+// Fixture root hygiene (exclusive creation, privacy, own-path cleanup).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fixture_roots_are_private_exclusive_and_own() {
+    use std::os::unix::fs::PermissionsExt;
+    // Same pid + tag: the second call must collide and retry to a fresh root,
+    // never reuse or remove the first one.
+    let first = fixture_dir("collide");
+    let second = fixture_dir("collide");
+    assert_ne!(first, second, "collision must retry to a fresh root");
+    for root in [&first, &second] {
+        let mode = std::fs::metadata(root)
+            .expect("root exists")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "fixture root must be group/other-private, got {mode:o}"
+        );
+    }
+    // Exclusive creation proved these roots are ours; cleanup touches only them.
+    let _ = std::fs::remove_dir_all(&first);
+    let _ = std::fs::remove_dir_all(&second);
+    assert!(!first.exists());
+    assert!(!second.exists());
 }
 
 // ---------------------------------------------------------------------------

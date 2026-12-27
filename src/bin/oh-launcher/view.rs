@@ -142,7 +142,8 @@ pub struct Layout {
     pub width: f32,
     pub height: f32,
     pub query: String,
-    /// Caret bar's left edge, after the shaped query prefix.
+    /// Caret bar's left edge in logical pixels: the device-shaped prefix
+    /// advance converted to logical once, then the logical left padding.
     pub caret_x: f32,
     pub caret_y: f32,
     pub caret_h: f32,
@@ -418,7 +419,7 @@ impl LauncherView {
                     self.caret,
                     style.spec(style.query_size),
                     self.scale,
-                ),
+                ) / self.scale,
             caret_y: query_top + 2.0,
             caret_h: query_line - 4.0,
             caret_visible: self.caret_visible,
