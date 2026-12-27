@@ -343,38 +343,68 @@ impl GammaRig {
     }
 
     /// A gesture start (the press on the slider): reconcile the controls
-    /// against the CURRENT outputs (R3); the manager binding persists.
+    /// against the CURRENT outputs (R3) — healthy mappings kept untouched,
+    /// stale ones dropped (destroyed once), dead or missing outputs
+    /// retried fresh. The manager binding persists across gestures.
     pub fn begin<S: GammaClient + 'static>(
         &mut self,
         registry: &RegistryState,
         outputs: &OutputState,
         qh: &QueueHandle<S>,
     ) {
+        // Pair every old control with its recorded health BEFORE removing
+        // anything: removing from self.controls shifts indices while the
+        // state's parallel health vec stays put, so a later output would
+        // be classified — and later written — with the WRONG control's
+        // health. The pair travels together, never by index.
+        let mut old: Vec<(GammaControl, RampState)> = self
+            .controls
+            .drain(..)
+            .zip(self.state.controls.drain(..))
+            .collect();
         let mut ramps = Vec::new();
         let mut kept = Vec::new();
         let mut wants = Vec::new();
         for out in outputs.outputs() {
-            let idx = self.controls.iter().position(|c| &c.output == &out);
-            match idx.map(|i| self.state.controls.get(i).copied().unwrap_or(RampState::Dead)) {
-                Some(RampState::Dead) | None => wants.push(out.clone()),
-                Some(health) => {
-                    ramps.push(health);
-                    kept.push(self.controls.remove(idx.unwrap()));
+            let pos = old.iter().position(|(control, _)| control.output == out);
+            let (control, ramp) = match pos {
+                Some(p) => old.remove(p),
+                None => {
+                    // An output without any control (new monitor): acquire.
+                    wants.push(out.clone());
+                    continue;
+                }
+            };
+            match ramp {
+                // A refused control retries this gesture with a fresh one;
+                // its dead proxy was already destroyed by the failed event
+                // and is never used again.
+                RampState::Dead => wants.push(out.clone()),
+                // Healthy (Ready or still sizing): retained untouched.
+                _ => {
+                    ramps.push(ramp);
+                    kept.push(control);
                 }
             }
         }
-        for control in self.controls.drain(..) {
+        // Whatever pairs remain map to outputs that no longer exist: stale
+        // — destroyed once (dead proxies are already gone).
+        for (control, _) in &old {
             if control.ctrl.is_alive() {
                 control.ctrl.destroy();
             }
         }
-        if wants.is_empty() {
-            self.state.begin();
-            self.controls = kept;
-            return;
-        }
+        // Install BOTH vectors on every path — full health, bind refusal,
+        // no outputs, retained and fresh alike: state ramps mirror rig
+        // controls index-for-index (proxy_event looks up self.controls).
+        let retained = ramps.clone();
         ramps.extend(std::iter::repeat(RampState::Sizing).take(wants.len()));
         self.state.mark_acquired(ramps);
+        self.controls = kept;
+        if wants.is_empty() {
+            // Fully healthy: zero churn, no recursion, nothing to create.
+            return;
+        }
         let manager = match self.manager.take() {
             Some(manager) => manager,
             None => match registry.bind_one::<ZwlrGammaControlManagerV1, S, _>(qh, 1..=1, ()) {
@@ -383,13 +413,15 @@ impl GammaRig {
                     eprintln!(
                         "oh-shell brightness: zwlr_gamma_control_manager_v1 unavailable: {err}"
                     );
-                    self.controls = kept;
+                    // Bind refusal: mirror the retained-only set (the pads
+                    // for the uncreated controls are dropped) so both
+                    // vectors stay aligned, then latch honestly.
+                    self.state.mark_acquired(retained);
                     self.state.fail_all();
                     return;
                 }
             },
         };
-        self.controls = kept;
         for out in &wants {
             let ctrl = manager.get_gamma_control(out, qh, ());
             self.controls.push(GammaControl { output: out.clone(), ctrl });

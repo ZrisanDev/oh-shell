@@ -9,9 +9,10 @@
 use super::*;
 use std::io::{Read as _, Write as _};
 use std::mem::MaybeUninit;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -47,6 +48,14 @@ fn u32_arg(v: u32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
 
+/// The `global` event body for one wl_output advertisement.
+fn advertise_output(name: u32) -> Vec<u8> {
+    let mut args = u32_arg(name);
+    args.extend(str_arg("wl_output"));
+    args.extend(u32_arg(1));
+    args
+}
+
 fn i32_arg(v: i32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
@@ -80,17 +89,22 @@ type SharedLog = Arc<Mutex<MockLog>>;
 
 enum Cmd {
     /// Deliver gamma_size for the second control (late sizing).
-    SizeSecond,
+    SizeSecond(u32),
     /// Deliver `failed` for the first control (compositor refusal).
     FailFirst,
     /// Deliver `failed` for the second control too (all outputs lost).
     FailSecond,
+    /// Deliver gamma_size for the newest control (reconciliation retry).
+    SizeLast(u32),
+    /// Advertise a brand-new wl_output global (hotplug simulation).
+    AddOutput,
 }
 
 fn handle_message(
     stream: &mut UnixStream,
     shared: &SharedLog,
-    fds: &mut Vec<OwnedFd>,
+    fds: &mut VecDeque<OwnedFd>,
+    pending_dones: &mut Vec<u32>,
     obj: u32,
     opcode: u16,
     body: &[u8],
@@ -100,9 +114,10 @@ fn handle_message(
         let mut pos = 0usize;
         match opcode {
             0 => {
-                // sync(new_id) → wl_callback.done(new_id, 0)
+                // sync(new_id) → wl_callback.done(new_id, 0); DEFERRED so
+                // injected commands land before the roundtrip completes.
                 let cb = read_u32(body, &mut pos);
-                let _ = stream.write_all(&event(cb, 0, &u32_arg(0)));
+                pending_dones.push(cb);
             }
             1 => {
                 // get_registry(new_id) → advertise the two globals
@@ -186,7 +201,7 @@ fn handle_message(
         match opcode {
             0 => {
                 // set_gamma(fd): the LUT arrives as SCM_RIGHTS, body empty.
-                let Some(fd) = fds.pop() else { return };
+                let Some(fd) = fds.pop_front() else { return };
                 let mut file = std::fs::File::from(fd);
                 let mut bytes = Vec::new();
                 let _ = file.read_to_end(&mut bytes);
@@ -199,29 +214,39 @@ fn handle_message(
 }
 
 fn run_mock(
-    listener: UnixListener,
+    mut stream: UnixStream,
     shared: SharedLog,
     cmds: Receiver<Cmd>,
     done: Arc<AtomicBool>,
 ) {
-    let (mut stream, _) = match listener.accept() {
-        Ok(pair) => pair,
-        Err(_) => return,
-    };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-    let mut fds: Vec<OwnedFd> = Vec::new();
+    // SCM_RIGHTS descriptors arrive in message order: a set_gamma must
+    // consume the FRONT of the queue (FIFO), never the newest one.
+    let mut fds: VecDeque<OwnedFd> = VecDeque::new();
+    let mut dones = Vec::new();
     let mut buf = vec![0u8; 16384];
     let deadline = Instant::now() + Duration::from_secs(30);
     'outer: while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
-        // Serve the test's commands between reads.
+        // Serve the test's commands before (and after) every read: with no
+        // client traffic the only wakeups are read timeouts, so this is the
+        // only chance to see injected commands.
         loop {
             match cmds.try_recv() {
                 Ok(cmd) => {
                     let ids = shared.lock().unwrap().controls.clone();
                     let msg = match cmd {
-                        Cmd::SizeSecond => ids.get(1).map(|&id| event(id, 0, &u32_arg(256))),
+                        Cmd::SizeSecond(size) => {
+                            ids.get(1).map(|&id| event(id, 0, &u32_arg(size)))
+                        }
                         Cmd::FailFirst => ids.first().map(|&id| event(id, 1, &[])),
                         Cmd::FailSecond => ids.get(1).map(|&id| event(id, 1, &[])),
+                        Cmd::SizeLast(size) => {
+                            ids.last().map(|&id| event(id, 0, &u32_arg(size)))
+                        }
+                        Cmd::AddOutput => {
+                            let reg = shared.lock().unwrap().registry;
+                            reg.map(|reg| event(reg, 0, &advertise_output(4)))
+                        }
                     };
                     if let Some(msg) = msg {
                         let _ = stream.write_all(&msg);
@@ -264,8 +289,39 @@ fn run_mock(
                 break;
             }
             let body = buf[pos + 8..pos + size].to_vec();
-            handle_message(&mut stream, &shared, &mut fds, obj, opcode, &body);
+            handle_message(&mut stream, &shared, &mut fds, &mut dones, obj, opcode, &body);
             pos += size;
+        }
+        // Injected commands land BEFORE the deferred done replies, so a
+        // roundtrip deterministically dispatches every injected event.
+        loop {
+            match cmds.try_recv() {
+                Ok(cmd) => {
+                    let ids = shared.lock().unwrap().controls.clone();
+                    let msg = match cmd {
+                        Cmd::SizeSecond(size) => {
+                            ids.get(1).map(|&id| event(id, 0, &u32_arg(size)))
+                        }
+                        Cmd::FailFirst => ids.first().map(|&id| event(id, 1, &[])),
+                        Cmd::FailSecond => ids.get(1).map(|&id| event(id, 1, &[])),
+                        Cmd::SizeLast(size) => {
+                            ids.last().map(|&id| event(id, 0, &u32_arg(size)))
+                        }
+                        Cmd::AddOutput => {
+                            let reg = shared.lock().unwrap().registry;
+                            reg.map(|reg| event(reg, 0, &advertise_output(4)))
+                        }
+                    };
+                    if let Some(msg) = msg {
+                        let _ = stream.write_all(&msg);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        for cb in std::mem::take(&mut dones) {
+            let _ = stream.write_all(&event(cb, 0, &u32_arg(0)));
         }
     }
 }
@@ -347,23 +403,19 @@ impl Drop for DoneOnDrop {
 /// gesture re-acquires fresh.
 #[test]
 fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
-    let path =
-        std::env::temp_dir().join(format!("oh-shell-gamma-mock-{}-niri", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).expect("bind mock socket");
     let shared: SharedLog = Arc::new(Mutex::new(MockLog::default()));
     let done = Arc::new(AtomicBool::new(false));
     let _done_guard = DoneOnDrop(done.clone());
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
+    let (client, server) = UnixStream::pair().expect("socketpair");
     let server = {
         let shared = shared.clone();
         let done = done.clone();
-        thread::spawn(move || run_mock(listener, shared, cmd_rx, done))
+        thread::spawn(move || run_mock(server, shared, cmd_rx, done))
     };
 
     // The real client stack, against the mock only.
-    let stream = UnixStream::connect(&path).expect("connect mock");
-    let conn = Connection::from_socket(stream).expect("client connection");
+    let conn = Connection::from_socket(client).expect("client connection");
     let (globals, mut queue) =
         wayland_client::globals::registry_queue_init(&conn).expect("registry init");
     let qh = queue.handle();
@@ -414,7 +466,7 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
 
     // LATE SIZING: the second control answers now and must receive the
     // CURRENT applied level (50%), not the compositor's native ramp.
-    cmd_tx.send(Cmd::SizeSecond).unwrap();
+    cmd_tx.send(Cmd::SizeSecond(512)).unwrap();
     // The mock serves commands between its (short) read timeouts; give
     // it one cycle to deliver the late gamma_size before dispatching,
     // then one more cycle so the triggered set_gammas are recorded.
@@ -428,7 +480,7 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
         "the rewritten ready output plus the late one"
     );
     assert_eq!(ramps[1], (after_acquire.controls[0], ramp_bytes(256, 50)));
-    assert_eq!(ramps[2], (after_acquire.controls[1], ramp_bytes(256, 50)));
+    assert_eq!(ramps[2], (after_acquire.controls[1], ramp_bytes(512, 50)));
 
     // ONE FAILED OUTPUT: the compositor refuses the first control; the
     // survivor keeps receiving the live value.
@@ -443,7 +495,7 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
     let after = snap(&shared);
     let ramps = after.ramps.clone();
     assert_eq!(ramps.len(), 4, "only the survivor was written");
-    assert_eq!(ramps[3], (after_acquire.controls[1], ramp_bytes(256, 70)));
+    assert_eq!(ramps[3], (after_acquire.controls[1], ramp_bytes(512, 70)));
     let destroys = after.destroys.clone();
     assert_eq!(
         destroys,
@@ -452,11 +504,17 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
     );
 
     // The survivor keeps the rig healthy: a new gesture does NOT churn
-    // the persistent controls, but the refused output IS retried (R3).
+    // it, but the refused output IS retried fresh (R3) — REORDERED. Its
+    // (late) gamma_size sizes it, which applies the CURRENT level (70)
+    // to both, each with its OWN size's LUT.
     state
         .gamma
         .begin(&state.registry_state, &state.output_state, &qh);
     queue.roundtrip(&mut state).expect("roundtrip");
+    cmd_tx.send(Cmd::SizeLast(256)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    queue.roundtrip(&mut state).expect("roundtrip");
+    queue.roundtrip(&mut state).expect("settle roundtrip");
     let after = snap(&shared);
     assert_eq!(
         after.managers.len(),
@@ -464,6 +522,26 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
         "persistent controls: no churn while one output works"
     );
     assert_eq!(after.controls.len(), 3);
+    let ids = snap(&shared).controls.clone();
+    let ramps = after.ramps.clone();
+    assert_eq!(
+        ramps[4..],
+        [
+            (ids[1], ramp_bytes(512, 70)),
+            (ids[2], ramp_bytes(256, 70)),
+        ][..]
+    );
+    // HEALTHY-ONLY reconciliation: a further gesture finds nothing to
+    // reconcile — zero wire churn.
+    state
+        .gamma
+        .begin(&state.registry_state, &state.output_state, &qh);
+    queue.roundtrip(&mut state).expect("roundtrip");
+    let after = snap(&shared);
+    assert_eq!(after.controls.len(), 3, "no new controls");
+    assert_eq!(after.managers.len(), 1, "no rebind");
+    assert_eq!(after.destroys.len(), 1, "no destroys by this gesture");
+    assert_eq!(after.ramps.len(), 6, "no rewrites");
 
     // Now the LAST control dies too: the whole gesture fails, and the
     // next gesture must recover — one destroy per object (the failed
@@ -514,5 +592,4 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
 
     done.store(true, Ordering::SeqCst);
     let _ = server.join();
-    let _ = std::fs::remove_file(&path);
 }
