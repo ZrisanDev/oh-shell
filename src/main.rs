@@ -1305,6 +1305,50 @@ fn osd_observe_unavailable(osd: &mut osd::Osd, device: osd::OsdDevice, now: Inst
     osd.observe_device(device, osd::DeviceSnapshot::default(), now);
 }
 
+/// F13 T3: the single dispatch seam from the OSD state machine to a show
+/// sink. A producer observes a change; if the machine accepted it, the kind
+/// it holds goes to `show` exactly once. Generic over the sink so the
+/// pipeline test drives the REAL seam with a fake while the Shell passes
+/// its actual overlay — the observe→dispatch chain itself is what's pinned.
+fn osd_dispatch<S>(osd: &mut osd::Osd, changed: bool, show: &mut S)
+where
+    S: FnMut(osd::OsdKind),
+{
+    if changed {
+        if let Some(kind) = osd.active() {
+            show(kind);
+        }
+    }
+}
+
+/// F13 S3: the single write path for a shell brightness change — free so
+/// the pipeline test drives the exact function the Shell method wraps:
+/// stores the value, arms the gammastep debounce flag and feeds the OSD
+/// (the dispatch decision rides [`osd_dispatch`]). Returns whether the
+/// value actually moved (the caller redraws when it did).
+fn store_brightness<S>(
+    brightness: &mut f32,
+    pending: &mut bool,
+    osd: &mut osd::Osd,
+    v: f32,
+    now: Instant,
+    show: &mut S,
+) -> bool
+where
+    S: FnMut(osd::OsdKind),
+{
+    if v == *brightness {
+        return false;
+    }
+    *brightness = v;
+    *pending = true;
+    let changed = osd.observe_brightness(v, now);
+    // The dispatch is the point: without it the state machine flips while
+    // the pill never appears (the verified blocker this seam pins).
+    osd_dispatch(osd, changed, show);
+    true
+}
+
 /// F13 S3: the OSD pill painted with the shell's ACTIVE theme — every
 /// token it shows comes from the resolved `Theme` behind the bar. `dim`
 /// has no theme token: it is pre-blended secondary text (fg over bg, the
@@ -2863,9 +2907,8 @@ impl Shell {
     /// the indicator when a real change was accepted. The shown kind is
     /// whatever the state machine decided ("the last accepted change wins").
     fn osd_sync_audio(&mut self) {
-        if osd_observe_audio(&mut self.osd, &self.audio_state, Instant::now()) {
-            self.osd_show_active();
-        }
+        let changed = osd_observe_audio(&mut self.osd, &self.audio_state, Instant::now());
+        self.osd_dispatch_changed(changed);
     }
 
     /// F13 T3: `StreamLost` — the mic reads unknown, re-baseline silently.
@@ -2873,13 +2916,16 @@ impl Shell {
         osd_observe_stream_lost(&mut self.osd, Instant::now());
     }
 
-    /// F13 T3: shows whatever the state machine currently has active.
-    fn osd_show_active(&mut self) {
-        if let Some(kind) = self.osd.active() {
-            if let Some(overlay) = &mut self.osd_overlay {
+    /// F13 T3: the real dispatch — the only place that reaches the
+    /// overlay's show, wrapped around the shared [`osd_dispatch`] seam the
+    /// pipeline test drives with a fake sink.
+    fn osd_dispatch_changed(&mut self, changed: bool) {
+        let mut overlay = self.osd_overlay.as_mut();
+        osd_dispatch(&mut self.osd, changed, &mut move |kind| {
+            if let Some(overlay) = overlay.as_mut() {
                 overlay.show(kind);
             }
-        }
+        });
     }
 
     /// F13 T3: consumes the shared 500ms tick — hides the overlay exactly
@@ -2893,17 +2939,24 @@ impl Shell {
         }
     }
 
-    /// F13 S3: the single write path for a shell brightness change — stores
-    /// the value, arms the gammastep debounce and feeds the OSD. Returns
-    /// whether the value actually moved (the caller redraws when it did).
+    /// F13 S3: the single write path for a shell brightness change — the
+    /// real fields and the real overlay show sink wrapped around the free
+    /// [`store_brightness`] seam the pipeline test drives. Returns whether
+    /// the value actually moved (the caller redraws when it did).
     fn store_brightness(&mut self, v: f32) -> bool {
-        if v == self.brightness {
-            return false;
-        }
-        self.brightness = v;
-        self.brightness_pending = true;
-        self.osd.observe_brightness(v, Instant::now());
-        true
+        let mut overlay = self.osd_overlay.as_mut();
+        store_brightness(
+            &mut self.brightness,
+            &mut self.brightness_pending,
+            &mut self.osd,
+            v,
+            Instant::now(),
+            &mut move |kind| {
+                if let Some(overlay) = overlay.as_mut() {
+                    overlay.show(kind);
+                }
+            },
+        )
     }
 
     /// F13 T3: live reload may swap the theme — rebuild the pill's colors
@@ -7096,5 +7149,61 @@ mod osd_pipeline {
         assert_eq!(osd.active(), Some(osd::OsdKind::Brightness { value: 70.0 }));
         // Duplicates (same value re-stored) never retrigger.
         assert!(!osd.observe_brightness(70.0, c.at(200)));
+    }
+
+    #[test]
+    fn brightness_write_dispatches_to_the_overlay_show() {
+        // Regression for the verified blocker: store_brightness fed the
+        // state machine but IGNORED its return and never dispatched — the
+        // brightness OSD was absent while the previous indicator stayed up.
+        // This drives the exact free seam the Shell's store_brightness
+        // method wraps, with a fake show sink, so the observe→dispatch
+        // chain is pinned for real, not just the model underneath it.
+        let c = Clock(Instant::now());
+        let mut brightness = 100.0_f32;
+        let mut pending = false;
+        let mut osd = osd::Osd::new();
+        let mut shown: Vec<osd::OsdKind> = Vec::new();
+        // Production seeds the OSD's brightness baseline at startup (main);
+        // mirror it here, then the shell's initial value is already known.
+        assert!(!osd.observe_brightness(brightness, c.at(0)), "the seed is silent");
+        // A same-value write is unchanged: silent, and nothing dispatches.
+        assert!(!store_brightness(
+            &mut brightness,
+            &mut pending,
+            &mut osd,
+            100.0,
+            c.at(0),
+            &mut |kind| shown.push(kind),
+        ));
+        assert!(shown.is_empty(), "an unchanged write must not dispatch");
+        // A real drag: value moves, the gammastep debounce arms, AND the
+        // overlay's show receives the brightness kind.
+        assert!(store_brightness(
+            &mut brightness,
+            &mut pending,
+            &mut osd,
+            70.0,
+            c.at(100),
+            &mut |kind| shown.push(kind),
+        ));
+        assert_eq!(brightness, 70.0);
+        assert!(pending, "the gammastep debounce must arm");
+        assert_eq!(
+            shown,
+            vec![osd::OsdKind::Brightness { value: 70.0 }],
+            "a real brightness change must dispatch to the overlay's show"
+        );
+        // A duplicate value dispatches nothing.
+        let mut shown_again: Vec<osd::OsdKind> = Vec::new();
+        assert!(!store_brightness(
+            &mut brightness,
+            &mut pending,
+            &mut osd,
+            70.0,
+            c.at(200),
+            &mut |kind| shown_again.push(kind),
+        ));
+        assert!(shown_again.is_empty());
     }
 }
