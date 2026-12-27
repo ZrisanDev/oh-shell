@@ -1327,6 +1327,29 @@ where
     }
 }
 
+/// T1 S2: which pointer outcomes touch an active brightness drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragEndEvent {
+    Release,
+    Leave,
+    Motion,
+}
+
+/// T1 S2: which pointer outcome finalizes an active brightness drag.
+/// Release and Leave both do — a pointer that leaves the surface never
+/// sees its release (the verifier blocker) — while motion steers the live
+/// value and never finishes the drag.
+fn drag_ends_brightness(kind: DragEndEvent) -> bool {
+    matches!(kind, DragEndEvent::Release | DragEndEvent::Leave)
+}
+
+/// Consumes an active drag latch exactly once: `true` → the caller commits
+/// the final value; `false` → the drag was already finished (no double
+/// commit, and stale later motion cannot steer a consumed drag).
+fn brightness_drag_end(slider_drag: &mut bool) -> bool {
+    std::mem::take(slider_drag)
+}
+
 /// F13 S3/T1: the single write path for a shell brightness change — free so
 /// the pipeline test drives the exact function the Shell method wraps:
 /// stores the value and feeds the OSD (the dispatch decision rides
@@ -2968,6 +2991,17 @@ impl Shell {
         self.gamma.begin(registry, outputs, &self.qh);
     }
 
+    /// T1 S2: the shared end-of-drag seam — pointer release and pointer
+    /// leave both finalize the active brightness drag exactly once. The
+    /// value was applied live during the drag, so finalizing means the
+    /// immediate final commit; a drag that was already finished is a no-op
+    /// (no double commit) and stale later motion finds no drag.
+    fn finish_brightness_drag(&mut self) {
+        if brightness_drag_end(&mut self.slider_drag) {
+            self.gamma_commit();
+        }
+    }
+
     /// F13 T1 S2/S4: release — the final value applies immediately.
     fn gamma_commit(&mut self) {
         let v = self.brightness;
@@ -3939,11 +3973,11 @@ impl Shell {
             return;
         }
         if self.slider_drag {
-            self.slider_drag = false;
-            // F13 T1 S2/S4: the final value applies immediately at release
-            // (the old code only re-armed the gammastep debounce flag, so
-            // the release value landed up to a tick late — or duplicated).
-            self.gamma_commit();
+            // F13 T1 S2: the shared seam — the final value applies
+            // immediately at release (the old code only re-armed the
+            // gammastep debounce flag, so the release value landed up to a
+            // tick late — or duplicated).
+            self.finish_brightness_drag();
             return;
         }
         if let Some(i) = self.pressed_button.take() {
@@ -4932,6 +4966,11 @@ impl PointerHandler for Shell {
                     if self.audio_slider_drag.take().is_some() {
                         self.redraw_bar();
                     }
+                    // T1 S2: a brightness drag that leaves the surface
+                    // finalizes exactly as on release — the value was applied
+                    // live, so the final commit lands once and the latch
+                    // cannot leak into stale later motion.
+                    self.finish_brightness_drag();
                     if self.hover_hora || self.hover_button.is_some() {
                         self.hover_hora = false;
                         self.hover_button = None;
@@ -7200,6 +7239,29 @@ mod osd_pipeline {
         assert_eq!(osd.active(), Some(osd::OsdKind::Brightness { value: 70.0 }));
         // Duplicates (same value re-stored) never retrigger.
         assert!(!osd.observe_brightness(70.0, c.at(200)));
+    }
+
+    #[test]
+    fn release_and_leave_both_finish_a_brightness_drag_exactly_once() {
+        // T1 S2 contract: a drag finalizes on release AND on leave — a
+        // pointer that leaves the surface never sees its release, so the
+        // leave must finalize too — while motion only steers the value.
+        assert!(drag_ends_brightness(DragEndEvent::Release));
+        assert!(
+            drag_ends_brightness(DragEndEvent::Leave),
+            "a leave swallows the release: it must finalize the drag"
+        );
+        assert!(!drag_ends_brightness(DragEndEvent::Motion));
+
+        // The latch is consumed exactly once: the first end commits, any
+        // second end (release after leave, leave after release) is a no-op —
+        // no double commit — and a stale later motion finds no drag.
+        let mut latched = true;
+        assert!(brightness_drag_end(&mut latched), "first end commits");
+        assert!(!latched, "the latch is consumed");
+        assert!(!brightness_drag_end(&mut latched), "no double commit");
+        assert!(!brightness_drag_end(&mut false), "no drag: nothing to finish");
+        assert!(!drag_ends_brightness(DragEndEvent::Motion));
     }
 
     #[test]
