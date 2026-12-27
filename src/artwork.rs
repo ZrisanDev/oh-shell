@@ -426,6 +426,7 @@ fn v6_allowed(v: std::net::Ipv6Addr) -> bool {
     // IPv6 special-purpose ranges.
     !(s[0] & 0xffc0 == 0xfe80            // link-local fe80::/10
         || s[0] & 0xfe00 == 0xfc00       // unique-local fc00::/7 (fc00–fdff)
+        || s[0] & 0xffc0 == 0xfec0       // deprecated site-local fec0::/10 (RFC 3879)
         || s[0] >= 0xff00                // multicast ff00::/8
         || (s[0] == 0x2001 && s[1] == 0x0db8)) // documentation 2001:db8::/32
 }
@@ -1270,10 +1271,123 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("oh-shell-artwork-{tag}-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        dir
+    /// Test-only private fixture directory: created atomically (a single
+    /// mkdir that fails on any pre-existing final component — symlinks are
+    /// never followed), forced to mode 0700 regardless of ambient umask,
+    /// uniquely named (pid + per-process counter), and removed on drop so
+    /// tests never leave fixtures behind or touch pre-existing paths.
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "oh-shell-artwork-{tag}-{}-{unique:04}",
+                std::process::id()
+            ));
+            // Mode is applied AT creation (single atomic mkdir); the guard
+            // retains its collision protections and asserts the result.
+            create_private_dir(&dir).expect("atomic private temp dir");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&dir).expect("probe own dir").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "ambient umask stripped owner bits from the private fixture dir: {mode:o}");
+            }
+            Self { path: dir }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Creates one private directory with mode applied AT creation: a
+    /// single atomic mkdir(2) with 0700 — no create-then-chmod window, so a
+    /// permissive umask can never expose the directory for even an instant
+    /// (a umask can only strip bits from 0700, never add group/other access).
+    /// Collision protections are retained: non-recursive creation fails on
+    /// ANY pre-existing final component, including a symlink.
+    fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+
+    #[test]
+    fn temp_dir_mode_is_0700_at_creation_under_permissive_umask() {
+        if std::env::var("OH_SHELL_ARTWORK_UMASK_PROBE").is_ok() {
+            // Isolated child branch: this fresh harness process sets a
+            // permissive umask process-wide — legally, because no other
+            // test shares this process. The parent never changes its umask.
+            unsafe {
+                libc::umask(0o000);
+            }
+            let guard = TempDirGuard::new("umask probe");
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(guard.path()).expect("probe dir").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "dir was exposed at creation under umask 0000: {mode:o}");
+            return;
+        }
+        // Parent branch: re-invoke THIS harness binary for the single probe
+        // test with the probe env set. The umask change lives and dies in
+        // the child — the threaded test process is never touched.
+        let exe = std::env::current_exe().expect("test binary path");
+        let output = std::process::Command::new(exe)
+            .args([
+                "artwork::tests::temp_dir_mode_is_0700_at_creation_under_permissive_umask",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("OH_SHELL_ARTWORK_UMASK_PROBE", "1")
+            .output()
+            .expect("spawn isolated probe");
+        assert!(
+            output.status.success(),
+            "isolated umask probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn creation_refuses_pre_existing_directories() {
+        let dir = TempDirGuard::new("collision");
+        let planted = dir.path().join("planted");
+        fs::create_dir(&planted).expect("plant the target");
+        assert!(
+            create_private_dir(&planted).is_err(),
+            "atomic creation must refuse pre-existing directories"
+        );
+    }
+
+    #[test]
+    fn temp_dir_guard_is_private_unique_and_cleaned_up() {
+        let first = TempDirGuard::new("guard");
+        let first_path = first.path().to_path_buf();
+        let second = TempDirGuard::new("guard");
+        let second_path = second.path().to_path_buf();
+        // Private: owner-only, regardless of ambient umask.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&first_path).expect("guard dir").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "fixture dir must be private: {mode:o}");
+        }
+        // Unique: atomic creation never collides, reuses, or follows a
+        // pre-existing path.
+        assert_ne!(first_path, second_path);
+        assert!(first_path.is_dir());
+        // Cleanup guard: nothing is left behind.
+        drop(first);
+        assert!(!first_path.exists(), "guard must clean up on drop");
+        drop(second);
+        assert!(!second_path.exists(), "guard must clean up on drop");
     }
 
     /// Synthetic 7×5 solid-color JPEG (200,40,20), generated once offline
@@ -1471,6 +1585,36 @@ mod tests {
     }
 
     #[test]
+    fn deprecated_site_local_fec0_is_blocked() {
+        // fec0::/10 (RFC 3879-deprecated site-local) must be refused at the
+        // edges and through the middle of the range: fec0–feff first byte.
+        let blocked = [
+            "fec0::",                                   // range start
+            "fec0::1",
+            "fec1::1",
+            "fecf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fed0:1234:5678::1",
+            "fee0::1",
+            "fef0::1",
+            "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",  // range end
+        ];
+        for raw in blocked {
+            let ip: Ipv6Addr = raw.parse().unwrap();
+            assert!(!socket_addr_allowed(SocketAddr::new(IpAddr::V6(ip), 443)), "{raw} (deprecated site-local) must be blocked");
+        }
+        // The adjacent special ranges stay blocked too (fec0::/10 sits
+        // between ULA fc00::/7 and multicast ff00::/8).
+        assert!(!socket_addr_allowed(SocketAddr::new(
+            IpAddr::V6("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse::<Ipv6Addr>().unwrap()),
+            443
+        )));
+        assert!(!socket_addr_allowed(SocketAddr::new(
+            IpAddr::V6("ff00::".parse::<Ipv6Addr>().unwrap()),
+            443
+        )));
+    }
+
+    #[test]
     fn public_addresses_are_allowed() {
         assert!(socket_addr_allowed(SocketAddr::new("93.184.216.34".parse::<IpAddr>().unwrap(), 443)));
         assert!(socket_addr_allowed(SocketAddr::new("1.1.1.1".parse::<IpAddr>().unwrap(), 443)));
@@ -1629,8 +1773,8 @@ mod tests {
 
     #[test]
     fn local_regular_png_loads_end_to_end() {
-        let dir = temp_dir("local ok"); // space in the path: percent-encode it
-        let path = dir.join("cover art.png");
+        let dir = TempDirGuard::new("local ok"); // space in the name: %20 encoding
+        let path = dir.path().join("cover art.png");
         fs::write(&path, png_bytes(7, 5)).expect("fixture");
         let encoded = path.display().to_string().replace(' ', "%20");
         let (loader, rx) = loader_with(FakeFetch::scripted(vec![]), FETCH_BUDGET);
@@ -1647,8 +1791,8 @@ mod tests {
 
     #[test]
     fn non_regular_file_targets_are_rejected() {
-        let dir = temp_dir("local dir");
-        let url = format!("file://{}", dir.display());
+        let dir = TempDirGuard::new("local dir");
+        let url = format!("file://{}", dir.path().display());
         let (loader, rx) = loader_with(FakeFetch::scripted(vec![]), FETCH_BUDGET);
         loader.request(&url).expect("request");
         let events = wait_events(&rx, 1, "directory rejection");
@@ -1665,8 +1809,8 @@ mod tests {
 
     #[test]
     fn oversized_local_file_is_capped() {
-        let dir = temp_dir("local big");
-        let path = dir.join("huge.png");
+        let dir = TempDirGuard::new("local big");
+        let path = dir.path().join("huge.png");
         fs::write(&path, vec![0u8; MAX_BYTES + 1]).expect("fixture");
         let (loader, rx) = loader_with(FakeFetch::scripted(vec![]), FETCH_BUDGET);
         loader.request(&format!("file://{}", path.display())).expect("request");
@@ -1905,8 +2049,8 @@ mod tests {
         // A hostile player can swap the cover path for a FIFO. O_NONBLOCK
         // makes the open instant and the fstat refuses non-regular files —
         // if this ever blocked, the test itself would hang.
-        let dir = temp_dir("fifo");
-        let path = dir.join("cover.fifo");
+        let dir = TempDirGuard::new("fifo");
+        let path = dir.path().join("cover.fifo");
         let cpath = std::ffi::CString::new(path.to_str().expect("utf-8 temp path")).expect("cstring");
         assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0, "fixture mkfifo");
         let err = load_local_file(&path).unwrap_err();
@@ -1917,10 +2061,10 @@ mod tests {
     fn symlinked_covers_are_refused() {
         // O_NOFOLLOW: the final component must be a real file, so the
         // check-then-open symlink swap cannot happen either.
-        let dir = temp_dir("symlink");
-        let real = dir.join("real.png");
+        let dir = TempDirGuard::new("symlink");
+        let real = dir.path().join("real.png");
         fs::write(&real, png_bytes(2, 2)).expect("fixture");
-        let link = dir.join("cover.png");
+        let link = dir.path().join("cover.png");
         std::os::unix::fs::symlink(&real, &link).expect("fixture symlink");
         let err = load_local_file(&link).unwrap_err();
         assert!(matches!(err, ArtworkError::ReadFailed(_)));
