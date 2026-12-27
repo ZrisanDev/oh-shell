@@ -16,19 +16,25 @@
 //!   before gio runs at all; a missing `gio` is an immediate `GioMissing`;
 //!   a spawn failure and a nonzero `gio` exit surface right away with the
 //!   gio exit status.
+//! - Bounded gio wait: gio's own exit is awaited at most
+//!   [`GIO_WAIT_LIMIT`]; a gio that hangs past that is killed and reaped
+//!   (no zombie, no lingering process) and reported as
+//!   [`LaunchError::GioTimeout`]. The launched app is never waited on.
 //! - No waiting for the app lifetime: `gio launch` returns as soon as the
-//!   app is spawned, this module waits only for gio's short lifetime, and
-//!   an app outliving gio does not delay the return — even when it keeps
-//!   gio's stdio, because gio's streams are null, never capture pipes a
-//!   lingering writer could hold open.
+//!   app is spawned, and an app outliving gio does not delay the return —
+//!   even when it keeps gio's stdio, because gio's streams are null,
+//!   never capture pipes a lingering writer could hold open.
 //!
 //! Isolation: tests run against fake `gio` executables and a real-gio
 //! benign fixture (`Exec=true` — /usr/bin/true, no window, no session
-//! side effects), all under unique `/tmp` roots, never the real config,
-//! never a real installed application.
+//! side effects), under unique, exclusive, mode-0700 roots created below
+//! `TMPDIR` (run the suite with a private `TMPDIR`); fixture "app"
+//! children write nothing after cleanup. Never the real config, never a
+//! real installed application.
 //!
-//! Checked standalone with:
-//! `rustc --edition=2021 --test src/bin/oh-launcher/launch.rs -o /tmp/oh-launcher-launch-test`
+//! Checked standalone with (private TMPDIR so fixtures never mix with
+//! shared tmp state):
+//! `TMPDIR=<private> rustc --edition=2021 --test src/bin/oh-launcher/launch.rs -o <private>/oh-launcher-launch-test`
 //! and formatted with `rustfmt --edition 2021 --check src/bin/oh-launcher/launch.rs`.
 //! Keep each behavior next to the test that pins it.
 
@@ -38,6 +44,15 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long `gio launch` may take to report the spawn outcome before it
+/// is considered hung. Generous against slow machines, bounded so a
+/// stuck gio can never stall the launcher.
+pub const GIO_WAIT_LIMIT: Duration = Duration::from_secs(5);
+
+/// Poll step while waiting for gio's exit.
+const POLL_STEP: Duration = Duration::from_millis(2);
 
 /// Why a launch did not start (or why gio rejected it).
 #[derive(Debug)]
@@ -53,6 +68,9 @@ pub enum LaunchError {
     /// captured: capture pipes would let a spawned app that inherits
     /// them stall the launcher past gio's own exit.
     GioFailed { status: ExitStatus },
+    /// `gio launch` did not exit within its wait bound; it was killed
+    /// and reaped, and `after` is the bound that was enforced.
+    GioTimeout { after: Duration },
 }
 
 impl fmt::Display for LaunchError {
@@ -69,6 +87,9 @@ impl fmt::Display for LaunchError {
             }
             LaunchError::GioFailed { status } => {
                 write!(f, "`gio launch` failed with {status}")
+            }
+            LaunchError::GioTimeout { after } => {
+                write!(f, "`gio launch` did not exit within {after:?}; killed")
             }
         }
     }
@@ -88,21 +109,44 @@ pub fn launch(desktop_path: &Path) -> Result<(), LaunchError> {
 /// The child argv is always exactly `["launch", <absolute desktop path>]`;
 /// `Command` execs gio directly, with no shell in between.
 pub fn launch_with(gio: &Path, desktop_path: &Path) -> Result<(), LaunchError> {
+    launch_with_timeout(gio, desktop_path, GIO_WAIT_LIMIT)
+}
+
+/// The same contract with an explicit wait bound; used by tests to keep
+/// the suite fast. A gio that hangs past `wait` is killed and reaped.
+pub fn launch_with_timeout(
+    gio: &Path,
+    desktop_path: &Path,
+    wait: Duration,
+) -> Result<(), LaunchError> {
     let abs = absolute_file(desktop_path)?;
     // Direct exec, no shell: exactly the subcommand and the one literal
     // absolute path ever reach gio's argv. All streams are null, so no
-    // capture pipe exists for a spawned app to inherit and hold open;
-    // `status()` waits for gio's own exit — gio returns as soon as the
-    // app is spawned, never later.
-    let status = Command::new(gio)
+    // capture pipe exists for a spawned app to inherit and hold open.
+    let mut child = Command::new(gio)
         .arg("launch")
         .arg(&abs)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .map_err(LaunchError::GioSpawn)?;
-    finish(status)
+    let deadline = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return finish(status),
+            Ok(None) if Instant::now() >= deadline => {
+                // Kill and reap: no zombie, no lingering gio. The caller
+                // learns immediately; the launched app is not touched —
+                // gio owns it and it is not our process.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LaunchError::GioTimeout { after: wait });
+            }
+            Ok(None) => std::thread::sleep(POLL_STEP),
+            Err(err) => return Err(LaunchError::GioSpawn(err)),
+        }
+    }
 }
 
 /// Canonicalized absolute path of an existing regular file, or an
@@ -162,7 +206,7 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Minimal valid entry; launch never parses it (gio does), the fakes
     /// ignore it, and the real-gio fixture keeps `Exec=true` benign.
@@ -175,14 +219,32 @@ mod tests {
     impl Fixture {
         fn new(tag: &str) -> Fixture {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let root = std::env::temp_dir().join(format!(
-                "oh-launcher-launch-{}-{}-{}",
-                tag,
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed),
-            ));
-            fs::create_dir_all(&root).expect("create fixture root");
-            Fixture { root }
+            // Exclusive creation (`create_dir`, never `create_dir_all`):
+            // a pre-existing root is a collision to retry around, never a
+            // root to reuse. Mode 0700 keeps the root private even on a
+            // shared tmp dir (umask-independent).
+            for attempt in 0..8u32 {
+                let root = std::env::temp_dir().join(format!(
+                    "oh-launcher-launch-{}-{}-{}-{}",
+                    tag,
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed),
+                    attempt,
+                ));
+                match fs::create_dir(&root) {
+                    Ok(()) => {
+                        let mut perm = fs::metadata(&root)
+                            .expect("stat fixture root")
+                            .permissions();
+                        perm.set_mode(0o700);
+                        fs::set_permissions(&root, perm).expect("private fixture root");
+                        return Fixture { root };
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create fixture root: {err}"),
+                }
+            }
+            panic!("no unique fixture root for {tag}");
         }
 
         fn write(&self, rel: &str, content: &str) -> PathBuf {
@@ -261,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn gio_failure_surfaces_status_and_stderr_immediately() {
+    fn gio_failure_surfaces_status_code_immediately() {
         let fx = Fixture::new("fail");
         let out = fx.root.join("argv.txt");
         let gio = fake_gio(&fx, &out, "echo boom >&2", 3);
@@ -335,27 +397,25 @@ mod tests {
     fn launch_returns_before_the_app_lifetime_ends() {
         let fx = Fixture::new("lifetime");
         let out = fx.root.join("argv.txt");
-        let marker = fx.root.join("app-marker");
-        let marker_s = marker.display().to_string();
-        // The fake gio spawns a detached "app" that only marks its exit
-        // after 10s, with every fd detached so the caller's pipes close
-        // when gio exits. If launch waited for the app, this test (or the
-        // pipe) would stall well past the assertion below.
+        // The fake gio spawns a detached "app" that sleeps for 10s with
+        // every fd detached. It writes nothing, ever, so fixture cleanup
+        // can never race a delayed write; if launch waited for the app,
+        // the elapsed bound below (5s) would fail.
         let gio = fake_gio(
             &fx,
             &out,
-            &format!(
-                "/bin/sh -c 'sleep 10; echo done > \"{marker_s}\"' >/dev/null 2>&1 </dev/null &"
-            ),
+            "/bin/sh -c 'sleep 10' >/dev/null 2>&1 </dev/null &",
             0,
         );
         let desktop = fx.desktop("app.desktop", BENIGN);
 
+        let started = Instant::now();
         launch_with(&gio, &desktop).expect("launch ok");
+        let elapsed = started.elapsed();
         assert!(out.exists(), "fake gio ran");
         assert!(
-            !marker.exists(),
-            "launcher returned without waiting for the app lifetime"
+            elapsed < Duration::from_secs(5),
+            "launcher waited on the app lifetime: {elapsed:?}"
         );
     }
 
@@ -377,6 +437,77 @@ mod tests {
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(result) => assert!(result.is_ok(), "launch should succeed: {result:?}"),
             Err(_) => panic!("launch hung waiting for an app that kept the pipes"),
+        }
+    }
+
+    /// Is the process with this pid still present in /proc? A zombie is
+    /// still present, so absence proves kill *and* reap.
+    fn pid_exists(pid_s: &str) -> bool {
+        Path::new("/proc").join(pid_s).exists()
+    }
+
+    #[test]
+    fn launch_kills_and_reaps_a_hung_gio_within_the_bound() {
+        let fx = Fixture::new("hung");
+        let out = fx.root.join("argv.txt");
+        let pid = fx.root.join("gio-pid");
+        let pid_s = pid.display().to_string();
+        // A gio that records its pid and then hangs forever (`exec` makes
+        // the recorded pid the sleeper itself; it writes nothing delayed).
+        let gio = fake_gio(&fx, &out, &format!("echo $$ > '{pid_s}'\nexec sleep 30"), 0);
+        let desktop = fx.desktop("app.desktop", BENIGN);
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(launch_with_timeout(
+                &gio,
+                &desktop,
+                Duration::from_millis(300),
+            ));
+        });
+        let started = Instant::now();
+        let result = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| {
+            panic!("launch waited past a 2s bound; the gio wait must be bounded")
+        });
+        let elapsed = started.elapsed();
+        let after = match result {
+            Err(LaunchError::GioTimeout { after }) => after,
+            other => panic!("expected GioTimeout within the bound, got {other:?}"),
+        };
+        assert_eq!(after, Duration::from_millis(300), "the bound is reported");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timely error: {elapsed:?}"
+        );
+
+        // Reaped means gone: poll briefly for the recorded pid to vanish.
+        // The pidfile was written before gio exec'd sleep, so it is fully
+        // written by now — no delayed-write race.
+        let pid_s = fs::read_to_string(&pid)
+            .expect("fake gio recorded its pid")
+            .trim()
+            .to_string();
+        assert!(!pid_s.is_empty(), "recorded pid is usable");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pid_exists(&pid_s) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pid_exists(&pid_s), "hung gio must be killed and reaped");
+        assert!(out.exists(), "fake gio ran");
+    }
+
+    #[test]
+    fn fixture_roots_are_exclusive_and_private() {
+        let a = Fixture::new("roots-a");
+        let b = Fixture::new("roots-b");
+        assert_ne!(a.root, b.root, "exclusive creation, no root reuse");
+        for fx in [&a, &b] {
+            let mode = fs::metadata(&fx.root)
+                .expect("stat fixture root")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "fixture roots stay private");
         }
     }
 
