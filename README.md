@@ -30,6 +30,12 @@ F5 in `docs/f5-benchmark.md`, F4 in `docs/f4-benchmark.md`, earlier in
 F7 — deep chips (urgency, window counts), per-output TOML, overview.
 See `odd/tasks/f6-auto-hide.md`.
 
+Separate from the bar, the **F12 app launcher** (`oh-launcher`) ships as a
+second binary: an on-demand search overlay that exists only while it is
+open — idle footprint **14.5MB RSS / 7.3MB PSS, 0.00% CPU**, closed by
+Escape, a launch, focus loss or the compositor (see `docs/f12-benchmark.md`
+and the App launcher section below).
+
 ## Configuration
 
 oh-shell reads a TOML document: the embedded Tokyo Night default, or
@@ -237,3 +243,48 @@ the click switch is the **Cambio por click** toggle under
   — also the **Título de la página** toggle in the settings panel.
 - **clock** — `HH:mm · day mon` + a mini month calendar in the popout
   (today accented).
+
+## App launcher (`oh-launcher`)
+
+A standalone overlay binary: one keybind opens a centered 480×480 search
+field over your apps, relevance-ranked (name, id, generic name, keywords —
+a blank query lists everything alphabetically). The process **exists only
+while open** — Escape, a successful launch, keyboard-focus loss or the
+compositor closing the layer all end it; there is no daemon. The bar
+(`oh-shell`) is untouched; `default-run` keeps bare `cargo run` on the bar.
+
+```bash
+cargo build --release --bin oh-launcher
+./target/release/oh-launcher
+```
+
+| Key | Action |
+|-----|--------|
+| type | search — every whitespace token must match, ranked exact word > prefix > substring > fuzzy |
+| `↑` / `↓` | move the selection (clamped at both ends) |
+| `Enter` | launch the selected entry |
+| `Esc` | close |
+
+Launching is delegated to **GIO**: the selected entry's absolute `.desktop`
+path is handed to `gio launch` — oh-launcher never runs `Exec=` itself, so
+`DBusActivatable`, `Terminal=` and workdir semantics all follow the desktop
+spec. The only requirement is `gio` on `PATH` (present on any desktop
+distro); without it the view shows a banner and stays open. Discovered
+apps follow the XDG spec (`XDG_DATA_HOME` + `XDG_DATA_DIRS`,
+`OnlyShowIn`/`NotShowIn` honored) — nothing is installed or indexed ahead
+of time.
+
+### Optional Niri binding
+
+```kdl
+// ~/.config/niri/config.kdl
+binds {
+    Mod+D { spawn "oh-launcher"; }
+}
+```
+
+Niri spawns the binary per activation; the overlay maps centered on the
+layer and the process is gone again on Escape or launch.
+
+Resource evidence (open-memory RSS/PSS measured on a virtual KWin session,
+isolated end-to-end runs, suite time) lives in `docs/f12-benchmark.md`.
