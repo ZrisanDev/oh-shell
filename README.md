@@ -288,3 +288,29 @@ layer and the process is gone again on Escape or launch.
 
 Resource evidence (open-memory RSS/PSS measured on a virtual KWin session,
 isolated end-to-end runs, suite time) lives in `docs/f12-benchmark.md`.
+
+## OSD indicators
+
+One floating pill (168×44, bottom center) that flashes what just changed:
+speaker, microphone or a sun for the shell's software brightness, each with
+a meter and the exact percent. It is **passive** — no keyboard focus, an
+empty pointer input region (clicks pass through) — and hides itself ~1.5 s
+after the last change (the deadline is checked on a shared 500 ms timer, so
+it lands within 2 s); there is no config to set up.
+
+Volume and mic react to **any** source — media keys, external apps or the
+shell's own sliders all move the same audio state the backend watches, so
+the pill follows without new shortcuts; brightness follows only the clock
+popout's "Brillo" slider, which applies through `gammastep` as before.
+Startup is silent (the first reading of each device is a baseline, never a
+pop), duplicate snapshots don't extend the window, and audio devices going
+away or coming back re-baseline silently instead of flashing a bogus 0%
+pill. Volume and mic need the `audio` module (the embedded default
+includes it). The pill paints with the active theme; a live reload applies
+new colors on the next paint — while hidden, nothing appears until the
+next change. One caveat: the pill rides the first bar's output, and if
+that display disappears the overlay is dropped — shows become no-ops
+until the shell restarts.
+
+Isolated end-to-end verification (virtual KWin, private session, protocol-
+level lifecycle evidence and timings) lives in `docs/f13-benchmark.md`.
