@@ -12,6 +12,8 @@ mod audio;
 mod config;
 mod icons;
 mod layout;
+#[allow(dead_code)] // backend consumed starting T2 (bar island wiring)
+mod media;
 mod menu;
 #[allow(dead_code)] // events consumed starting T2 (typed IPC wiring)
 mod niri;
