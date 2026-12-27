@@ -12,8 +12,10 @@ mod audio;
 mod config;
 mod icons;
 mod layout;
-#[allow(dead_code)] // backend consumed starting T2 (bar island wiring)
+#[allow(dead_code)] // commands + panel API still consumed in T3/T4; the
+                   // island consumes PlayerState/MediaEvent/handle since T2
 mod media;
+mod media_ui;
 mod menu;
 #[allow(dead_code)] // events consumed starting T2 (typed IPC wiring)
 mod niri;
@@ -290,6 +292,10 @@ fn main() -> Result<()> {
     // delivers them in.
     let (audio_tx, audio_rx) = channel::<(u64, audio::AudioEvent)>();
 
+    // F11 S2: the media event channel, registered once for the same
+    // reason as the audio one — the backend gate never touches the loop.
+    let (media_tx, media_rx) = channel::<(u64, media::MediaEvent)>();
+
     let mut state = Shell {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -357,6 +363,8 @@ fn main() -> Result<()> {
         audio_slider_drag: None,
         audio_status: None,
         audio_mic_stale: false,
+        media_events: media_tx,
+        media: MediaLifecycle::new(),
         notif_history: std::collections::VecDeque::new(),
         notif_unseen: 0,
         notif_dnd: false,
@@ -509,9 +517,21 @@ fn main() -> Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("failed to register audio feed: {e}"))?;
+    // F11 S2: media backend events, mirrored the same way.
+    let media_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(media_rx, move |event, (), _state| {
+            if let Event::Msg(media_event) = event {
+                let _ = media_feed.send(FeedMsg::MediaEvent(media_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register media feed: {e}"))?;
     // One audio backend, spawned only while a slot actually composes the
     // audio module (F10 S5); live reloads re-run this gate.
     state.sync_audio_backend();
+    // One media backend, gated by the media module the same way (F11 S2).
+    state.sync_media_backend();
 
     event_loop
         .handle()
@@ -519,6 +539,7 @@ fn main() -> Result<()> {
             Event::Msg(FeedMsg::NiriEvent(event)) => apply_niri_event(state, event),
             Event::Msg(FeedMsg::TrayEvent(tray_event)) => state.handle_tray_event(tray_event),
             Event::Msg(FeedMsg::AudioEvent(audio_event)) => state.handle_audio_event(audio_event),
+            Event::Msg(FeedMsg::MediaEvent(media_event)) => state.handle_media_event(media_event),
             Event::Msg(FeedMsg::EventStreamEnded) => { /* compositor gone; keep last frame */ }
             Event::Closed => {}
         })
@@ -757,6 +778,10 @@ enum FeedMsg {
     /// the spawn generation (mirrors the tray feed: one event-loop
     /// thread, one shared feed channel).
     AudioEvent((u64, audio::AudioEvent)),
+    /// F11 S2: media backend events, generation-tagged like the audio
+    /// feed so a disabled or superseded backend's in-flight events are
+    /// dropped unapplied, whatever order the shared channel delivered them.
+    MediaEvent((u64, media::MediaEvent)),
 }
 
 /// F10: whether an audio event may apply. A snapshot carries the
@@ -767,6 +792,183 @@ enum FeedMsg {
 /// backend's first snapshot overtakes it in the channel.
 fn audio_event_is_current(event_generation: u64, current_generation: u64) -> bool {
     event_generation == current_generation
+}
+
+/// F11: same gate for media events — one shared channel, many backend
+/// generations; only the current generation's events may apply.
+fn media_event_is_current(event_generation: u64, current_generation: u64) -> bool {
+    event_generation == current_generation
+}
+
+/// F11: what the media sync gate does for one (module wanted, backend
+/// running) state — pure so tests drive real live-reload transitions
+/// against the production decision instead of a Shell mirror.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaSync {
+    /// A slot composes the media module and no backend runs: spawn one.
+    Spawn,
+    /// No slot composes it anymore: stop the running backend.
+    Stop,
+    /// Nothing to do.
+    None,
+}
+
+fn media_sync(wanted: bool, running: bool) -> MediaSync {
+    match (wanted, running) {
+        (true, false) => MediaSync::Spawn,
+        (false, true) => MediaSync::Stop,
+        (true, true) | (false, false) => MediaSync::None,
+    }
+}
+
+/// The media backend handle seam. Production stores `media::MediaHandle`
+/// (owning: drop/shutdown stops the backend); tests inject a recording
+/// fake, so the PRODUCTION lifecycle logic runs without threads or a
+/// session bus (BLOCK: no manually simulated reload effects).
+trait MediaBackendHandle {
+    /// The owning stop path ([`media::MediaHandle::shutdown`] in
+    /// production; T4 will extend the seam with command sends).
+    fn shutdown(self);
+}
+
+impl MediaBackendHandle for media::MediaHandle {
+    fn shutdown(self) {
+        media::MediaHandle::shutdown(self);
+    }
+}
+
+/// F11: the media backend's lifecycle state — exactly the Shell's media
+/// fields — with the spawn boundary injected. [`MediaLifecycle::sync`]
+/// drives the real gate decision and both arms (generation bump, reset,
+/// R4-002 degradation); [`MediaLifecycle::handle_event`] gates by
+/// generation and runs the production reducer. Tests inject a fake handle
+/// and call this logic directly instead of simulating it.
+struct MediaLifecycle<B: MediaBackendHandle> {
+    /// Generation of the running backend: bumped on every spawn and stop;
+    /// events from any other generation are stragglers, dropped unapplied.
+    generation: u64,
+    /// Every tracked MPRIS player, paused ones retained for T4.
+    players: Vec<media::PlayerState>,
+    /// The running backend's owning handle; `None` while no slot composes
+    /// the media module.
+    backend: Option<B>,
+}
+
+impl<B: MediaBackendHandle> MediaLifecycle<B> {
+    fn new() -> Self {
+        Self { generation: 0, players: Vec::new(), backend: None }
+    }
+
+    /// The live-reload gate: spawn while a slot composes the media module
+    /// (F10 S5's contract applied to media), stop when none does, no-op
+    /// otherwise. `spawn` is the injected boundary: given the bumped
+    /// generation it returns the backend handle (`None` = cannot spawn →
+    /// degrade to an empty player list, never panic; the next reload
+    /// retries once). Returns the decision taken.
+    fn sync(&mut self, wanted: bool, spawn: impl FnOnce(u64) -> Option<B>) -> MediaSync {
+        let decision = media_sync(wanted, self.backend.is_some());
+        match decision {
+            MediaSync::Spawn => {
+                self.generation += 1;
+                let generation = self.generation;
+                match spawn(generation) {
+                    Some(backend) => self.backend = Some(backend),
+                    None => {
+                        // Same degradation contract as audio (R4-002): no
+                        // backend runs, the island stays hidden, and the
+                        // next live reload retries the spawn once.
+                        self.players = Vec::new();
+                        eprintln!(
+                            "oh-shell media: cannot spawn the feed thread; \
+                             the media island stays hidden"
+                        );
+                    }
+                }
+            }
+            MediaSync::Stop => {
+                if let Some(backend) = self.backend.take() {
+                    // Stragglers of this backend become stale immediately:
+                    // its generation dies here, before any re-spawn. The
+                    // tracked players reset — identity truth comes from
+                    // the next backend's first Started snapshot (MPRIS
+                    // always sends one on connect).
+                    self.generation += 1;
+                    self.players = Vec::new();
+                    backend.shutdown();
+                }
+            }
+            MediaSync::None => {}
+        }
+        decision
+    }
+
+    /// One generation-tagged backend event (the shared channel's shape):
+    /// stragglers of other generations drop unapplied; current events run
+    /// the production reducer.
+    fn handle_event(&mut self, (generation, event): (u64, media::MediaEvent)) {
+        if !media_event_is_current(generation, self.generation) {
+            return;
+        }
+        apply_media_event(&mut self.players, event);
+    }
+}
+
+impl<B: MediaBackendHandle> Drop for MediaLifecycle<B> {
+    fn drop(&mut self) {
+        // Ownership is the cleanup contract, like `MediaHandle`'s own
+        // Drop: a lifecycle that goes away stops a still-running backend.
+        if let Some(backend) = self.backend.take() {
+            backend.shutdown();
+        }
+    }
+}
+
+/// F11: applies one media event to the retained player list — the exact
+/// decision layer `Shell::handle_media_event` runs (the draw tail stays in
+/// the method). Pure over the list so tests exercise the production
+/// reducer, not a mirror of it.
+fn apply_media_event(players: &mut Vec<media::PlayerState>, event: media::MediaEvent) {
+    match event {
+        media::MediaEvent::Started(incoming) => {
+            // Full snapshot (sorted by identity): the tracked list IS it.
+            // Replaces everything, paused players included.
+            *players = incoming;
+        }
+        media::MediaEvent::Appeared(player) | media::MediaEvent::Updated(player) => {
+            // One player upserted by identity (the backend dedups signals;
+            // this guards the UI side against a duplicate identity ever
+            // re-appearing).
+            match players.iter_mut().find(|tracked| tracked.identity == player.identity) {
+                Some(tracked) => *tracked = player,
+                None => players.push(player),
+            }
+        }
+        media::MediaEvent::Removed(identity) => {
+            players.retain(|tracked| tracked.identity != identity);
+        }
+        media::MediaEvent::Seeked { identity, position_micros } => {
+            // No island use in S2 (no progress bar yet); keep the tracked
+            // state truthful for the panel (T4).
+            if let Some(tracked) =
+                players.iter_mut().find(|tracked| tracked.identity == identity)
+            {
+                tracked.position_micros = Some(position_micros);
+            }
+        }
+        media::MediaEvent::Lost(reason) => {
+            // BLOCK (review): the bus died — every retained player is
+            // stale. Clear the list: the island hides until the next
+            // backend's `Started` snapshot re-proves playback.
+            eprintln!("oh-shell media: connection lost ({reason}); island hidden until reconnect");
+            players.clear();
+        }
+        media::MediaEvent::CommandFailed { identity, command, reason } => {
+            // S2 has no controls: nothing to surface in the UI (T4 gives
+            // CommandFailed its panel line, like the audio status). The
+            // backend stays consistent; log for now.
+            eprintln!("oh-shell media: {command:?} to {identity} failed: {reason}");
+        }
+    }
 }
 
 /// F10 R1-1: a lost event stream leaves the microphone's last mute state
@@ -851,6 +1053,32 @@ fn spawn_audio_feed_thread(
     let (tx, rx) = channel::<audio::AudioEvent>();
     std::thread::Builder::new()
         .name(format!("oh-shell-audio-feed-{generation}"))
+        .spawn(move || {
+            while let Ok(event) = rx.recv() {
+                if events.send((generation, event)).is_err() {
+                    break; // session over: the shared channel is gone
+                }
+            }
+        })
+        .ok()
+        .map(|_| tx)
+}
+
+/// F11 S2: tags media backend events with the spawn generation on the way
+/// into the shared feed, exactly like [`spawn_audio_feed_thread`]. The
+/// media backend sends plain events on the sender [`media::spawn`] is
+/// given; this thread forwards them tagged and exits when the backend
+/// stops (the backend's senders drop on shutdown — its receiver-loss
+/// contract). `None` when the thread cannot spawn: the caller degrades
+/// to an empty player list (the island hides) instead of taking the bar
+/// down.
+fn spawn_media_feed_thread(
+    generation: u64,
+    events: Sender<(u64, media::MediaEvent)>,
+) -> Option<Sender<media::MediaEvent>> {
+    let (tx, rx) = channel::<media::MediaEvent>();
+    std::thread::Builder::new()
+        .name(format!("oh-shell-media-feed-{generation}"))
         .spawn(move || {
             while let Ok(event) = rx.recv() {
                 if events.send((generation, event)).is_err() {
@@ -1746,6 +1974,15 @@ struct Shell {
     audio_slider_drag: Option<f64>,
     audio_status: Option<String>,
     audio_mic_stale: bool,
+    /// F11 S2: event channel of the media backend, registered once for
+    /// the whole session like the audio feed; spawns and respawns (live
+    /// reload) reuse it, so the module gate never needs event-loop access.
+    media_events: Sender<(u64, media::MediaEvent)>,
+    /// F11 S2: the media backend's lifecycle — generation, tracked
+    /// players (paused retained for T4) and the owning handle — driven by
+    /// the production [`MediaLifecycle`] logic (spawn/stop arms, straggler
+    /// gate, reducer).
+    media: MediaLifecycle<media::MediaHandle>,
     /// Notification center history (F9 S1): newest first, capped.
     notif_history: std::collections::VecDeque<NotifEntry>,
     /// Notifications arrived since the center was last open (bell badge).
@@ -1910,6 +2147,7 @@ impl Shell {
                 })
                 .collect(),
             audio: self.audio_state.clone(),
+            media: self.media.players.clone(),
             audio_mic_stale: self.audio_mic_stale,
             audio_panel: self.audio_panel_open.then(|| render::AudioPanelModel {
                 slider_drag: self.audio_slider_drag,
@@ -2198,6 +2436,40 @@ impl Shell {
             }
             (true, true) | (false, false) => {}
         }
+    }
+
+    /// Applies one media backend event (push-driven, F11 S2). The player
+    /// list is the retained truth (paused players stay for T4); the island
+    /// displays only the active player, so every applied event just
+    /// dirties the bar and the next frame decides visibility. The decision
+    /// layer is the pure [`apply_media_event`] reducer; this method only
+    /// gates the generation and runs the draw tail.
+    fn handle_media_event(&mut self, (generation, event): (u64, media::MediaEvent)) {
+        // The lifecycle gates the generation and runs the production
+        // reducer (apply_media_event); this method only runs the draw tail.
+        self.media.handle_event((generation, event));
+        self.dirty_all();
+        if !self.any_frame_pending() {
+            self.draw();
+        }
+    }
+
+    /// Spawns or stops the single media backend so it exists exactly while
+    /// a slot composes the media module (F11 S2, mirroring the audio gate:
+    /// the embedded default includes it; custom module lists opt in, their
+    /// layout untouched). Runs at startup and on every live reload — no
+    /// restart needed. The event channel is registered once, so this never
+    /// touches the loop.
+    fn sync_media_backend(&mut self) {
+        let wanted = self.bar_config.document.uses_kind(config::ModuleKind::Media);
+        // The spawn boundary: one feed thread per generation forwarding
+        // into the session channel, then the owning backend handle. The
+        // lifecycle owns both arms (spawn, stop, R4-002 degradation).
+        let events = self.media_events.clone();
+        self.media.sync(wanted, |generation| {
+            spawn_media_feed_thread(generation, events.clone())
+                .map(|backend_events| media::spawn(backend_events))
+        });
     }
 
     /// Shows (or replaces) the banner. The surface is committed only when its
@@ -2999,6 +3271,9 @@ impl Shell {
         // F10: a reload may add or remove the audio module; the backend
         // follows the slots (spawn/stop live, no restart).
         self.sync_audio_backend();
+        // F11: a reload may add or remove the media module too; the
+        // backend follows the slots the same way (spawn/stop live).
+        self.sync_media_backend();
         // Live behavior switch (F6 T4): flipping it off must restore every
         // hidden bar now — update_auto_hidden short-circuits when disabled
         // and would otherwise leave bars collapsed forever.
@@ -4911,6 +5186,7 @@ mod audio_pipeline {
                 hover_button: None,
                 tray: Vec::new(),
                 audio: self.state.clone(),
+                media: Vec::new(),
                 audio_mic_stale: self.mic_stale,
                 audio_panel: self.panel_open.then(|| render::AudioPanelModel {
                     slider_drag: self.drag,
@@ -5321,3 +5597,286 @@ mod audio_pipeline {
     }
 }
 
+
+/// F11 S2 decision-layer tests — driven through the PRODUCTION reducer and
+/// sync gate (`apply_media_event`, `media_sync`, `media_event_is_current`),
+/// never through a Shell mirror. Presentation checks compare full pixmaps
+/// through the production `draw_bar` path: identical bytes mean identical
+/// bars, no island introspection needed.
+#[cfg(test)]
+mod media_pipeline {
+    use super::*;
+
+    /// The injected spawn boundary's fake: records the generation it was
+    /// spawned with and every REAL shutdown the lifecycle performs on it.
+    struct FakeBackend {
+        generation: u64,
+        shutdowns: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+    }
+
+    impl MediaBackendHandle for FakeBackend {
+        fn shutdown(self) {
+            self.shutdowns.borrow_mut().push(self.generation);
+        }
+    }
+
+    /// A player with the given identity/status and simple metadata.
+    fn player(identity: &str, status: media::PlaybackStatus) -> media::PlayerState {
+        media::PlayerState {
+            identity: identity.into(),
+            status,
+            track: media::TrackMeta {
+                title: "Song".into(),
+                artists: vec!["Artist".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Draws through the production path at scale 1 (audio_pipeline's
+    /// helper, re-declared here to keep the suites independent).
+    fn draw(model: &render::BarModel, w: u32, h: u32) -> tiny_skia::Pixmap {
+        let mut engine = render::TextEngine::new();
+        let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+        let _ = render::draw_bar(&mut pixmap, &mut engine, model, &render::BarConfig::default(), 1.0);
+        pixmap
+    }
+
+    /// The Shell's `view()` media field, mirrored onto the test model: the
+    /// retained player list lands on the BarModel verbatim (presentation
+    /// fixture, not duplicated decision logic).
+    fn model(players: &[media::PlayerState]) -> render::BarModel {
+        render::BarModel {
+            workspaces: Vec::new(),
+            focused_app: String::new(),
+            focused_app_title: String::new(),
+            focused_app_icon: None,
+            today: None,
+            notif_unseen: 0,
+            notif_center: None,
+            time_text: "10:30".into(),
+            date_text: String::new(),
+            popup_open: false,
+            brightness: 100.0,
+            hover_hora: false,
+            hover_button: None,
+            tray: Vec::new(),
+            audio: audio::AudioState::default(),
+            media: players.to_vec(),
+            audio_mic_stale: false,
+            audio_panel: None,
+            output_bars: Vec::new(),
+            settings: None,
+        }
+    }
+
+    #[test]
+    fn media_events_update_the_retained_player_list_by_identity() {
+        // The production reducer, driven directly.
+        let mut players: Vec<media::PlayerState> = Vec::new();
+
+        // Snapshot replaces wholesale.
+        apply_media_event(
+            &mut players,
+            media::MediaEvent::Started(vec![player("amberol", media::PlaybackStatus::Paused)]),
+        );
+        assert_eq!(players.len(), 1);
+
+        // Appeared/Updated upsert by identity — no duplicates ever.
+        apply_media_event(
+            &mut players,
+            media::MediaEvent::Appeared(player("spotify", media::PlaybackStatus::Playing)),
+        );
+        assert_eq!(players.len(), 2);
+        apply_media_event(
+            &mut players,
+            media::MediaEvent::Updated(media::PlayerState {
+                status: media::PlaybackStatus::Paused,
+                ..player("spotify", media::PlaybackStatus::Playing)
+            }),
+        );
+        assert_eq!(players.len(), 2, "upsert, never append");
+        let spotify = players.iter().find(|p| p.identity == "spotify").unwrap();
+        assert!(spotify.paused());
+
+        // Seeked updates only the addressed player.
+        apply_media_event(
+            &mut players,
+            media::MediaEvent::Seeked {
+                identity: "amberol".into(),
+                position_micros: 42_000_000,
+            },
+        );
+        assert_eq!(
+            players.iter().find(|p| p.identity == "amberol").unwrap().position_micros,
+            Some(42_000_000)
+        );
+        assert_eq!(
+            players.iter().find(|p| p.identity == "spotify").unwrap().position_micros,
+            None
+        );
+
+        // Removed deletes only the addressed player.
+        apply_media_event(&mut players, media::MediaEvent::Removed("amberol".into()));
+        assert_eq!(
+            players.iter().map(|p| p.identity.as_str()).collect::<Vec<_>>(),
+            vec!["spotify"]
+        );
+    }
+
+    #[test]
+    fn media_lost_invalidates_playback_and_the_island_stays_hidden() {
+        // BLOCK (review) UI side: when the backend reports a lost
+        // connection, the retained players are dropped — a stale island
+        // must not survive the bus. The frame becomes byte-identical to
+        // the idle bar.
+        let mut players = vec![player("spotify", media::PlaybackStatus::Playing)];
+        apply_media_event(&mut players, media::MediaEvent::Lost("daemon gone".into()));
+        assert!(players.is_empty(), "Lost clears the retained list");
+
+        let lost_frame = draw(&model(&players), 400, 40);
+        let idle_frame = draw(&model(&[]), 400, 40);
+        assert_eq!(lost_frame.data(), idle_frame.data(), "no stale island pixels");
+    }
+
+    #[test]
+    fn media_paused_players_are_retained_but_draw_exactly_the_idle_bar() {
+        // S2: pause hides the island — the frame is BYTE-IDENTICAL to the
+        // idle bar — but the player stays retained for T4.
+        let mut players = vec![player("spotify", media::PlaybackStatus::Playing)];
+        apply_media_event(
+            &mut players,
+            media::MediaEvent::Started(vec![player("spotify", media::PlaybackStatus::Playing)]),
+        );
+        assert_eq!(players.len(), 1);
+
+        let playing = draw(&model(&players), 400, 40);
+        let idle = draw(&model(&[]), 400, 40);
+        assert!(playing.data() != idle.data(), "a playing player must change the frame");
+
+        apply_media_event(
+            &mut players,
+            media::MediaEvent::Updated(media::PlayerState {
+                status: media::PlaybackStatus::Paused,
+                ..player("spotify", media::PlaybackStatus::Playing)
+            }),
+        );
+        assert_eq!(players.len(), 1, "paused retained for T4");
+        let paused = draw(&model(&players), 400, 40);
+        assert_eq!(paused.data(), idle.data(), "paused draws exactly the idle bar");
+    }
+
+    #[test]
+    fn media_reload_lifecycle_spawns_stops_and_invalidates_stragglers() {
+        // BLOCK (review): the reload lifecycle runs the PRODUCTION
+        // `MediaLifecycle` — real gate decisions, real generation bumps,
+        // real reset and a real (recorded) handle shutdown — with only the
+        // spawn boundary injected. No manual simulation.
+        let shutdowns = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut lifecycle = MediaLifecycle::<FakeBackend>::new();
+        let record = shutdowns.clone();
+
+        // Config composes media: spawn at generation 1.
+        let decision = lifecycle.sync(true, |generation| {
+            Some(FakeBackend { generation, shutdowns: record.clone() })
+        });
+        assert_eq!(decision, MediaSync::Spawn);
+        assert_eq!(lifecycle.generation, 1);
+        assert!(lifecycle.backend.is_some(), "backend owns the handle");
+
+        // Current-generation events apply through the production path.
+        lifecycle.handle_event((1, media::MediaEvent::Started(vec![player("spotify", media::PlaybackStatus::Playing)])));
+        assert_eq!(lifecycle.players.len(), 1);
+
+        // Reload without changes: no decision, nothing touched.
+        let decision = lifecycle.sync(true, |_| panic!("no spawn without a gate decision"));
+        assert_eq!(decision, MediaSync::None);
+        assert_eq!(lifecycle.generation, 1);
+
+        // Reload drops the module: stop bumps the generation, resets the
+        // tracked players, and REALLY shuts the handle down (recorded).
+        let decision = lifecycle.sync(false, |_| panic!("no spawn on stop"));
+        assert_eq!(decision, MediaSync::Stop);
+        assert_eq!(lifecycle.generation, 2);
+        assert!(lifecycle.backend.is_none(), "handle consumed by the stop");
+        assert!(lifecycle.players.is_empty(), "stop resets the tracked list");
+        assert_eq!(*shutdowns.borrow(), vec![1], "the real handle shutdown ran exactly once, for generation 1");
+
+        // In-flight events of the dead generation are stragglers: the
+        // gate drops them unapplied.
+        lifecycle.handle_event((1, media::MediaEvent::Appeared(player("ghost", media::PlaybackStatus::Playing))));
+        assert!(lifecycle.players.is_empty(), "stale generation never resurrects players");
+
+        // Re-add the module: a fresh generation spawns and applies.
+        let record = shutdowns.clone();
+        let decision = lifecycle.sync(true, |generation| {
+            Some(FakeBackend { generation, shutdowns: record.clone() })
+        });
+        assert_eq!(decision, MediaSync::Spawn);
+        assert_eq!(lifecycle.generation, 3);
+        lifecycle.handle_event((3, media::MediaEvent::Started(vec![player("amberol", media::PlaybackStatus::Playing)])));
+        assert_eq!(lifecycle.players.len(), 1);
+        assert_eq!(lifecycle.players[0].identity, "amberol");
+
+        // Dropping the lifecycle stops a still-running backend (ownership
+        // is the cleanup contract, like `MediaHandle`'s own Drop).
+        drop(lifecycle);
+        assert_eq!(*shutdowns.borrow(), vec![1, 3], "drop shuts the running backend down");
+    }
+
+    #[test]
+    fn media_spawn_failure_degrades_and_the_next_reload_retries() {
+        // R4-002 through the production lifecycle: a failed spawn (the
+        // boundary returns None) keeps no backend, clears the players, and
+        // the NEXT reload retries the spawn exactly once more.
+        let shutdowns = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut lifecycle = MediaLifecycle::<FakeBackend>::new();
+
+        let decision = lifecycle.sync(true, |_| None);
+        assert_eq!(decision, MediaSync::Spawn);
+        assert_eq!(lifecycle.generation, 1, "the failed generation still burned");
+        assert!(lifecycle.backend.is_none(), "no backend to own");
+
+        lifecycle.handle_event((1, media::MediaEvent::Started(vec![player("spotify", media::PlaybackStatus::Playing)])));
+        assert_eq!(lifecycle.players.len(), 1, "the gate itself is unaffected");
+
+        // Reload with the module still composed: retry the spawn.
+        let record = shutdowns.clone();
+        let decision = lifecycle.sync(true, |generation| {
+            Some(FakeBackend { generation, shutdowns: record.clone() })
+        });
+        assert_eq!(decision, MediaSync::Spawn);
+        assert_eq!(lifecycle.generation, 2);
+        assert!(lifecycle.backend.is_some(), "the retry spawned a backend");
+    }
+
+    #[test]
+    fn media_island_draws_at_genuinely_different_output_widths() {
+        // BLOCK (review): multiple outputs are DIFFERENT widths, not the
+        // same model drawn twice at one width — and each output's playing
+        // frame must change visible pixels against the idle frame OF THE
+        // SAME width (a data-length difference alone would be trivial:
+        // different canvas sizes differ anyway).
+        let mut players = vec![player("spotify", media::PlaybackStatus::Playing)];
+        apply_media_event(
+            &mut players,
+            media::MediaEvent::Started(vec![player("spotify", media::PlaybackStatus::Playing)]),
+        );
+        let playing_model = model(&players);
+        for width in [1920u32, 800u32] {
+            let idle = draw(&model(&[]), width, 40);
+            let playing = draw(&playing_model, width, 40);
+            assert_eq!(
+                playing.data().len(),
+                idle.data().len(),
+                "same canvas at {width}px — the comparison is pixel-wise"
+            );
+            assert_ne!(
+                playing.data(),
+                idle.data(),
+                "visible media pixels at {width}px, playing vs idle of the SAME width"
+            );
+        }
+    }
+}

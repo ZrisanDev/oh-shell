@@ -15,6 +15,7 @@ use std::fmt;
 
 use crate::audio::{AudioState, Device};
 use crate::config::{Document, EvalError, ModuleKind, Value};
+use crate::media;
 use crate::theme::{Rgba, Theme};
 
 /// Default tray icon edge in logical pixels (`icon_size` module param).
@@ -130,6 +131,10 @@ pub struct BarState {
     /// F10 S4: live audio snapshot for the speaker + mic indicators;
     /// unavailable devices still draw (dimmed), they never hide.
     pub audio: AudioState,
+    /// F11 S2: every tracked MPRIS player. Paused players are retained
+    /// here for the control-center panel (T4); the media island displays
+    /// only actively playing players and hides when none is.
+    pub media: Vec<media::PlayerState>,
     /// When set, only workspaces on this output are shown.
     pub output: Option<String>,
 }
@@ -139,6 +144,25 @@ impl BarState {
         self.workspaces
             .iter()
             .filter(|ws| self.output.as_deref().is_none_or(|output| ws.output == output))
+    }
+}
+
+/// Cross-module test fixture: an all-empty bar state (no workspaces, no
+/// players, nothing focused). Module tests fill only the fields they
+/// exercise, so a new BarState field cannot silently change their meaning.
+#[cfg(test)]
+pub(crate) fn test_bar_state() -> BarState {
+    BarState {
+        workspaces: Vec::new(),
+        focused_app: None,
+        focused_app_has_icon: false,
+        focused_app_title: String::new(),
+        notif_unseen: 0,
+        clock_text: String::new(),
+        tray: Vec::new(),
+        audio: AudioState::default(),
+        media: Vec::new(),
+        output: None,
     }
 }
 
@@ -221,11 +245,17 @@ pub trait Module {
     fn kind(&self) -> ModuleKind;
 
     /// Island content for this frame, or `None` when the module hides.
+    /// `available` is the width this module may occupy in the strip: the
+    /// full bar width on the first pass, the exact leftover on the overflow
+    /// refit pass (F11: only the media module fits itself to it — every
+    /// other module's content is width-independent, so their layout never
+    /// changes).
     fn content(
         &self,
         state: &BarState,
         theme: &Theme,
         measure: &mut dyn TextMeasure,
+        available: f32,
     ) -> Option<ModuleContent>;
 }
 
@@ -255,6 +285,7 @@ impl Module for WorkspacesModule {
         state: &BarState,
         theme: &Theme,
         _measure: &mut dyn TextMeasure,
+        _available: f32,
     ) -> Option<ModuleContent> {
         let visible: Vec<&WorkspaceState> = state.visible_workspaces().collect();
         let count = visible.len();
@@ -311,6 +342,7 @@ impl Module for ClockModule {
         state: &BarState,
         theme: &Theme,
         measure: &mut dyn TextMeasure,
+        _available: f32,
     ) -> Option<ModuleContent> {
         let text = state.clock_text.clone();
         let text_width = measure.measure(&text, theme.text.size);
@@ -354,6 +386,7 @@ impl Module for NotificationsModule {
         _state: &BarState,
         theme: &Theme,
         _measure: &mut dyn TextMeasure,
+        _available: f32,
     ) -> Option<ModuleContent> {
         let width = APP_ICON_DRAW + theme.island.text_padding * 2.0;
         Some(ModuleContent {
@@ -399,6 +432,7 @@ impl Module for AudioModule {
         _state: &BarState,
         theme: &Theme,
         _measure: &mut dyn TextMeasure,
+        _available: f32,
     ) -> Option<ModuleContent> {
         // S4: both indicators are always visible — the live state only
         // changes what the glyphs draw (unavailable renders dimmed), so
@@ -464,6 +498,7 @@ impl Module for FocusedAppModule {
         state: &BarState,
         theme: &Theme,
         measure: &mut dyn TextMeasure,
+        _available: f32,
     ) -> Option<ModuleContent> {
         let app = state.focused_app.clone().unwrap_or_default();
         if app.is_empty() && self.hide_empty {
@@ -507,7 +542,11 @@ impl Module for FocusedAppModule {
 }
 
 /// Long titles collapse with an ellipsis so the island never floods the bar.
-fn truncate_title(title: &str, max_chars: usize) -> String {
+/// Text of one island line, bounded to `max_chars` with an ellipsis when
+/// longer (chars-safe: multi-byte titles truncate on char boundaries).
+/// Shared by the focused-app title and the F11 media island so both keep
+/// the same long-text invariant.
+pub(crate) fn truncate_title(title: &str, max_chars: usize) -> String {
     if title.chars().count() <= max_chars {
         title.to_string()
     } else {
@@ -546,6 +585,7 @@ impl Module for TrayModule {
         state: &BarState,
         theme: &Theme,
         _measure: &mut dyn TextMeasure,
+        _available: f32,
     ) -> Option<ModuleContent> {
         let count = state.tray.len();
         if count == 0 {
@@ -596,6 +636,7 @@ impl ModuleSet {
                     Box::new(NotificationsModule::new(decl.id.clone()))
                 }
                 ModuleKind::Audio => Box::new(AudioModule::new(decl.id.clone())),
+                ModuleKind::Media => Box::new(crate::media_ui::MediaModule::new(decl.id.clone())),
                 ModuleKind::Clock => Box::new(ClockModule::new(decl.id.clone())),
                 ModuleKind::FocusedApp => {
                     let hide_empty = match decl
@@ -720,30 +761,21 @@ fn layout_with_modules(
     modules: &ModuleSet,
 ) -> Result<Vec<IslandLayout>, LayoutError> {
     // Gather content first: widths are needed to center the whole cluster.
-    let mut pending: Vec<(usize, Vec<String>, Vec<ModuleContent>)> = Vec::new();
-    for (slot_index, slot) in doc.slots.iter().enumerate() {
-        let mut ids = Vec::new();
-        let mut contents = Vec::new();
-        for id in &slot.modules {
-            let Some(module) = modules.get(id) else {
-                continue;
-            };
-            if let Some(content) = module.content(state, theme, measure) {
-                ids.push(id.clone());
-                contents.push(content);
-            }
-        }
-        if !contents.is_empty() {
-            pending.push((slot_index, ids, contents));
-        }
-    }
+    // First pass: every module may use the whole strip width.
+    let mut pending: Vec<(usize, Vec<String>, Vec<ModuleContent>)> =
+        gather_contents(doc, state, theme, measure, modules, bar_width);
 
     let gap = theme.bar_gap as f32;
-    let total: f32 = pending
-        .iter()
-        .map(|(_, _, contents)| contents.iter().map(|content| content.width).sum::<f32>())
-        .sum::<f32>()
-        + gap * pending.len().saturating_sub(1) as f32;
+    // F11 BLOCK (review): the media island is the only width-unbounded one
+    // (track text). When the cluster overflows the strip, re-ask ONLY the
+    // media modules with the exact width the other islands leave over; if
+    // even the refit cannot fit, media omits itself entirely and every
+    // other island keeps its contents byte-identical.
+    if cluster_width(&pending, gap) > bar_width {
+        refit_media_islands(&mut pending, state, theme, measure, modules, bar_width, gap);
+    }
+
+    let total = cluster_width(&pending, gap);
     let mut x = ((bar_width - total) / 2.0).max(0.0);
 
     let mut islands = Vec::with_capacity(pending.len());
@@ -780,6 +812,139 @@ fn layout_with_modules(
         x += width + gap;
     }
     Ok(islands)
+}
+
+/// First layout pass: every module's content at the full `available` width.
+fn gather_contents(
+    doc: &Document,
+    state: &BarState,
+    theme: &Theme,
+    measure: &mut dyn TextMeasure,
+    modules: &ModuleSet,
+    available: f32,
+) -> Vec<(usize, Vec<String>, Vec<ModuleContent>)> {
+    let mut pending: Vec<(usize, Vec<String>, Vec<ModuleContent>)> = Vec::new();
+    for (slot_index, slot) in doc.slots.iter().enumerate() {
+        let mut ids = Vec::new();
+        let mut contents = Vec::new();
+        for id in &slot.modules {
+            let Some(module) = modules.get(id) else {
+                continue;
+            };
+            if let Some(content) = module.content(state, theme, measure, available) {
+                ids.push(id.clone());
+                contents.push(content);
+            }
+        }
+        if !contents.is_empty() {
+            pending.push((slot_index, ids, contents));
+        }
+    }
+    pending
+}
+
+/// Width of the whole island cluster, gaps included.
+fn cluster_width(
+    pending: &[(usize, Vec<String>, Vec<ModuleContent>)],
+    gap: f32,
+) -> f32 {
+    pending
+        .iter()
+        .map(|(_, _, contents)| contents.iter().map(|content| content.width).sum::<f32>())
+        .sum::<f32>()
+        + gap * pending.len().saturating_sub(1) as f32
+}
+
+/// Overflow refit (F11): the media island is the only one whose width grows
+/// with content (track text). Re-ask ONLY the media modules — each with the
+/// exact width left over by everything else, split evenly if several are
+/// slotted — and drop any that still cannot fit. Nonmedia contents are
+/// never re-computed, so their layout (and the controls inside them) stays
+/// byte-identical; when nonmedia alone overflows a degenerate strip, media
+/// simply omits and the nonmedia baseline is preserved as-is.
+fn refit_media_islands(
+    pending: &mut Vec<(usize, Vec<String>, Vec<ModuleContent>)>,
+    state: &BarState,
+    theme: &Theme,
+    measure: &mut dyn TextMeasure,
+    modules: &ModuleSet,
+    bar_width: f32,
+    gap: f32,
+) {
+    let is_media = |id: &str| modules.get(id).is_some_and(|m| m.kind() == ModuleKind::Media);
+    let media_islands = pending
+        .iter()
+        .filter(|(_, ids, _)| ids.iter().any(|id| is_media(id)))
+        .count();
+    if media_islands == 0 {
+        return; // overflow without media: not ours to fix
+    }
+    // BLOCK (review): the budget subtracts ONLY the pure nonmedia islands'
+    // widths. A mixed island's nonmedia width is subtracted exactly once —
+    // inside its own per-island budget below — never twice.
+    let nonmedia_total: f32 = pending
+        .iter()
+        .filter(|(_, ids, _)| !ids.iter().any(|id| is_media(id)))
+        .map(|(_, _, contents)| contents.iter().map(|content| content.width).sum::<f32>())
+        .sum();
+    let gaps = gap * pending.len().saturating_sub(1) as f32;
+    // Each media island gets an equal share of what the strip has left;
+    // with the real single media slot it is everything the others spare.
+    let media_budget = ((bar_width - nonmedia_total - gaps) / media_islands as f32).max(0.0);
+
+    for (_slot, ids, contents) in pending.iter_mut() {
+        if !ids.iter().any(|id| is_media(id)) {
+            continue;
+        }
+        let old_ids = ids.clone();
+        let old_contents = std::mem::take(contents);
+        let nonmedia_in_island: f32 = old_ids
+            .iter()
+            .zip(&old_contents)
+            .filter(|(id, _)| !is_media(id))
+            .map(|(_, content)| content.width)
+            .sum();
+        let module_available = media_budget - nonmedia_in_island;
+        // The once for this island's nonmedia width happens right here: the
+        // media module may use the budget minus exactly its own island's
+        // nonmedia content, so island ≤ media_budget holds and the strip
+        // total fits exactly.
+        let mut new_ids = Vec::with_capacity(old_ids.len());
+        let mut new_contents = Vec::with_capacity(old_contents.len());
+        for (id, stored) in old_ids.iter().zip(&old_contents) {
+            let content = if is_media(id) {
+                // Re-asked with the exact leftover width; the module omits
+                // itself when even the ellipsis cannot fit.
+                modules
+                    .get(id)
+                    .and_then(|module| module.content(state, theme, measure, module_available))
+            } else {
+                // Nonmedia content is reused verbatim, never recomputed:
+                // their layout and controls cannot move a pixel.
+                Some(stored.clone())
+            };
+            if let Some(content) = content {
+                new_ids.push(id.clone());
+                new_contents.push(content);
+            }
+        }
+        *ids = new_ids;
+        *contents = new_contents;
+    }
+
+    // Drop islands that emptied (media omitted inside them), then — if the
+    // cluster STILL overflows (degenerate strip) — drop media entirely so
+    // the nonmedia baseline stands.
+    pending.retain(|(_, ids, contents)| !contents.is_empty() && !ids.is_empty());
+    if cluster_width(pending, gap) > bar_width {
+        for (_, ids, contents) in pending.iter_mut() {
+            while let Some(index) = ids.iter().position(|id| is_media(id)) {
+                ids.remove(index);
+                contents.remove(index);
+            }
+        }
+        pending.retain(|(_, ids, contents)| !contents.is_empty() && !ids.is_empty());
+    }
 }
 
 /// A layout could not be built.
@@ -859,6 +1024,7 @@ mod tests {
                     ..Default::default()
                 },
             },
+            media: Vec::new(),
             output: None,
         }
     }
@@ -881,6 +1047,9 @@ mod tests {
         let islands = layout(&state());
         // F9: the bell joined the tray slot; F10: the audio chips follow,
         // so the right island never drops (bell and audio always render).
+        // F11: the media slot sits between the focused app and the clock;
+        // with no player playing it drops ENTIRELY (S2), so its slot
+        // index is skipped by the surviving islands.
         assert_eq!(islands.len(), 4);
         assert_eq!(
             ids(&islands),
@@ -891,7 +1060,7 @@ mod tests {
                 "notifications,audio"
             ]
         );
-        assert_eq!(islands.iter().map(|island| island.slot).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(islands.iter().map(|island| island.slot).collect::<Vec<_>>(), vec![0, 1, 3, 4]);
     }
 
     #[test]
@@ -1063,6 +1232,275 @@ mod tests {
     }
 
     #[test]
+    fn media_island_sits_between_focused_app_and_clock() {
+        // S2: the default config slots the media island after the focused
+        // app; a playing player makes it appear there.
+        let mut s = state();
+        s.media = vec![media::PlayerState {
+            identity: "spotify".into(),
+            status: media::PlaybackStatus::Playing,
+            track: media::TrackMeta {
+                title: "Fake Song".into(),
+                artists: vec!["Fake Artist".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let islands = layout(&s);
+        assert_eq!(
+            ids(&islands),
+            vec!["workspaces", "focused_app", "media", "clock", "notifications,audio"],
+            "media takes its slotted position (tray empty in this fixture)"
+        );
+        let island = islands.iter().find(|i| i.modules == vec!["media"]).expect("media island");
+        let IslandItem::Text { text, .. } = &island.items[0] else {
+            panic!("expected the track text");
+        };
+        assert_eq!(text, "Fake Song · Fake Artist");
+    }
+
+    #[test]
+    fn media_slot_without_playback_is_identical_to_a_config_without_it() {
+        // S2 differential: with no player playing, the default config with
+        // the media module laid out EXACTLY like a config without it — the
+        // island hides, it never reserves space. Compared as full islands
+        // (rects, items, module regions), not just ids. The `slot` field
+        // itself legitimately shifts (the slot is REMOVED from the config,
+        // so later slots renumber) — geometry must not.
+        let theme = default_theme().expect("theme");
+        let mut without = default_document().expect("default document");
+        without.modules.remove("media");
+        without.slots.retain(|slot| !slot.modules.iter().any(|id| id == "media"));
+        let strip_slots = |mut islands: Vec<IslandLayout>| {
+            for island in &mut islands {
+                island.slot = 0;
+            }
+            islands
+        };
+        let with_media = layout(&state());
+        let without_media = layout_bar(&without, &theme, &state(), BAR_WIDTH, &mut measure())
+            .expect("layout");
+        assert_eq!(strip_slots(with_media), strip_slots(without_media));
+    }
+
+    #[test]
+    fn paused_players_take_no_space_but_stay_in_state() {
+        // S2: paused is not active playback — the island hides. The player
+        // itself stays in BarState for the control-center panel (T4); the
+        // island's hiding must not delete it.
+        let mut s = state();
+        s.media = vec![media::PlayerState {
+            identity: "amberol".into(),
+            status: media::PlaybackStatus::Paused,
+            track: media::TrackMeta { title: "Song".into(), ..Default::default() },
+            ..Default::default()
+        }];
+        let theme = default_theme().expect("theme");
+        let mut without = default_document().expect("default document");
+        without.modules.remove("media");
+        without.slots.retain(|slot| !slot.modules.iter().any(|id| id == "media"));
+        let strip_slots = |mut islands: Vec<IslandLayout>| {
+            for island in &mut islands {
+                island.slot = 0;
+            }
+            islands
+        };
+        let islands = layout(&s);
+        let without_media = layout_bar(&without, &theme, &s, BAR_WIDTH, &mut measure())
+            .expect("layout");
+        assert_eq!(strip_slots(islands), strip_slots(without_media), "paused shows nothing");
+        assert_eq!(s.media.len(), 1, "paused player retained for T4");
+    }
+
+    fn playing_player() -> media::PlayerState {
+        media::PlayerState {
+            identity: "spotify".into(),
+            status: media::PlaybackStatus::Playing,
+            track: media::TrackMeta {
+                title: "Fake Song".into(),
+                artists: vec!["Fake Artist".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn media_island_fits_the_actual_available_width() {
+        // BLOCK (review): the char cap alone cannot bound the DRAWN width.
+        // With a wide metric the media island must refit to the width the
+        // OTHER islands actually leave over — and every island must stay
+        // inside the strip, while the nonmedia islands keep their exact
+        // contents ("preserve nonmedia layout").
+        let theme = default_theme().expect("theme");
+        let mut wide = FixedMeasure::new(20.0);
+        let mut s = state();
+        s.media = vec![playing_player()];
+
+        // Wide strip: the full track text fits, nothing is refitted.
+        let islands = layout_bar(&default_document().expect("doc"), &theme, &s, 1600.0, &mut wide)
+            .expect("layout");
+        let media = islands.iter().find(|i| i.modules == vec!["media"]).expect("media island");
+        let IslandItem::Text { text, .. } = &media.items[0] else {
+            panic!("expected the track text");
+        };
+        assert_eq!(text, "Fake Song · Fake Artist");
+        assert!(media.rect.right() <= 1600.0);
+
+        // Narrow strip: the same players, a genuinely different output
+        // width — the island must refit to the actual leftover width.
+        let narrow = layout_bar(&default_document().expect("doc"), &theme, &s, 1000.0, &mut wide)
+            .expect("layout");
+        for island in &narrow {
+            assert!(
+                island.rect.right() <= 1000.0,
+                "island {:?} overflows the 1000px strip: {}",
+                island.modules,
+                island.rect.right()
+            );
+        }
+        let media_narrow = narrow.iter().find(|i| i.modules == vec!["media"]).expect("still fits");
+        let IslandItem::Text { text, .. } = &media_narrow.items[0] else {
+            panic!("expected the fitted text");
+        };
+        assert!(text.ends_with('…'), "refitted text is marked: {text}");
+        assert!(media_narrow.rect.width < media.rect.width, "narrower than the wide bar's island");
+        assert!(
+            media_narrow.rect.x != media.rect.x,
+            "a different output width must produce genuinely different geometry"
+        );
+        // Nonmedia islands keep their exact widths (fit touches media only).
+        let widths = |islands: &[IslandLayout]| islands.iter().map(|i| (i.modules.clone(), i.rect.width)).collect::<Vec<_>>();
+        let (wide_nonmedia, narrow_nonmedia) = (widths(&islands), widths(&narrow));
+        for (wide_island, narrow_island) in wide_nonmedia.iter().zip(narrow_nonmedia.iter()) {
+            if wide_island.0 == vec!["media"] || narrow_island.0 == vec!["media"] {
+                continue;
+            }
+            assert_eq!(wide_island, narrow_island, "nonmedia islands keep their layout");
+        }
+    }
+
+    #[test]
+    fn media_mixed_slot_fits_with_once_only_nonmedia_accounting() {
+        // BLOCK (review): in a mixed [notifications, media] slot the
+        // island's nonmedia width was subtracted from the media budget
+        // TWICE (once in the strip total, once per island), so media had
+        // to fit double overhead — fitting a shorter text than the strip
+        // really holds, or omitting entirely. The boundary: exactly the
+        // widths once-only accounting yields.
+        let doc = Document::parse(
+            "[module.notif]\ntype = \"notifications\"\n[module.media]\ntype = \"media\"\n\n\
+             [[slot]]\nmodules = [\"notif\", \"media\"]\n",
+        )
+        .expect("document");
+        let theme = default_theme().expect("theme");
+        let mut s = test_bar_state();
+        s.media = vec![media::PlayerState {
+            identity: "spotify".into(),
+            status: media::PlaybackStatus::Playing,
+            track: media::TrackMeta {
+                title: "Song".into(),
+                artists: vec!["Artist".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let mut measure = FixedMeasure::new(10.0);
+
+        // Tight strip: bell 44px, text "Song · Artist" = 130px, no gaps.
+        // Once-only: module_available = 100 - 44 = 56 → max text 28px →
+        // only "S…" fits → the media module STAYS at 44 + 48 = 92px.
+        // Double-subtraction would leave 12px for the module — below the
+        // ellipsis floor — dropping media entirely.
+        let islands = layout_bar(&doc, &theme, &s, 100.0, &mut measure).expect("layout");
+        assert_eq!(islands.len(), 1, "the mixed island survives the refit");
+        assert_eq!(islands[0].modules, vec!["notif", "media"], "media fits only once-only");
+        let IslandItem::Text { text, .. } = islands[0]
+            .items
+            .iter()
+            .find(|item| matches!(item, IslandItem::Text { .. }))
+            .expect("track text")
+        else {
+            panic!("expected the fitted track text");
+        };
+        assert_eq!(text, "S…");
+        assert_eq!(islands[0].rect.width, 92.0);
+        assert!(islands[0].rect.right() <= 100.0);
+
+        // Roomier strip: module_available = 200 - 44 = 156 → max text
+        // 128px → 11 kept chars + ellipsis. Double-subtraction (156 - 44)
+        // would fit only 7 kept chars — a visibly shorter text.
+        let islands = layout_bar(&doc, &theme, &s, 200.0, &mut measure).expect("layout");
+        assert_eq!(islands.len(), 1);
+        let IslandItem::Text { text, .. } = islands[0]
+            .items
+            .iter()
+            .find(|item| matches!(item, IslandItem::Text { .. }))
+            .expect("track text")
+        else {
+            panic!("expected the fitted track text");
+        };
+        assert_eq!(text, "Song · Arti…", "the longest text the strip actually holds");
+        assert_eq!(islands[0].rect.width, 192.0, "exact once-only width");
+        assert!(islands[0].rect.right() <= 200.0);
+    }
+
+    #[test]
+    fn media_island_is_omitted_when_the_bar_cannot_hold_it() {
+        // BLOCK (review): when even the ellipsis cannot fit the leftover
+        // width, media omits itself and the bar is EXACTLY the media-less
+        // baseline (full island equality) — the nonmedia layout and the
+        // controls (bell, audio chips, tray) are untouched.
+        let theme = default_theme().expect("theme");
+        let mut wide = FixedMeasure::new(20.0);
+        let mut s = state();
+        s.media = vec![playing_player()];
+
+        let mut without = default_document().expect("default document");
+        without.modules.remove("media");
+        without.slots.retain(|slot| !slot.modules.iter().any(|id| id == "media"));
+        let baseline = layout_bar(&without, &theme, &s, 700.0, &mut wide).expect("layout");
+
+        let islands = layout_bar(&default_document().expect("doc"), &theme, &s, 700.0, &mut wide)
+            .expect("layout");
+        let strip_slots = |mut islands: Vec<IslandLayout>| {
+            for island in &mut islands {
+                island.slot = 0;
+            }
+            islands
+        };
+        assert_eq!(strip_slots(islands), strip_slots(baseline), "media omitted entirely");
+    }
+
+    #[test]
+    fn media_text_truncates_at_the_shared_bound() {
+        // The island text goes through the same truncate helper as the
+        // focused-app title: over-long metadata cannot stretch the bar.
+        let module = crate::media_ui::MediaModule::new("media");
+        let mut s = test_bar_state();
+        s.media = vec![media::PlayerState {
+            identity: "spotify".into(),
+            status: media::PlaybackStatus::Playing,
+            track: media::TrackMeta {
+                title: "Una canción con un título bastante largo de lo razonable".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let theme = default_theme().expect("theme");
+        let content = module.content(&s, &theme, &mut measure(), BAR_WIDTH).expect("playing");
+        let IslandItem::Text { text, .. } = &content.items[0] else {
+            panic!("expected text");
+        };
+        assert!(text.ends_with('…'), "expected an ellipsis, got {text}");
+        assert!(
+            text.chars().count() <= crate::media_ui::MEDIA_TEXT_MAX + 1,
+            "bounded, got {} chars",
+            text.chars().count()
+        );
+    }
+
+    #[test]
     fn module_rects_are_module_local() {
         // [audio, focused_app] in one island: each module's region covers
         // only its own content, so island-mates can never overlay each
@@ -1131,7 +1569,7 @@ mod tests {
         // Default (icon-only): no text items, island is just the padding.
         let module = FocusedAppModule::new("focused_app", true, false);
         let content = module
-            .content(&s, &theme, &mut measure())
+            .content(&s, &theme, &mut measure(), BAR_WIDTH)
             .expect("island");
         assert!(content.items.is_empty());
         assert_eq!(content.width, 28.0);
@@ -1140,7 +1578,7 @@ mod tests {
         // chars with an ellipsis, exactly-40 pass through untouched.
         let module = FocusedAppModule::new("focused_app", true, true);
         let content = module
-            .content(&s, &theme, &mut measure())
+            .content(&s, &theme, &mut measure(), BAR_WIDTH)
             .expect("island");
         let IslandItem::Text { text, .. } = &content.items[0] else {
             panic!("expected title text");
@@ -1150,7 +1588,7 @@ mod tests {
         let long = "x".repeat(50);
         s.focused_app_title = long;
         let content = module
-            .content(&s, &theme, &mut measure())
+            .content(&s, &theme, &mut measure(), BAR_WIDTH)
             .expect("island");
         let IslandItem::Text { text, .. } = &content.items[0] else {
             panic!("expected truncated text");
@@ -1161,7 +1599,7 @@ mod tests {
         // Empty title falls back to the app name.
         s.focused_app_title = String::new();
         let content = module
-            .content(&s, &theme, &mut measure())
+            .content(&s, &theme, &mut measure(), BAR_WIDTH)
             .expect("island");
         let IslandItem::Text { text, .. } = &content.items[0] else {
             panic!("expected fallback text");

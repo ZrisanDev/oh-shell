@@ -2,8 +2,10 @@
 #
 # This file is embedded into the binary (include_str! in src/theme.rs), so it
 # always describes the built-in look. It reproduces the F0 spike bar exactly:
-# a centered island cluster (workspaces | focused app | clock | tray) in a
-# 40px strip, with the F10 audio indicators joining the right island.
+# a centered island cluster (workspaces | focused app | media | clock | tray)
+# in a 40px strip, with the F10 audio indicators joining the right island.
+# The media island hides itself while nothing plays, so an idle bar still
+# looks like (workspaces | focused app | clock | tray).
 #
 # Everything here is declarative: tokens are theme values, [module.<id>]
 # declares a module, [[slot]] composes islands and [bar] holds geometry.
@@ -41,6 +43,9 @@ hide_empty = true
 #                    # (default: icon only — the settings panel has this
 #                    # toggle as "Título de la página")
 
+[module.media]
+type = "media"
+
 [module.clock]
 type = "clock"
 format = "%H:%M"
@@ -68,6 +73,13 @@ modules = ["workspaces"]
 
 [[slot]]
 modules = ["focused_app"]
+
+# F11: the media island — song and artist while an MPRIS player is
+# actively playing; it hides completely when nothing plays, so idle bars
+# look exactly as before. Paused players are tracked for the Control
+# Center (T4) but take no space in the bar.
+[[slot]]
+modules = ["media"]
 
 [[slot]]
 modules = ["clock"]

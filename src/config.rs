@@ -297,6 +297,9 @@ pub enum ModuleKind {
     Notifications,
     /// F10: the audio indicators (speaker + mic, live state).
     Audio,
+    /// F11: the media island (MPRIS song + artist; hides while nothing
+    /// plays).
+    Media,
 }
 
 impl ModuleKind {
@@ -308,6 +311,7 @@ impl ModuleKind {
             Self::Tray => "tray",
             Self::Notifications => "notifications",
             Self::Audio => "audio",
+            Self::Media => "media",
         }
     }
 
@@ -319,6 +323,7 @@ impl ModuleKind {
             "tray" => Some(Self::Tray),
             "notifications" => Some(Self::Notifications),
             "audio" => Some(Self::Audio),
+            "media" => Some(Self::Media),
             _ => None,
         }
     }
@@ -1805,6 +1810,25 @@ enabled = true
         assert_eq!(doc.modules["tray"].kind, ModuleKind::Tray);
         assert_eq!(doc.modules["tray"].params["icon_size"], Expr::Lit(Lit::Num(20.0)));
         assert_eq!(doc.slots, vec![Slot { modules: vec!["tray".into()] }]);
+    }
+
+    #[test]
+    fn media_module_type_is_accepted_and_gated_by_slots() {
+        // F11 S2: `media` parses like any module type; `uses_kind` follows
+        // the F10 S5 contract — usage is the contract, so a declared but
+        // never-slotted media module must not spawn backend work.
+        let doc = parse_ok(
+            "[module.clock]\ntype = \"clock\"\n[module.media]\ntype = \"media\"\n\n\
+             [[slot]]\nmodules = [\"clock\"]\n",
+        );
+        assert_eq!(doc.modules["media"].kind, ModuleKind::Media);
+        assert!(!doc.uses_kind(ModuleKind::Media), "declared alone is not used");
+
+        let doc = parse_ok(
+            "[module.clock]\ntype = \"clock\"\n[module.media]\ntype = \"media\"\n\n\
+             [[slot]]\nmodules = [\"media\", \"clock\"]\n",
+        );
+        assert!(doc.uses_kind(ModuleKind::Media), "slotted means used");
     }
 
     #[test]

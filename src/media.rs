@@ -388,6 +388,11 @@ pub enum MediaEvent {
         identity: String,
         position_micros: u64,
     },
+    /// The session-bus connection was lost: every previously tracked
+    /// player is stale. The UI must drop its retained list — an island
+    /// that keeps "playing" a song nobody can play is a lie. Reconnects
+    /// re-snapshot with a fresh `Started`.
+    Lost(String),
     /// A command could not be delivered; the UI stays consistent because the
     /// next state event always wins.
     CommandFailed {
@@ -612,8 +617,32 @@ fn watch_loop(
         }
         match watch_once(&events, address, &mut backoff, control) {
             Ok(End::Closed) => return Ok(()),
-            Ok(End::Reconnect) => {}
-            Err(err) => eprintln!("oh-shell media: {err:#}"),
+            Ok(End::Reconnect) => {
+                // The signal queue ended: the bus connection is gone. The
+                // last snapshot is stale — invalidate it before
+                // reconnecting so the island cannot keep "playing" a song
+                // nobody can play (BLOCK: disconnect invalidation).
+                if !send(
+                    &events,
+                    control,
+                    MediaEvent::Lost("session bus connection lost".into()),
+                )? {
+                    return Ok(());
+                }
+            }
+            Err(err) => {
+                eprintln!("oh-shell media: {err:#}");
+                // A failed connection (daemon died, socket reset) leaves
+                // every tracked player stale: invalidate before the
+                // backoff/reconnect, same contract as the queue-end path.
+                if !send(
+                    &events,
+                    control,
+                    MediaEvent::Lost(bounded_reason(format!("{err:#}"))),
+                )? {
+                    return Ok(());
+                }
+            }
         }
         if control.is_cancelled() {
             return Ok(());
@@ -1397,6 +1426,15 @@ mod tests {
 
     impl Drop for TestBus {
         fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl TestBus {
+        /// Kills the daemon mid-test (Drop still reaps): simulates the
+        /// session bus dying under a running backend.
+        fn crash(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -2382,6 +2420,35 @@ mod tests {
         // Cancellation must interrupt the backoff, not wait it out.
         handle.shutdown();
         wait_exited(&control, "shutdown during reconnect backoff");
+    }
+
+    #[test]
+    fn disconnect_invalidates_previous_playback_on_the_private_bus() {
+        // BLOCK (review): a reconnect must not silently keep the last
+        // snapshot — after the daemon dies, the UI's retained players are
+        // stale and the island would keep "playing" a song nobody can
+        // play. The next event after the crash must be a bounded `Lost`.
+        let mut bus = spawn_private_bus();
+        let _fake = serve_fake(&bus, "amberol", PlaybackStatus::Playing);
+        let (rx, handle, control) = backend_on(&bus);
+        expect_event(&rx, "Started with a playing player", |event| {
+            matches!(event,
+                MediaEvent::Started(players) if players.iter().any(|p| p.is_playing()))
+        });
+
+        // The daemon dies under the running backend.
+        bus.crash();
+        let lost = expect_event(&rx, "Lost after the bus died", |event| {
+            matches!(event,
+                MediaEvent::Lost(reason) if !reason.is_empty()
+                    && reason.chars().count() <= REASON_LIMIT + 1)
+        });
+        assert!(matches!(lost, MediaEvent::Lost(_)));
+
+        // Shutdown still terminates the watcher (it is reconnect-looping
+        // against a dead bus); nothing may hang on the dead socket.
+        handle.shutdown();
+        wait_exited(&control, "shutdown after the bus died");
     }
 
     #[test]

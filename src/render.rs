@@ -16,6 +16,7 @@ use crate::audio::{self, Device};
 use crate::config::{Document, ModuleKind};
 use crate::icons::{self, IconPixmap};
 use crate::layout::{self, IslandItem, IslandLayout, TextMeasure};
+use crate::media;
 use crate::menu::MenuTree;
 use crate::notifications::{Notification, Urgency};
 use crate::raster::HintedRaster;
@@ -162,6 +163,9 @@ pub struct BarModel {
     pub tray: Vec<TrayChip>,
     /// F10 S4: live audio snapshot for the speaker + mic indicators.
     pub audio: audio::AudioState,
+    /// F11 S2: tracked MPRIS players; the island shows the active one and
+    /// hides while none is playing (paused players retained for T4).
+    pub media: Vec<media::PlayerState>,
     /// F10 R1-1: whether the mic's snapshot went stale (event stream
     /// lost). `true` draws unknown instead of a mute we cannot back.
     pub audio_mic_stale: bool,
@@ -628,6 +632,7 @@ fn layout_frame(
         clock_text: clock_text(model),
         tray: model.tray.iter().map(|chip| chip.key.clone()).collect(),
         audio: model.audio.clone(),
+        media: model.media.clone(),
         output: None,
     };
 
@@ -3104,6 +3109,7 @@ mod tests {
             hover_button: None,
             tray: Vec::new(),
             audio: audio::AudioState::default(),
+            media: Vec::new(),
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),
@@ -3943,6 +3949,63 @@ mod tests {
         };
         assert_eq!(rect.x, islands[1].rect.x + theme.island.text_padding);
         assert_eq!(rect.y, 5.0 + (30.0 - theme.text.line_height) / 2.0);
+    }
+
+    #[test]
+    fn media_island_draws_the_playing_track_and_hides_when_idle() {
+        // F11 S2: a playing player gains the slotted island between the
+        // focused-app and clock islands; with only a paused player the
+        // frame is EXACTLY the idle baseline (island dropped, not sized 0).
+        let config = config();
+        let track = media::PlayerState {
+            identity: "spotify".into(),
+            status: media::PlaybackStatus::Playing,
+            track: media::TrackMeta {
+                title: "Fake Song".into(),
+                artists: vec!["Fake Artist".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut playing = test_model();
+        playing.media = vec![track.clone()];
+        let mut engine = TextEngine::new();
+        let (islands, _hit) = layout_frame(400.0, &mut engine, &playing, &config);
+        let island = islands
+            .iter()
+            .find(|i| i.modules == vec!["media"])
+            .expect("playing player shows the media island");
+        let IslandItem::Text { text, .. } = &island.items[0] else {
+            panic!("expected the track text");
+        };
+        // BLOCK (review): the 400px fixture strip cannot hold the full
+        // track text next to the other islands — the island must be FITTED
+        // to the actual leftover width (ellipsis-marked), never overflow.
+        assert!(
+            text == "Fake Song · Fake Artist" || text.ends_with('…'),
+            "full text or a marked fit, got {text}"
+        );
+        assert!(
+            island.rect.right() <= 400.0,
+            "fitted island must respect the strip, right edge {}",
+            island.rect.right()
+        );
+        // It sits before the clock island (default slot order); what
+        // precedes it depends on the fixture (no focused app here).
+        let media_index = islands.iter().position(|i| i.modules == vec!["media"]).unwrap();
+        assert_eq!(islands[media_index + 1].modules.iter().any(|m| m == "clock"), true);
+        assert_eq!(
+            islands[..media_index].iter().any(|i| i.modules == vec!["media"]),
+            false,
+            "exactly one media island"
+        );
+
+        // Paused-only: byte-identical island set to the idle baseline.
+        let mut paused = test_model();
+        paused.media = vec![media::PlayerState { status: media::PlaybackStatus::Paused, ..track }];
+        let (paused_islands, _) = layout_frame(400.0, &mut engine, &paused, &config);
+        let (idle_islands, _) = layout_frame(400.0, &mut engine, &test_model(), &config);
+        assert_eq!(paused_islands, idle_islands, "paused must not take space");
     }
 
     #[test]

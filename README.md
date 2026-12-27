@@ -55,9 +55,9 @@ modules = ["workspaces"]
 ```
 
 Modules: `workspaces`, `focused_app`, `clock`, `notifications`, `audio`,
-`tray`. Notifications are opt-in — `[notifications] enabled = true`, also
-the **Notificaciones** toggle in the settings panel — and skipped politely
-if another daemon already owns the bus name.
+`media`, `tray`. Notifications are opt-in — `[notifications] enabled =
+true`, also the **Notificaciones** toggle in the settings panel — and
+skipped politely if another daemon already owns the bus name.
 
 ### Audio indicators
 
@@ -103,6 +103,43 @@ stale "muted" could falsely promise privacy; the next snapshot restores
 current truth. If the panel's event feed thread cannot spawn, the
 indicators degrade to explicit unavailable states instead of taking the
 bar down.
+
+### Media island
+
+The `media` module adds an island with the song and artist of whatever is
+actively playing, discovered over MPRIS (D-Bus) — Spotify, Firefox,
+mpv, and any compatible player. It exists **only while something plays**:
+when playback stops, the island disappears completely and the bar looks
+exactly like it did before — no reserved space, ever. Paused players are
+tracked internally for the Control Center's playback panel (upcoming);
+they take no space in the bar.
+
+Updates are event-driven — one blocking D-Bus subscription, no polling —
+and the backend exists exactly while a slot composes the module: the
+embedded default includes it, so new bars show the song with no setup,
+while bars with a custom module list opt in without their layout
+changing:
+
+```toml
+[module.media]
+type = "media"
+
+[[slot]]
+modules = ["media"]
+```
+
+| Fact | Behavior |
+|--------|----------|
+| Text | «Title · Artist, Artist» — whichever the player provides; a player with no metadata falls back to its name |
+| Long titles | Truncated at 40 characters with an ellipsis, same bound as window titles — and fitted to the actual island width: a bar too narrow for the track omits the island entirely, every other island keeps its exact layout |
+| Several players playing | Deterministic: the island picks one and stays with it until playback or players change |
+| Nothing playing | Island hidden — zero width, identical layout to a config without the module |
+| Bus dies mid-playback | The island clears immediately (a stale song must not keep "playing"); it returns when the backend reconnects and re-proves playback |
+| Multiple monitors | Same island on every bar (global state, like the clock) |
+| Live reload | Adding/removing `[module.media]` spawns/stops the backend in place — no restart |
+
+Playback controls, cover art, and the Control Center player arrive in
+the next slices (S3/S4); the island itself stays read-only for now.
 
 ### Notification center
 
