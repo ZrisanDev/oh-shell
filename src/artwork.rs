@@ -71,7 +71,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use calloop::channel::Sender;
-use tiny_skia::{Pixmap, PremultipliedColorU8};
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
 use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{
@@ -627,6 +627,81 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, ArtworkError> {
     Ok(pixmap)
 }
 
+/// The panel's artwork square is 56 logical px (render.rs `MEDIA_ART`); at
+/// the shell's max 4x scale that is 224 device pixels. A decoded cover is
+/// shrunk to fit this box before it becomes a retained result: the panel
+/// refits whatever it gets at draw time (`draw_icon`), so anything larger
+/// is pure idle RAM. Pure result shaping — the decode bounds, security
+/// checks and generation handling are untouched by this.
+const PANEL_COVER_BOX: u32 = 224;
+
+/// Bounds a decoded cover to fit the panel's 224×224 device-pixel box,
+/// preserving the aspect ratio and premultiplied alpha. Covers that
+/// already fit are returned untouched — no copy, no resample, no realloc.
+/// Large covers shrink in two stages: 2×2 box-average halving (correct in
+/// premultiplied space) until the remaining step stays at or above 0.5×,
+/// then ONE bilinear refit — the same filter `draw_icon` applies at draw
+/// time — to the exact fitted size (below 0.5×, point-sampled bilinear
+/// would skip texels and alias photographic covers). Runs on the worker
+/// thread, never the UI thread.
+fn bound_cover_for_panel(pixmap: Pixmap) -> Pixmap {
+    let (mut width, mut height) = (pixmap.width(), pixmap.height());
+    if width <= PANEL_COVER_BOX && height <= PANEL_COVER_BOX {
+        return pixmap;
+    }
+    let mut pixmap = pixmap;
+    while width.max(height) > 2 * PANEL_COVER_BOX {
+        pixmap = halve_pixmap(&pixmap);
+        width = pixmap.width();
+        height = pixmap.height();
+    }
+    let scale = PANEL_COVER_BOX as f32 / width.max(height) as f32;
+    let new_w = ((width as f32 * scale).floor() as u32).max(1);
+    let new_h = ((height as f32 * scale).floor() as u32).max(1);
+    if new_w == width && new_h == height {
+        return pixmap;
+    }
+    let Some(mut fitted) = Pixmap::new(new_w, new_h) else {
+        // Allocation refused: keeping the decoded cover beats failing a
+        // load that already passed every security gate.
+        return pixmap;
+    };
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+    fitted.draw_pixmap(0, 0, pixmap.as_ref(), &paint, Transform::from_scale(scale, scale), None);
+    fitted
+}
+
+/// One 2×2 box-average halving. Edge texels are edge-replicated so odd
+/// sides lose nothing, and premultiplied channels average linearly — the
+/// exact box filter in premultiplied space — so the result keeps the
+/// invariant r,g,b ≤ a.
+fn halve_pixmap(pixmap: &Pixmap) -> Pixmap {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let new_w = (width / 2).max(1);
+    let new_h = (height / 2).max(1);
+    let mut out = Pixmap::new(new_w, new_h).expect("halved cover alloc");
+    let src = pixmap.data();
+    let dst = out.data_mut();
+    let (w, h) = (width as usize, height as usize);
+    for y in 0..new_h as usize {
+        let y0 = (2 * y).min(h - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..new_w as usize {
+            let x0 = (2 * x).min(w - 1);
+            let x1 = (x0 + 1).min(w - 1);
+            let d = (y * new_w as usize + x) * 4;
+            for c in 0..4 {
+                let sum = u16::from(src[(y0 * w + x0) * 4 + c])
+                    + u16::from(src[(y0 * w + x1) * 4 + c])
+                    + u16::from(src[(y1 * w + x0) * 4 + c])
+                    + u16::from(src[(y1 * w + x1) * 4 + c]);
+                dst[d + c] = (sum / 4) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Loads artwork from a local `file://` source.
 ///
 /// The open is nonblocking and symlink-refusing, the regular-file check and
@@ -696,7 +771,7 @@ pub fn load_artwork(
         return Err(ArtworkError::Cancelled);
     }
     match source {
-        ArtworkSource::Local(path) => load_local_file(&path),
+        ArtworkSource::Local(path) => load_local_file(&path).map(bound_cover_for_panel),
         ArtworkSource::Remote(mut target) => {
             for hop in 0..=MAX_REDIRECTS {
                 if Instant::now() >= deadline {
@@ -734,7 +809,7 @@ pub fn load_artwork(
                 if Instant::now() >= deadline {
                     return Err(ArtworkError::TooSlow);
                 }
-                return decode_artwork(&reply.body);
+                return decode_artwork(&reply.body).map(bound_cover_for_panel);
             }
             // Unreachable: every loop arm returns.
             Err(ArtworkError::TooManyRedirects)
@@ -1816,6 +1891,169 @@ mod tests {
         loader.request(&format!("file://{}", path.display())).expect("request");
         let events = wait_events(&rx, 1, "oversized file");
         assert_eq!(events[0].1, ArtworkEvent::Failed(ArtworkError::TooLarge));
+    }
+
+    // ---- Panel-size bounding of retained results (RAM) -------------------
+
+    /// 56 logical px (render.rs `MEDIA_ART`, the panel's artwork square) at
+    /// the shell's max 4x scale — the cover box in device pixels. Retained
+    /// results must fit it: `draw_icon` refits at draw time regardless, so a
+    /// larger retained pixmap is pure wasted RAM.
+    const PANEL_COVER_BOX: u32 = 224;
+
+    /// Calls the real public loader directly (no worker thread): the exact
+    /// pixmap an `ArtworkEvent::Loaded` carries to the panel.
+    fn load_now(
+        transport: &dyn ArtworkFetch,
+        source: ArtworkSource,
+    ) -> Result<Pixmap, ArtworkError> {
+        let current = AtomicU64::new(1);
+        load_artwork(transport, &current, 1, source, Instant::now() + FETCH_BUDGET)
+    }
+
+    /// A solid-color PNG fixture with an explicit (possibly translucent)
+    /// color. Translucent colors must already be premultiplied-valid.
+    fn solid_png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        let [r, g, b, a] = color;
+        let mut pixmap = Pixmap::new(width, height).expect("test pixmap");
+        for pixel in pixmap.pixels_mut() {
+            *pixel = PremultipliedColorU8::from_rgba(r, g, b, a).expect("premultiplied color");
+        }
+        pixmap.encode_png().expect("test png encode")
+    }
+
+    fn local_png_source(guard: &TempDirGuard, name: &str, bytes: &[u8]) -> ArtworkSource {
+        let path = guard.path().join(name);
+        fs::write(&path, bytes).expect("fixture");
+        let encoded = path.display().to_string().replace(' ', "%20");
+        classify_artwork_url(&format!("file://{encoded}")).expect("local fixture URL")
+    }
+
+    /// Convenience tolerance: two premultiplied stages (box average +
+    /// bilinear refit) may each round by one unit.
+    fn assert_pixel_close(
+        pixel: PremultipliedColorU8,
+        expected: PremultipliedColorU8,
+        what: &str,
+    ) {
+        let got = [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()];
+        let want = [expected.red(), expected.green(), expected.blue(), expected.alpha()];
+        for (channel, (got, want)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                got.abs_diff(*want) <= 2,
+                "{what}: channel {channel} drifted {got} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_local_cover_results_are_shrunk_to_the_panel_box() {
+        let dir = TempDirGuard::new("bound local");
+        let source = local_png_source(&dir, "cover.png", &png_bytes(500, 300));
+        let pixmap = load_now(&FakeFetch::scripted(vec![]), source).expect("local load");
+        // 500×300 → fit 224 on the long side, aspect preserved (floor).
+        assert_eq!((pixmap.width(), pixmap.height()), (224, 134));
+        // Retained byte measurement: exactly the fitted buffer, far below
+        // both the unbounded 500×300 and the worst-case square box.
+        assert_eq!(pixmap.data().len(), 224 * 134 * 4);
+        assert!(
+            pixmap.data().len() <= (PANEL_COVER_BOX * PANEL_COVER_BOX * 4) as usize,
+            "retained {} B exceeds the 224×224 box",
+            pixmap.data().len()
+        );
+        assert!(
+            pixmap.data().len() < 500 * 300 * 4,
+            "retained {} B must be below the unbounded 600 000 B",
+            pixmap.data().len()
+        );
+    }
+
+    #[test]
+    fn large_remote_cover_results_are_shrunk_to_the_panel_box() {
+        // Same bound on the HTTPS path: one choke point serves both sources.
+        let transport = FakeFetch::scripted(vec![png_reply(png_bytes(500, 500))]);
+        let source = classify_artwork_url("https://cdn.example.com/cover.png").unwrap();
+        let pixmap = load_now(&transport, source).expect("remote load");
+        assert_eq!((pixmap.width(), pixmap.height()), (224, 224));
+        assert_eq!(pixmap.data().len(), (PANEL_COVER_BOX * PANEL_COVER_BOX * 4) as usize);
+    }
+
+    #[test]
+    fn non_square_covers_shrink_preserving_the_aspect_ratio() {
+        let transport = FakeFetch::scripted(vec![png_reply(png_bytes(400, 200))]);
+        let source = classify_artwork_url("https://cdn.example.com/cover.png").unwrap();
+        let pixmap = load_now(&transport, source).expect("wide cover");
+        // 400×200 → long side 224; 200 × 224/400 = 112 exactly.
+        assert_eq!((pixmap.width(), pixmap.height()), (224, 112));
+    }
+
+    #[test]
+    fn covers_that_already_fit_are_retained_untouched() {
+        // Small: below the box, nothing may resample or reallocate.
+        let dir = TempDirGuard::new("bound small");
+        let source = local_png_source(&dir, "cover.png", &png_bytes(7, 5));
+        let pixmap = load_now(&FakeFetch::scripted(vec![]), source).expect("small load");
+        assert_eq!((pixmap.width(), pixmap.height()), (7, 5));
+        assert_eq!(pixmap.data().len(), 7 * 5 * 4);
+        let pixel = pixmap.pixel(3, 2).unwrap();
+        assert_eq!((pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()), (200, 40, 20, 255));
+
+        // Boundary: exactly the box, likewise untouched.
+        let transport = FakeFetch::scripted(vec![png_reply(solid_png_bytes(224, 224, [200, 40, 20, 255]))]);
+        let source = classify_artwork_url("https://cdn.example.com/cover.png").unwrap();
+        let pixmap = load_now(&transport, source).expect("boundary load");
+        assert_eq!((pixmap.width(), pixmap.height()), (224, 224));
+        assert_eq!(pixmap.data().len(), (224 * 224 * 4) as usize);
+        let pixel = pixmap.pixel(100, 100).unwrap();
+        assert_eq!((pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()), (200, 40, 20, 255));
+    }
+
+    #[test]
+    fn shrunk_covers_keep_pixel_fidelity_and_alpha() {
+        // Opaque fidelity: after shrinking, a solid cover must still be that
+        // solid color — measured against the decoded (pre-bound) pixels.
+        let dir = TempDirGuard::new("bound fidelity");
+        let bytes = solid_png_bytes(500, 300, [200, 40, 20, 255]);
+        let decoded = decode_artwork(&bytes).expect("decode fixture");
+        let expected = decoded.pixel(250, 150).unwrap();
+        let pixmap =
+            load_now(&FakeFetch::scripted(vec![]), local_png_source(&dir, "c.png", &bytes))
+                .expect("shrink load");
+        assert_pixel_close(pixmap.pixel(112, 67).unwrap(), expected, "opaque center");
+
+        // Alpha: a translucent cover keeps its translucency (and stays
+        // premultiplied — color channels never exceed alpha).
+        let bytes = solid_png_bytes(500, 300, [100, 20, 10, 128]);
+        let decoded = decode_artwork(&bytes).expect("decode translucent fixture");
+        let expected = decoded.pixel(250, 150).unwrap();
+        let dir = TempDirGuard::new("bound alpha");
+        let pixmap =
+            load_now(&FakeFetch::scripted(vec![]), local_png_source(&dir, "c.png", &bytes))
+                .expect("alpha shrink load");
+        let got = pixmap.pixel(112, 67).unwrap();
+        assert_pixel_close(got, expected, "translucent center");
+        assert!(
+            got.red() <= got.alpha() && got.green() <= got.alpha() && got.blue() <= got.alpha(),
+            "shrink must keep premultiplied invariants"
+        );
+    }
+
+    #[test]
+    fn extreme_aspect_and_multi_halving_covers_stay_bounded() {
+        // A 1-wide needle: every halving clamps to ≥1 (edge replication),
+        // and the result must land inside the box without panicking.
+        let transport = FakeFetch::scripted(vec![png_reply(png_bytes(8, 2000))]);
+        let source = classify_artwork_url("https://cdn.example.com/cover.png").unwrap();
+        let pixmap = load_now(&transport, source).expect("needle load");
+        assert_eq!((pixmap.width(), pixmap.height()), (1, 224));
+
+        // 1000×1000 forces two halvings (1000→500→250) before the final
+        // bilinear refit — still exactly the box.
+        let transport = FakeFetch::scripted(vec![png_reply(png_bytes(1000, 1000))]);
+        let source = classify_artwork_url("https://cdn.example.com/cover.png").unwrap();
+        let pixmap = load_now(&transport, source).expect("large square load");
+        assert_eq!((pixmap.width(), pixmap.height()), (224, 224));
+        assert_eq!(pixmap.data().len(), (PANEL_COVER_BOX * PANEL_COVER_BOX * 4) as usize);
     }
 
     // ---- Loader: freshness, redirects, bounds -----------------------------
