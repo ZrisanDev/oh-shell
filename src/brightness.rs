@@ -376,10 +376,17 @@ impl GammaRig {
                 }
             };
             match ramp {
-                // A refused control retries this gesture with a fresh one;
-                // its dead proxy was already destroyed by the failed event
-                // and is never used again.
-                RampState::Dead => wants.push(out.clone()),
+                // Dead: retry with a fresh control. A compositor-failed
+                // proxy is already destroyed; a LOCALLY failed one (invalid
+                // size, memfd error) is still live and still owns the
+                // output's exclusive gamma — destroy it here, or the
+                // compositor refuses every replacement forever.
+                RampState::Dead => {
+                    if control.ctrl.is_alive() {
+                        control.ctrl.destroy();
+                    }
+                    wants.push(out.clone());
+                }
                 // Healthy (Ready or still sizing): retained untouched.
                 _ => {
                     ramps.push(ramp);

@@ -83,6 +83,7 @@ struct MockLog {
     controls: Vec<u32>,         // created gamma control ids, in order
     ramps: Vec<(u32, Vec<u8>)>, // set_gamma: (control id, raw LUT bytes)
     destroys: Vec<u32>,         // every destroy request's object id, in order
+    wire: Vec<(char, u32)>,     // ordered control creates ('C') and destroys ('D')
 }
 
 type SharedLog = Arc<Mutex<MockLog>>;
@@ -186,6 +187,7 @@ fn handle_message(
                 } else {
                     None
                 };
+                log.wire.push(('C', id));
                 log.controls.push(id);
                 drop(log);
                 if let Some(msg) = reply {
@@ -207,7 +209,10 @@ fn handle_message(
                 let _ = file.read_to_end(&mut bytes);
                 log.ramps.push((obj, bytes));
             }
-            1 => log.destroys.push(obj), // control.destroy
+            1 => {
+                log.wire.push(('D', obj));
+                log.destroys.push(obj)
+            } // control.destroy
             _ => {}
         }
     }
@@ -588,6 +593,94 @@ fn mock_server_proves_acquisition_event_and_set_gamma_end_to_end() {
         after.controls.len(),
         4,
         "fresh controls for the fresh gesture"
+    );
+
+    done.store(true, Ordering::SeqCst);
+    let _ = server.join();
+}
+
+/// R3-001 regression on the wire: a LOCALLY failed control (invalid
+/// gamma_size here) dies without a destroy — the zombie still owns the
+/// output's exclusive gamma — so the next gesture must destroy the
+/// still-live dead proxy BEFORE requesting the replacement control, or
+/// the compositor refuses the new one forever. Asserts the wire order
+/// (create → destroy → create), that the local failure itself sends no
+/// destroy, and the final ramp on every recovered output.
+#[test]
+fn local_failure_destroys_zombie_before_replacement() {
+    let shared: SharedLog = Arc::new(Mutex::new(MockLog::default()));
+    let done = Arc::new(AtomicBool::new(false));
+    let _done_guard = DoneOnDrop(done.clone());
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
+    let (client, server) = UnixStream::pair().expect("socketpair");
+    let server = {
+        let shared = shared.clone();
+        let done = done.clone();
+        thread::spawn(move || run_mock(server, shared, cmd_rx, done))
+    };
+    let conn = Connection::from_socket(client).expect("client connection");
+    let (globals, mut queue) =
+        wayland_client::globals::registry_queue_init(&conn).expect("registry init");
+    let qh = queue.handle();
+    let mut state = TestState {
+        registry_state: RegistryState::new(&globals),
+        output_state: OutputState::new(&globals, &qh),
+        gamma: GammaRig::new(),
+    };
+    let snap = |shared: &SharedLog| -> MockLog { shared.lock().unwrap().clone() };
+    queue.roundtrip(&mut state).expect("initial roundtrip");
+
+    // Acquisition: the first output sizes at once; the second stays
+    // unsized, and its FIRST gamma_size is 0 — a LOCALLY invalid ramp size.
+    state.gamma.begin(&state.registry_state, &state.output_state, &qh);
+    queue.roundtrip(&mut state).expect("roundtrip");
+    let ids = snap(&shared).controls.clone();
+    assert_eq!(ids.len(), 2, "two outputs, two controls");
+
+    // The local failure must NOT touch the wire: no destroy of the zombie.
+    cmd_tx.send(Cmd::SizeSecond(0)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    queue.roundtrip(&mut state).expect("roundtrip");
+    queue.roundtrip(&mut state).expect("settle roundtrip");
+    let after = snap(&shared);
+    assert_eq!(after.destroys, Vec::<u32>::new(), "local failure sends no destroy");
+    assert_eq!(after.wire, vec![('C', ids[0]), ('C', ids[1])]);
+
+    // A motion while the zombie holds the second output: the level
+    // reaches only the healthy control.
+    state.gamma.target(50.0, &state.registry_state, &state.output_state, &qh);
+    queue.roundtrip(&mut state).expect("roundtrip");
+
+    // RECOVERY: the next gesture destroys the still-live zombie BEFORE
+    // requesting the replacement control (wire order), then the fresh
+    // control sizes and the applied level reaches every output.
+    state.gamma.begin(&state.registry_state, &state.output_state, &qh);
+    queue.roundtrip(&mut state).expect("roundtrip");
+    queue.roundtrip(&mut state).expect("settle roundtrip");
+    let after = snap(&shared);
+    let ids = snap(&shared).controls.clone(); // now includes the replacement
+    assert_eq!(
+        after.wire,
+        vec![('C', ids[0]), ('C', ids[1]), ('D', ids[1]), ('C', ids[2])],
+        "destroy the zombie before the replacement acquisition"
+    );
+    assert_eq!(after.destroys, vec![ids[1]], "the zombie was destroyed exactly once");
+    cmd_tx.send(Cmd::SizeLast(256)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    queue.roundtrip(&mut state).expect("roundtrip");
+    queue.roundtrip(&mut state).expect("settle roundtrip");
+    // FINAL RAMP: the applied level (50) on every recovered output, each
+    // at its OWN size's LUT.
+    assert_eq!(
+        snap(&shared).ramps,
+        vec![
+            // the motion while the zombie held the second output:
+            (ids[0], ramp_bytes(256, 50)),
+            // the recovery's sized apply: the CURRENT level (50) reaches
+            // every ready control, each at its OWN size's LUT:
+            (ids[0], ramp_bytes(256, 50)),
+            (ids[2], ramp_bytes(256, 50)),
+        ]
     );
 
     done.store(true, Ordering::SeqCst);
