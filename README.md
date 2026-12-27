@@ -24,8 +24,9 @@ startup snapshot, zero subprocess re-querying). F4 still stands: TOML
 rendering with **live reload**, tray with SVG icons and DBusMenu
 menus, opt-in notifications v1, and the settings panel from the clock
 popout. Idle footprint **15.9MB one bar / 16.4MB two bars / 0.00%
-CPU** (see `docs/f6-benchmark.md`; F5 in `docs/f5-benchmark.md`, F4 in
-`docs/f4-benchmark.md`, earlier in `docs/` and `docs/spike/`). Next:
+CPU** (see `docs/f6-benchmark.md`; F11 media in `docs/f11-benchmark.md`,
+F5 in `docs/f5-benchmark.md`, F4 in `docs/f4-benchmark.md`, earlier in
+`docs/` and `docs/spike/`). Next:
 F7 — deep chips (urgency, window counts), per-output TOML, overview.
 See `odd/tasks/f6-auto-hide.md`.
 
@@ -84,9 +85,10 @@ modules = ["notifications", "audio", "tray"]
 If the event stream dies, the chips keep the last state — revival is
 on-demand, never a retry loop. Both chips — and the media island — open
 one shared Control Center panel on their bar (it replaces the
-notification center, the popout or the settings panel there): a media
-card with cover art and transport controls above a volume slider for
-the default output and mute switches for output and microphone. The
+notification center, the popout or the settings panel there): a volume
+slider for the default output and mute switches for output and
+microphone, with the media card — cover art and transport controls —
+below them. The
 panel works even with no audio stack at all: the volume and mute rows
 draw disabled while the media card keeps working over MPRIS alone.
 
@@ -170,7 +172,8 @@ modules = ["media"]
 
 The island itself stays read-only; transport controls live in the
 Control Center panel (see the audio section above, including the cover
-art privacy rules).
+art privacy rules). The feature's offline resource evidence and spec
+validation live in `docs/f11-benchmark.md`.
 
 ### Notification center
 
