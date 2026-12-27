@@ -20,6 +20,11 @@
 //!   indicator and restarts exactly one expiry window on monotonic time;
 //!   duplicates neither retrigger nor refresh it.
 
+/// T2: themed indicator pixels for [`Osd::active`] snapshots. T3 hands the
+/// frames to a Wayland layer surface; the state machine stays pixel-free.
+#[path = "osd/view.rs"]
+pub mod view;
+
 use std::time::{Duration, Instant};
 
 /// How long the indicator stays up after the last accepted change. Every
