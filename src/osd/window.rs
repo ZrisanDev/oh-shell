@@ -76,7 +76,8 @@ pub enum OsdConfigureAction {
     Draw,
     /// Commit without a buffer and wait for the configure.
     Reconfigure,
-    /// A configure that does not match the latest request: keep waiting.
+    /// No surface action needed right now (hidden, or a request already
+    /// outstanding).
     Ignore,
 }
 
@@ -85,17 +86,35 @@ pub enum OsdConfigureAction {
 /// can be attached, unmapping (hiding) makes the compositor forget that ack,
 /// bufferless commits request a fresh configure, and only the configure for
 /// the latest request draws.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct OsdConfigure {
-    /// Size the compositor configured for the mapped surface.
+    /// Size the compositor configured for the mapped surface (informational:
+    /// layer-shell sizes are hints and this fixed-size client draws at its
+    /// own geometry).
     configured: Option<(u32, u32)>,
     /// Size of the latest bufferless commit still waiting for its configure.
     requested: Option<(u32, u32)>,
     /// The OSD is shown; a configure for a hidden surface is stale.
     visible: bool,
+    /// The client's fixed logical geometry: shows and the spam guard match
+    /// against it, never against a compositor hint (which is not owed a
+    /// follow-up configure on a mapped surface).
+    fixed: (u32, u32),
+}
+
+impl Default for OsdConfigure {
+    /// The view's logical constants, for default-geometry harnesses.
+    fn default() -> Self {
+        Self::new((super::view::OSD_WIDTH as u32, super::view::OSD_HEIGHT as u32))
+    }
 }
 
 impl OsdConfigure {
+    /// A lifecycle for the client's `fixed` logical geometry.
+    pub fn new(fixed: (u32, u32)) -> Self {
+        Self { configured: None, requested: None, visible: false, fixed }
+    }
+
     /// What showing the OSD at `size` requires.
     pub fn show(&mut self, size: (u32, u32)) -> OsdConfigureAction {
         self.visible = true;
@@ -104,7 +123,9 @@ impl OsdConfigure {
             // frequent updates before it lands must not spam bufferless
             // commits — the newest pending frame paints when it arrives.
             OsdConfigureAction::Ignore
-        } else if self.requested.is_none() && self.configured == Some(size) {
+        } else if self.requested.is_none() && self.configured.is_some() && size == self.fixed {
+            // Mapped at the client's fixed geometry: draw at once — even
+            // after a hint landed, which is not owed a configure.
             OsdConfigureAction::Draw
         } else {
             self.requested = Some(size);
@@ -112,18 +133,26 @@ impl OsdConfigure {
         }
     }
 
-    /// What the compositor's configure for `size` requires.
+    /// What the compositor's configure for `size` requires. R3-1: an
+    /// unspecified (zero) dimension lets the client pick — resolve it
+    /// against the outstanding request, else the last configure, else the
+    /// fixed geometry. Every visible configure then LANDS (clearing the
+    /// request and drawing); refusing one starves every later show. Only a
+    /// hidden surface's configure stays stale, and the record never changes
+    /// what the client draws: the fixed-size buffer is the client's choice.
     pub fn configure(&mut self, size: (u32, u32)) -> OsdConfigureAction {
         if !self.visible {
             self.configured = None;
             self.requested = None;
             return OsdConfigureAction::Ignore;
         }
-        if self.requested.is_some_and(|requested| requested != size) {
-            return OsdConfigureAction::Ignore;
-        }
+        let base = self.requested.or(self.configured).unwrap_or(self.fixed);
+        let resolved = (
+            if size.0 == 0 { base.0 } else { size.0 },
+            if size.1 == 0 { base.1 } else { size.1 },
+        );
         self.requested = None;
-        self.configured = Some(size);
+        self.configured = Some(resolved);
         OsdConfigureAction::Draw
     }
 
@@ -187,7 +216,7 @@ impl OsdOverlay {
                     layer: None,
                     pool: None,
                     _input_region: None,
-                    configure: OsdConfigure::default(),
+                    configure: OsdConfigure::new(g.logical),
                     view,
                     scale,
                     pending: None,
@@ -201,7 +230,7 @@ impl OsdOverlay {
             layer: Some(layer),
             pool,
             _input_region: Some(region),
-            configure: OsdConfigure::default(),
+            configure: OsdConfigure::new(g.logical),
             view,
             scale,
             pending: None,
@@ -377,13 +406,44 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn only_the_latest_request_configure_draws() {
+    fn superseded_configure_lands_and_the_newest_frame_wins() {
         let mut lc = OsdConfigure::default();
         assert_eq!(lc.show((168, 44)), super::OsdConfigureAction::Reconfigure);
         assert_eq!(lc.show((336, 88)), super::OsdConfigureAction::Reconfigure);
-        // A configure for a superseded request is stale.
-        assert_eq!(lc.configure((168, 44)), super::OsdConfigureAction::Ignore);
+        // R3-1: refusing a superseded configure leaves its request
+        // outstanding and starves every later show — it lands instead, and
+        // draw() consumes the NEWEST pending frame.
+        assert_eq!(lc.configure((168, 44)), super::OsdConfigureAction::Draw);
         assert_eq!(lc.configure((336, 88)), super::OsdConfigureAction::Draw);
+    }
+
+    #[test]
+    fn unspecified_configure_dimensions_resolve_against_the_request() {
+        let mut lc = OsdConfigure::default();
+        // A zero dimension lets the client pick: resolve it against the
+        // outstanding request and draw.
+        assert_eq!(lc.show((168, 44)), super::OsdConfigureAction::Reconfigure);
+        assert_eq!(lc.configure((0, 44)), super::OsdConfigureAction::Draw, "zero width");
+        lc.hide();
+        assert_eq!(lc.show((168, 44)), super::OsdConfigureAction::Reconfigure);
+        assert_eq!(lc.configure((168, 0)), super::OsdConfigureAction::Draw, "zero height");
+        lc.hide();
+        assert_eq!(lc.show((168, 44)), super::OsdConfigureAction::Reconfigure);
+        assert_eq!(lc.configure((0, 0)), super::OsdConfigureAction::Draw, "fully unspecified");
+    }
+
+    #[test]
+    fn nonzero_hint_lands_and_the_next_show_draws_at_fixed_geometry() {
+        let mut lc = OsdConfigure::default();
+        assert_eq!(lc.show((168, 44)), super::OsdConfigureAction::Reconfigure);
+        // A legitimate compositor hint (nonzero, different from the
+        // request) lands — but layer-shell sizes are hints and this
+        // fixed-size client chooses its own geometry.
+        assert_eq!(lc.configure((170, 46)), super::OsdConfigureAction::Draw);
+        // The next show must DRAW at the fixed requested geometry at once:
+        // the hint is not owed another configure, and waiting for one would
+        // hang a mapped surface (R3-1's starvation, second form).
+        assert_eq!(lc.show((168, 44)), super::OsdConfigureAction::Draw);
     }
 
     #[test]
