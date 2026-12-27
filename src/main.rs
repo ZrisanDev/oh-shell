@@ -350,6 +350,11 @@ fn main() -> Result<()> {
         audio_commands: None,
         audio_state: audio::AudioState::default(),
         audio_generation: 0,
+        audio_panel_open: false,
+        audio_panel_bar: 0,
+        audio_slider_drag: None,
+        audio_status: None,
+        audio_mic_stale: false,
         notif_history: std::collections::VecDeque::new(),
         notif_unseen: 0,
         notif_dnd: false,
@@ -762,6 +767,70 @@ fn audio_event_is_current(event_generation: u64, current_generation: u64) -> boo
     event_generation == current_generation
 }
 
+/// F10 R1-1: a lost event stream leaves the microphone's last mute state
+/// unverified — a chip that keeps claiming "muted" after the stream died
+/// is a false privacy assurance. The mark flips on `StreamLost`, clears
+/// on the next fresh snapshot and ignores write failures. Returns
+/// whether the mark changed (the caller redraws when it did).
+fn mic_stale_transition(stale: &mut bool, event: &audio::AudioEvent) -> bool {
+    let next = match event {
+        audio::AudioEvent::State(_) => false,
+        audio::AudioEvent::StreamLost(_) => true,
+        audio::AudioEvent::WriteFailed { .. } => *stale,
+    };
+    let changed = *stale != next;
+    *stale = next;
+    changed
+}
+
+/// F10: the panel's transient status line for one failed volume/mute
+/// write. The backend forces a resync snapshot after the failure, and
+/// that snapshot clears the line — as brief as the failure itself.
+fn audio_write_status(device: audio::Device, reason: &str) -> String {
+    let target = match device {
+        audio::Device::Output => "salida",
+        audio::Device::Mic => "micrófono",
+    };
+    format!("No se pudo aplicar a {target}: {reason}")
+}
+
+/// F10 R4-002: what the indicators show when the audio feed thread
+/// cannot spawn. Degrades to an explicit unavailable snapshot — the bar
+/// keeps running, no `expect` can take it down.
+fn audio_feed_spawn_failure_state() -> audio::AudioState {
+    let mut state = audio::AudioState::default();
+    let reason = "audio feed thread unavailable".to_string();
+    state.output.reason = Some(reason.clone());
+    state.mic.reason = Some(reason);
+    state
+}
+
+/// F10 (verifier round): what a drag in flight becomes at the release.
+/// The pending value commits as one `SetVolume` only if the output is
+/// STILL available — a snapshot that arrived mid-drag and killed the
+/// device leaves the drag a fiction, and the release must not turn it
+/// into a command (S2: never retry). `None` cancels silently.
+fn audio_drag_commit(drag: Option<f64>, output: &audio::DeviceState) -> Option<f64> {
+    match drag {
+        Some(v) if output.available => Some(v),
+        _ => None,
+    }
+}
+
+/// F10 (verifier round): where the open audio panel lives after removing
+/// the bar at index `removed`. Bar indices are positions, not identities:
+/// a host after the removed bar shifts down with its surface, the removed
+/// host takes the panel with it, and a removal after the host is
+/// irrelevant. `None` closes the panel.
+fn audio_panel_host_after_removal(host: Option<usize>, removed: usize) -> Option<usize> {
+    match host {
+        None => None,
+        Some(h) if h == removed => None,
+        Some(h) if h > removed => Some(h - 1),
+        Some(h) => Some(h),
+    }
+}
+
 /// F10: tags one backend's events with its spawn generation on the way
 /// into the shared channel. The backend sends into a fresh, never-
 /// registered calloop channel; this thread blocks on [`Channel::recv`]
@@ -770,11 +839,13 @@ fn audio_event_is_current(event_generation: u64, current_generation: u64) -> boo
 /// per generation, nothing to reap. The tag has to be added outside
 /// `audio::spawn`: the backend sends plain events on the sender it is
 /// given, and re-registering the calloop source per spawn is impossible
-/// (the loop handle cannot be stored in `Shell`).
+/// (the loop handle cannot be stored in `Shell`). Returns `None` when
+/// the thread cannot spawn (R4-002): the caller degrades to explicit
+/// unavailable states instead of panicking the bar.
 fn spawn_audio_feed_thread(
     generation: u64,
     events: Sender<(u64, audio::AudioEvent)>,
-) -> Sender<audio::AudioEvent> {
+) -> Option<Sender<audio::AudioEvent>> {
     let (tx, rx) = channel::<audio::AudioEvent>();
     std::thread::Builder::new()
         .name(format!("oh-shell-audio-feed-{generation}"))
@@ -785,8 +856,8 @@ fn spawn_audio_feed_thread(
                 }
             }
         })
-        .expect("spawn audio feed thread");
-    tx
+        .ok()
+        .map(|_| tx)
 }
 
 /// One left-click on a tray icon, routed to the activation worker.
@@ -985,6 +1056,7 @@ fn create_bar(
         pending_pool_shrink: None,
         width: 1,
         height: bar_height,
+        requested: RequestedGeometry::new(initial_h, bar_height as i32),
         dirty: true,
         frame_pending: false,
         auto_hidden: false,
@@ -1181,6 +1253,76 @@ fn auto_hide_wanted(tile_width: Option<f64>, workspace_width: f64) -> bool {
 
 /// Height of the reveal strip a hidden bar collapses to (F6 S3).
 const AUTO_HIDE_STRIP_PX: u32 = 4;
+
+/// The surface target (height, exclusive zone) ONE bar must carry given
+/// the shell's current mode. Single source of truth for every geometry
+/// path — open, close, auto-hide and reload — so a height-changing
+/// reload can never grow a bar that its surface's close would not
+/// restore (verifier final block): the grown canvas belongs only to the
+/// bar hosting an open surface; every other bar keeps its normal height.
+fn bar_target(
+    settings_open: bool,
+    settings_host: bool,
+    popup_open: bool,
+    popup_host: bool,
+    audio_open: bool,
+    audio_host: bool,
+    auto_hidden: bool,
+    output_bars: usize,
+    bar_height: u32,
+) -> (u32, i32) {
+    let height = if settings_open && settings_host {
+        render::settings_surface_height(output_bars)
+    } else if popup_open && popup_host {
+        render::BAR_HEIGHT_POPUP
+    } else if audio_open && audio_host {
+        render::audio_panel_surface_height(bar_height)
+    } else if auto_hidden {
+        AUTO_HIDE_STRIP_PX
+    } else {
+        bar_height
+    };
+    let exclusive = if auto_hidden { 0 } else { bar_height as i32 };
+    (height, exclusive)
+}
+
+/// The bar geometry we last REQUESTED via commit (R3-2). `BarState::height`
+/// only moves when the compositor delivers its configure, so after an
+/// open's enlargement commit — and before that configure arrives — the
+/// configured height still shows the old size while the request is
+/// outstanding: a close deciding against it would skip the restoring
+/// commit and strand the request. Commit decisions therefore compare
+/// against what we last requested. The zone sits on the same tracker
+/// (the compositor never reports it back at all).
+#[derive(Clone, Copy, Debug)]
+struct RequestedGeometry {
+    height: u32,
+    exclusive: i32,
+}
+
+impl RequestedGeometry {
+    fn new(height: u32, exclusive: i32) -> Self {
+        Self { height, exclusive }
+    }
+
+    /// Records a commit that sizes the surface only (the panel opens
+    /// never touch the zone request).
+    fn record_height(&mut self, height: u32) {
+        self.height = height;
+    }
+
+    /// Records both halves (the shared sync path re-arms the zone).
+    fn record(&mut self, height: u32, exclusive: i32) {
+        self.height = height;
+        self.exclusive = exclusive;
+    }
+
+    /// One atomic height-AND-zone decision: either half off target means
+    /// a request is still outstanding.
+    fn needs_commit(&self, target: (u32, i32)) -> bool {
+        self.height != target.0 || self.exclusive != target.1
+    }
+}
 
 
 /// Focused app for ONE output: that output's focused workspace's active
@@ -1456,6 +1598,9 @@ struct BarState {
     pending_pool_shrink: Option<usize>,
     width: u32,
     height: u32,
+    /// The geometry we last requested via commit — height AND zone, the
+    /// one atomic commit decision (verifier final block, R3-2).
+    requested: RequestedGeometry,
     /// A draw is owed to the compositor.
     dirty: bool,
     /// A wl_callback frame request is waiting for the compositor's answer.
@@ -1591,6 +1736,14 @@ struct Shell {
     /// spawn and stop; snapshots from any other generation are stragglers
     /// of a stopped backend and are dropped unapplied.
     audio_generation: u64,
+    /// F10: the shared audio panel — open + hosting bar, the UI-local
+    /// slider value while a drag is live, the transient write-failure
+    /// line, and the mic-stale mark (R1-1).
+    audio_panel_open: bool,
+    audio_panel_bar: usize,
+    audio_slider_drag: Option<f64>,
+    audio_status: Option<String>,
+    audio_mic_stale: bool,
     /// Notification center history (F9 S1): newest first, capped.
     notif_history: std::collections::VecDeque<NotifEntry>,
     /// Notifications arrived since the center was last open (bell badge).
@@ -1755,6 +1908,11 @@ impl Shell {
                 })
                 .collect(),
             audio: self.audio_state.clone(),
+            audio_mic_stale: self.audio_mic_stale,
+            audio_panel: self.audio_panel_open.then(|| render::AudioPanelModel {
+                slider_drag: self.audio_slider_drag,
+                status: self.audio_status.clone(),
+            }),
             output_bars: self.settings.output_bars.clone(),
             settings: self.settings.open.then(|| render::SettingsModel {
                 state: self.settings.view,
@@ -1784,10 +1942,13 @@ impl Shell {
 
     /// F9 S4: reconfigures the host bar to the center's height.
     fn set_center_surface_height(&mut self, rows: usize) {
-        if let Some(bar) = self.bars.get(self.center_bar) {
+        if let Some(bar) = self.bars.get_mut(self.center_bar) {
             let h = render::center_surface_height(rows);
             bar.layer.set_size(0, h);
             bar.layer.commit();
+            // R3-2: the configure may lag the request; track the request
+            // so a close before delivery still restores.
+            bar.requested.record_height(h);
         }
     }
 
@@ -1799,6 +1960,9 @@ impl Shell {
         }
         if self.popup_open {
             self.set_popup_open(false);
+        }
+        if self.audio_panel_open {
+            self.close_audio_panel();
         }
         self.center_open = true;
         self.center_bar = self.active_bar;
@@ -1820,12 +1984,72 @@ impl Shell {
             return;
         }
         self.center_open = false;
-        if let Some(bar) = self.bars.get(self.center_bar) {
-            bar.layer.set_size(0, self.bar_height);
-            bar.layer.commit();
-        }
+        // Verifier final block: the close lands height AND exclusive zone
+        // together through the shared per-bar target — a close that set
+        // only the height would strand a stale zone after a strip reload.
+        self.sync_bar_geometry(self.center_bar);
         self.refresh_auto_hidden(self.center_bar);
         self.schedule_pool_shrink_and_trim(self.center_bar);
+        self.mark_active_dirty();
+    }
+
+    /// F10: reconfigures the hosting bar to the audio panel's height.
+    fn set_audio_panel_surface_height(&mut self) {
+        if let Some(bar) = self.bars.get_mut(self.audio_panel_bar) {
+            let h = render::audio_panel_surface_height(self.bar_height);
+            bar.layer.set_size(0, h);
+            bar.layer.commit();
+            // R3-2: the configure may lag the request; track the request
+            // so a close before delivery still restores.
+            bar.requested.record_height(h);
+        }
+    }
+
+    /// F10: opens the shared audio panel on the active bar (never
+    /// alongside the popout, the settings panel or the center). S3: the
+    /// panel's data loads on demand — opening forces one Refresh, which
+    /// also revives a lost stream; no polling anywhere.
+    fn open_audio_panel(&mut self) {
+        if self.settings.open {
+            self.close_settings_panel();
+        }
+        if self.popup_open {
+            self.set_popup_open(false);
+        }
+        if self.center_open {
+            self.close_notification_center();
+        }
+        self.audio_panel_open = true;
+        self.audio_panel_bar = self.active_bar;
+        self.audio_slider_drag = None;
+        // A stale failure line must not greet a fresh open.
+        self.audio_status = None;
+        if let Some(bar) = self.bars.get_mut(self.audio_panel_bar) {
+            bar.auto_hidden = false;
+            bar.revealed = false;
+        }
+        self.set_audio_panel_surface_height();
+        if let Some(commands) = &self.audio_commands {
+            let _ = commands.send(audio::AudioCommand::Refresh);
+        }
+        self.mark_active_dirty();
+        self.maybe_draw_active();
+    }
+
+    /// F10: closes the panel; the surface returns to the bar and the pool
+    /// releases like any other tall surface (F8 S1).
+    fn close_audio_panel(&mut self) {
+        if !self.audio_panel_open {
+            return;
+        }
+        self.audio_panel_open = false;
+        self.audio_slider_drag = None;
+        self.audio_status = None;
+        // Verifier final block: height AND exclusive zone together, like
+        // every other close.
+        self.sync_bar_geometry(self.audio_panel_bar);
+        self.refresh_auto_hidden(self.audio_panel_bar);
+        self.schedule_pool_shrink_and_trim(self.audio_panel_bar);
         self.mark_active_dirty();
     }
 
@@ -1868,9 +2092,10 @@ impl Shell {
     }
 
     /// Applies one audio backend event (push-driven, F10 S4). Snapshots
-    /// feed the two indicators; a lost stream never triggers a resync
-    /// loop — revival stays on-demand (the panel's Refresh, slice B),
-    /// and the last snapshot keeps showing until then.
+    /// feed the two indicators and resolve the panel's transient marks;
+    /// a lost stream marks the mic unknown (R1-1) but never triggers a
+    /// resync loop — revival stays on-demand (the panel's Refresh), and
+    /// the last snapshot keeps showing until then.
     fn handle_audio_event(&mut self, (generation, event): (u64, audio::AudioEvent)) {
         // A snapshot from any other generation is a straggler of a
         // disabled or superseded backend — drop it unapplied, deterministically,
@@ -1878,9 +2103,20 @@ impl Shell {
         if !audio_event_is_current(generation, self.audio_generation) {
             return;
         }
+        // R1-1 first: the mic-stale mark is pure bookkeeping on the
+        // event, decided before the arms below consume it.
+        let mic_went_stale = mic_stale_transition(&mut self.audio_mic_stale, &event);
         match event {
             audio::AudioEvent::State(state) => {
+                // A fresh snapshot is current truth: the mic-stale mark
+                // (R1-1) and the write-failure line both resolve here.
+                self.audio_status = None;
                 self.audio_state = state;
+                // A snapshot that arrived mid-drag and killed the output
+                // cancels the pending drag (verifier blocker): the release
+                // must have nothing stale to commit (S2: never retry).
+                self.audio_slider_drag =
+                    audio_drag_commit(self.audio_slider_drag, &self.audio_state.output);
                 self.dirty_all();
                 if !self.any_frame_pending() {
                     self.draw();
@@ -1889,11 +2125,27 @@ impl Shell {
             audio::AudioEvent::StreamLost(reason) => {
                 eprintln!(
                     "oh-shell audio: event stream lost: {reason}; \
-                     keeping the last snapshot until the next refresh"
+                     the microphone reads unknown until the next refresh"
                 );
+                if mic_went_stale {
+                    self.dirty_all();
+                    if !self.any_frame_pending() {
+                        self.draw();
+                    }
+                }
             }
             audio::AudioEvent::WriteFailed { device, reason } => {
+                // Brief surface for failed writes, in the panel itself:
+                // the forced resync snapshot that follows clears it. No
+                // generic toast surface exists — the banner is the
+                // notification daemon's gated surface, tied to its Hide
+                // lifecycle — so the status line is the fallback (S2).
+                self.audio_status = Some(audio_write_status(device, &reason));
                 eprintln!("oh-shell audio: write failed on {device:?}: {reason}");
+                self.dirty_all();
+                if !self.any_frame_pending() {
+                    self.draw();
+                }
             }
         }
     }
@@ -1909,17 +2161,36 @@ impl Shell {
             (true, false) => {
                 self.audio_generation += 1;
                 let generation = self.audio_generation;
-                let backend_events = spawn_audio_feed_thread(generation, self.audio_events.clone());
-                self.audio_commands = Some(audio::spawn(backend_events));
+                match spawn_audio_feed_thread(generation, self.audio_events.clone()) {
+                    Some(backend_events) => {
+                        self.audio_commands = Some(audio::spawn(backend_events));
+                    }
+                    None => {
+                        // R4-002: degrade, never panic. No backend runs;
+                        // the indicators show explicit unavailable states
+                        // and the next live reload retries the spawn once.
+                        self.audio_state = audio_feed_spawn_failure_state();
+                        self.audio_mic_stale = false;
+                        eprintln!(
+                            "oh-shell audio: cannot spawn the feed thread; \
+                             audio shows unavailable"
+                        );
+                    }
+                }
             }
             (false, true) => {
                 if let Some(handle) = self.audio_commands.take() {
                     // Stragglers of this backend become stale immediately:
                     // its generation dies here, before any re-spawn. The
                     // indicators reset to unavailable — device truth comes
-                    // from the next backend's first snapshot.
+                    // from the next backend's first snapshot. The panel's
+                    // transient marks die with it: nothing is stale and
+                    // nothing failed when there is no backend at all.
                     self.audio_generation += 1;
                     self.audio_state = audio::AudioState::default();
+                    self.audio_mic_stale = false;
+                    self.audio_status = None;
+                    self.audio_slider_drag = None;
                     handle.shutdown();
                 }
             }
@@ -2166,6 +2437,22 @@ impl Shell {
         if self.center_open && self.center_bar == idx {
             self.center_open = false;
         }
+        // F10 (verifier blocker): the panel follows its host surface when
+        // lower-index removals shift positions, and dies with a removed
+        // host. The recompute must run on EVERY removal — a removal before
+        // the host changes its index too, and a stale index would point
+        // the close/height calls at the wrong surface.
+        match audio_panel_host_after_removal(
+            self.audio_panel_open.then_some(self.audio_panel_bar),
+            idx,
+        ) {
+            None => {
+                self.audio_panel_open = false;
+                self.audio_slider_drag = None;
+                self.audio_status = None;
+            }
+            Some(host) => self.audio_panel_bar = host,
+        }
         self.bars.remove(idx);
         if self.active_bar >= self.bars.len() {
             self.active_bar = self.bars.len().saturating_sub(1);
@@ -2207,6 +2494,12 @@ impl Shell {
             // popout height below is the final one.
             self.settings.open = false;
             self.settings.drag = None;
+            // F10 (verifier advisory): the audio panel joins the same
+            // exclusivity, same no-commit rule — the popout height below
+            // is the final one.
+            self.audio_panel_open = false;
+            self.audio_slider_drag = None;
+            self.audio_status = None;
         }
         self.popup_open = open;
         self.hover_button = None;
@@ -2221,11 +2514,17 @@ impl Shell {
             }
         }
         let h = if open { render::BAR_HEIGHT_POPUP } else { self.bar_height };
-        if let Some(bar) = self.bars.get(self.popup_bar) {
-            bar.layer.set_size(0, h);
-            bar.layer.commit();
-        }
-        if !open {
+        if open {
+            if let Some(bar) = self.bars.get_mut(self.popup_bar) {
+                bar.layer.set_size(0, h);
+                bar.layer.commit();
+                // R3-2: track the request; the configure may lag it.
+                bar.requested.record_height(h);
+            }
+        } else {
+            // Verifier final block: the close lands height AND exclusive
+            // zone together through the shared per-bar target.
+            self.sync_bar_geometry(self.popup_bar);
             // Popout closed: its auto-hide suppression ends — re-evaluate so
             // a full-width focused window re-hides the bar immediately.
             self.refresh_auto_hidden(self.popup_bar);
@@ -2251,9 +2550,13 @@ impl Shell {
                     .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
         });
         // F9: the notification center suppresses auto-hide like the
-        // popout and the panel do.
-        let suppressed = (self.popup_open || self.settings.open || self.center_open)
-            && (self.popup_bar == idx || self.center_bar == idx);
+        // popout and the panel do. F10: the audio panel joins the same
+        // suppression.
+        let suppressed = (self.popup_open
+            || self.settings.open
+            || self.center_open
+            || self.audio_panel_open)
+            && (self.popup_bar == idx || self.center_bar == idx || self.audio_panel_bar == idx);
         let want = if suppressed || revealed {
             false
         } else {
@@ -2299,34 +2602,40 @@ impl Shell {
 
     /// Applies the target surface height + exclusive zone for one bar from
     /// its current mode (settings panel, popout, hidden strip, normal).
-    /// The configure callback is authoritative for bar.height, so an equal
-    /// target needs no round-trip.
+    /// The decision reads the geometry we last requested (R3-2): a
+    /// commit the compositor has not answered with a configure yet still
+    /// counts as outstanding, so an open→close inside one round-trip
+    /// restores instead of skipping.
     fn sync_bar_geometry(&mut self, idx: usize) {
         let mut apply: Option<(u32, i32)> = None;
         if let Some(bar) = self.bars.get(idx) {
-            let target = if self.settings.open && self.popup_bar == idx {
-                render::settings_surface_height(self.settings.output_bars.len())
-            } else if self.popup_open && self.popup_bar == idx {
-                render::BAR_HEIGHT_POPUP
-            } else if bar.auto_hidden {
-                AUTO_HIDE_STRIP_PX
-            } else {
-                self.bar_height
-            };
-            let exclusive = if bar.auto_hidden {
-                0
-            } else {
-                self.bar_height as i32
-            };
-            if bar.height != target {
-                apply = Some((target, exclusive));
+            let target = bar_target(
+                self.settings.open,
+                self.popup_bar == idx,
+                self.popup_open,
+                self.popup_bar == idx,
+                self.audio_panel_open,
+                self.audio_panel_bar == idx,
+                bar.auto_hidden,
+                self.settings.output_bars.len(),
+                self.bar_height,
+            );
+            // Verifier final block + R3-2: height AND exclusive zone are
+            // ONE atomic decision against what we last requested — a
+            // stale zone commits, and so does an enlargement request the
+            // compositor has not answered yet (a close must restore it).
+            if bar.requested.needs_commit(target) {
+                apply = Some(target);
             }
         }
         if let Some((target, exclusive)) = apply {
-            if let Some(bar) = self.bars.get(idx) {
+            if let Some(bar) = self.bars.get_mut(idx) {
                 bar.layer.set_size(0, target);
                 bar.layer.set_exclusive_zone(exclusive);
                 bar.layer.commit();
+                // Record the request so the next decision compares both
+                // halves against it; bar.height stays with the configure.
+                bar.requested.record(target, exclusive);
             }
         }
     }
@@ -2355,6 +2664,21 @@ impl Shell {
             if self.settings.drag.is_some() {
                 self.settings_move(x);
             }
+            return;
+        }
+        if self.audio_panel_open {
+            // F10: the drawn value follows the pointer live; the one
+            // SetVolume commit happens at release (the panel's edge).
+            if self.audio_slider_drag.is_some() {
+                if let Some(panel) = self.active_layout().and_then(|l| l.audio_panel) {
+                    let next = render::audio_slider_fraction(x, panel.groove);
+                    if self.audio_slider_drag != Some(next) {
+                        self.audio_slider_drag = Some(next);
+                        self.mark_active_dirty();
+                    }
+                }
+            }
+            self.maybe_draw_active();
             return;
         }
         let Some(layout) = self.active_layout() else { return };
@@ -2434,6 +2758,61 @@ impl Shell {
             }
             return;
         }
+        if self.audio_panel_open {
+            // F10: a press on the slider starts the drag; mute rows toggle
+            // while the device is actionable; anywhere else closes the
+            // panel — exactly the center's contract.
+            let layout = self.active_layout().and_then(|l| l.audio_panel.clone());
+            if let Some(panel) = layout {
+                match render::audio_panel_hit(&panel, x, y) {
+                    render::AudioPanelHit::Slider => {
+                        // S2: an unavailable output never retries — the
+                        // disabled control consumes the press silently.
+                        if self.audio_state.output.available {
+                            self.audio_slider_drag =
+                                Some(render::audio_slider_fraction(x, panel.groove));
+                            self.redraw_bar();
+                        }
+                    }
+                    render::AudioPanelHit::MuteOutput => {
+                        // The output is never marked stale (R1-1 is about
+                        // the mic's privacy; a stale volume is harmless).
+                        let row = render::mute_row_display(
+                            self.audio_state.output.available,
+                            self.audio_state.output.muted,
+                            false,
+                        );
+                        if row.enabled {
+                            if let Some(commands) = &self.audio_commands {
+                                let _ = commands.send(audio::AudioCommand::ToggleMute(
+                                    audio::Device::Output,
+                                ));
+                            }
+                            self.redraw_bar();
+                        }
+                    }
+                    render::AudioPanelHit::MuteMic => {
+                        let row = render::mute_row_display(
+                            self.audio_state.mic.available,
+                            self.audio_state.mic.muted,
+                            self.audio_mic_stale,
+                        );
+                        if row.enabled {
+                            if let Some(commands) = &self.audio_commands {
+                                let _ = commands.send(audio::AudioCommand::ToggleMute(
+                                    audio::Device::Mic,
+                                ));
+                            }
+                            self.redraw_bar();
+                        }
+                    }
+                    render::AudioPanelHit::None => self.close_audio_panel(),
+                }
+            } else {
+                self.close_audio_panel();
+            }
+            return;
+        }
         let Some(layout) = self.active_layout() else { return };
 
         if self.popup_open {
@@ -2465,9 +2844,10 @@ impl Shell {
         // F10: the audio chips are routed BEFORE any island-wide hit rect.
         // Modules can share an island ([clock, audio] in a custom list),
         // and time_pill/ws_pill cover the whole island — an audio click
-        // there must open the audio panel (slice B), never toggle the
-        // clock popout or switch a workspace.
+        // there must open the audio panel, never toggle the clock popout
+        // or switch a workspace. Both indicators open the same panel (S4).
         if layout.audio.iter().any(|(rect, _)| render::rect_contains(*rect, x, y)) {
+            self.open_audio_panel();
             return;
         }
         if render::rect_contains(layout.time_pill, x, y) {
@@ -2541,6 +2921,24 @@ impl Shell {
     fn handle_release(&mut self) {
         if self.settings.open {
             self.settings_release();
+            return;
+        }
+        // F10: the drag commits exactly one SetVolume at the panel's edge
+        // — but only if the output is STILL available (verifier blocker:
+        // a mid-drag snapshot may have killed it; the pending value is
+        // then a fiction and the release must not retry, S2).
+        if self.audio_panel_open {
+            let commit =
+                audio_drag_commit(self.audio_slider_drag.take(), &self.audio_state.output);
+            if let Some(v) = commit {
+                if let Some(commands) = &self.audio_commands {
+                    let _ =
+                        commands.send(audio::AudioCommand::SetVolume(audio::Device::Output, v));
+                }
+            }
+            // Redraw either way: a cancelled drag snaps back to the
+            // snapshot's value before the panel goes away.
+            self.redraw_bar();
             return;
         }
         if self.slider_drag {
@@ -2662,21 +3060,15 @@ impl Shell {
         self.dirty_all();
         if height_changed {
             // The surface size is part of the config: reconfigure and let the
-            // compositor's configure redraw at the new height.
-            let height = if self.settings.open {
-                render::settings_surface_height(self.settings.output_bars.len())
-            } else if self.popup_open {
-                render::BAR_HEIGHT_POPUP
-            } else {
-                self.bar_height
-            };
-            let count = self.bars.len();
-            for idx in 0..count {
-                if let Some(bar) = self.bars.get(idx) {
-                    bar.layer.set_size(0, height);
-                    bar.layer.set_exclusive_zone(self.bar_height as i32);
-                    bar.layer.commit();
-                }
+            // compositor's configure redraw at the new height. Heights are
+            // PER BAR (verifier final block): the grown canvas belongs to
+            // the single bar hosting an open surface — a reload with the
+            // audio panel open must not grow every bar, because close
+            // restores only the host and would strand the rest at the
+            // grown size. sync_bar_geometry is the authoritative per-bar
+            // target + zone, shared with every other geometry path.
+            for idx in 0..self.bars.len() {
+                self.sync_bar_geometry(idx);
             }
         } else if !self.any_frame_pending() {
             self.draw();
@@ -2957,6 +3349,11 @@ impl Shell {
     /// uses; the exclusive zone stays at the running bar height).
     fn open_settings_panel(&mut self) {
         self.close_menu();
+        // F10 (verifier advisory): reciprocal guard — the settings panel
+        // and the audio panel share the host surface, never both.
+        if self.audio_panel_open {
+            self.close_audio_panel();
+        }
         self.popup_open = false;
         self.hover_button = None;
         self.hover_hora = false;
@@ -2971,10 +3368,12 @@ impl Shell {
             bar.revealed = false;
         }
         self.mark_active_dirty();
-        if let Some(bar) = self.bars.get(self.popup_bar) {
-            bar.layer
-                .set_size(0, render::settings_surface_height(self.settings.output_bars.len()));
+        if let Some(bar) = self.bars.get_mut(self.popup_bar) {
+            let h = render::settings_surface_height(self.settings.output_bars.len());
+            bar.layer.set_size(0, h);
             bar.layer.commit();
+            // R3-2: track the request; the configure may lag it.
+            bar.requested.record_height(h);
         }
     }
 
@@ -3005,10 +3404,9 @@ impl Shell {
         self.settings.open = false;
         self.settings.drag = None;
         self.mark_active_dirty();
-        if let Some(bar) = self.bars.get(self.popup_bar) {
-            bar.layer.set_size(0, self.bar_height);
-            bar.layer.commit();
-        }
+        // Verifier final block: height AND exclusive zone together, like
+        // every other close.
+        self.sync_bar_geometry(self.popup_bar);
         // Hand the panel's freed heap pages back to the OS and swap the
         // pool back to the bar canvas (shared with the popout close,
         // F8 S1).
@@ -3520,6 +3918,13 @@ impl PointerHandler for Shell {
                     // end it here so the debounced write still commits.
                     if self.settings.drag.is_some() {
                         self.settings_release();
+                    }
+                    // F10 (verifier advisory): a volume drag that leaves the
+                    // surface terminates WITHOUT a command — an abandoned
+                    // gesture must not write; the slider snaps back to the
+                    // snapshot value.
+                    if self.audio_slider_drag.take().is_some() {
+                        self.redraw_bar();
                     }
                     if self.hover_hora || self.hover_button.is_some() {
                         self.hover_hora = false;
@@ -4165,5 +4570,222 @@ mod tests {
             "the stale configure is not drawn at the old size"
         );
         assert_eq!(banner.configure((240, 80)), BannerConfigureAction::Draw);
+    }
+
+    #[test]
+    fn stream_lost_marks_the_mic_unknown_until_the_next_snapshot() {
+        let mut stale = false;
+        // A lost stream flips the mic to unknown (R1-1)...
+        assert!(mic_stale_transition(
+            &mut stale,
+            &audio::AudioEvent::StreamLost("pactl died".into())
+        ));
+        assert!(stale);
+        // ...stays unknown across an unrelated write failure...
+        assert!(!mic_stale_transition(
+            &mut stale,
+            &audio::AudioEvent::WriteFailed {
+                device: audio::Device::Mic,
+                reason: "wpctl failed".into(),
+            }
+        ));
+        assert!(stale);
+        // ...and the next fresh snapshot restores current truth.
+        assert!(mic_stale_transition(
+            &mut stale,
+            &audio::AudioEvent::State(audio::AudioState::default())
+        ));
+        assert!(!stale);
+        // Idempotent: no change when already in the target state.
+        assert!(!mic_stale_transition(
+            &mut stale,
+            &audio::AudioEvent::State(audio::AudioState::default())
+        ));
+    }
+
+    #[test]
+    fn write_failed_becomes_a_brief_panel_status_line() {
+        let line = audio_write_status(audio::Device::Output, "wpctl exited 1");
+        assert!(line.contains("salida"));
+        assert!(line.contains("wpctl exited 1"));
+        let line = audio_write_status(audio::Device::Mic, "timed out after 5s");
+        assert!(line.contains("micrófono"));
+        assert!(line.contains("timed out after 5s"));
+    }
+
+    #[test]
+    fn feed_spawn_failure_degrades_to_unavailable() {
+        // R4-002: no expect — the snapshot shows both devices explicitly
+        // unavailable, so the indicators dim instead of the bar dying.
+        let state = audio_feed_spawn_failure_state();
+        assert!(!state.output.available);
+        assert!(!state.mic.available);
+        assert!(state.output.reason.is_some());
+        assert!(state.mic.reason.is_some());
+    }
+
+    #[test]
+    fn a_snapshot_that_kills_the_output_cancels_a_pending_drag() {
+        let available = audio::DeviceState {
+            volume: Some(0.5),
+            available: true,
+            ..Default::default()
+        };
+        let gone = audio::DeviceState {
+            reason: Some("PipeWire down".into()),
+            ..Default::default()
+        };
+
+        // Mid-drag, output still available: the release commits the value.
+        assert_eq!(audio_drag_commit(Some(0.4), &available), Some(0.4));
+        // No drag in flight: nothing to commit, nothing to cancel.
+        assert_eq!(audio_drag_commit(None, &available), None);
+
+        // THE VERIFIER SEQUENCE, deterministic: a drag is in flight, a
+        // snapshot arrives mid-drag and the output is unavailable — the
+        // pending drag cancels, and the release that follows must not
+        // turn the stale value into a SetVolume command.
+        assert_eq!(
+            audio_drag_commit(Some(0.4), &gone),
+            None,
+            "an unavailable output must not receive the pending volume"
+        );
+        // The event arm feeds the pending drag through the same guard: a
+        // killing snapshot empties it, so the model holds no fiction for
+        // the next frame and a later release has nothing to commit.
+        assert_eq!(
+            audio_drag_commit(audio_drag_commit(Some(0.4), &gone), &available),
+            None
+        );
+    }
+
+    #[test]
+    fn audio_panel_host_follows_or_dies_with_bar_removal() {
+        // Verifier blocker: host removal BEFORE the audio bar. Bar indices
+        // are positions, not identities — the surviving host shifts down
+        // with its surface and the panel follows it.
+        assert_eq!(audio_panel_host_after_removal(Some(2), 0), Some(1));
+        assert_eq!(audio_panel_host_after_removal(Some(1), 0), Some(0));
+        // The host itself is removed: the panel dies with it.
+        assert_eq!(audio_panel_host_after_removal(Some(1), 1), None);
+        assert_eq!(audio_panel_host_after_removal(Some(0), 0), None);
+        // Removal after the host leaves it untouched.
+        assert_eq!(audio_panel_host_after_removal(Some(1), 2), Some(1));
+        // No panel open: nothing to recompute.
+        assert_eq!(audio_panel_host_after_removal(None, 0), None);
+    }
+
+    #[test]
+    fn a_reload_with_the_panel_open_grows_only_the_host_bar() {
+        // Verifier final block, deterministic multi-bar: two bars, the
+        // audio panel open on the SECOND one, a reload changing the strip
+        // height 40 → 48. The reload computes heights PER BAR: the host
+        // carries the grown canvas, the other bar keeps its normal height.
+        let is_host = |idx: usize| idx == 1;
+        let target = |idx: usize| {
+            bar_target(
+                false, false, false, false, true,
+                is_host(idx),
+                false, 0, 48,
+            )
+        };
+        assert_eq!(
+            target(1),
+            (render::audio_panel_surface_height(48), 48),
+            "the host grows to strip + panel"
+        );
+        assert_eq!(
+            target(0),
+            (48, 48),
+            "a non-host bar must keep its normal height on reload"
+        );
+
+        // Then close: ONLY the host's target changes back; the untouched
+        // bar was never grown, so close restores exactly the host and
+        // nothing is stranded at the grown size. (The old one-height-
+        // for-all-bars reload loop grew both bars here and close restored
+        // only the host — the other stayed at the panel height forever.)
+        let after_close = |idx: usize| {
+            bar_target(
+                false, false, false, false, false,
+                is_host(idx),
+                false, 0, 48,
+            )
+        };
+        assert_eq!(after_close(1), (48, 48), "close restores exactly the host");
+        assert_eq!(after_close(0), target(0), "the other bar never moved");
+    }
+
+    #[test]
+    fn a_strip_reload_commits_the_exclusive_even_when_the_height_is_fixed() {
+        // Verifier final block: the settings canvas is strip-INDEPENDENT
+        // (fixed height), so a strip reload 40 → 48 with the panel open
+        // leaves the height target unchanged while the exclusive zone goes
+        // stale — exactly the case a height-only early return skipped (the
+        // bar kept claiming 40px of strip against a 48px strip).
+        let fixed = render::settings_surface_height(0);
+        assert_eq!(
+            bar_target(true, true, false, false, false, false, false, 0, 40).0,
+            fixed,
+            "the settings height target is strip-independent"
+        );
+        assert!(
+            RequestedGeometry::new(fixed, 40).needs_commit(bar_target(
+                true, true, false, false, false, false, false, 0, 48
+            )),
+            "unchanged height with a stale exclusive zone must commit"
+        );
+        // Fully unchanged geometry (height and zone): no commit.
+        assert!(!RequestedGeometry::new(fixed, 40).needs_commit(bar_target(
+            true, true, false, false, false, false, false, 0, 40
+        )));
+        // The popout canvas is likewise fixed; the same rule holds.
+        assert!(RequestedGeometry::new(render::BAR_HEIGHT_POPUP, 40).needs_commit(bar_target(
+            false, false, true, true, false, false, false, 0, 48
+        )));
+        // A height-only difference still commits.
+        assert!(RequestedGeometry::new(fixed, 48).needs_commit((fixed + 8, 48)));
+        // Close keeps height AND exclusive consistent with the strip: the
+        // closed target carries both, so a close can never strand a stale
+        // zone the reload's skipped commit left behind.
+        assert_eq!(
+            bar_target(false, false, false, false, false, false, false, 0, 48),
+            (48, 48)
+        );
+    }
+
+    #[test]
+    fn an_open_close_before_the_configure_still_restores() {
+        // R3-2: open → close inside one round-trip — the compositor
+        // delivers its configure only after the close, so the configured
+        // height never moves off the normal size while an enlargement
+        // request is outstanding. The decision must read the REQUESTED
+        // geometry so every close still commits the restore (the old
+        // configured-height comparison saw an equal target, skipped, and
+        // stranded the enlargement after close). All four close paths
+        // (settings, popout, audio panel, center) land through
+        // sync_bar_geometry, so the shared decision carries the
+        // deterministic evidence for each open height below.
+        let normal = bar_target(false, false, false, false, false, false, false, 0, 48);
+        let opens = [
+            render::settings_surface_height(0),
+            render::BAR_HEIGHT_POPUP,
+            render::audio_panel_surface_height(48),
+            render::center_surface_height(0),
+        ];
+        for open_height in opens {
+            assert_ne!(open_height, 48, "an open must actually enlarge");
+            let mut requested = RequestedGeometry::new(48, 48);
+            // The open commits; its configure is NOT delivered.
+            requested.record_height(open_height);
+            assert!(
+                requested.needs_commit(normal),
+                "a close must commit while an enlargement request is outstanding"
+            );
+            // Once the close lands, an equal target keeps skipping: the
+            // reload-path semantics are untouched.
+            requested.record(normal.0, normal.1);
+            assert!(!requested.needs_commit(normal));
+        }
     }
 }

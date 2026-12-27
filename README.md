@@ -82,8 +82,27 @@ modules = ["notifications", "audio", "tray"]
 ```
 
 If the event stream dies, the chips keep the last state — revival is
-on-demand, never a retry loop. The volume/mute panel behind the chips
-lands in the next slice.
+on-demand, never a retry loop. Both chips open one shared panel on their
+bar (it replaces the notification center, the popout or the settings
+panel there): a volume slider for the default output and mute switches
+for output and microphone.
+
+| Action | Result |
+|--------|--------|
+| Click either chip | Opens the panel (one refresh; revival of a lost stream happens here, never by polling) |
+| Volume slider | Follows the pointer live; commits exactly **one** command when the drag ends — unless a snapshot made the output unavailable mid-drag, in which case the pending value is cancelled (never a retry) |
+| **Silenciar salida / micrófono** | Toggles mute for that device |
+| Unavailable device | Controls draw disabled and consume the press; never a retry |
+| Write failure | A transient status line in the panel; the next snapshot clears it |
+
+Opening the panel forces one `wpctl` refresh (the single on-demand data
+load; closing releases the panel's surface back to the bar). While the
+event stream is lost, the microphone reads **desconocido** — chips dim
+and drop the mute slash, the panel shows a neutral switch — because a
+stale "muted" could falsely promise privacy; the next snapshot restores
+current truth. If the panel's event feed thread cannot spawn, the
+indicators degrade to explicit unavailable states instead of taking the
+bar down.
 
 ### Notification center
 

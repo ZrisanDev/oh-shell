@@ -162,6 +162,12 @@ pub struct BarModel {
     pub tray: Vec<TrayChip>,
     /// F10 S4: live audio snapshot for the speaker + mic indicators.
     pub audio: audio::AudioState,
+    /// F10 R1-1: whether the mic's snapshot went stale (event stream
+    /// lost). `true` draws unknown instead of a mute we cannot back.
+    pub audio_mic_stale: bool,
+    /// F10: the shared audio panel model while it is open (both
+    /// indicators open the same panel).
+    pub audio_panel: Option<AudioPanelModel>,
     /// Per-output bar toggles: (output name, enabled) — the panel's
     /// "Monitores" section (F6).
     pub output_bars: Vec<(String, bool)>,
@@ -211,6 +217,8 @@ pub struct BarLayout {
     pub audio: Vec<(Rect, Device)>,
     /// F9: the notification center panel, when open.
     pub center: Option<CenterLayout>,
+    /// F10: the shared audio panel, when open.
+    pub audio_panel: Option<AudioPanelLayout>,
     pub popup: Option<PopupLayout>,
     /// In-bar settings panel geometry, in bar-canvas coordinates.
     pub settings: Option<SettingsLayout>,
@@ -684,6 +692,14 @@ fn layout_frame(
         .notif_center
         .as_ref()
         .map(|c| layout_notification_center((bar_w, f32::INFINITY), c.rows.len()));
+    // F10: the shared audio panel, same mechanism as the center — one
+    // layout per bar; only the host bar's surface actually grew. The
+    // origin is the strip's configured height, so a height-changing
+    // reload moves the panel with the strip.
+    let audio_panel = model
+        .audio_panel
+        .as_ref()
+        .map(|_| layout_audio_panel((bar_w, config.theme.bar_height as f32)));
 
     (
         islands,
@@ -695,6 +711,7 @@ fn layout_frame(
             bell,
             audio,
             center,
+            audio_panel,
             popup,
             settings,
         },
@@ -1043,9 +1060,16 @@ pub fn draw_bar(
                         Device::Output => &model.audio.output,
                         Device::Mic => &model.audio.mic,
                     };
+                    // F10 R1-1: after a stream loss the mic's mute state
+                    // is unverified — drawing the stale slash would
+                    // promise a privacy we cannot back. The glyph dims
+                    // and loses the slash until the next snapshot (same
+                    // convention as unavailable: the shape stays, the
+                    // contrast goes).
+                    let mic_stale = *device == Device::Mic && model.audio_mic_stale;
                     let cx = (rect.x + rect.width / 2.0) * s;
                     let cy = (rect.y + rect.height / 2.0) * s;
-                    let color = if device_state.available {
+                    let color = if device_state.available && !mic_stale {
                         rgba(theme.fg)
                     } else {
                         dimmed(theme.fg)
@@ -1061,7 +1085,8 @@ pub fn draw_bar(
                             device_state.muted,
                         ),
                         Device::Mic => {
-                            draw_mic_icon(pixmap, cx, cy, s, color, device_state.muted)
+                            let muted = if mic_stale { false } else { device_state.muted };
+                            draw_mic_icon(pixmap, cx, cy, s, color, muted)
                         }
                     }
                 }
@@ -1080,6 +1105,11 @@ pub fn draw_bar(
         (layout.center.clone(), model.notif_center.as_ref())
     {
         draw_notification_center(pixmap, engine, center, &center_layout, theme, s);
+    }
+    if let (Some(panel_layout), Some(panel)) =
+        (layout.audio_panel.clone(), model.audio_panel.as_ref())
+    {
+        draw_audio_panel(pixmap, engine, model, panel, &panel_layout, theme, s);
     }
 
     layout
@@ -2191,6 +2221,371 @@ pub fn center_surface_height(row_count: usize) -> u32 {
     BAR_HEIGHT + center_panel_height(row_count) as u32
 }
 
+// --- F10 slice B: the shared audio panel ---
+
+/// Panel width: the notification center's centered-panel mechanism with a
+/// narrower canvas (three control rows vs six history rows).
+const AUDIO_PANEL_W: f32 = 320.0;
+/// Fixed panel height: header + volume row + two mute rows + the always
+/// reserved status line, with the section gaps. Fixed on purpose: a
+/// write-failure line must never resize the surface mid-failure.
+const AUDIO_PANEL_H: f32 = 186.0;
+const AUDIO_ROW_H: f32 = 30.0;
+const AUDIO_SLIDER_ROW_H: f32 = 32.0;
+const AUDIO_SLIDER_HANDLE_R: f32 = 7.0;
+/// Percentage label column at the volume row's right end.
+const AUDIO_PCT_W: f32 = 40.0;
+const AUDIO_STATUS_H: f32 = 18.0;
+
+/// F10: the shared audio panel model, present while it is open. The audio
+/// state itself travels in [`BarModel::audio`]; this carries the panel's
+/// UI-local bookkeeping only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioPanelModel {
+    /// Slider value the user is dragging: the drawn volume follows the
+    /// pointer live, and exactly one `SetVolume` command commits it when
+    /// the drag ends at the panel's edge — one gesture, one `wpctl` spawn.
+    pub slider_drag: Option<f64>,
+    /// Transient write-failure line; the forced resync snapshot the
+    /// backend emits after the failure clears it, so it never outlives
+    /// its cause.
+    pub status: Option<String>,
+}
+
+/// F10: the audio panel's geometry, laid out exactly like the
+/// notification center: centered under the strip, drawn inside the host
+/// bar's grown surface (bar-canvas coordinates).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioPanelLayout {
+    /// Total panel rect.
+    pub rect: Rect,
+    /// "Audio" header row.
+    pub title: Rect,
+    /// Volume row: drag band (easier to grab than the 4px groove) and
+    /// the percentage label region.
+    pub groove: Rect,
+    pub pct: Rect,
+    /// "Silenciar salida" row and its switch (on = muted).
+    pub mute_output: Rect,
+    pub mute_output_switch: Rect,
+    /// "Silenciar micrófono" row and its switch (on = muted).
+    pub mute_mic: Rect,
+    pub mute_mic_switch: Rect,
+    /// Write-failure status line (always reserved; empty draws nothing).
+    pub status: Rect,
+}
+
+/// What a pointer press inside the audio panel means (pure, testable).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AudioPanelHit {
+    Slider,
+    MuteOutput,
+    MuteMic,
+    None,
+}
+
+pub fn audio_panel_hit(layout: &AudioPanelLayout, x: f32, y: f32) -> AudioPanelHit {
+    // The groove's drag band (easier to grab than the 4px track), then
+    // the rows, then nothing — exactly the center's purity contract.
+    let (gx, gy, gw, gh) = layout.groove;
+    let band = AUDIO_SLIDER_HANDLE_R + 4.0;
+    if x >= gx - band && x <= gx + gw + band && y >= gy - band && y <= gy + gh + band {
+        return AudioPanelHit::Slider;
+    }
+    if rect_contains(layout.mute_output, x, y) {
+        return AudioPanelHit::MuteOutput;
+    }
+    if rect_contains(layout.mute_mic, x, y) {
+        return AudioPanelHit::MuteMic;
+    }
+    AudioPanelHit::None
+}
+
+pub fn layout_audio_panel(bounds: (f32, f32)) -> AudioPanelLayout {
+    let (bar_w, bar_h) = bounds;
+    let width = bar_w.min(AUDIO_PANEL_W);
+    let x = (bar_w - width) / 2.0;
+    // The panel starts at the strip's height, whatever the config made it:
+    // origin and surface height track the same value (verifier advisory).
+    let y = bar_h;
+    let inner_w = width - POPUP_MARGIN * 2.0;
+    let px = x + POPUP_MARGIN;
+    let mut y_cursor = y + PANEL_SECTION_GAP;
+
+    // Header: "Audio".
+    let title = (px, y_cursor, inner_w * 0.45, CENTER_HEADER_H);
+    y_cursor += CENTER_HEADER_H + 4.0;
+
+    // Volume row: groove left, percentage label right.
+    let groove = (
+        px,
+        y_cursor + (AUDIO_SLIDER_ROW_H - 4.0) / 2.0,
+        inner_w - AUDIO_PCT_W - 8.0,
+        4.0,
+    );
+    let pct = (px + inner_w - AUDIO_PCT_W, y_cursor + 7.0, AUDIO_PCT_W, AUDIO_STATUS_H);
+    y_cursor += AUDIO_SLIDER_ROW_H + 6.0;
+
+    // Mute rows: whole-row targets, switch at the right edge.
+    let switch_x = px + inner_w - PANEL_SWITCH_W;
+    let mute_output = (px, y_cursor, inner_w, AUDIO_ROW_H);
+    let mute_output_switch = (
+        switch_x,
+        y_cursor + (AUDIO_ROW_H - PANEL_SWITCH_H) / 2.0,
+        PANEL_SWITCH_W,
+        PANEL_SWITCH_H,
+    );
+    y_cursor += AUDIO_ROW_H + 6.0;
+    let mute_mic = (px, y_cursor, inner_w, AUDIO_ROW_H);
+    let mute_mic_switch = (
+        switch_x,
+        y_cursor + (AUDIO_ROW_H - PANEL_SWITCH_H) / 2.0,
+        PANEL_SWITCH_W,
+        PANEL_SWITCH_H,
+    );
+    y_cursor += AUDIO_ROW_H;
+
+    // The status line is always reserved (a fixed surface height, no
+    // reconfigure mid-failure); empty draws nothing.
+    let status = (px, y_cursor + 6.0, inner_w, AUDIO_STATUS_H);
+
+    AudioPanelLayout {
+        rect: (x, y, width, AUDIO_PANEL_H),
+        title,
+        groove,
+        pct,
+        mute_output,
+        mute_output_switch,
+        mute_mic,
+        mute_mic_switch,
+        status,
+    }
+}
+
+/// Height the bar surface grows to while the audio panel is open (the
+/// strip plus the panel, like the notification center). Parameterized by
+/// the strip height: a height-changing reload must re-sync both the
+/// surface and the panel origin together (verifier advisory).
+pub fn audio_panel_surface_height(bar_height: u32) -> u32 {
+    bar_height + AUDIO_PANEL_H as u32
+}
+
+/// F10: the shared audio panel — header, volume slider (output), mute
+/// rows and the transient write-failure line. Drawn exactly like the
+/// notification center: pill background, accent title, switch rows.
+fn draw_audio_panel(
+    pixmap: &mut Pixmap,
+    engine: &mut TextEngine,
+    model: &BarModel,
+    panel: &AudioPanelModel,
+    layout: &AudioPanelLayout,
+    theme: &Theme,
+    s: f32,
+) {
+    let spec = TextSpec::from_theme(theme);
+    let (rx, ry, rw, rh) = layout.rect;
+    draw_pill(pixmap, rx * s, ry * s, rw * s, rh * s, rgba(theme.bg), rgba(theme.hover), POPUP_RADIUS * s);
+
+    engine.draw_text(
+        pixmap,
+        "Audio",
+        layout.title.0 * s,
+        (layout.title.1 + (CENTER_HEADER_H - spec.line_height) / 2.0) * s,
+        spec,
+        s,
+        rgba(theme.accent),
+    );
+
+    // Volume row: only a truthful value draws fill, handle and
+    // percentage — an unavailable output shows a bare dimmed groove (S2:
+    // disabled, never a retry; never an invented state). `value` is
+    // `Some` only when the output is available, so the drawn control is
+    // always live here; the drag override wins until it commits.
+    let (_, value) = slider_display(
+        model.audio.output.available,
+        model.audio.output.volume,
+        panel.slider_drag,
+    );
+    let (gx, gy, gw, gh) = layout.groove;
+    fill_rounded(pixmap, gx * s, gy * s, gw * s, gh * s, 2.0 * s, rgba(theme.hover));
+    if let Some(v) = value {
+        let frac = v.clamp(0.0, 1.0) as f32;
+        if frac > 0.0 {
+            fill_rounded(pixmap, gx * s, gy * s, gw * frac * s, gh * s, 2.0 * s, rgba(theme.accent));
+        }
+        fill_circle(
+            pixmap,
+            (gx + gw * frac) * s,
+            (gy + gh / 2.0) * s,
+            AUDIO_SLIDER_HANDLE_R * s,
+            rgba(theme.fg),
+        );
+        let pct = format!("{:.0}%", v * 100.0);
+        engine.draw_text(
+            pixmap,
+            &pct,
+            layout.pct.0 * s,
+            (layout.pct.1 + (AUDIO_STATUS_H - spec.line_height) / 2.0) * s,
+            spec,
+            s,
+            rgba(theme.fg),
+        );
+    }
+
+    // Mute rows: label + switch; rows without a trustworthy state draw
+    // the dimmed neutral switch (no claim) and, when the state is merely
+    // stale, the qualifier word that says so.
+    let output_row = mute_row_display(
+        model.audio.output.available,
+        model.audio.output.muted,
+        false,
+    );
+    draw_mute_row(
+        pixmap,
+        engine,
+        "Silenciar salida",
+        None,
+        layout.mute_output,
+        layout.mute_output_switch,
+        output_row,
+        theme,
+        spec,
+        s,
+    );
+    let mic_row = mute_row_display(
+        model.audio.mic.available,
+        model.audio.mic.muted,
+        model.audio_mic_stale,
+    );
+    let mic_qualifier = (mic_row.muted.is_none() && model.audio_mic_stale)
+        .then_some("desconocido");
+    draw_mute_row(
+        pixmap,
+        engine,
+        "Silenciar micrófono",
+        mic_qualifier,
+        layout.mute_mic,
+        layout.mute_mic_switch,
+        mic_row,
+        theme,
+        spec,
+        s,
+    );
+
+    // Transient write-failure line (cleared by the forced resync
+    // snapshot the backend emits after the failure).
+    if let Some(status) = &panel.status {
+        engine.draw_text(
+            pixmap,
+            status,
+            layout.status.0 * s,
+            (layout.status.1 + (AUDIO_STATUS_H - spec.line_height) / 2.0) * s,
+            spec,
+            s,
+            rgba(theme.urgent),
+        );
+    }
+}
+
+/// One mute row: label + switch. `muted: None` (unknown) draws the
+/// dimmed track with the knob parked centered — a position claiming
+/// neither on nor off — and an optional dimmed qualifier word.
+fn draw_mute_row(
+    pixmap: &mut Pixmap,
+    engine: &mut TextEngine,
+    label: &str,
+    qualifier: Option<&str>,
+    row: Rect,
+    switch: Rect,
+    display: MuteRowDisplay,
+    theme: &Theme,
+    spec: TextSpec<'_>,
+    s: f32,
+) {
+    let color = if display.enabled { rgba(theme.fg) } else { dimmed(theme.fg) };
+    engine.draw_text(
+        pixmap,
+        label,
+        row.0 * s,
+        (row.1 + (row.3 - spec.line_height) / 2.0) * s,
+        spec,
+        s,
+        color,
+    );
+    if let Some(word) = qualifier {
+        let ww = engine.measure(word, spec, 1.0);
+        engine.draw_text(
+            pixmap,
+            word,
+            (switch.0 - 8.0 - ww) * s,
+            (switch.1 + (PANEL_SWITCH_H - spec.line_height) / 2.0) * s,
+            spec,
+            s,
+            dimmed(theme.fg),
+        );
+    }
+    // Switch: on = muted (accent, knob right), off = live (knob left),
+    // unknown = dimmed neutral. On means silencing active — the same
+    // convention as the center's "No molestar" switch.
+    let (sx, sy, sw, sh) = switch;
+    let track = match display.muted {
+        Some(true) => rgba(theme.accent),
+        Some(false) => rgba(theme.hover),
+        None => dimmed(theme.hover),
+    };
+    fill_rounded(pixmap, sx * s, sy * s, sw * s, sh * s, sh * s / 2.0, track);
+    let knob_x = match display.muted {
+        Some(true) => sx + sw - sh / 2.0,
+        Some(false) => sx + sh / 2.0,
+        None => sx + sw / 2.0,
+    };
+    let knob = if display.muted.is_some() { rgba(theme.fg) } else { dimmed(theme.fg) };
+    fill_circle(pixmap, knob_x * s, (sy + sh / 2.0) * s, (sh / 2.0 - 2.0) * s, knob);
+}
+
+/// What one mute row displays. Rows whose state cannot be trusted render
+/// disabled with no switch position at all: an unavailable device (S2:
+/// disabled controls, never a retry) and a mic whose event stream was
+/// lost (R1-1: a stale "muted" would be a false privacy assurance) both
+/// carry `muted: None` — the switch draws a neutral, state-less knob and
+/// presses are inert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MuteRowDisplay {
+    /// Whether pressing the row may send a command.
+    pub enabled: bool,
+    /// `Some(true)` = muted (knob right, accent), `Some(false)` = live
+    /// (knob left), `None` = unknown (dimmed, centered knob).
+    pub muted: Option<bool>,
+}
+
+pub fn mute_row_display(available: bool, muted: bool, stale: bool) -> MuteRowDisplay {
+    if !available || stale {
+        MuteRowDisplay { enabled: false, muted: None }
+    } else {
+        MuteRowDisplay { enabled: true, muted: Some(muted) }
+    }
+}
+
+/// What the volume slider displays: `(enabled, value)`. An unavailable
+/// output disables the slider (S2: disabled, never a retry); while a
+/// drag is live its UI-local value wins over the snapshot — the snapshot
+/// only catches up when the drag commits its single command.
+pub fn slider_display(
+    available: bool,
+    volume: Option<f64>,
+    drag: Option<f64>,
+) -> (bool, Option<f64>) {
+    if !available {
+        return (false, None);
+    }
+    (true, drag.or(volume))
+}
+
+/// Slider fraction (0.0..=1.0) for a pointer x over the groove.
+pub fn audio_slider_fraction(x: f32, groove: Rect) -> f64 {
+    (((x - groove.0) / groove.2).clamp(0.0, 1.0)) as f64
+}
+
 /// One theme swatch chip of the grid.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SwatchChip {
@@ -2709,6 +3104,8 @@ mod tests {
             hover_button: None,
             tray: Vec::new(),
             audio: audio::AudioState::default(),
+            audio_mic_stale: false,
+            audio_panel: None,
             output_bars: Vec::new(),
             settings: None,
         }
@@ -2937,6 +3334,198 @@ mod tests {
             let r = layout::Rect::new(chip.0, chip.1, chip.2, chip.3);
             assert_eq!(white_in(r), 0, "icon must not overlay an audio chip");
         }
+    }
+
+    // --- F10 slice B: the shared audio panel ---
+
+    /// Draws the tall canvas (strip + panel) with the given audio state,
+    /// panel bookkeeping and mic-stale mark; returns canvas + layout.
+    fn draw_audio_panel_of(
+        state: audio::AudioState,
+        panel: AudioPanelModel,
+        mic_stale: bool,
+    ) -> (Pixmap, BarLayout) {
+        let mut engine = TextEngine::new();
+        let mut pixmap = Pixmap::new(1440, audio_panel_surface_height(40)).expect("pixmap");
+        let mut model = test_model();
+        model.audio = state;
+        model.audio_panel = Some(panel);
+        model.audio_mic_stale = mic_stale;
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
+        (pixmap, layout)
+    }
+
+    #[test]
+    fn audio_panel_layout_hit_tests_and_surface_height() {
+        // The panel starts at the strip's height and the surface covers
+        // strip + panel — for ANY bar height, so a height-changing reload
+        // re-syncs origin and surface together (verifier advisory).
+        let layout = layout_audio_panel((1440.0, 40.0));
+        assert_eq!(layout.rect.0, (1440.0 - AUDIO_PANEL_W) / 2.0);
+        assert_eq!(layout.rect.1, 40.0);
+        let tall = layout_audio_panel((1440.0, 48.0));
+        assert_eq!(tall.rect.1, 48.0, "the panel origin tracks the strip height");
+        assert_eq!(
+            audio_panel_surface_height(48) as f32,
+            48.0 + tall.rect.3,
+            "a height-changing reload must re-sync the surface with the origin"
+        );
+        // Centered under the strip; on a narrow bar it clamps to it.
+        let narrow = layout_audio_panel((280.0, 40.0));
+        assert_eq!(narrow.rect.0, 0.0);
+        assert_eq!(narrow.rect.2, 280.0);
+        assert!(audio_panel_surface_height(40) as f32 >= 40.0 + layout.rect.3);
+
+        // Pure hit test: the drag band, both mute rows, nothing else.
+        let (gx, gy, gw, gh) = layout.groove;
+        assert_eq!(
+            audio_panel_hit(&layout, gx + gw * 0.5, gy + gh / 2.0),
+            AudioPanelHit::Slider
+        );
+        assert_eq!(
+            audio_panel_hit(&layout, layout.pct.0 + 4.0, layout.pct.1 + 4.0),
+            AudioPanelHit::None,
+            "the percentage label is display-only"
+        );
+        assert_eq!(
+            audio_panel_hit(&layout, layout.mute_output.0 + 4.0, layout.mute_output.1 + 4.0),
+            AudioPanelHit::MuteOutput
+        );
+        assert_eq!(
+            audio_panel_hit(&layout, layout.mute_mic_switch.0 + 2.0, layout.mute_mic_switch.1 + 2.0),
+            AudioPanelHit::MuteMic
+        );
+        assert_eq!(
+            audio_panel_hit(&layout, 5.0, 5.0),
+            AudioPanelHit::None,
+            "the strip is not the panel"
+        );
+    }
+
+    #[test]
+    fn audio_panel_disabled_rows_carry_no_state() {
+        // Unavailable output: slider and row disabled, no value, no claim.
+        assert_eq!(slider_display(false, Some(0.5), None), (false, None));
+        assert_eq!(
+            mute_row_display(false, false, false),
+            MuteRowDisplay { enabled: false, muted: None }
+        );
+        // Lost stream (R1-1): a stale mic must not claim "muted" — even
+        // though the last snapshot says so.
+        assert_eq!(
+            mute_row_display(true, true, true),
+            MuteRowDisplay { enabled: false, muted: None },
+            "a stale mic is unknown, never a privacy promise"
+        );
+        // Available and current: the real state shows and the row acts.
+        assert_eq!(
+            mute_row_display(true, true, false),
+            MuteRowDisplay { enabled: true, muted: Some(true) }
+        );
+        // While dragging, the UI-local value wins over the snapshot.
+        assert_eq!(slider_display(true, Some(0.75), Some(0.4)), (true, Some(0.4)));
+        assert_eq!(slider_display(true, Some(0.75), None), (true, Some(0.75)));
+        // The drag value clamps to the groove.
+        let groove = (100.0, 0.0, 50.0, 4.0);
+        assert_eq!(audio_slider_fraction(90.0, groove), 0.0);
+        assert_eq!(audio_slider_fraction(200.0, groove), 1.0);
+        assert!((audio_slider_fraction(125.0, groove) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn audio_panel_switches_show_state_only_when_it_exists() {
+        let theme = config().theme;
+        let accent = rgba(theme.accent);
+        let accent3 = [accent[0], accent[1], accent[2]];
+        let is_accent = |p: &Pixmap, x: u32, y: u32| {
+            p.pixel(x, y).is_some_and(|px| [px.red(), px.green(), px.blue()] == accent3)
+        };
+
+        // Muted, available output: the switch truthfully draws on.
+        let mut s = live();
+        s.output.muted = true;
+        let (pixmap, layout) = draw_audio_panel_of(
+            s,
+            AudioPanelModel { slider_drag: None, status: None },
+            false,
+        );
+        let panel = layout.audio_panel.expect("open panel gets a layout");
+        let (sx, sy, _sw, sh) = panel.mute_output_switch;
+        assert!(
+            is_accent(&pixmap, (sx + 6.0) as u32, (sy + sh / 2.0) as u32),
+            "a muted device draws its switch on"
+        );
+
+        // Unavailable output: the same probe is NOT the accent — a
+        // disabled control never claims a state (S2: never retry).
+        let mut gone = live();
+        gone.output = audio::DeviceState::default();
+        let (pixmap, layout) = draw_audio_panel_of(
+            gone,
+            AudioPanelModel { slider_drag: None, status: None },
+            false,
+        );
+        let panel = layout.audio_panel.expect("panel");
+        let (sx, sy, _sw, sh) = panel.mute_output_switch;
+        assert!(
+            !is_accent(&pixmap, (sx + 6.0) as u32, (sy + sh / 2.0) as u32),
+            "a disabled row must not draw the on state"
+        );
+
+        // Stale mic (R1-1): the switch claims nothing, and the chip drops
+        // the mute slash — dimmed glyph, no privacy promise.
+        let mut s = live();
+        s.mic.muted = true;
+        let (pixmap, layout) = draw_audio_panel_of(
+            s,
+            AudioPanelModel { slider_drag: None, status: None },
+            true,
+        );
+        let panel = layout.audio_panel.expect("panel");
+        let (sx, sy, sw, sh) = panel.mute_mic_switch;
+        assert!(
+            !is_accent(&pixmap, (sx + sw - 6.0) as u32, (sy + sh / 2.0) as u32),
+            "a stale mic must not draw the muted-on switch"
+        );
+        let fg = rgba(theme.fg);
+        let fg3 = [fg[0], fg[1], fg[2]];
+        let bg = rgba(theme.bg);
+        let bg3 = [bg[0], bg[1], bg[2]];
+        let (x, y) = at(layout.audio[1].0, 8.0, 5.0);
+        let px = pixmap.pixel(x, y).expect("pixel");
+        assert_ne!([px.red(), px.green(), px.blue()], fg3, "the stale mic chip dims");
+        let (x, y) = at(layout.audio[1].0, 3.0, 3.0);
+        let px = pixmap.pixel(x, y).expect("pixel");
+        assert_eq!([px.red(), px.green(), px.blue()], bg3, "the stale mic draws no slash");
+    }
+
+    #[test]
+    fn audio_panel_draws_the_write_failure_status_line() {
+        // A WriteFailed line renders in the reserved status row; nothing
+        // else draws there when the panel has no status.
+        let bg = rgba(config().theme.bg);
+        let bg3 = [bg[0], bg[1], bg[2]];
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.audio_panel = Some(AudioPanelModel {
+            slider_drag: None,
+            status: Some("No se pudo aplicar a salida: boom".into()),
+        });
+        let mut pixmap = Pixmap::new(1440, audio_panel_surface_height(40)).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
+        let panel = layout.audio_panel.expect("panel");
+        let (sx, sy, sw, sh) = panel.status;
+        let ink = (sx as u32..(sx + sw) as u32)
+            .filter(|x| {
+                (sy as u32..(sy + sh) as u32)
+                    .any(|y| {
+                        pixmap
+                            .pixel(*x, y)
+                            .is_some_and(|p| p.alpha() > 0 && [p.red(), p.green(), p.blue()] != bg3)
+                    })
+            })
+            .count();
+        assert!(ink > 0, "the status line draws its text");
     }
 
     #[test]
