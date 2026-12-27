@@ -733,7 +733,8 @@ fn watch_once(
                 if header.sender().map(|name| name.as_str()) != Some("org.freedesktop.DBus") {
                     continue;
                 }
-                let Some((name, _old, new_owner)) = signal_arg::<(String, String, String)>(&message)
+                let Some((name, old_owner, new_owner)) =
+                    signal_arg::<(String, String, String)>(&message)
                 else {
                     continue;
                 };
@@ -743,9 +744,9 @@ fn watch_once(
                 let captured =
                     lock_map(&control.tracked).get(&identity).map(|p| p.owner.clone());
                 if new_owner.is_empty() {
-                    // Bounded disappearance coverage via NameOwnerChanged —
-                    // only for players we actually announced before.
-                    if captured.is_some() {
+                    // The departing owner must be the captured one: a
+                    // snapshot-captured replacement survives a stale exit.
+                    if captured.as_deref() == Some(old_owner.as_str()) {
                         lock_map(&control.tracked).remove(&identity);
                         last_emitted.remove(&identity);
                         if !send(events, control, MediaEvent::Removed(identity))? {
@@ -810,17 +811,10 @@ fn watch_once(
                 let Some(sender) = header.sender().map(|name| name.as_str().to_string()) else {
                     continue;
                 };
-                let tracked_hit =
-                    lock_map(&control.tracked)
-                        .values()
-                        .find(|player| player.owner == sender)
-                        .map(|player| player.identity.clone());
-                let Some(identity) = tracked_hit else {
-                    // Reactive recovery, no polling: a sender we do not track
-                    // may be a player whose interface was not exported yet
-                    // when the snapshot ran (name claimed first). Resolve it
-                    // now from its own signal; unknown senders find nothing
-                    // and the signal is dropped.
+                let identities = identities_for_owner(&lock_map(&control.tracked), &sender);
+                if identities.is_empty() {
+                    // Reactive recovery: an untracked sender may be a player
+                    // exported after its name; unknown ones drop.
                     match resolve_sender(&connection, &dbus, &sender) {
                         Ok(state) => {
                             lock_map(&control.tracked)
@@ -833,52 +827,50 @@ fn watch_once(
                         Err(_) => continue,
                     }
                     continue;
-                };
+                }
                 let Ok(props) = read_properties(&connection, &sender) else {
                     // Unreadable right now; keep the last good state — the
                     // name-vanish signal will remove the player if it died.
                     continue;
                 };
-                let state = PlayerState::from_properties(&identity, &sender, &props);
-                let changed = last_emitted.get(&identity) != Some(&state);
-                lock_map(&control.tracked).insert(identity.clone(), state.clone());
-                if changed {
-                    last_emitted.insert(identity.clone(), state.clone());
-                    if !send(events, control, MediaEvent::Updated(state))? {
-                        return Ok(End::Closed);
+                for identity in identities {
+                    let state = PlayerState::from_properties(&identity, &sender, &props);
+                    let changed = last_emitted.get(&identity) != Some(&state);
+                    lock_map(&control.tracked).insert(identity.clone(), state.clone());
+                    if changed {
+                        last_emitted.insert(identity.clone(), state.clone());
+                        if !send(events, control, MediaEvent::Updated(state))? {
+                            return Ok(End::Closed);
+                        }
                     }
                 }
             }
             MediaSignalKind::Seeked => {
-                // Same sender correlation as PropertiesChanged.
+                // Same sender correlation as PropertiesChanged: every identity
+                // of the seeking owner updates, in sorted order.
                 let Some(sender) = header.sender().map(|name| name.as_str().to_string()) else {
                     continue;
                 };
-                let identity =
-                    lock_map(&control.tracked)
-                        .values()
-                        .find(|player| player.owner == sender)
-                        .map(|player| player.identity.clone());
-                let Some(identity) = identity else {
-                    continue;
-                };
+                let identities = identities_for_owner(&lock_map(&control.tracked), &sender);
                 let Some(position_micros) =
                     signal_arg::<i64>(&message).and_then(|position| u64::try_from(position).ok())
                 else {
                     continue;
                 };
-                if let Some(player) = lock_map(&control.tracked).get_mut(&identity) {
-                    player.position_micros = Some(position_micros);
-                }
-                if !send(
-                    events,
-                    control,
-                    MediaEvent::Seeked {
-                        identity,
-                        position_micros,
-                    },
-                )? {
-                    return Ok(End::Closed);
+                for identity in identities {
+                    if let Some(player) = lock_map(&control.tracked).get_mut(&identity) {
+                        player.position_micros = Some(position_micros);
+                    }
+                    if !send(
+                        events,
+                        control,
+                        MediaEvent::Seeked {
+                            identity,
+                            position_micros,
+                        },
+                    )? {
+                        return Ok(End::Closed);
+                    }
                 }
             }
             MediaSignalKind::Other => {}
@@ -888,13 +880,15 @@ fn watch_once(
     Ok(End::Reconnect)
 }
 
-/// The identity of the tracked player owned by `owner`, if any. Inbound
-/// signals from any other connection find no player here.
-fn identity_for_owner(tracked: &HashMap<String, PlayerState>, owner: &str) -> Option<String> {
-    tracked
+/// Every tracked identity of `owner`, sorted (one connection may own several).
+fn identities_for_owner(tracked: &HashMap<String, PlayerState>, owner: &str) -> Vec<String> {
+    let mut identities: Vec<String> = tracked
         .values()
-        .find(|player| player.owner == owner)
+        .filter(|player| player.owner == owner)
         .map(|player| player.identity.clone())
+        .collect();
+    identities.sort();
+    identities
 }
 
 /// Recover an untracked sender: find the MPRIS name it owns and read its
@@ -1443,6 +1437,7 @@ mod tests {
         status: PlaybackStatus,
         calls: Vec<MediaCommandKind>,
         position: i64,
+        getter_parks: u64,
     }
 
     impl FakePlayerState {
@@ -1451,6 +1446,7 @@ mod tests {
                 status,
                 calls: Vec::new(),
                 position: 0,
+                getter_parks: 0,
             }
         }
     }
@@ -1459,14 +1455,11 @@ mod tests {
         state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Fake MPRIS player object served on the private bus. Mutating methods
-    /// flip `PlaybackStatus`, record the call, and emit the standard
-    /// `PropertiesChanged` signal — exactly what a real player does. The
-    /// `hold` flag is a test-only gate: while set, the method handler parks
-    /// (wedging only THIS fake's executor) so the command worker stays held
-    /// on the pending reply. The emitter is INJECTED per call — storing a
-    /// connection here would cycle with the object server and keep the
-    /// socket alive through `hard_drop`.
+    /// Fake MPRIS player served on the private bus: mutating methods flip
+    /// `PlaybackStatus`, record the call, and emit `PropertiesChanged` like
+    /// a real player. `hold` parks a handler so the worker stays held on its
+    /// reply. The emitter is injected per call: a stored connection would
+    /// cycle with the object server past `hard_drop`.
     struct FakePlayer {
         state: Arc<Mutex<FakePlayerState>>,
         hold: Arc<AtomicBool>,
@@ -1567,6 +1560,12 @@ mod tests {
 
         #[zbus(property)]
         fn playback_status(&self) -> String {
+            fake_lock(&self.state).getter_parks += 1;
+            // Test-only hold: parks the snapshot GetAll mid-resolve.
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            while self.hold.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             fake_lock(&self.state).status.as_str().to_string()
         }
 
@@ -1656,6 +1655,19 @@ mod tests {
         /// Release the hold gate.
         fn release_hold(&self) {
             self.hold.store(false, Ordering::SeqCst);
+        }
+
+        fn getter_parks(&self) -> u64 {
+            fake_lock(&self.state).getter_parks
+        }
+
+        /// Claim a second MPRIS name on the same connection.
+        fn claim_extra_name(&self, identity: &str) {
+            let name = player_bus_name(identity).expect("valid extra fake identity");
+            let connection = self.connection.as_ref().expect("fake connection alive");
+            connection
+                .request_name_with_flags(name.as_str(), zbus::fdo::RequestNameFlags::DoNotQueue.into())
+                .expect("claim extra fake name");
         }
 
         /// Drop the connection WITHOUT the graceful name release: the daemon
@@ -1758,6 +1770,17 @@ mod tests {
         let (tx, rx) = channel::<MediaEvent>();
         let (handle, control) = spawn_at(tx, Some(bus.address.clone()));
         (rx, handle, control)
+    }
+
+    fn event_identities(events: &[MediaEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                MediaEvent::Updated(p) => Some(p.identity.clone()),
+                MediaEvent::Seeked { identity, .. } => Some(identity.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Bounded wait for the watch thread to be observed exiting; shutdown/drop
@@ -2163,6 +2186,68 @@ mod tests {
             rx.try_recv().is_err(),
             "cancelled watcher must not deliver events"
         );
+    }
+
+    #[test]
+    fn queued_disappearance_spares_the_replacement_player() {
+        let bus = spawn_private_bus();
+        let decoy = serve_fake(&bus, "aaa", PlaybackStatus::Stopped); // parks the snapshot GetAll
+        decoy.arm_hold();
+        let original = serve_fake(&bus, "amberol", PlaybackStatus::Paused);
+        let (rx, handle, _control) = backend_on(&bus);
+        expect_condition("watcher parked resolving the decoy", || fake_lock(&decoy.state).getter_parks >= 1);
+
+        // Swap A→B while parked; both lifecycle signals queue behind it.
+        original.release_name();
+        let replacement = serve_fake(&bus, "amberol", PlaybackStatus::Playing);
+        decoy.release_hold();
+
+        expect_event(&rx, "Started", |event| {
+            matches!(event, MediaEvent::Started(players)
+                if players.iter().any(|p| p.identity == "amberol" && p.owner == replacement.owner()))
+        });
+
+        assert!(handle.send(MediaCommand::PlayPause {
+            identity: "amberol".to_string(),
+            owner: replacement.owner(),
+        }));
+        let sequence = collect_until(&rx, "sentinel Updated", |event| {
+            matches!(event, MediaEvent::Updated(p)
+                if p.identity == "amberol" && p.status == PlaybackStatus::Paused)
+        });
+        assert!(matches!(&sequence[0], MediaEvent::Updated(p) if p.owner == replacement.owner()));
+        assert_eq!(sequence.len(), 1, "stale disappearance removed the replacement: {sequence:#?}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn one_connection_owning_two_names_updates_both() {
+        let bus = spawn_private_bus();
+        let fake = serve_fake(&bus, "multi-one", PlaybackStatus::Paused);
+        fake.claim_extra_name("multi-two");
+        let (rx, handle, _control) = backend_on(&bus);
+        let started = expect_event(&rx, "Started", |event| matches!(event, MediaEvent::Started(_)));
+        let MediaEvent::Started(players) = started else {
+            unreachable!()
+        };
+        assert_eq!(players.iter().map(|p| p.identity.as_str()).collect::<Vec<_>>(), vec!["multi-one", "multi-two"]);
+        assert!(players.iter().all(|p| p.owner == fake.owner()));
+        let owner = fake.owner();
+
+        assert!(handle.send(MediaCommand::PlayPause { identity: "multi-one".to_string(), owner }));
+        let sequence = collect_until(&rx, "second identity update", |event| {
+            matches!(event, MediaEvent::Updated(p)
+                if p.identity == "multi-two" && p.status == PlaybackStatus::Playing)
+        });
+        assert_eq!(event_identities(&sequence), vec!["multi-one", "multi-two"], "both must update: {sequence:#?}");
+
+        // Seeked reaches both identities too, deterministically ordered.
+        fake.emit_seeked(77_000_000);
+        let seeks = collect_until(&rx, "second identity seek", |event| {
+            matches!(event, MediaEvent::Seeked { identity, .. } if identity == "multi-two")
+        });
+        assert_eq!(event_identities(&seeks), vec!["multi-one", "multi-two"], "seek must hit both: {seeks:#?}");
+        handle.shutdown();
     }
 
     #[test]
