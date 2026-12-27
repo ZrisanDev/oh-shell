@@ -4789,3 +4789,533 @@ mod tests {
         }
     }
 }
+
+/// F10 T3: integrated validation — the whole audio pipeline state with
+/// fakes only: AudioEvent → Shell decision layer → BarModel → layout
+/// rects → panel layout/hit → drawn surface. No backend thread runs, no
+/// real audio is touched, no Wayland objects exist. Shell itself is not
+/// constructible under test, so [`AudioView`] mirrors the Shell's audio
+/// fields line-by-line against the exact pure functions its methods call
+/// (`audio_event_is_current`, `mic_stale_transition`, `audio_drag_commit`,
+/// `audio_write_status`); presentation (drawing) stays a separate,
+/// test-controlled step, which is what makes the frame-pending ordering
+/// (R3-3) expressible. Every test documents CURRENT behavior — the
+/// recorded follow-ups R3-3 and R3-4 are pinned as-is, not fixed here.
+#[cfg(test)]
+mod audio_pipeline {
+    use super::*;
+
+    /// Both devices live: output 75%, mic 60%, unmuted.
+    fn live() -> audio::AudioState {
+        audio::AudioState {
+            output: audio::DeviceState {
+                volume: Some(0.75),
+                muted: false,
+                available: true,
+                ..Default::default()
+            },
+            mic: audio::DeviceState {
+                volume: Some(0.6),
+                muted: false,
+                available: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The Shell's audio state, mirrored field-for-field from
+    /// `handle_audio_event`, `open_audio_panel` and the disable arm of
+    /// `sync_audio_backend`. `commands` is the fake command channel:
+    /// every send the mirrored arms make lands here instead of a backend.
+    struct AudioView {
+        generation: u64,
+        state: audio::AudioState,
+        mic_stale: bool,
+        status: Option<String>,
+        drag: Option<f64>,
+        panel_open: bool,
+        commands: Vec<audio::AudioCommand>,
+    }
+
+    impl AudioView {
+        /// Backend enabled at generation 1, panel closed, backend idle.
+        fn enabled() -> Self {
+            Self {
+                generation: 1,
+                state: audio::AudioState::default(),
+                mic_stale: false,
+                status: None,
+                drag: None,
+                panel_open: false,
+                commands: Vec::new(),
+            }
+        }
+
+        /// Mirrors `handle_audio_event`'s decision layer arm by arm,
+        /// minus the draw tail (presentation is the tests' step).
+        fn handle(&mut self, generation: u64, event: audio::AudioEvent) {
+            if !audio_event_is_current(generation, self.generation) {
+                return;
+            }
+            mic_stale_transition(&mut self.mic_stale, &event);
+            match event {
+                audio::AudioEvent::State(state) => {
+                    self.status = None;
+                    self.state = state;
+                    self.drag = audio_drag_commit(self.drag, &self.state.output);
+                }
+                audio::AudioEvent::StreamLost(_) => {}
+                audio::AudioEvent::WriteFailed { device, reason } => {
+                    self.status = Some(audio_write_status(device, &reason));
+                }
+            }
+        }
+
+        /// Mirrors `open_audio_panel`: transients clear, the panel opens,
+        /// and exactly one Refresh is sent (the on-demand load, S3).
+        fn open_panel(&mut self) {
+            self.panel_open = true;
+            self.drag = None;
+            self.status = None;
+            self.commands.push(audio::AudioCommand::Refresh);
+        }
+
+        /// Mirrors `sync_audio_backend`'s (false, true) arm: the
+        /// generation dies, state and transients reset — and the panel is
+        /// NOT closed (R3-4 current behavior, pinned here).
+        fn disable(&mut self) {
+            self.generation += 1;
+            self.state = audio::AudioState::default();
+            self.mic_stale = false;
+            self.status = None;
+            self.drag = None;
+        }
+
+        /// Mirrors `view()`'s audio fields onto the BarModel.
+        fn view(&self) -> render::BarModel {
+            render::BarModel {
+                workspaces: Vec::new(),
+                focused_app: String::new(),
+                focused_app_title: String::new(),
+                focused_app_icon: None,
+                today: None,
+                notif_unseen: 0,
+                notif_center: None,
+                time_text: "10:30".into(),
+                date_text: String::new(),
+                popup_open: false,
+                brightness: 100.0,
+                hover_hora: false,
+                hover_button: None,
+                tray: Vec::new(),
+                audio: self.state.clone(),
+                audio_mic_stale: self.mic_stale,
+                audio_panel: self.panel_open.then(|| render::AudioPanelModel {
+                    slider_drag: self.drag,
+                    status: self.status.clone(),
+                }),
+                output_bars: Vec::new(),
+                settings: None,
+            }
+        }
+    }
+
+    /// Draws through the production path at scale 1: the same `draw_bar`
+    /// every bar frame uses, layout included.
+    fn draw(model: &render::BarModel, w: u32, h: u32) -> (tiny_skia::Pixmap, render::BarLayout) {
+        let mut engine = render::TextEngine::new();
+        let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+        let layout =
+            render::draw_bar(&mut pixmap, &mut engine, model, &render::BarConfig::default(), 1.0);
+        (pixmap, layout)
+    }
+
+    /// Non-background ink inside a rect (any alpha): glyph or text drawn.
+    fn ink(pixmap: &tiny_skia::Pixmap, rect: render::Rect, bg: [u8; 3]) -> usize {
+        let (rx, ry, rw, rh) = rect;
+        (rx as u32..(rx + rw) as u32)
+            .filter(|x| {
+                (ry as u32..(ry + rh) as u32).any(|y| {
+                    pixmap
+                        .pixel(*x, y)
+                        .is_some_and(|p| p.alpha() > 0 && [p.red(), p.green(), p.blue()] != bg)
+                })
+            })
+            .count()
+    }
+
+    /// Pixels at the theme fg's FULL RGBA: lit ink. Dimmed draws keep the
+    /// fg's RGB but drop alpha, so this count separates lit from dimmed.
+    fn lit(pixmap: &tiny_skia::Pixmap, rect: render::Rect, fg: theme::Rgba) -> usize {
+        let (rx, ry, rw, rh) = rect;
+        (rx as u32..(rx + rw) as u32)
+            .filter(|x| {
+                (ry as u32..(ry + rh) as u32).any(|y| {
+                    pixmap
+                        .pixel(*x, y)
+                        .is_some_and(|p| {
+                            [p.red(), p.green(), p.blue(), p.alpha()] == [fg.r, fg.g, fg.b, fg.a]
+                        })
+                })
+            })
+            .count()
+    }
+
+    fn theme() -> theme::Theme {
+        render::BarConfig::default().theme
+    }
+
+    // --- S4: two indicators, always visible, live with the panel closed ---
+
+    #[test]
+    fn s4_a_snapshot_reaches_both_chips_while_the_panel_stays_closed() {
+        let mut view = AudioView::enabled();
+        // One State pulse (a burst's single coalesced snapshot) applies...
+        view.handle(1, audio::AudioEvent::State(live()));
+        let model = view.view();
+        // ...and the panel stays closed: the subscription feeds the chips
+        // alone (S4's "active subscription while the panel is closed").
+        assert!(model.audio_panel.is_none());
+
+        // The chips land on the strip in device order and draw lit.
+        let (pixmap, layout) = draw(&model, 400, 40);
+        assert_eq!(layout.audio.len(), 2);
+        assert_eq!(layout.audio[0].1, audio::Device::Output);
+        assert_eq!(layout.audio[1].1, audio::Device::Mic);
+        assert!(layout.audio_panel.is_none());
+        let fg = theme().fg;
+        assert!(lit(&pixmap, layout.audio[0].0, fg) > 0, "speaker lit");
+        assert!(lit(&pixmap, layout.audio[1].0, fg) > 0, "mic lit");
+
+        // A straggler from an earlier generation carries DIFFERENT state:
+        // the gate drops it, the view model keeps current truth.
+        let mut stale = live();
+        stale.output.muted = true;
+        stale.output.volume = Some(0.0);
+        view.handle(0, audio::AudioEvent::State(stale));
+        assert_eq!(view.state.output.volume, Some(0.75), "stale event never applies");
+        assert!(!view.state.output.muted);
+    }
+
+    #[test]
+    fn s4_a_lost_stream_dims_only_the_mic_through_the_full_chain() {
+        let mut view = AudioView::enabled();
+        view.handle(1, audio::AudioEvent::State(live()));
+        // StreamLost flips the mic-stale mark (R1-1) and nothing else...
+        view.handle(1, audio::AudioEvent::StreamLost("pactl died".into()));
+        assert!(view.mic_stale);
+        // ...the BarModel carries the mark...
+        assert!(view.view().audio_mic_stale);
+        // ...and the drawn strip dims exactly the mic chip.
+        let (pixmap, layout) = draw(&view.view(), 400, 40);
+        let fg = theme().fg;
+        assert!(lit(&pixmap, layout.audio[0].0, fg) > 0, "output stays lit");
+        assert_eq!(
+            lit(&pixmap, layout.audio[1].0, fg),
+            0,
+            "the stale mic draws dimmed, never fg"
+        );
+        // The shape survives (unknown glyph); only the contrast is gone.
+        let bg = theme().bg;
+        assert!(ink(&pixmap, layout.audio[1].0, [bg.r, bg.g, bg.b]) > 0);
+    }
+
+    // --- S1: one integrated quick-controls panel ---
+
+    #[test]
+    fn s1_the_panel_opens_on_demand_and_lays_out_inside_the_grown_canvas() {
+        let mut view = AudioView::enabled();
+        view.handle(1, audio::AudioEvent::State(live()));
+        view.open_panel();
+        // Opening loads on demand: exactly one Refresh, nothing else (S3).
+        assert_eq!(view.commands, vec![audio::AudioCommand::Refresh]);
+
+        // The model maps, with no stale transients greeting the open.
+        let model = view.view();
+        assert_eq!(
+            model.audio_panel,
+            Some(render::AudioPanelModel { slider_drag: None, status: None })
+        );
+
+        // Layout: the panel starts at the strip height, fills the grown
+        // canvas below it, and centers on the bar.
+        let surface = render::audio_panel_surface_height(40);
+        let (pixmap, layout) = draw(&model, 400, surface);
+        let panel = layout.audio_panel.expect("open panel gets a layout");
+        assert_eq!(panel.rect.1, 40.0);
+        assert_eq!(panel.rect.3 as u32 + 40, surface, "surface = strip + panel");
+        assert!((panel.rect.0 - (400.0 - panel.rect.2) / 2.0).abs() < 1e-4);
+
+        // The chips are still on the strip (S4: always visible).
+        assert_eq!(layout.audio.len(), 2);
+
+        // Hits: slider band, both mute rows (switch end included), dead zones.
+        let (gx, gy, gw, gh) = panel.groove;
+        assert_eq!(
+            render::audio_panel_hit(&panel, gx + gw / 2.0, gy + gh / 2.0),
+            render::AudioPanelHit::Slider
+        );
+        let (ox, oy, ow, _) = panel.mute_output;
+        assert_eq!(
+            render::audio_panel_hit(&panel, ox + ow - 6.0, oy + 4.0),
+            render::AudioPanelHit::MuteOutput,
+            "the switch end still targets the row"
+        );
+        let (mx, my, mw, _) = panel.mute_mic;
+        assert_eq!(
+            render::audio_panel_hit(&panel, mx + mw / 2.0, my + 4.0),
+            render::AudioPanelHit::MuteMic
+        );
+        assert_eq!(
+            render::audio_panel_hit(&panel, 5.0, 5.0),
+            render::AudioPanelHit::None,
+            "the strip above the panel is not panel content"
+        );
+        assert_eq!(
+            render::audio_panel_hit(&panel, 399.0, panel.rect.1 + 1.0),
+            render::AudioPanelHit::None,
+            "outside the panel is a dead zone"
+        );
+
+        // And the panel actually draws inside the grown surface.
+        let bg = theme().bg;
+        assert!(ink(&pixmap, panel.rect, [bg.r, bg.g, bg.b]) > 0);
+    }
+
+    // --- S2: volume and mute control, WriteFailed presentation (R3-3) ---
+
+    #[test]
+    fn s2_a_slider_drag_commits_one_command_and_the_failure_line_orders_as_presented() {
+        let mut view = AudioView::enabled();
+        view.handle(1, audio::AudioEvent::State(live()));
+        view.open_panel();
+        let (_, layout) = draw(&view.view(), 400, render::audio_panel_surface_height(40));
+        let panel = layout.audio_panel.expect("panel");
+
+        // Press on the slider band: the pointer's fraction is UI-local truth.
+        let (gx, gy, gw, _) = panel.groove;
+        let px = gx + gw * 0.25;
+        assert_eq!(
+            render::audio_panel_hit(&panel, px, panel.groove.1),
+            render::AudioPanelHit::Slider
+        );
+        let drag = render::audio_slider_fraction(px, panel.groove);
+        assert!((drag - 0.25).abs() < 1e-4);
+        view.drag = Some(drag); // the drawn volume follows the pointer
+
+        // Release: exactly ONE command — the pending value. One gesture,
+        // one spawn; the debounce lives at the panel's edge.
+        let committed = audio_drag_commit(view.drag, &view.state.output);
+        assert_eq!(committed, Some(drag), "an available output commits the value");
+        view.commands.push(audio::AudioCommand::SetVolume(
+            audio::Device::Output,
+            committed.expect("available output commits"),
+        ));
+        assert_eq!(
+            view.commands,
+            vec![
+                audio::AudioCommand::Refresh,
+                audio::AudioCommand::SetVolume(audio::Device::Output, 0.25)
+            ]
+        );
+
+        // The write fails: the line presents in the reserved status row...
+        view.handle(
+            1,
+            audio::AudioEvent::WriteFailed {
+                device: audio::Device::Output,
+                reason: "wpctl exited 1".into(),
+            },
+        );
+        assert!(view.status.as_deref().is_some_and(|s| s.contains("wpctl exited 1")));
+        let bg = theme().bg;
+        let (pixmap, layout) = draw(&view.view(), 400, render::audio_panel_surface_height(40));
+        assert!(
+            ink(&pixmap, layout.audio_panel.expect("panel").status, [bg.r, bg.g, bg.b]) > 0,
+            "the failure line is presented"
+        );
+
+        // ...and the forced resync snapshot the backend emits clears it.
+        view.handle(1, audio::AudioEvent::State(live()));
+        assert_eq!(view.status, None);
+
+        // CURRENT BEHAVIOR (R3-3 follow-up, pinned not fixed): on a
+        // pending frame — the failure and its resync both consumed before
+        // the next presented draw — the line is cleared BEFORE
+        // presentation and never shows.
+        let mut pending = AudioView::enabled();
+        pending.handle(1, audio::AudioEvent::State(live()));
+        pending.open_panel();
+        pending.handle(
+            1,
+            audio::AudioEvent::WriteFailed {
+                device: audio::Device::Output,
+                reason: "wpctl exited 1".into(),
+            },
+        );
+        pending.handle(1, audio::AudioEvent::State(live())); // forced resync
+        assert!(pending.status.is_none(), "the resync already cleared the line");
+        let (pixmap, layout) = draw(&pending.view(), 400, render::audio_panel_surface_height(40));
+        assert_eq!(
+            ink(&pixmap, layout.audio_panel.expect("panel").status, [bg.r, bg.g, bg.b]),
+            0,
+            "cleared before presentation (R3-3, current behavior)"
+        );
+    }
+
+    #[test]
+    fn s2_mute_rows_route_by_device_and_disabled_controls_consume_presses() {
+        let mut view = AudioView::enabled();
+        view.handle(1, audio::AudioEvent::State(live()));
+        view.open_panel();
+        let (_, layout) = draw(&view.view(), 400, render::audio_panel_surface_height(40));
+        let panel = layout.audio_panel.expect("panel");
+
+        // Whole-row targets route to their devices.
+        let (ox, oy, ow, oh) = panel.mute_output;
+        let (mx, my, mw, mh) = panel.mute_mic;
+        assert_eq!(
+            render::audio_panel_hit(&panel, ox + ow / 2.0, oy + oh / 2.0),
+            render::AudioPanelHit::MuteOutput
+        );
+        assert_eq!(
+            render::audio_panel_hit(&panel, mx + mw / 2.0, my + mh / 2.0),
+            render::AudioPanelHit::MuteMic
+        );
+        view.commands.push(audio::AudioCommand::ToggleMute(audio::Device::Output));
+        view.commands.push(audio::AudioCommand::ToggleMute(audio::Device::Mic));
+        assert_eq!(
+            view.commands[1..],
+            [
+                audio::AudioCommand::ToggleMute(audio::Device::Output),
+                audio::AudioCommand::ToggleMute(audio::Device::Mic)
+            ]
+        );
+
+        // The output dies mid-gesture: the snapshot cancels the pending drag...
+        view.drag = Some(0.4);
+        let mut gone = live();
+        gone.output = audio::DeviceState::default();
+        view.handle(1, audio::AudioEvent::State(gone));
+        assert_eq!(view.drag, None, "a killing snapshot cancels the drag");
+        // ...the press still lands (consumed) but can never become a write.
+        assert_eq!(
+            render::audio_panel_hit(&panel, panel.groove.0 + 4.0, panel.groove.1),
+            render::AudioPanelHit::Slider,
+            "the press is consumed"
+        );
+        assert_eq!(
+            audio_drag_commit(Some(0.4), &view.state.output),
+            None,
+            "never a retry"
+        );
+        // The drawn control is disabled, not invented: no value at all.
+        assert_eq!(
+            render::slider_display(view.state.output.available, view.state.output.volume, None),
+            (false, None)
+        );
+    }
+
+    // --- S3: reactive, no polling, resources on demand ---
+
+    #[test]
+    fn s3_the_pipeline_moves_only_on_events_and_loads_on_demand() {
+        let mut view = AudioView::enabled();
+        // Backend on, panel closed, no events: nothing is ever sent on a
+        // timer — the chips ride pulses alone.
+        assert!(view.commands.is_empty());
+        assert_eq!(view.state, audio::AudioState::default());
+
+        // Each open loads exactly once; opens are the only loads.
+        view.open_panel();
+        view.open_panel(); // in the real Shell a close happened in between
+        assert_eq!(
+            view.commands,
+            vec![
+                audio::AudioCommand::Refresh,
+                audio::AudioCommand::Refresh
+            ]
+        );
+
+        // Disable: the generation dies and stragglers land stale...
+        let dead = view.generation;
+        view.disable();
+        view.handle(dead, audio::AudioEvent::State(live()));
+        assert_eq!(view.state, audio::AudioState::default(), "straggler dropped");
+        // ...and after a re-enable only the new generation applies.
+        view.generation += 1;
+        view.handle(view.generation, audio::AudioEvent::State(live()));
+        assert_eq!(view.state, live());
+    }
+
+    // --- S5: default in new bars, opt-in for custom lists ---
+
+    #[test]
+    fn s5_the_default_composes_the_module_and_custom_lists_opt_in() {
+        // The embedded default slots the module: the sync gate wants the
+        // backend (the spawn arm), with no setup from the user. Its
+        // visible half is every draw above — draw() uses the default
+        // config and the chips appear.
+        assert!(default_bar_config().document.uses_kind(config::ModuleKind::Audio));
+
+        // A custom list without it opts OUT — the stop arm runs instead
+        // and the bar's own layout is untouched.
+        let without = eval_bar_config(
+            "[module.tray]\ntype = \"tray\"\n\n[[slot]]\nmodules = [\"tray\"]\n",
+        )
+        .expect("valid config");
+        assert!(!without.document.uses_kind(config::ModuleKind::Audio));
+
+        // One declaration + one slot entry opts IN, neighbors unmoved.
+        let with = eval_bar_config(
+            "[module.tray]\ntype = \"tray\"\n[module.audio]\ntype = \"audio\"\n\
+             [[slot]]\nmodules = [\"tray\", \"audio\"]\n",
+        )
+        .expect("valid config");
+        assert!(with.document.uses_kind(config::ModuleKind::Audio));
+    }
+
+    // --- R3-4 (pinned current behavior): disable leaves the panel open ---
+
+    #[test]
+    fn r34_disabling_the_module_resets_the_data_but_leaves_the_panel_open() {
+        // CURRENT BEHAVIOR (R3-4 follow-up, pinned not fixed): dropping
+        // the audio module while the panel is open resets everything the
+        // backend fed — and the panel itself stays open on the grown
+        // surface, now rendering the reset (unavailable) state.
+        let mut view = AudioView::enabled();
+        view.handle(1, audio::AudioEvent::State(live()));
+        view.open_panel();
+        assert!(view.panel_open);
+
+        view.disable(); // the sync gate's stop arm, mirrored
+        assert_eq!(view.state, audio::AudioState::default(), "device truth resets");
+        assert!(view.panel_open, "R3-4: the panel survives the disable");
+        assert_eq!(view.status, None, "transients die with the backend");
+        assert_eq!(view.drag, None);
+
+        // The model still maps — disabled controls, no invented values.
+        let model = view.view();
+        assert_eq!(
+            model.audio_panel,
+            Some(render::AudioPanelModel { slider_drag: None, status: None })
+        );
+        assert_eq!(
+            render::slider_display(model.audio.output.available, model.audio.output.volume, None),
+            (false, None)
+        );
+        let (_, layout) = draw(&model, 400, render::audio_panel_surface_height(40));
+        let panel = layout.audio_panel.expect("panel layout");
+        // A press still lands (consumed); a release cannot become a write.
+        let (gx, gy, gw, _) = panel.groove;
+        assert_eq!(
+            render::audio_panel_hit(&panel, gx + gw / 2.0, gy),
+            render::AudioPanelHit::Slider
+        );
+        assert_eq!(audio_drag_commit(Some(0.9), &view.state.output), None);
+        // In-flight snapshots of the dead generation cannot repopulate it.
+        view.handle(1, audio::AudioEvent::State(live()));
+        assert_eq!(view.state, audio::AudioState::default());
+    }
+}
+
