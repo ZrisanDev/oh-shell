@@ -21,18 +21,29 @@
 //! `paint_strip` for the paper, then [`paint_rail`] over it, and route
 //! pointers through [`RailLayout::hit_at`].
 //!
-//! Scope limits (S1/S2, T3): only the configured rail groups render — the
-//! reference's logo, dashboard button, layout switcher, rotated now-playing
-//! title and status/power pills are not module kinds in the config model
-//! (their panels belong to T5-T7). Workspaces render the slots the model
-//! actually carries (the reference's empty-workspace faint dots need a
-//! workspace count the model does not track); the now-playing gate matches
-//! the reference (visible only while a track plays), drawn as the note
-//! glyph.
+//! The rail's optional reference slots (T3 second slice) decorate the
+//! configured groups: the logo tops the first rendered group and the
+//! dashboard button, status pill and power button join the last one
+//! (the reference's bottom cluster). They are `[desktop.rail]` knobs, not
+//! module kinds — the module model stays untouched. The status pill only
+//! draws indicators backed by real shell state (today: the volume);
+//! network, bluetooth, battery and power-profile icons wait for that
+//! state to exist, and the layout chip is a configured label until real
+//! keyboard-layout state lands.
+//!
+//! Overflows compact deterministically (the reference clamps its own
+//! bar to 5..=10 workspaces): the rotated title shrinks toward a 48px
+//! floor, then hides, then the note goes with it; from there each pass
+//! drops one tray chip (one always stays) and re-offers the optional
+//! slots in order layout, dashboard, status — the logo yields only when
+//! nothing else is left, and the power button anchors the bottom.
+//! Content and hits therefore stay inside a 720p screen for every
+//! configured shape.
 #![allow(dead_code)] // consumed by tests now and the T4 Wayland mapping next
 
 use crate::audio::Device;
 use crate::config::{ModuleKind, Value};
+use crate::desktop::WORKSPACE_SLOTS_RANGE;
 use crate::icons;
 use crate::layout::Rect as LayoutRect;
 use crate::media::PlaybackStatus;
@@ -85,6 +96,23 @@ const DATE_DAY: f32 = 15.0;
 const DATE_MON: f32 = 13.0;
 /// The now-playing note glyph (`folder-music` stands in as a drawn note).
 const NOTE: f32 = 16.0;
+/// The logo slot's 22px icon.
+const LOGO: f32 = 22.0;
+/// The reference's `gap(14)` between the logo and the workspaces pill.
+const LOGO_GAP: f32 = 14.0;
+/// The rotated title's box: `width(150).height(20)` pre-rotation, drawn
+/// under the note with the column's `gap(8)`.
+const TITLE_SIZE: f32 = 13.0;
+const TITLE_W: f32 = 20.0;
+const TITLE_MAX: f32 = 150.0;
+const TITLE_MIN: f32 = 48.0;
+const TITLE_GAP: f32 = 8.0;
+/// The layout chip: `PILL_STYLE.height(30)` with `mono(13)` text.
+const LAYOUT_H: f32 = 30.0;
+/// The status pill's `padding(12, 0)`: one real icon tall (42px).
+const STATUS_PAD: f32 = 12.0;
+/// The layout chip's `mono(13)` code.
+const LAYOUT_TEXT: f32 = 13.0;
 
 /// Upstream text metrics: the line box is `size * 1.2` rounded (`metrics()`
 /// in crabshell-ui), at least a pixel.
@@ -139,15 +167,21 @@ fn sans_spec(config: &BarConfig, size: f32) -> TextSpec<'_> {
 
 /// What a click on a rail item means. T4 routes these to the same actions
 /// the horizontal bar routes (workspace focus, SNI activate, notification
-/// center, audio panel); `Clock` and `Media` stay reserved until their
-/// desktop panels land (T6).
+/// center, audio panel); the reserved targets stay no-ops until their
+/// desktop panels land: `Dashboard`/`Media`/`Clock` for T6, `Status` and
+/// `Session` for T7, `Layout` once compositor layout state exists. A
+/// workspace index beyond the model's length (a padded placeholder slot
+/// from `desktop.rail.min_workspaces`) means "focus that workspace
+/// number" — compositors create it on demand; T4 decides.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RailTarget {
-    /// Focus the workspace at this index of `BarModel::workspaces`.
+    /// Focus the workspace at this index of `BarModel::workspaces` (or,
+    /// past its end, the padded placeholder slot's workspace number).
     Workspace { index: usize },
     /// The stacked clock block (reserved; T6 decides the desktop action).
     Clock,
-    /// The now-playing note (reserved; T6's dashboard media tab).
+    /// The now-playing note + rotated title (reserved; T6's dashboard
+    /// media tab).
     Media,
     /// Toggle the notification center (the horizontal bell's action).
     Notifications,
@@ -155,6 +189,15 @@ pub enum RailTarget {
     Audio { device: Device },
     /// Activate the SNI item with this key.
     Tray { key: String },
+    /// The dashboard button (reserved; T6 opens the dashboard).
+    Dashboard,
+    /// The layout chip (reserved; switches the keyboard layout once the
+    /// shell tracks real layout state).
+    Layout,
+    /// The status pill (reserved; T7's control center).
+    Status,
+    /// The power button (reserved; T7's session panel).
+    Session,
 }
 
 /// One hit-testable rail region, in rail-local logical pixels
@@ -200,11 +243,28 @@ enum Block {
         minutes: Option<String>,
         date: Option<(String, String)>,
     },
-    Note(Rect),
+    /// The media column: the note on top and, while a title shows, the
+    /// rotated title's box with the raw track title (paint elides it).
+    Media {
+        rect: Rect,
+        title: Option<(Rect, String)>,
+    },
     Bell(Rect),
     Speaker(Rect),
     Mic(Rect),
     Tray(Rect, String),
+    /// The configured logo icon. The reference logo is not a button, so
+    /// this block carries no hit item.
+    Logo(Rect),
+    /// The layout chip: the configured code on the reference's 40x30 pill.
+    LayoutChip(Rect, String),
+    /// The dashboard button's calendar glyph.
+    Dashboard(Rect),
+    /// The status pill: only indicators backed by real shell state
+    /// (today: the volume) draw inside it.
+    Status(Rect),
+    /// The bottom power button — the compact ladder never yields it.
+    PowerButton(Rect),
 }
 
 impl Block {
@@ -212,7 +272,12 @@ impl Block {
         match self {
             Block::Workspaces { pill, .. } => *pill,
             Block::Clock { rect, .. }
-            | Block::Note(rect)
+            | Block::Media { rect, .. }
+            | Block::Logo(rect)
+            | Block::LayoutChip(rect, _)
+            | Block::Dashboard(rect)
+            | Block::Status(rect)
+            | Block::PowerButton(rect)
             | Block::Bell(rect)
             | Block::Speaker(rect)
             | Block::Mic(rect)
@@ -230,7 +295,15 @@ impl Block {
             Block::Clock { rect, hours, minutes, date } => {
                 Block::Clock { rect: map(rect), hours, minutes, date }
             }
-            Block::Note(rect) => Block::Note(map(rect)),
+            Block::Media { rect, title } => Block::Media {
+                rect: map(rect),
+                title: title.map(|(title_rect, text)| (map(title_rect), text)),
+            },
+            Block::Logo(rect) => Block::Logo(map(rect)),
+            Block::LayoutChip(rect, code) => Block::LayoutChip(map(rect), code),
+            Block::Dashboard(rect) => Block::Dashboard(map(rect)),
+            Block::Status(rect) => Block::Status(map(rect)),
+            Block::PowerButton(rect) => Block::PowerButton(map(rect)),
             Block::Bell(rect) => Block::Bell(map(rect)),
             Block::Speaker(rect) => Block::Speaker(map(rect)),
             Block::Mic(rect) => Block::Mic(map(rect)),
@@ -298,17 +371,81 @@ impl GroupPlan {
             self.items.push(item);
         }
     }
+
+    /// Tops the group with the configured logo: a 22px icon block plus the
+    /// reference's 14px gap ahead of whatever rendered first. The logo is
+    /// not a button, so no hit item moves with it.
+    fn prepend_logo(&mut self, rail_w: f32) {
+        let dy = LOGO + LOGO_GAP;
+        let mut blocks = Vec::with_capacity(self.blocks.len() + 1);
+        blocks.push(Block::Logo((0.0, 0.0, LOGO, LOGO)).centered(rail_w));
+        blocks.extend(self.blocks.drain(..).map(|block| block.offset_y(dy)));
+        self.blocks = blocks;
+        for item in &mut self.items {
+            item.rect = move_y(item.rect, dy);
+        }
+        self.height += dy;
+    }
 }
 
 fn move_x(rect: Rect, dx: f32) -> Rect {
     (rect.0 + dx, rect.1, rect.2, rect.3)
 }
 
-/// Lays the configured rail groups out for one screen height: groups stack
-/// top to bottom from the pad and the free height splits evenly between
-/// them (the reference's two equal Spacers, generalized to N groups).
-fn plan(config: &BarConfig, model: &BarModel, height: f32) -> (RailLayout, Vec<Block>) {
-    let rail_w = config.document.desktop.rail.width as f32;
+/// What the compact ladder may still yield. Everything starts at the
+/// configured shape and switches off one piece at a time, rebuilding and
+/// re-measuring after each yield.
+struct RailState {
+    /// The rotated title's box height while it shows (between
+    /// `TITLE_MIN` and `TITLE_MAX`).
+    title_h: f32,
+    title_shown: bool,
+    media_shown: bool,
+    /// Tray chips still rendered (`usize::MAX` = all of them).
+    tray_keep: usize,
+    layout_on: bool,
+    dashboard_on: bool,
+    status_on: bool,
+    logo_on: bool,
+}
+
+impl RailState {
+    fn of(config: &BarConfig) -> Self {
+        let rail = &config.document.desktop.rail;
+        Self {
+            title_h: TITLE_MAX,
+            title_shown: true,
+            media_shown: true,
+            tray_keep: usize::MAX,
+            layout_on: !rail.layout_code.is_empty(),
+            dashboard_on: rail.dashboard,
+            status_on: rail.status,
+            logo_on: !rail.logo.is_empty(),
+        }
+    }
+}
+
+/// The first playing track's title — the media module's real data.
+fn playing_title(model: &BarModel) -> Option<&str> {
+    model
+        .media
+        .iter()
+        .find(|player| {
+            player.status == PlaybackStatus::Playing && !player.track.title.is_empty()
+        })
+        .map(|player| player.track.title.as_str())
+}
+
+/// One configuration of the rail: every group's content at its own y
+/// origin 0, plus the total stacked height. The reference's fixed slots
+/// decorate the rendered groups — the logo tops the first one, the
+/// bottom cluster (layout, dashboard, status, power) joins the last one.
+fn build(
+    config: &BarConfig,
+    model: &BarModel,
+    rail_w: f32,
+    state: &RailState,
+) -> (Vec<GroupPlan>, f32) {
     let mut groups: Vec<GroupPlan> = Vec::new();
     for (group_index, group) in config.document.desktop.rail.groups.iter().enumerate() {
         let mut plan = GroupPlan::empty();
@@ -317,14 +454,20 @@ fn plan(config: &BarConfig, model: &BarModel, height: f32) -> (RailLayout, Vec<B
                 continue; // defensive: the parser rejects these for real
             };
             match decl.kind {
-                ModuleKind::Workspaces => workspaces(&mut plan, rail_w, group_index, module_id, model),
+                ModuleKind::Workspaces => {
+                    workspaces(&mut plan, rail_w, group_index, module_id, model, config);
+                }
                 ModuleKind::Clock => clock(&mut plan, rail_w, group_index, module_id, model),
-                ModuleKind::Media => note(&mut plan, rail_w, group_index, module_id, model),
+                ModuleKind::Media => {
+                    media(&mut plan, rail_w, group_index, module_id, model, state);
+                }
                 ModuleKind::Notifications => {
                     chip(&mut plan, rail_w, group_index, module_id, RailTarget::Notifications, Block::Bell);
                 }
                 ModuleKind::Audio => audio(&mut plan, rail_w, group_index, module_id),
-                ModuleKind::Tray => tray(&mut plan, rail_w, group_index, module_id, model),
+                ModuleKind::Tray => {
+                    tray(&mut plan, rail_w, group_index, module_id, model, state.tray_keep);
+                }
                 // The reference bar has no focused-app slot; a configured
                 // one contributes nothing to the rail.
                 ModuleKind::FocusedApp => {}
@@ -333,12 +476,158 @@ fn plan(config: &BarConfig, model: &BarModel, height: f32) -> (RailLayout, Vec<B
         groups.push(plan);
     }
 
+    if state.logo_on {
+        if let Some(first) = groups.iter_mut().find(|group| group.height > 0.0) {
+            first.prepend_logo(rail_w);
+        }
+    }
+    if let Some(last) = groups.iter().rposition(|group| group.height > 0.0) {
+        let cluster = &mut groups[last];
+        if state.layout_on {
+            layout_chip(cluster, rail_w, last, "layout", &config.document.desktop.rail.layout_code);
+        }
+        if state.dashboard_on {
+            chip(cluster, rail_w, last, "dashboard", RailTarget::Dashboard, Block::Dashboard);
+        }
+        if state.status_on {
+            status(cluster, rail_w, last, "status");
+        }
+        if config.document.desktop.rail.power {
+            power(cluster, rail_w, last, "power");
+        }
+    }
+
     let content: f32 = groups.iter().map(|group| group.height).sum();
+    (groups, content)
+}
+
+/// Rebuilds `groups`/`content` for a mutated ladder state.
+fn rebuild(
+    config: &BarConfig,
+    model: &BarModel,
+    rail_w: f32,
+    state: &RailState,
+    groups: &mut Vec<GroupPlan>,
+    content: &mut f32,
+) {
+    let (next, next_content) = build(config, model, rail_w, state);
+    *groups = next;
+    *content = next_content;
+}
+
+/// The deterministic overflow ladder. The media column gives up its
+/// rotated title gracefully (shrink toward the 48px floor, hide the
+/// title, hide the note); after that each pass drops one tray chip —
+/// one always stays — and re-offers the optional slots in order
+/// layout, dashboard, status; the logo yields only when nothing else is
+/// left, and the power button never does. Every yield stops as soon as
+/// the content fits the screen's pads again with a module gap to spare
+/// between the rendered groups.
+fn compact(
+    config: &BarConfig,
+    model: &BarModel,
+    rail_w: f32,
+    state: &mut RailState,
+    groups: &mut Vec<GroupPlan>,
+    content: &mut f32,
+    budget: f32,
+) {
+    // The ladder's target keeps one module gap of separation between the
+    // rendered groups, so a compacted rail never fuses its sections.
+    let fits = |groups: &[GroupPlan], content: f32| {
+        let placed = groups.iter().filter(|group| group.height > 0.0).count();
+        let reserve = if placed > 1 { (placed - 1) as f32 * MODULE_GAP } else { 0.0 };
+        content <= budget - reserve
+    };
+
+    // Phase A: the media column, gently.
+    if state.media_shown && playing_title(model).is_some() {
+        if state.title_shown {
+            let shed = *content - budget;
+            state.title_h = (TITLE_MAX - shed).max(TITLE_MIN);
+            rebuild(config, model, rail_w, state, groups, content);
+            if fits(groups, *content) {
+                return;
+            }
+            state.title_shown = false;
+            rebuild(config, model, rail_w, state, groups, content);
+        }
+        if fits(groups, *content) {
+            return;
+        }
+        state.media_shown = false;
+        rebuild(config, model, rail_w, state, groups, content);
+        if fits(groups, *content) {
+            return;
+        }
+    }
+
+    // Phase B: one chip and one slot per pass.
+    loop {
+        let mut yielded = false;
+        let rendered = model.tray.len().min(state.tray_keep);
+        if rendered > 1 {
+            state.tray_keep = rendered - 1;
+            rebuild(config, model, rail_w, state, groups, content);
+            yielded = true;
+            if fits(groups, *content) {
+                return;
+            }
+        }
+        if state.layout_on {
+            state.layout_on = false;
+            rebuild(config, model, rail_w, state, groups, content);
+            yielded = true;
+            if fits(groups, *content) {
+                return;
+            }
+        }
+        if state.dashboard_on {
+            state.dashboard_on = false;
+            rebuild(config, model, rail_w, state, groups, content);
+            yielded = true;
+            if fits(groups, *content) {
+                return;
+            }
+        }
+        if state.status_on {
+            state.status_on = false;
+            rebuild(config, model, rail_w, state, groups, content);
+            yielded = true;
+            if fits(groups, *content) {
+                return;
+            }
+        }
+        if !yielded {
+            break;
+        }
+    }
+
+    // Phase C: the logo is the last optional piece; the power button
+    // anchors the bottom and never yields.
+    if state.logo_on {
+        state.logo_on = false;
+        rebuild(config, model, rail_w, state, groups, content);
+    }
+}
+
+/// Lays the configured rail groups out for one screen height: groups stack
+/// top to bottom from the pad and the free height splits evenly between
+/// them (the reference's two equal Spacers, generalized to N groups).
+fn plan(config: &BarConfig, model: &BarModel, height: f32) -> (RailLayout, Vec<Block>) {
+    let rail_w = config.document.desktop.rail.width as f32;
+    let budget = height - 2.0 * RAIL_PAD;
+    let mut state = RailState::of(config);
+    let (mut groups, mut content) = build(config, model, rail_w, &state);
+    if content > budget {
+        compact(config, model, rail_w, &mut state, &mut groups, &mut content, budget);
+    }
+
     // Invisible (empty) groups never consume a spacer slot: the gaps go
     // between the groups that actually rendered something.
     let placed = groups.iter().filter(|group| group.height > 0.0).count();
     let gap = if placed > 1 {
-        ((height - 2.0 * RAIL_PAD - content) / (placed - 1) as f32).max(0.0)
+        ((budget - content) / (placed - 1) as f32).max(0.0)
     } else {
         0.0
     };
@@ -361,17 +650,30 @@ fn plan(config: &BarConfig, model: &BarModel, height: f32) -> (RailLayout, Vec<B
     (layout, blocks)
 }
 
-fn workspaces(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, model: &BarModel) {
+fn workspaces(
+    plan: &mut GroupPlan,
+    rail_w: f32,
+    group: usize,
+    module: &str,
+    model: &BarModel,
+    config: &BarConfig,
+) {
     let count = model.workspaces.len();
     if count == 0 {
         return;
     }
-    let pill_h = 2.0 * PILL_PAD + count as f32 * SLOT + (count - 1) as f32 * WS_GAP;
+    // The reference clamps its own bar to 5..=10 workspaces: model state
+    // renders first, then faint placeholder dots pad to the configured
+    // minimum, never past the 10-slot clamp.
+    let visible = count
+        .max(config.document.desktop.rail.min_workspaces as usize)
+        .min(WORKSPACE_SLOTS_RANGE.1 as usize);
+    let pill_h = 2.0 * PILL_PAD + visible as f32 * SLOT + (visible - 1) as f32 * WS_GAP;
     let pill = (0.0, 0.0, PILL_W, pill_h);
     let slot_x = cx_in(rail_w, PILL_W) + PILL_PAD;
-    let mut slots = Vec::with_capacity(count);
-    let mut items = Vec::with_capacity(count);
-    for index in 0..count {
+    let mut slots = Vec::with_capacity(visible);
+    let mut items = Vec::with_capacity(visible);
+    for index in 0..visible {
         let y = PILL_PAD + index as f32 * (SLOT + WS_GAP);
         let rect = (slot_x, y, SLOT, SLOT);
         slots.push((PILL_PAD, y, SLOT, SLOT));
@@ -379,6 +681,8 @@ fn workspaces(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, mod
             rect,
             group,
             module: module.to_string(),
+            // Padded placeholder slots hit as "focus that workspace
+            // number" — compositors create it on demand; T4 decides.
             target: RailTarget::Workspace { index },
         });
     }
@@ -415,17 +719,41 @@ fn clock(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, model: &
     );
 }
 
-fn note(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, model: &BarModel) {
+fn media(
+    plan: &mut GroupPlan,
+    rail_w: f32,
+    group: usize,
+    module: &str,
+    model: &BarModel,
+    state: &RailState,
+) {
     // The reference's visible gate: only while a track actually plays.
-    let playing = model.media.iter().any(|player| {
-        player.status == PlaybackStatus::Playing && !player.track.title.is_empty()
-    });
-    if !playing {
+    let Some(raw) = playing_title(model) else {
+        return;
+    };
+    if !state.media_shown {
         return;
     }
-    let rect = (cx_in(rail_w, NOTE), 0.0, NOTE, NOTE);
+    // The note on top and, while the title shows, the rotated title's
+    // box under it (the whole column is the Media hit). The raw title
+    // rides in the block; paint elides it to the box.
+    let (column_h, title) = if state.title_shown {
+        (
+            NOTE + TITLE_GAP + state.title_h,
+            Some(((0.0, NOTE + TITLE_GAP, TITLE_W, state.title_h), raw.to_string())),
+        )
+    } else {
+        (NOTE, None)
+    };
+    let rect = (cx_in(rail_w, TITLE_W), 0.0, TITLE_W, column_h);
     let item = RailItem { rect, group, module: module.to_string(), target: RailTarget::Media };
-    plan.push_module(rail_w, group, module, vec![Block::Note((0.0, 0.0, NOTE, NOTE))], vec![item]);
+    plan.push_module(
+        rail_w,
+        group,
+        module,
+        vec![Block::Media { rect: (0.0, 0.0, TITLE_W, column_h), title }],
+        vec![item],
+    );
 }
 
 fn chip(
@@ -471,11 +799,18 @@ fn audio(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str) {
     );
 }
 
-fn tray(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, model: &BarModel) {
+fn tray(
+    plan: &mut GroupPlan,
+    rail_w: f32,
+    group: usize,
+    module: &str,
+    model: &BarModel,
+    keep: usize,
+) {
     let x = cx_in(rail_w, CHIP);
     let mut blocks = Vec::new();
     let mut items = Vec::new();
-    for chip_model in &model.tray {
+    for chip_model in model.tray.iter().take(keep) {
         let index = items.len() as f32;
         let rect = (x, index * (CHIP + CHIP_GAP), CHIP, CHIP);
         blocks.push(Block::Tray((0.0, index * (CHIP + CHIP_GAP), CHIP, CHIP), chip_model.key.clone()));
@@ -489,6 +824,48 @@ fn tray(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, model: &B
     if !blocks.is_empty() {
         plan.push_module(rail_w, group, module, blocks, items);
     }
+}
+
+/// The keyboard-layout chip: the reference's `PILL_STYLE.height(30)` pill
+/// carrying the configured code (the shell tracks no layout state yet).
+fn layout_chip(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, code: &str) {
+    let rect = (cx_in(rail_w, PILL_W), 0.0, PILL_W, LAYOUT_H);
+    let item = RailItem { rect, group, module: module.to_string(), target: RailTarget::Layout };
+    plan.push_module(
+        rail_w,
+        group,
+        module,
+        vec![Block::LayoutChip((0.0, 0.0, PILL_W, LAYOUT_H), code.to_string())],
+        vec![item],
+    );
+}
+
+/// The status pill: `padding(12, 0)` around one real indicator icon (42px).
+fn status(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str) {
+    let height = 2.0 * STATUS_PAD + ICON;
+    let rect = (cx_in(rail_w, PILL_W), 0.0, PILL_W, height);
+    let item = RailItem { rect, group, module: module.to_string(), target: RailTarget::Status };
+    plan.push_module(
+        rail_w,
+        group,
+        module,
+        vec![Block::Status((0.0, 0.0, PILL_W, height))],
+        vec![item],
+    );
+}
+
+/// The bottom power button: a 40x40 pill like the reference's session
+/// button. The compact ladder never yields it.
+fn power(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str) {
+    let rect = (cx_in(rail_w, PILL_W), 0.0, PILL_W, PILL_W);
+    let item = RailItem { rect, group, module: module.to_string(), target: RailTarget::Session };
+    plan.push_module(
+        rail_w,
+        group,
+        module,
+        vec![Block::PowerButton((0.0, 0.0, PILL_W, PILL_W))],
+        vec![item],
+    );
 }
 
 // --- public API ----------------------------------------------------------
@@ -540,11 +917,13 @@ fn draw_block(
             let (x, y, w, h) = *pill;
             fill_rounded(pixmap, x * s, y * s, w * s, h * s, PILL_RADIUS * s, rgba(palette.pill));
             for (index, slot) in slots.iter().enumerate() {
-                let Some(chip_model) = model.workspaces.get(index) else {
-                    continue;
-                };
                 let cx = (slot.0 + SLOT / 2.0) * s;
                 let cy = (slot.1 + SLOT / 2.0) * s;
+                let Some(chip_model) = model.workspaces.get(index) else {
+                    // A padded placeholder slot: the faint token's dot.
+                    fill_circle(pixmap, cx, cy, DOT * s, rgba(palette.faint));
+                    continue;
+                };
                 if chip_model.focused {
                     // The reference's cinnabar disc with a light face dot.
                     fill_circle(pixmap, cx, cy, SLOT / 2.0 * s, rgba(theme.accent));
@@ -598,12 +977,12 @@ fn draw_block(
                 );
             }
         }
-        Block::Note(rect) => {
-            // An eighth note: head, stem, flag — accent ink.
+        Block::Media { rect, title } => {
+            // An eighth note in the column's top box: head, stem, flag —
+            // accent ink (the reference's folder-music stand-in).
             let color = rgba(theme.accent);
-            let (x, y, w, h) = *rect;
-            let cx = (x + w / 2.0) * s;
-            let cy = (y + h / 2.0) * s;
+            let cx = (rect.0 + rect.2 / 2.0) * s;
+            let cy = (rect.1 + NOTE / 2.0) * s;
             fill_circle(pixmap, cx - 2.2 * s, cy + 4.2 * s, 2.8 * s, color);
             stroke_polyline(
                 pixmap,
@@ -617,6 +996,9 @@ fn draw_block(
                 1.6 * s,
                 color,
             );
+            if let Some((title_rect, raw)) = title {
+                draw_rotated_title(pixmap, engine, config, s, *title_rect, raw);
+            }
         }
         Block::Bell(rect) => {
             let (x, y, w, h) = *rect;
@@ -680,6 +1062,121 @@ fn draw_block(
                 s,
             );
         }
+        Block::Logo(rect) => {
+            // The reference logo: a theme icon at 22px. An unresolved name
+            // stays blank instead of inventing a glyph.
+            let name = config.document.desktop.rail.logo.as_str();
+            if name.is_empty() {
+                return;
+            }
+            let size = (LOGO * s).round().max(1.0) as u32;
+            if let Some(icon) = icons::resolve(&[], name, size) {
+                draw_icon(pixmap, &icon, LayoutRect::new(rect.0, rect.1, LOGO, LOGO), s);
+            }
+        }
+        Block::LayoutChip(rect, code) => {
+            let (x, y, w, h) = *rect;
+            fill_rounded(
+                pixmap,
+                x * s,
+                y * s,
+                w * s,
+                h * s,
+                (PILL_RADIUS * s).min(h * s / 2.0),
+                rgba(palette.pill),
+            );
+            let spec = mono_spec(config, LAYOUT_TEXT);
+            draw_centered(
+                pixmap,
+                engine,
+                code,
+                x,
+                y + (h - spec.line_height) / 2.0,
+                w,
+                &spec,
+                s,
+                rgba(theme.fg),
+            );
+        }
+        Block::Dashboard(rect) => {
+            // A hand-drawn calendar (the reference's x-office-calendar
+            // glyph): body, binding rings and a date divider, in ink.
+            let color = rgba(theme.fg);
+            let (cx, cy) = chip_center(*rect, s);
+            stroke_polyline(
+                pixmap,
+                &[
+                    (cx - 8.0 * s, cy - 5.0 * s),
+                    (cx + 8.0 * s, cy - 5.0 * s),
+                    (cx + 8.0 * s, cy + 7.0 * s),
+                    (cx - 8.0 * s, cy + 7.0 * s),
+                    (cx - 8.0 * s, cy - 5.0 * s),
+                ],
+                1.6 * s,
+                color,
+            );
+            stroke_polyline(
+                pixmap,
+                &[(cx - 4.0 * s, cy - 8.0 * s), (cx - 4.0 * s, cy - 3.0 * s)],
+                1.6 * s,
+                color,
+            );
+            stroke_polyline(
+                pixmap,
+                &[(cx + 4.0 * s, cy - 8.0 * s), (cx + 4.0 * s, cy - 3.0 * s)],
+                1.6 * s,
+                color,
+            );
+            stroke_polyline(
+                pixmap,
+                &[(cx - 8.0 * s, cy - 1.0 * s), (cx + 8.0 * s, cy - 1.0 * s)],
+                1.6 * s,
+                color,
+            );
+        }
+        Block::Status(rect) => {
+            // The reference's status pill: a pill-colored surface carrying
+            // the indicators backed by real shell state — today, the volume.
+            let (x, y, w, h) = *rect;
+            fill_rounded(
+                pixmap,
+                x * s,
+                y * s,
+                w * s,
+                h * s,
+                (PILL_RADIUS * s).min(h * s / 2.0),
+                rgba(palette.pill),
+            );
+            let device = &model.audio.output;
+            let color = if device.available { rgba(theme.fg) } else { dimmed(theme.fg) };
+            draw_speaker_icon(
+                pixmap,
+                (x + w / 2.0) * s,
+                (y + h / 2.0) * s,
+                s,
+                color,
+                device.volume,
+                device.muted,
+            );
+        }
+        Block::PowerButton(rect) => {
+            // The session anchor: a pill with the shutdown glyph in accent
+            // ink — an open ring and its stem.
+            let (x, y, w, h) = *rect;
+            fill_rounded(
+                pixmap,
+                x * s,
+                y * s,
+                w * s,
+                h * s,
+                (PILL_RADIUS * s).min(h * s / 2.0),
+                rgba(palette.pill),
+            );
+            let color = rgba(theme.accent);
+            let (cx, cy) = chip_center(*rect, s);
+            stroke_arc(pixmap, cx, cy + 1.5 * s, 7.0 * s, -35.0, 215.0, 2.4 * s, color);
+            stroke_polyline(pixmap, &[(cx, cy - 8.5 * s), (cx, cy - 1.5 * s)], 2.4 * s, color);
+        }
     }
 }
 
@@ -705,9 +1202,99 @@ fn draw_centered(
     engine.draw_text(pixmap, text, tx, y * s, *spec, s, color);
 }
 
+/// Elides `text` with a trailing ellipsis until it measures within `max`
+/// at `scale` (the rotated title's `Elide::End`). Text that already fits
+/// comes back untouched.
+fn fit_title(engine: &mut TextEngine, text: &str, spec: TextSpec, scale: f32, max: f32) -> String {
+    if engine.measure(text, spec, scale) <= max {
+        return text.to_string();
+    }
+    // A two-pixel margin keeps the ellipsis inside the box.
+    let limit = (max - 2.0).max(1.0);
+    let chars: Vec<char> = text.chars().collect();
+    // Longest prefix that still leaves the ellipsis replacing something.
+    let mut lo = 0usize;
+    let mut hi = chars.len().saturating_sub(2);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+        if engine.measure(&candidate, spec, scale) <= limit {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut fitted: String = chars[..lo].iter().collect();
+    fitted.push('…');
+    fitted
+}
+
+/// Draws the playing title reading downward (the reference's
+/// `rotate_layout(Quarter::Clockwise)`): the line renders into a scratch
+/// pixmap and lands rotated 90° clockwise, top-aligned in its box.
+fn draw_rotated_title(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    config: &BarConfig,
+    s: f32,
+    rect: Rect,
+    text: &str,
+) {
+    let spec = sans_spec(config, TITLE_SIZE);
+    let fitted = fit_title(engine, text, spec, s, rect.3);
+    if fitted.is_empty() {
+        return;
+    }
+    let w = engine.measure(&fitted, spec, s).ceil().max(1.0) as u32;
+    let h = (spec.line_height * s).ceil().max(1.0) as u32;
+    let Some(mut scratch) = tiny_skia::Pixmap::new(w, h) else {
+        return;
+    };
+    engine.draw_text(&mut scratch, &fitted, 0.0, 0.0, spec, s, rgba(config.theme.muted));
+    // The line's height becomes the column: center the line box in the
+    // 20px column, top-aligned so the title starts at the box's top.
+    let dx = ((rect.0 + (rect.2 - spec.line_height * s) / 2.0) * s).round() as i32;
+    let dy = (rect.1 * s).round() as i32;
+    blit_rotated_cw(pixmap, &scratch, dx, dy);
+}
+
+/// Alpha-over blits `src` into `dst` at (`dx`, `dy`), rotated 90°
+/// clockwise: source pixel (x, y) lands at (dx + h - 1 - y, dy + x), so
+/// the line's start reads from the top down. Both pixmaps hold
+/// premultiplied RGBA, the standard over operator per channel.
+fn blit_rotated_cw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32, dy: i32) {
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let source = src.data();
+    let target = dst.data_mut();
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let so = ((sy * sw + sx) * 4) as usize;
+            let alpha = source[so + 3] as u32;
+            if alpha == 0 {
+                continue;
+            }
+            let px = dx + (sh - 1 - sy);
+            let py = dy + sx;
+            if px < 0 || py < 0 || px >= dw || py >= dh {
+                continue;
+            }
+            let to = ((py * dw + px) * 4) as usize;
+            let inv = 255 - alpha;
+            for channel in 0..3 {
+                let under = target[to + channel] as u32;
+                let blended = source[so + channel] as u32 + (under * inv + 127) / 255;
+                target[to + channel] = blended.min(255) as u8;
+            }
+            let under_alpha = target[to + 3] as u32;
+            target[to + 3] = (alpha + (under_alpha * inv + 127) / 255).min(255) as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{layout_rail, paint_rail, rgba, RailItem, RailLayout, RailTarget};
+    use super::{fit_title, layout_rail, paint_rail, plan, rgba, sans_spec, Block, RailItem, RailLayout, RailTarget, TITLE_SIZE};
     use crate::audio::{AudioState, DeviceState};
     use crate::desktop::profile;
     use crate::icons::IconPixmap;
@@ -715,8 +1302,10 @@ mod tests {
     use crate::render::{BarModel, Rect};
 
     // Reference measurements (pinned bar.rs @ 5bed682, verified against
-    // preview.jpg): rail 60, pill 40 wide, slots 28 at a 31 pitch, clock
-    // icon 18 + 4 pad, digit lines 19 with gap 2, date lines 18/16.
+    // preview.jpg): rail 60, pill 40 wide, slots 28 at a 31 pitch, logo 22
+    // over a 14 gap, clock icon 18 + 4 pad, digit lines 19 with gap 2,
+    // date lines 18/16, title box 20 wide and up to 150 tall, status pill
+    // 40x42, power button 40x40.
     const RAIL_W: f32 = 60.0;
     const PAD: f32 = 14.0;
     const PILL_W: f32 = 40.0;
@@ -819,6 +1408,48 @@ mod tests {
         item(layout, module, index).rect
     }
 
+    /// The preset document with every optional slot switched off: the
+    /// compatibility shape (existing groups and module geometry only).
+    fn bare_config() -> crate::render::BarConfig {
+        let mut doc = profile::document().expect("the Ink preset parses");
+        doc.desktop.rail.logo.clear();
+        doc.desktop.rail.dashboard = false;
+        doc.desktop.rail.layout_code.clear();
+        doc.desktop.rail.status = false;
+        doc.desktop.rail.power = false;
+        doc.desktop.rail.min_workspaces = 0;
+        crate::render::BarConfig::new(doc).expect("resolves")
+    }
+
+    fn blocks_of(config: &crate::render::BarConfig, model: &BarModel, height: f32) -> Vec<Block> {
+        plan(config, model, height).1
+    }
+
+    fn ws_model(count: usize) -> BarModel {
+        let mut model = quiet_model();
+        model.workspaces = (0..count)
+            .map(|index| crate::render::WsChip {
+                label: format!("{}", index + 1),
+                focused: index == 0,
+                urgent: false,
+            })
+            .collect();
+        model
+    }
+
+    fn tray_model(count: usize) -> BarModel {
+        let mut model = quiet_model();
+        model.workspaces = ws_model(5).workspaces;
+        model.tray = (0..count)
+            .map(|index| crate::render::TrayChip {
+                key: format!("t{index}"),
+                icon_pixmaps: Vec::new(),
+                icon_name: "network-wireless-symbolic".into(),
+            })
+            .collect();
+        model
+    }
+
     // -------------------------------------------------------------------
     // Layout: reference geometry, heights and the space-between groups
     // -------------------------------------------------------------------
@@ -831,18 +1462,33 @@ mod tests {
         assert_eq!(layout.width, RAIL_W);
         assert_eq!(layout.height, 1080.0);
 
-        // Group heights: pill 164 (5 slots); clock group 130 (block 102
-        // + 12 + the playing note 16); system 128 (bell 24 + 12 + audio
-        // pair 56 + 12 + tray 24). Fixed = 28 pads + 422 content; the two
-        // inter-group gaps split the free 630 evenly (the reference's two
-        // equal Spacers).
-        let gap = (1080.0 - 28.0 - 164.0 - 130.0 - 128.0) / 2.0;
-        assert_eq!(gap, 315.0);
+        // Group heights: workspaces 200 (logo 22 + gap 14 + pill 164);
+        // clock 288 (block 102 + 12 + the media column: note 16 + gap 8
+        // + the 150px rotated title); system 270 (bell 24 + 12 + audio
+        // pair 56 + 12 + tray 24 + 12 + dashboard 24 + 12 + status pill
+        // 42 + 12 + power 40). Fixed = 28 pads + 758 content; the two
+        // inter-group gaps split the free 294 evenly.
+        let gap = (1080.0 - 28.0 - 200.0 - 288.0 - 270.0) / 2.0;
+        assert_eq!(gap, 147.0);
+
+        // The logo tops the rail: a 22px block, no hit item (the
+        // reference logo is not a button).
+        let blocks = blocks_of(&config, &model, 1080.0);
+        let logo = blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Logo(rect) => Some(*rect),
+                _ => None,
+            })
+            .expect("the logo block renders");
+        assert_eq!(logo, (19.0, 14.0, 22.0, 22.0));
+        assert!(!layout.items.iter().any(|item| item.module == "logo"));
 
         // Workspaces pill: five 28px slots at a 31 pitch inside a pill
-        // that is pill-x + 6 at the left. Item 0 is the first slot.
+        // that is pill-x + 6 at the left, below the logo block. Item 0 is
+        // the first slot.
         let slot0 = rect_of(&layout, "workspaces", 0);
-        assert_eq!(slot0, (16.0, 20.0, SLOT, SLOT));
+        assert_eq!(slot0, (16.0, 56.0, SLOT, SLOT));
         assert_eq!(
             layout.items.iter().filter(|item| item.module == "workspaces").count(),
             5,
@@ -853,7 +1499,7 @@ mod tests {
             let slot = item(&layout, "workspaces", index);
             assert_eq!(
                 slot.rect,
-                (16.0, 20.0 + SLOT * index as f32 + 3.0 * index as f32, SLOT, SLOT),
+                (16.0, 56.0 + SLOT * index as f32 + 3.0 * index as f32, SLOT, SLOT),
                 "slot {index}"
             );
             assert_eq!(slot.target, RailTarget::Workspace { index }, "slot {index}");
@@ -862,19 +1508,30 @@ mod tests {
 
         // Clock block below the first gap, 40 wide.
         let clock = rect_of(&layout, "clock", 0);
-        assert_eq!(clock, (10.0, 14.0 + 164.0 + gap, PILL_W, 102.0));
+        assert_eq!(clock, (10.0, 14.0 + 200.0 + gap, PILL_W, 102.0));
 
         assert_eq!(item(&layout, "clock", 0).group, 1);
         assert_eq!(item(&layout, "clock", 0).target, RailTarget::Clock);
-        // The playing note rides in the clock group, 12 under the block.
-        let note = rect_of(&layout, "media", 0);
-        assert_eq!(note, (22.0, clock.1 + 102.0 + 12.0, 16.0, 16.0));
+        // The playing column rides in the clock group, 12 under the
+        // block: the note on top and the rotated title box under it (the
+        // whole column is the Media hit).
+        let media = rect_of(&layout, "media", 0);
+        assert_eq!(media, (20.0, clock.1 + 102.0 + 12.0, 20.0, 174.0));
         assert_eq!(item(&layout, "media", 0).group, 1);
+        let title = blocks.iter().find_map(|block| match block {
+            Block::Media { title, .. } => title.clone(),
+            _ => None,
+        });
+        let (title_rect, title_text) = title.expect("the playing title renders");
+        assert_eq!(title_rect, (20.0, media.1 + 24.0, 20.0, 150.0));
+        assert_eq!(title_text, "Ink");
 
-        // System: bell, speaker, mic, tray chip (24px chips, 12 between
-        // modules, 8 inside the audio pair), ending at the bottom pad.
+        // System: bell, speaker, mic, tray chip, then the reference's
+        // bottom slots (dashboard, status pill, power) — 24px chips, 12
+        // between modules, 8 inside the audio pair — ending at the
+        // bottom pad.
         let bell = rect_of(&layout, "notifications", 0);
-        assert_eq!(bell, (18.0, clock.1 + 130.0 + gap, CHIP, CHIP));
+        assert_eq!(bell, (18.0, clock.1 + 288.0 + gap, CHIP, CHIP));
         let speaker = rect_of(&layout, "audio", 0);
         assert_eq!(speaker, (18.0, bell.1 + 24.0 + 12.0, CHIP, CHIP));
         let mic = rect_of(&layout, "audio", 1);
@@ -888,39 +1545,97 @@ mod tests {
             item(&layout, "audio", 1).target,
             RailTarget::Audio { device: crate::audio::Device::Mic }
         );
-        // The tray chip follows the mic.
+        // The tray chip, then the dashboard button, the status pill and
+        // the power button (the reference's bottom cluster order).
         let tray = rect_of(&layout, "tray", 0);
         assert_eq!(tray, (18.0, mic.1 + 24.0 + 12.0, CHIP, CHIP));
         assert_eq!(item(&layout, "tray", 0).target, RailTarget::Tray { key: "nm-applet".into() });
+        let dashboard = rect_of(&layout, "dashboard", 0);
+        assert_eq!(dashboard, (18.0, tray.1 + 24.0 + 12.0, CHIP, CHIP));
+        assert_eq!(item(&layout, "dashboard", 0).target, RailTarget::Dashboard);
+        let status = rect_of(&layout, "status", 0);
+        assert_eq!(status, (10.0, dashboard.1 + 24.0 + 12.0, 40.0, 42.0));
+        assert_eq!(item(&layout, "status", 0).target, RailTarget::Status);
+        let power = rect_of(&layout, "power", 0);
+        assert_eq!(power, (10.0, status.1 + 42.0 + 12.0, 40.0, 40.0));
+        assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
         // The whole rail ends exactly at the bottom pad.
         let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
         assert_eq!(bottom, 1080.0 - PAD);
     }
 
     #[test]
+    fn legacy_geometry_without_optional_slots() {
+        // Existing groups and modules keep their slice-1 shape when the
+        // new slots are off; the media column's rotated title is the
+        // module's own reference behavior.
+        let config = bare_config();
+        let model = full_model();
+        let layout = layout_rail(&config, &model, 1080.0);
+        assert_eq!(rect_of(&layout, "workspaces", 0), (16.0, 20.0, 28.0, 28.0));
+        let clock = rect_of(&layout, "clock", 0);
+        // Groups: pill 164; clock 102 + 12 + media column 174; system 128.
+        let gap = (1080.0 - 28.0 - 164.0 - 288.0 - 128.0) / 2.0;
+        assert_eq!(clock, (10.0, 14.0 + 164.0 + gap, 40.0, 102.0));
+        assert_eq!(gap, 236.0);
+        assert_eq!(rect_of(&layout, "media", 0), (20.0, clock.1 + 114.0, 20.0, 174.0));
+        let bell = rect_of(&layout, "notifications", 0);
+        assert_eq!(bell, (18.0, clock.1 + 288.0 + gap, 24.0, 24.0));
+        assert_eq!(rect_of(&layout, "tray", 0), (18.0, 1042.0, 24.0, 24.0));
+        // No reference slots: no dashboard/status/power items, no logo.
+        for absent in ["dashboard", "status", "power", "layout"] {
+            assert!(
+                !layout.items.iter().any(|item| item.module == absent),
+                "{absent} renders while the slot is off"
+            );
+        }
+        assert!(blocks_of(&config, &model, 1080.0)
+            .iter()
+            .all(|block| !matches!(block, Block::Logo(_) | Block::PowerButton(_))));
+    }
+
+    #[test]
+    fn the_layout_chip_renders_only_when_configured() {
+        // No layout state is tracked yet: the chip is a configured label,
+        // never invented. Off = nothing; on = a 40x30 pill with the code.
+        let config = config();
+        let layout = layout_rail(&config, &quiet_model(), 1080.0);
+        assert!(!layout.items.iter().any(|item| item.module == "layout"));
+
+        let mut doc = profile::document().expect("preset parses");
+        doc.desktop.rail.layout_code = "us".into();
+        let config = crate::render::BarConfig::new(doc).expect("resolves");
+        let layout = layout_rail(&config, &quiet_model(), 1080.0);
+        // The chip follows the audio pair in the bottom cluster: a 40x30
+        // pill, hit target reserved for T4/T5 layout switching.
+        let bell = rect_of(&layout, "notifications", 0);
+        let chip = rect_of(&layout, "layout", 0);
+        assert_eq!(chip, (10.0, bell.1 + 24.0 + 12.0 + 56.0 + 12.0, 40.0, 30.0));
+        assert_eq!(item(&layout, "layout", 0).target, RailTarget::Layout);
+    }
+
+    #[test]
     fn heights_720_800_1080_keep_space_between() {
         let config = config();
         let model = quiet_model();
-        // quiet_model: no tray, no note → system = bell + speaker + mic.
+        // quiet_model: no tray, no note → system = bell + speaker + mic
+        // + dashboard + status pill + power.
         for height in [720.0, 800.0, 1080.0] {
             let layout = layout_rail(&config, &model, height);
             let groups = |module: &str| rect_of(&layout, module, 0).1;
             // The workspaces item is the first slot: the pill starts one
-            // pill-pad above it.
+            // pill-pad above it and the logo (22 + 14 gap) tops the
+            // group.
             let pill_y = groups("workspaces") - 6.0;
             let clock_y = groups("clock");
             let bell_y = groups("notifications");
-            let bell_h = rect_of(&layout, "notifications", 0).3;
-            let sys_h = bell_y + bell_h + 12.0 + 24.0 + 8.0 + 24.0 - bell_y;
-            assert_eq!(pill_y, PAD, "top group hugs the pad at {height}");
-            assert_eq!(
-                bell_y + sys_h,
-                height - PAD,
-                "bottom group ends at the pad at {height}"
-            );
+            // Bottom cluster: bell 24 + 12 + audio 56 + 12 + dashboard 24
+            // + 12 + status pill 42 + 12 + power 40.
+            assert_eq!(pill_y, PAD + 36.0, "logo tops the pill at {height}");
+            assert_eq!(bell_y + 234.0, height - PAD, "power ends at the pad at {height}");
             // Equal gaps: the free space splits evenly between the two
             // inter-group gaps (reference Spacers).
-            let top = PAD + 164.0;
+            let top = PAD + 200.0;
             assert_eq!(clock_y - top, bell_y - (clock_y + 102.0), "equal gaps at {height}");
             assert!(clock_y - top >= 0.0, "non-negative gap at {height}");
         }
@@ -957,9 +1672,22 @@ mod tests {
         let config = crate::render::BarConfig::new(doc).expect("resolves");
         let layout = layout_rail(&config, &quiet_model(), 1080.0);
         // One group: no gaps to distribute, it sits at the top pad. The
-        // workspaces item is the first slot (pill x + pill pad).
-        assert_eq!(rect_of(&layout, "workspaces", 0), (16.0, 20.0, 28.0, 28.0));
+        // logo tops the group and the bottom slots join it (first and
+        // last rendered group are the same). The workspaces item is the
+        // first slot (pill x + pill pad).
+        assert_eq!(rect_of(&layout, "workspaces", 0), (16.0, 56.0, 28.0, 28.0));
         assert!(layout.items.iter().all(|item| item.group == 0));
+        // The reference slots follow the workspaces inside the one group.
+        let pill_bottom = rect_of(&layout, "workspaces", 0).1 - 6.0 + 164.0;
+        let dashboard = rect_of(&layout, "dashboard", 0);
+        assert_eq!(dashboard, (18.0, pill_bottom + 12.0, 24.0, 24.0));
+        assert_eq!(item(&layout, "dashboard", 0).target, RailTarget::Dashboard);
+        let status = rect_of(&layout, "status", 0);
+        assert_eq!(status, (10.0, dashboard.1 + 36.0, 40.0, 42.0));
+        assert_eq!(item(&layout, "status", 0).target, RailTarget::Status);
+        let power = rect_of(&layout, "power", 0);
+        assert_eq!(power, (10.0, status.1 + 54.0, 40.0, 40.0));
+        assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
 
         // An empty rail renders nothing and hits nothing.
         let mut doc = profile::document().expect("preset parses");
@@ -979,14 +1707,232 @@ mod tests {
     }
 
     #[test]
+    fn empty_workspace_slots_pad_the_pill_with_faint_dots() {
+        // The reference clamps the pill to at least 5 slots: model state
+        // renders first, the padding slots are faint placeholder dots.
+        let config = config(); // preset: min_workspaces = 5
+        let model = ws_model(2);
+        let layout = layout_rail(&config, &model, 1080.0);
+        let slots: Vec<&RailItem> = layout
+            .items
+            .iter()
+            .filter(|item| item.module == "workspaces")
+            .collect();
+        assert_eq!(slots.len(), 5, "the pill pads to the configured minimum");
+        for (index, slot) in slots.iter().enumerate() {
+            assert_eq!(slot.target, RailTarget::Workspace { index });
+        }
+        // The padded pill keeps the 5-slot geometry.
+        assert_eq!(slots[4].rect, (16.0, 56.0 + 4.0 * 31.0, 28.0, 28.0));
+
+        // Paint: padded slots draw the faint token's dot; a real, plain
+        // unfocused slot draws the muted dot — never confused.
+        let mut pixmap = tiny_skia::Pixmap::new(60, 1080).expect("rail canvas");
+        let mut engine = crate::render::TextEngine::new();
+        paint_rail(&mut pixmap, &mut engine, &model, &config, 1.0);
+        let pixel = |rect: Rect| {
+            let c = pixmap.pixel(rect.0 as u32 + 14, rect.1 as u32 + 14).unwrap().demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        };
+        let ctx = config.document.eval_context().ok();
+        let token = |name: &str| {
+            ctx.as_ref().and_then(|c| c.token(name)).and_then(crate::config::Value::as_color)
+        };
+        let faint = token("faint").map(rgba).expect("the faint token");
+        assert_eq!(pixel(slots[2].rect), faint, "padded slot draws faint");
+        assert_ne!(pixel(slots[1].rect), faint, "a real plain slot is not faint");
+
+        // The pill never exceeds the reference's 10-slot clamp.
+        let model = ws_model(12);
+        let layout = layout_rail(&config, &model, 1080.0);
+        assert_eq!(
+            layout.items.iter().filter(|item| item.module == "workspaces").count(),
+            10,
+            "slots clamp at the reference's 10"
+        );
+        // And a model already at/over the minimum never shrinks.
+        let config_off = bare_config(); // min_workspaces = 0
+        let layout = layout_rail(&config_off, &ws_model(3), 1080.0);
+        assert_eq!(
+            layout.items.iter().filter(|item| item.module == "workspaces").count(),
+            3,
+            "no padding when the slot is off"
+        );
+    }
+
+    #[test]
+    fn compact_ladder_keeps_everything_inside_a_720p_screen() {
+        let config = config();
+        let limit = 720.0 - PAD;
+
+        // Worst case: 10 workspaces, 6 tray chips, a long playing title.
+        // The ladder yields the title, then tray chips, then the least
+        // critical slots — the power button anchors the bottom.
+        let mut worst = tray_model(6);
+        worst.workspaces = ws_model(10).workspaces;
+        worst.media.push(PlayerState {
+            identity: "mpd".into(),
+            bus_name: "org.mpris.MediaPlayer2.mpd".into(),
+            owner: ":1.2".into(),
+            status: PlaybackStatus::Playing,
+            track: TrackMeta {
+                title: "una pieza con un título largo que no cabe".repeat(3),
+                artists: vec![],
+                album: String::new(),
+                art_url: String::new(),
+                length_micros: None,
+            },
+            position_micros: None,
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+        });
+        let layout = layout_rail(&config, &worst, 720.0);
+        let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
+        assert!(bottom <= limit, "content stays inside 720p, bottom {bottom}");
+        assert_eq!(bottom, limit, "the fitting plan distributes the free space");
+        assert!(!layout.items.iter().any(|item| item.module == "media"), "title yields first");
+        let tray: Vec<_> = layout.items.iter().filter(|i| i.module == "tray").collect();
+        assert_eq!(tray.len(), 1, "tray truncates to what fits, keeping one");
+        assert!(!layout.items.iter().any(|item| item.module == "dashboard"));
+        assert!(!layout.items.iter().any(|item| item.module == "status"));
+        assert_eq!(item(&layout, "power", 0).target, RailTarget::Session, "power anchors");
+
+        // Middle case: 5 workspaces and 6 tray chips fit by dropping one
+        // chip; the slots all stay.
+        let layout = layout_rail(&config, &tray_model(6), 720.0);
+        let tray: Vec<_> = layout.items.iter().filter(|i| i.module == "tray").collect();
+        assert_eq!(tray.len(), 5, "one chip yields");
+        assert!(tray.iter().all(|chip| matches!(chip.target, RailTarget::Tray { .. })));
+        assert_eq!(rect_of(&layout, "status", 0).3, 42.0, "slots stay when they fit");
+        let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
+        assert_eq!(bottom, limit);
+
+        // Comfortable case: 1080 keeps everything.
+        let layout = layout_rail(&config, &tray_model(6), 1080.0);
+        assert_eq!(
+            layout.items.iter().filter(|i| i.module == "tray").count(),
+            6,
+            "nothing truncates with room to spare"
+        );
+    }
+
+    #[test]
+    fn paint_draws_title_status_power_dashboard_and_skips_unresolved_logo() {
+        // A logo name nothing resolves (deterministic in test envs) plus
+        // a layout chip label: the config-off case is covered above.
+        let mut doc = profile::document().expect("preset parses");
+        doc.desktop.rail.logo = "oh-shell-no-such-icon".into();
+        doc.desktop.rail.layout_code = "us".into();
+        let config = crate::render::BarConfig::new(doc).expect("resolves");
+        let model = tray_model(1);
+        let mut pixmap = tiny_skia::Pixmap::new(60, 1080).expect("rail canvas");
+        let mut engine = crate::render::TextEngine::new();
+        let layout = paint_rail(&mut pixmap, &mut engine, &model, &config, 1.0);
+
+        // Status pill: pill-colored surface with the real volume glyph
+        // inside; muted output redraws the glyph (state follows the
+        // model, never invented).
+        let status = rect_of(&layout, "status", 0);
+        let ctx = config.document.eval_context().ok();
+        let token = |name: &str| {
+            ctx.as_ref().and_then(|c| c.token(name)).and_then(crate::config::Value::as_color)
+        };
+        let pill = token("pill").map(rgba).expect("the pill token");
+        let surface = count_where(&pixmap, (status.0, status.1, 40.0, 42.0), |p| p == pill);
+        assert!(surface > 300, "status pill background, got {surface}");
+        let glyph = count_where(&pixmap, status, is_dark);
+        assert!(glyph > 10, "volume glyph inside the pill, got {glyph}");
+        let mut muted = tray_model(1);
+        muted.audio.output = device(0.75, true);
+        let mut pixmap2 = tiny_skia::Pixmap::new(60, 1080).expect("rail canvas");
+        let mut engine2 = crate::render::TextEngine::new();
+        paint_rail(&mut pixmap2, &mut engine2, &muted, &config, 1.0);
+        let glyph2 = count_where(&pixmap2, status, is_dark);
+        assert_ne!(glyph, glyph2, "muted output redraws the pill glyph");
+
+        // Power button: pill surface with accent ink inside.
+        let power = rect_of(&layout, "power", 0);
+        let accent = rgba(config.theme.accent);
+        let power_accent = count_where(&pixmap, power, |p| p == accent);
+        assert!(power_accent > 20, "power glyph in accent, got {power_accent}");
+
+        // Dashboard button: a dark calendar glyph inside its chip.
+        let dashboard = rect_of(&layout, "dashboard", 0);
+        let calendar = count_where(&pixmap, dashboard, is_dark);
+        assert!(calendar > 15, "dashboard glyph, got {calendar}");
+
+        // Layout chip: dark text on the pill surface.
+        let chip = rect_of(&layout, "layout", 0);
+        let label = count_where(&pixmap, chip, is_dark);
+        assert!(label > 8, "layout code drawn, got {label}");
+
+        // The unresolved logo paints nothing (and does not panic).
+        let blocks = blocks_of(&config, &model, 1080.0);
+        let logo = blocks.iter().find_map(|block| match block {
+            Block::Logo(rect) => Some(*rect),
+            _ => None,
+        });
+        let logo = logo.expect("the logo block exists even when unresolved");
+        assert_eq!(count_where(&pixmap, logo, |p| p[3] > 0), 0, "unresolved logo stays blank");
+    }
+
+    #[test]
+    fn playing_title_rotates_elides_and_follows_the_track() {
+        let config = config();
+        let mut model = full_model();
+        model.media[0].track.title = "Ink".into();
+        let (pixmap, layout) = painted(&model, 1080);
+        let media = rect_of(&layout, "media", 0);
+        // Title box below the note, 20 wide and 150 tall.
+        let title_box = (media.0, media.1 + 24.0, 20.0, 150.0);
+        let ink = count_where(&pixmap, title_box, |p| p[3] > 100 && p[0] < 190);
+        assert!(ink > 20, "rotated title pixels, got {ink}");
+        // The title reads downward from the top of the box: its pixels
+        // start within the first 40px (the rotated text's first glyphs).
+        let head = count_where(&pixmap, (title_box.0, title_box.1, 20.0, 40.0), |p| p[3] > 100);
+        assert!(head > 0, "title starts at the top of the box, got {head}");
+
+        // A different title redraws different pixels.
+        let mut other = full_model();
+        other.media[0].track.title = "Otra pieza".into();
+        let (pixmap2, _) = painted(&other, 1080);
+        let (x, y, w, h) = title_box;
+        let mut changed = false;
+        for py in y as u32..(y + h) as u32 {
+            for px in x as u32..(x + w) as u32 {
+                if pixel(&pixmap, px, py) != pixel(&pixmap2, px, py) {
+                    changed = true;
+                }
+            }
+        }
+        assert!(changed, "the title follows the track");
+
+        // Elision: the rotated title fits its box height.
+        let mut engine = crate::render::TextEngine::new();
+        let spec = sans_spec(&config, super::TITLE_SIZE);
+        let long = "una pieza con un título largo".repeat(4);
+        let fitted = super::fit_title(&mut engine, &long, spec, 1.0, 150.0);
+        assert!(fitted.chars().count() < long.chars().count(), "long titles elide");
+        assert!(
+            engine.measure(&fitted, spec, 1.0) <= 148.0,
+            "elided title fits the box, {}",
+            engine.measure(&fitted, spec, 1.0)
+        );
+        assert_eq!(super::fit_title(&mut engine, "Ink", spec, 1.0, 150.0), "Ink");
+    }
+
+    #[test]
     fn state_changes_move_the_items() {
         let config = config();
-        // No workspaces: no pill, the clock leads the rail.
+        // No workspaces: no pill; the logo tops the first rendered group
+        // (the clock's), so the clock starts under it.
         let mut model = quiet_model();
         model.workspaces.clear();
         let layout = layout_rail(&config, &model, 1080.0);
         assert!(!layout.items.iter().any(|item| item.module == "workspaces"));
-        assert_eq!(rect_of(&layout, "clock", 0).1, PAD);
+        assert_eq!(rect_of(&layout, "clock", 0).1, PAD + 22.0 + 14.0);
         // A paused player hides the note (the reference's visible gate).
         let mut model = quiet_model();
         model.media.push(PlayerState {
@@ -1034,7 +1980,9 @@ mod tests {
     // -------------------------------------------------------------------
 
     fn painted(model: &BarModel, height: u32) -> (tiny_skia::Pixmap, RailLayout) {
-        let config = config();
+        // The compatibility shape: these tests pin the module painting
+        // itself; the optional slots have their own dedicated paint test.
+        let config = bare_config();
         let mut pixmap = tiny_skia::Pixmap::new(60, height).expect("rail canvas");
         let mut engine = crate::render::TextEngine::new();
         let layout = paint_rail(&mut pixmap, &mut engine, model, &config, 1.0);

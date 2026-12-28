@@ -103,6 +103,16 @@ hot_edges = true
 
 [desktop.rail]
 width = 60  # the vertical rail (the reference bar's width)
+# The reference bar's fixed slots (T3, second slice). They decorate the
+# configured groups: the logo tops the first rendered group and the
+# dashboard/status/power chips join the last one. `layout_code` stays
+# unset: the shell does not track keyboard-layout state yet, so there is
+# nothing honest to show.
+logo = "distributor-logo-symbolic"  # the reference logo's own fallback name
+dashboard = true
+status = true
+power = true
+min_workspaces = 5  # the reference clamps the pill to at least 5 slots
 
 # Rail sections, top to bottom. Every id must name a declared module, so a
 # typo here is a config error, not a silently missing section.

@@ -35,6 +35,15 @@ mod tests {
         assert!(desktop.enabled, "the preset enables the desktop profile");
         assert!(desktop.hot_edges);
         assert_eq!(desktop.rail.width, 60);
+        // T3 second slice: the preset enables the reference's fixed slots
+        // (logo, dashboard, status, power, empty-workspace dots) and leaves
+        // the layout chip off — the shell has no layout state to show.
+        assert_eq!(desktop.rail.logo, "distributor-logo-symbolic");
+        assert!(desktop.rail.dashboard);
+        assert_eq!(desktop.rail.layout_code, "");
+        assert!(desktop.rail.status);
+        assert!(desktop.rail.power);
+        assert_eq!(desktop.rail.min_workspaces, 5);
         assert_eq!(
             desktop
                 .rail

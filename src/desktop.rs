@@ -50,6 +50,11 @@ pub const MAX_RAIL_GROUPS: usize = 8;
 pub const GROUP_NAME_MAX_CHARS: usize = 32;
 /// Modules accepted per rail group.
 pub const MAX_MODULES_PER_GROUP: usize = 12;
+/// `[desktop.rail] min_workspaces` bounds (reference: clamps to 5, at
+/// most 10 slots on the pill).
+pub const WORKSPACE_SLOTS_RANGE: (u32, u32) = (0, 10);
+/// Longest accepted rail icon name / layout label.
+pub const RAIL_TEXT_MAX_CHARS: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -99,11 +104,39 @@ pub struct RailConfig {
     pub width: u32,
     /// Sections top to bottom; empty = nothing configured yet.
     pub groups: Vec<RailGroup>,
+    /// Theme icon name for the top logo slot (reference: 22px, its own
+    /// `distributor-logo` fallback). Empty = slot hidden.
+    pub logo: String,
+    /// The dashboard button above the bottom cluster (opens the T6
+    /// dashboard).
+    pub dashboard: bool,
+    /// The keyboard-layout chip's label (reference: the compositor's
+    /// active code, e.g. `US`). Empty = chip hidden. Static until a
+    /// later task feeds real layout state.
+    pub layout_code: String,
+    /// The reference's status pill. Only indicators backed by real shell
+    /// state render (today: the volume); nothing is invented.
+    pub status: bool,
+    /// The bottom session/power button (opens the T7 session panel).
+    pub power: bool,
+    /// Empty-workspace placeholder dots: the pill renders at least this
+    /// many slots, extra ones as faint dots (reference clamps to 5,
+    /// at most 10).
+    pub min_workspaces: u32,
 }
 
 impl Default for RailConfig {
     fn default() -> Self {
-        Self { width: 60, groups: Vec::new() }
+        Self {
+            width: 60,
+            groups: Vec::new(),
+            logo: String::new(),
+            dashboard: false,
+            layout_code: String::new(),
+            status: false,
+            power: false,
+            min_workspaces: 0,
+        }
     }
 }
 
@@ -209,9 +242,19 @@ fn parse_rail(value: &toml::Value) -> Result<RailConfig, ConfigError> {
                 rail.width = bounded(value, &path, "width", RAIL_WIDTH_RANGE)?;
             }
             "group" => rail.groups = parse_groups(value)?,
+            "logo" => rail.logo = optional_text(value, &path, "logo")?,
+            "dashboard" => rail.dashboard = flag(value, &path, "dashboard")?,
+            "layout_code" => rail.layout_code = optional_text(value, &path, "layout_code")?,
+            "status" => rail.status = flag(value, &path, "status")?,
+            "power" => rail.power = flag(value, &path, "power")?,
+            "min_workspaces" => {
+                rail.min_workspaces =
+                    bounded(value, &path, "min_workspaces", WORKSPACE_SLOTS_RANGE)?;
+            }
             other => {
                 return Err(ConfigError::new(format!(
-                    "unknown desktop.rail key `{other}` (valid: width, group)"
+                    "unknown desktop.rail key `{other}` \
+                     (valid: width, group, logo, dashboard, layout_code, status, power, min_workspaces)"
                 ))
                 .at_path(path));
             }
@@ -441,6 +484,23 @@ fn bounded_text(
     Ok(text.to_string())
 }
 
+/// A rail label where the empty string is the meaningful "slot hidden"
+/// value; anything else goes through the bounded-text rules.
+fn optional_text(
+    value: &toml::Value,
+    path: &str,
+    name: &str,
+) -> Result<String, ConfigError> {
+    let text = value.as_str().ok_or_else(|| {
+        ConfigError::new(format!("`{name}` must be a string, found {}", value.type_str()))
+            .at_path(path)
+    })?;
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    bounded_text(value, path, name, RAIL_TEXT_MAX_CHARS)
+}
+
 fn text_list(
     value: &toml::Value,
     path: &str,
@@ -486,6 +546,14 @@ mod tests {
         assert!(config.hot_edges);
         assert_eq!(config.rail.width, 60);
         assert!(config.rail.groups.is_empty());
+        // Optional rail slots default off: absent keys never change the
+        // rail's shape (T3 compatibility contract).
+        assert_eq!(config.rail.logo, "");
+        assert!(!config.rail.dashboard);
+        assert_eq!(config.rail.layout_code, "");
+        assert!(!config.rail.status);
+        assert!(!config.rail.power);
+        assert_eq!(config.rail.min_workspaces, 0);
         assert_eq!(
             config.frame,
             FrameConfig { border: 6, screen_radius: 12, drawer_radius: 25 }
@@ -512,6 +580,12 @@ enabled = true
 hot_edges = false
 [desktop.rail]
 width = 48
+logo = \"distributor-logo-symbolic\"
+dashboard = true
+layout_code = \"us\"
+status = true
+power = true
+min_workspaces = 5
 [[desktop.rail.group]]
 name = \"top\"
 modules = [\"workspaces\"]
@@ -535,6 +609,12 @@ fallback = \"DejaVu Sans\"
         assert!(config.enabled);
         assert!(!config.hot_edges);
         assert_eq!(config.rail.width, 48);
+        assert_eq!(config.rail.logo, "distributor-logo-symbolic");
+        assert!(config.rail.dashboard);
+        assert_eq!(config.rail.layout_code, "us");
+        assert!(config.rail.status);
+        assert!(config.rail.power);
+        assert_eq!(config.rail.min_workspaces, 5);
         assert_eq!(config.rail.groups.len(), 2);
         assert_eq!(config.rail.groups[0].name, "top");
         assert_eq!(config.rail.groups[0].modules, vec!["workspaces".to_string()]);
@@ -622,6 +702,28 @@ fallback = \"DejaVu Sans\"
         )
         .expect("valid groups");
         assert_eq!(ok.len(), 2);
+    }
+
+    #[test]
+    fn optional_rail_slots_validate_their_values() {
+        let rail = |src: &str| {
+            parse_desktop_table_of(src).map(|config| config.rail)
+        };
+        // An empty icon/label is the explicit "slot hidden" value.
+        let off = rail("[desktop.rail]\nlogo = \"\"\nlayout_code = \"\"\n").expect("empty = off");
+        assert_eq!(off.logo, "");
+        assert_eq!(off.layout_code, "");
+        // Slot caps: workspaces pad at most 10 (the reference clamp).
+        assert!(rail("[desktop.rail]\nmin_workspaces = 10\n").is_ok());
+        assert!(rail("[desktop.rail]\nmin_workspaces = 11\n").is_err());
+        assert!(rail("[desktop.rail]\nmin_workspaces = -1\n").is_err());
+        // Icon names and layout labels are bounded text.
+        let long = "x".repeat(RAIL_TEXT_MAX_CHARS + 1);
+        assert!(rail(&format!("[desktop.rail]\nlogo = \"{long}\"\n")).is_err());
+        assert!(rail(&format!("[desktop.rail]\nlayout_code = \"{long}\"\n")).is_err());
+        // Non-boolean flags are rejected like every other table.
+        assert!(rail("[desktop.rail]\ndashboard = \"yes\"\n").is_err());
+        assert!(rail("[desktop.rail]\nstatus = 1\n").is_err());
     }
 
     #[test]

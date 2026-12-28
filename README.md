@@ -305,6 +305,12 @@ hot_edges = true            # drawers peek while the pointer rests at an edge
 
 [desktop.rail]
 width = 60                  # the vertical rail, 32–120 px
+logo = "distributor-logo-symbolic"  # theme icon topping the rail; empty = hidden
+dashboard = true            # calendar button above the bottom cluster
+layout_code = ""            # keyboard-layout chip label; empty = hidden
+status = true               # status pill — real indicators only (today: the volume)
+power = true                # bottom session button, always kept on tight screens
+min_workspaces = 5          # empty-workspace dots pad the pill to this many slots (0–10)
 
 [[desktop.rail.group]]      # rail sections, top to bottom (max 8, names
 name = "workspaces"         # unique); each id must name a declared module
@@ -332,11 +338,25 @@ and a rejected candidate keeps the running config (the same atomicity as
 every other table). A ready-to-load preset with the Caelestia Ink palette
 is shipped at `src/caelestia_ink.toml` — point `OH_SHELL_CONFIG` at it.
 
-Status (F15 T1): this covers the configuration surface — parsing,
-validation and the preset. The framed-desktop rendering (vertical rail,
-frame, drawers, hot edges, transitions, Wayland surfaces) lands in later
-F15 tasks; until then the horizontal bar keeps drawing, in the preset's
-case with the Ink palette and fonts.
+The rail also carries the reference bar's optional slots, each a knob
+above: the **logo** icon tops the first rendered section, and the
+**dashboard** button, **status** pill, **power** button and — when
+configured — the **layout** chip join the last one. Nothing is invented:
+the status pill draws only what the shell actually tracks (today the
+volume; network, bluetooth and battery arrive with that state), and the
+layout chip shows the configured label until real keyboard-layout state
+lands. On short screens the rail compacts in a fixed order — the rotated
+now-playing title shrinks, then tray chips drop one by one, then the
+optional slots yield (power always stays) — so content never leaves the
+screen.
+
+Status (F15 T3): parsing, validation, the preset and the rail's drawing
+are in — the vertical bar renders its configured groups, clock, media
+note, tray, the optional slots and the compact ladder over the T2 frame,
+with hit-testable regions for the next task. Wayland surface wiring and
+pointer routing (T4), the panels the slots open (T6/T7) and the launcher
+(T8) land in later F15 tasks; until then the drawing exists but nothing
+is interactive.
 
 ### What the chips show
 
