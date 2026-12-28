@@ -400,6 +400,29 @@ click APIs (`DashLayout::hit_at`, `transport_press`) are exposed for the
 routing slice, which also owns per-tab drawer heights, tab memory and
 the rail's dashboard button.
 
+The controls, notifications and session panels (F15 T7) restate the
+reference's `control.rs` + `side.rs` the same way, as pure geometry,
+pixels and press APIs (`render/controls.rs`) — no Wayland wiring yet:
+the routing slice owns the spans, pointer routing and the rail Status
+button's reservation. The controls page draws the reference's
+percentage level rows — speaker and microphone bound to the real audio
+snapshot through the F10 panel's exact seams (an unavailable device
+draws a bare dimmed groove with no invented value and never retries; a
+stale mic keeps its slider but makes no mute claim), brightness mapped
+onto the gamma rig's 20..=100 range — and the notification corner
+draws the center model's cards (summary · relative time · detail) under
+a header with the do-not-disturb switch and Clear all, or the
+reference's own "No notifications" empty card. The session menu draws
+the reference's six buttons around the name seal. Every press routes
+through an existing command path: level presses send `SetVolume` only
+for available devices, icon presses send `ToggleMute` through the F10
+gating, the switch sends the daemon `SetDnd`, note presses dismiss by
+index (the F9 center's path), and session actions map onto the popout's
+power paths (niri quit, systemctl suspend/reboot/poweroff) — Lock and
+Hibernate have no existing path, so they stay inert instead of inventing
+one. Measured heights (`controls_panel_height`, `notes_panel_height`)
+feed the drawer size re-measure when the panels go live.
+
 ### What the chips show
 
 - **workspaces** — one chip per workspace; the focused one accented, a
