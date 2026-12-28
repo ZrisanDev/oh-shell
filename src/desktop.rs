@@ -28,6 +28,9 @@ pub mod profile;
 /// Frame geometry, edge reservations and thin-strip rendering (F15 T2).
 pub mod frame;
 
+/// The framed desktop's Wayland surfaces and redraw lifecycle (F15 T4).
+pub mod window;
+
 // ---------------------------------------------------------------------------
 // Bounded knobs
 // ---------------------------------------------------------------------------

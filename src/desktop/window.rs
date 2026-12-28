@@ -1,0 +1,1484 @@
+//! F15 T4: the framed desktop's Wayland surfaces — one thin strip set per
+//! output, the redraw lifecycle, and the mapping the routing unit consumes.
+//!
+//! [`DesktopFrame`] adopts the shell's shell/compositor/shm handles (the
+//! same place that creates the bar, banner and OSD surfaces) and owns the
+//! per-output strip surfaces: the left rail, the top/right/bottom frame
+//! strips — each mapped only when its [`StripPlan`] buffer is non-empty
+//! (empty strips never create a surface). Placement, input regions,
+//! buffer sizing and the configure lifecycle are all restatements of the
+//! pure policies below; the painting itself stays in [`frame`](super::frame)
+//! ([`paint_strip`](super::frame::paint_strip)) and
+//! [`rail`](crate::render::rail) ([`paint_rail`](crate::render::rail::paint_rail))
+//! — this module only makes the pixels appear.
+//!
+//! Surface contract (S1-S2):
+//!
+//! - **Placement.** Every strip is one `Layer::Top` surface. The frame
+//!   strips anchor on all four edges with size `(0, 0)` — the layer-shell
+//!   fill idiom — and their [`Placement::margins`] carve out exactly
+//!   their [`StripPlan`] rectangle; the compositor therefore fills the
+//!   true usable area even when our screen assumption is stale, and
+//!   every configure reports the real per-axis size, which
+//!   [`adopt_configure_size`] folds back into the screen size (an
+//!   output that had not reported its mode at creation self-corrects on
+//!   the first configure; so do resolution changes). The rail instead
+//!   anchors LEFT+TOP+BOTTOM with an explicit width: wlroots accumulates
+//!   a zone only for a single-edge axis, so all-four anchoring would
+//!   silently void its reservation. Configure echoes are clamped to the
+//!   real output size (`wl_output`), so a stale or mismatched echo can
+//!   never ratchet the geometry.
+//! - **Exclusive zones without double offsets.** The rail reserves its
+//!   width once (`desktop.rail.width`); the frame strips reserve nothing
+//!   and are themselves immune to every other surface's exclusive zones
+//!   (zone −1). Their geometry is already exact — margins carry the rail
+//!   inset — so a compositor-side displacement would offset them a second
+//!   time (the rail's zone shares their anchored edges); −1 is what keeps
+//!   the frame pinned. The 6 px border strips overlap window edges by at
+//!   most the border thickness; the rail is the reservation that matters.
+//! - **Scale.** `set_buffer_scale` convention, like the bar/banner/OSD:
+//!   `set_size` and margins are LOGICAL surface units, buffers and
+//!   damage are device pixels. [`scaled_config`] and [`device_geometry`]
+//!   build the painting-space geometry (logical × scale), and
+//!   [`scale_plan`] lifts the logical plan into device pixels — one
+//!   scale application each, never two.
+//! - **Input regions.** [`surface_local_inputs`] converts a strip's
+//!   interactive rects from screen coordinates to surface-local logical
+//!   coordinates (buffer origin subtracted), so the transparent shadow
+//!   and corner margins never intercept the pointer. Fail-closed, like
+//!   the OSD's empty region: a strip whose region cannot be created is
+//!   never mapped.
+//! - **No full-screen idle allocation.** Each strip's pool starts at its
+//!   idle buffer bytes ([`strip_pool_bytes`], double-buffered); the
+//!   preset's four strips stay under a tenth of one full-screen canvas.
+//!   Drawers grow their own edge's pool on demand (sctk slot pools are
+//!   grow-only).
+//! - **Redraw lifecycle.** [`StripLifecycle`] is the per-strip ack gate:
+//!   a strip draws only once its configure has landed (sctk acks before
+//!   delivering, the bar's convention), every configure and every
+//!   [`DesktopFrame::mark_dirty`] schedules one redraw, and the shell's
+//!   ordinary `dirty_all` → `draw` sweep drives it with the real
+//!   [`BarModel`](crate::render::BarModel). Drawers will re-plan per
+//!   frame in T5; today the plan is static per (config, screen, scale).
+//!
+//! The horizontal bar path is untouched: the shell creates
+//! [`DesktopFrame`]s instead of bars only when `desktop.enabled` is true.
+
+use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
+use crate::desktop::DesktopConfig;
+use crate::render::rail::{self, RailLayout};
+use crate::render::{BarConfig, BarModel, TextEngine};
+use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
+use smithay_client_toolkit::shell::wlr_layer::{
+    KeyboardInteractivity, Layer, LayerShell, LayerSurface, LayerSurfaceData,
+};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::Shm;
+use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
+use wayland_client::protocol::wl_output::Transform;
+use wayland_client::{Dispatch, QueueHandle};
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
+
+// ---------------------------------------------------------------------------
+// Pure policies
+// ---------------------------------------------------------------------------
+
+/// Shm slots per strip pool (double-buffered, like the OSD's pool).
+pub const POOL_SLOTS: usize = 2;
+/// Layer-shell namespace of every desktop strip surface.
+pub const NAMESPACE: &str = "oh-shell-desktop";
+/// Screen edges in canonical order ([`FramePlan`] field order).
+pub const EDGES: [Edge; 4] = [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom];
+
+/// One strip's layer-surface placement request: the anchor/margins/size
+/// triple sent with `set_*` before the first commit. `size` is logical;
+/// `0` marks a fill axis (anchored on both ends). Margins follow SCTK's
+/// `set_margin` order — `(top, right, bottom, left)` — in logical px.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub anchor: smithay_client_toolkit::shell::wlr_layer::Anchor,
+    pub margins: (i32, i32, i32, i32),
+    pub size: (u32, u32),
+    pub exclusive_zone: i32,
+}
+
+/// The placement for a strip whose [`StripPlan::buffer`] is `rect` on a
+/// `screen` (logical px). The rail (`exclusive_zone >= 0`) anchors
+/// LEFT+TOP+BOTTOM with an explicit width — wlroots accumulates a zone
+/// only for a single-edge axis, so all-four anchoring would void the
+/// reservation. Strips (zone −1) anchor all four edges and fill exactly
+/// the rect via margins against the FULL screen area, immune to every
+/// other surface's reservation (no double offsets).
+pub fn placement(rect: PixelRect, screen: (u32, u32), exclusive_zone: i32) -> Placement {
+    let right = (screen.0 as i32 - rect.x - rect.width as i32).max(0);
+    let bottom = (screen.1 as i32 - rect.y - rect.height as i32).max(0);
+    // SCTK/protocol margin order: (top, right, bottom, left).
+    let margins = (rect.y, right, bottom, rect.x);
+    let (anchor, size) = if exclusive_zone >= 0 {
+        // The rail: wlroots accumulates an exclusive zone only for an axis
+        // anchored to a single edge, so anchor LEFT + TOP + BOTTOM with an
+        // explicit width; margins 0 keep the reserve exactly the zone.
+        use smithay_client_toolkit::shell::wlr_layer::Anchor;
+        (Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, (rect.width, 0))
+    } else {
+        // The frame strips: fill between margins against the FULL screen
+        // area (zone −1 ignores other surfaces' reservations — no double
+        // offsets, and immune to displacement).
+        (smithay_client_toolkit::shell::wlr_layer::Anchor::all(), (0, 0))
+    };
+    Placement { anchor, margins, size, exclusive_zone }
+}
+
+/// Exclusive zones per edge (in [`EDGES`] order) from the frame's
+/// reservations: the rail reserves its width; every other strip reserves
+/// nothing (−1) and is never displaced (no double offsets).
+pub fn exclusive_zones(reservations: [(Edge, u32); 4]) -> [i32; 4] {
+    let mut zones = [-1i32; 4];
+    for (index, (edge, width)) in reservations.into_iter().enumerate() {
+        if edge == Edge::Left {
+            zones[index] = width as i32;
+        }
+    }
+    zones
+}
+
+/// A strip's interactive rects in surface-local logical coordinates: the
+/// plan's screen-space input rects with the buffer origin subtracted.
+pub fn surface_local_inputs(strip: &StripPlan) -> Vec<(i32, i32, i32, i32)> {
+    strip
+        .input
+        .iter()
+        .map(|rect| {
+            (
+                rect.x - strip.buffer.x,
+                rect.y - strip.buffer.y,
+                rect.width as i32,
+                rect.height as i32,
+            )
+        })
+        .collect()
+}
+
+/// The desktop knobs that size pixels, scaled for the painting space
+/// (`scale` = buffer scale): rail width and every frame thickness/radius
+/// in device px. Layout knobs (groups, fonts, motion) are untouched.
+pub fn scaled_config(config: &DesktopConfig, scale: u32) -> DesktopConfig {
+    let mut scaled = config.clone();
+    scaled.rail.width = scaled.rail.width.saturating_mul(scale);
+    scaled.frame.border = scaled.frame.border.saturating_mul(scale);
+    scaled.frame.screen_radius = scaled.frame.screen_radius.saturating_mul(scale);
+    scaled.frame.drawer_radius = scaled.frame.drawer_radius.saturating_mul(scale);
+    scaled
+}
+
+/// The painting-space geometry for `screen` (logical) at `scale`:
+/// [`FrameGeometry::from_config`] over [`scaled_config`] and device
+/// screen extents. `None` keeps the desktop off (degenerate screen or
+/// disabled profile), exactly like the logical geometry.
+pub fn device_geometry(
+    config: &DesktopConfig,
+    screen: (u32, u32),
+    scale: u32,
+) -> Option<FrameGeometry> {
+    FrameGeometry::from_config(
+        &scaled_config(config, scale),
+        screen.0.saturating_mul(scale),
+        screen.1.saturating_mul(scale),
+    )
+}
+
+/// One rect lifted into device pixels (painting space).
+pub fn scale_rect(rect: PixelRect, scale: u32) -> PixelRect {
+    PixelRect {
+        x: rect.x.saturating_mul(scale as i32),
+        y: rect.y.saturating_mul(scale as i32),
+        width: rect.width.saturating_mul(scale),
+        height: rect.height.saturating_mul(scale),
+    }
+}
+
+/// The whole plan lifted into device pixels: buffers for
+/// [`super::frame::paint_strip`], inputs scaled along so the device plan
+/// is the logical picture at `scale` — one scale application, never two.
+pub fn scale_plan(plan: &FramePlan, scale: u32) -> FramePlan {
+    let lift = |strip: &StripPlan| StripPlan {
+        edge: strip.edge,
+        buffer: scale_rect(strip.buffer, scale),
+        input: strip.input.iter().map(|rect| scale_rect(*rect, scale)).collect(),
+    };
+    FramePlan {
+        left: lift(&plan.left),
+        top: lift(&plan.top),
+        right: lift(&plan.right),
+        bottom: lift(&plan.bottom),
+    }
+}
+
+/// Double-buffered pool bytes for a strip buffer (device px).
+pub fn strip_pool_bytes(rect: PixelRect) -> usize {
+    rect.width as usize * rect.height as usize * 4 * POOL_SLOTS
+}
+
+/// The edges whose planned buffers are non-empty — the only edges that
+/// get a surface ([`DesktopFrame`] maps nothing else).
+pub fn wanted_strips(plan: &FramePlan) -> Vec<Edge> {
+    EDGES
+        .iter()
+        .copied()
+        .filter(|edge| {
+            let buffer = plan_edge(plan, *edge).buffer;
+            buffer.width > 0 && buffer.height > 0
+        })
+        .collect()
+}
+
+/// The strip plan for `edge`.
+pub fn plan_edge(plan: &FramePlan, edge: Edge) -> &StripPlan {
+    match edge {
+        Edge::Left => &plan.left,
+        Edge::Top => &plan.top,
+        Edge::Right => &plan.right,
+        Edge::Bottom => &plan.bottom,
+    }
+}
+
+/// Folds a strip's configure echo back into the screen size when a FILL
+/// axis reports different extents: echo plus that axis's margins is the
+/// screen extent. Guards that keep a stale or mismatched configure from
+/// ratcheting the geometry (the F15 reproduction committed width=17954
+/// on a 1280×800 output): only fill axes are read (the rail's explicit
+/// width echo is a client-chosen size, never ours to read), the
+/// candidate is clamped to `max` — the real output's logical size, from
+/// `wl_output` — and a `None` bound adopts nothing. Zero echo
+/// dimensions report nothing for their axis. `None` when unchanged.
+pub fn adopt_configure_size(
+    screen: (u32, u32),
+    fill: (bool, bool),
+    margins: (i32, i32, i32, i32),
+    new_size: (u32, u32),
+    max: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    let Some((max_w, max_h)) = max else {
+        return None; // no real output size known: never adopt
+    };
+    // (top, right, bottom, left): width insets are right + left, height
+    // insets are top + bottom; each candidate clamps to the real output.
+    let width = (fill.0 && new_size.0 > 0)
+        .then(|| (new_size.0 + margins.1.max(0) as u32 + margins.3.max(0) as u32).min(max_w));
+    let height = (fill.1 && new_size.1 > 0)
+        .then(|| (new_size.1 + margins.0.max(0) as u32 + margins.2.max(0) as u32).min(max_h));
+    let width = width.unwrap_or(screen.0);
+    let height = height.unwrap_or(screen.1);
+    if (width, height) == screen {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Which output event a desktop frame is handling (both orders occur in
+/// practice: `update_output` can deliver the true size before the frame's
+/// surfaces ever enter the output — the inverse-order reproduction).
+pub enum FrameEvent {
+    /// A strip surface entered the output: identity becomes known now.
+    Enter,
+    /// The output re-reported its state (mode/scale batch).
+    OutputUpdate,
+}
+
+/// What a desktop-frame output event needs from the shell: record the
+/// identity (`adopt`) and/or re-plan to a screen (`reload`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameEventPlan {
+    pub adopt: bool,
+    pub reload: Option<(u32, u32)>,
+}
+
+/// The event-order-agnostic decision shared verbatim by the live
+/// `surface_enter` and `update_output` handlers:
+///
+/// - `Enter` always adopts (identity is what the enter delivers) and
+///   reconciles in the same breath — the mode may already be known
+///   (`update_output` ran first, or the global predates the surfaces),
+///   so the guessed fallback cannot outlive the association even if no
+///   later output event ever arrives. The adopt marks the frame dirty:
+///   its per-output model may differ.
+/// - `OutputUpdate` can only reload an already-associated frame (its
+///   output proxy matches); a nameless frame's surfaces may enter any
+///   output, so its identity — and its size — wait for `Enter`. It never
+///   adopts: identity is `Enter`'s alone.
+///
+/// Unchanged or unknown reports reload nothing, so repeated batches and
+/// the reload's own configure echoes cannot loop.
+pub fn frame_event_plan(
+    event: FrameEvent,
+    associated: bool,
+    current: (u32, u32),
+    reported: Option<(u32, u32)>,
+) -> FrameEventPlan {
+    match event {
+        FrameEvent::Enter => FrameEventPlan { adopt: true, reload: reconciled_screen(current, reported) },
+        FrameEvent::OutputUpdate => FrameEventPlan {
+            adopt: false,
+            reload: if associated { reconciled_screen(current, reported) } else { None },
+        },
+    }
+}
+
+/// The screen a frame should re-plan to after the output reports its
+/// logical size — possibly late: the mode can land after creation, when
+/// the shell had to guess (the 1920×1080 fallback), and configure
+/// adoption is disabled without a known bound. `Some(size)` only when
+/// the report is known AND differs (clamped to ≥1); `None` keeps the
+/// current plan — `update_output` fires on every output event batch, so
+/// an unchanged report must never churn (no reload loop).
+pub fn reconciled_screen(current: (u32, u32), reported: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let size = (reported?.0.max(1), reported?.1.max(1));
+    (size != current).then_some(size)
+}
+
+/// The most reliable logical screen size for an output: the reported
+/// logical size when the compositor provides one (zxdg_output — often
+/// absent), else the current `wl_output` mode (device pixels) divided by
+/// the scale with rotated transforms swapping the axes (R3-1). `None`
+/// when neither is known.
+pub fn resolved_screen(
+    logical_size: Option<(i32, i32)>,
+    current_mode: Option<(i32, i32)>,
+    scale_factor: i32,
+    transform: Transform,
+) -> Option<(u32, u32)> {
+    if let Some((w, h)) = logical_size {
+        return Some((w.max(1) as u32, h.max(1) as u32));
+    }
+    // R3-1: no logical size (zxdg_output absent) — the current mode is
+    // device pixels: divide by the scale, swap for rotated transforms.
+    let (w, h) = current_mode?;
+    let scale = scale_factor.max(1) as u32;
+    let (lw, lh) = ((w.max(0) as u32 / scale).max(1), (h.max(0) as u32 / scale).max(1));
+    let swapped = matches!(
+        transform,
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+    );
+    Some(if swapped { (lh, lw) } else { (lw, lh) })
+}
+
+/// What a transactional pool growth did (R4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowthOutcome {
+    /// The current pool already satisfies the requirement: untouched.
+    NoGrowth,
+    /// A fresh pool was constructed and committed (swapped in).
+    Grew,
+    /// Construction failed: nothing was committed; the old pool stays
+    /// untouched and the caller must park the strip.
+    Failed,
+}
+
+/// Transactional pool growth (R4): sctk's `resize` records the new
+/// length before its fallible resize (raw.rs), so a failed in-place
+/// growth would leave a poisoned pool trusting unaddressed bytes —
+/// subsequent replans would draw into stale memory. Instead, a fresh
+/// pool is constructed at `required` and handed to `commit` ONLY on
+/// success; on failure the old pool stays untouched and the caller
+/// parks the strip until the next growth attempt succeeds (a no-growth
+/// replan keeps the latch — it cannot guarantee a safe pool).
+pub fn transactional_growth<P, E>(
+    current_len: usize,
+    required: usize,
+    construct: impl FnOnce(usize) -> Result<P, E>,
+    mut commit: impl FnMut(P),
+) -> GrowthOutcome {
+    if current_len >= required {
+        return GrowthOutcome::NoGrowth;
+    }
+    match construct(required) {
+        Ok(pool) => {
+            commit(pool);
+            GrowthOutcome::Grew
+        }
+        Err(_) => GrowthOutcome::Failed,
+    }
+}
+
+/// The pure re-plan core shared by creation and reload: geometries,
+/// plans and zones for (config, screen, scale) — `None` when the profile
+/// is disabled (the caller unmaps everything).
+pub fn replan(
+    config: &DesktopConfig,
+    screen: (u32, u32),
+    scale: u32,
+) -> Option<(FrameGeometry, FrameGeometry, FramePlan, FramePlan, [i32; 4])> {
+    let scale = scale.max(1);
+    let logical = FrameGeometry::from_config(config, screen.0, screen.1)?;
+    let device = device_geometry(config, screen, scale)?;
+    let plan = logical.plan();
+    let device_plan = scale_plan(&plan, scale);
+    let zones = exclusive_zones(logical.reservations());
+    Some((logical, device, plan, device_plan, zones))
+}
+
+/// Per-strip redraw lifecycle: the ack gate plus the dirty flag.
+///
+/// Wayland order a strip cares about: the client commits (with or
+/// without a buffer), the compositor configures, sctk acks and delivers
+/// (the bar's convention), and only then may the next buffer attach.
+/// Global data changes (clock, workspaces) arrive between events and
+/// only mark the surface dirty; the shell's draw sweep consumes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StripLifecycle {
+    configured: bool,
+    dirty: bool,
+    /// A buffer allocation or attach failed: the strip stays parked so
+    /// the dirty sweep cannot retry endlessly; only a re-plan revives it.
+    failed: bool,
+}
+
+impl StripLifecycle {
+    /// Unmapped strip: nothing configured, nothing owed.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The strip was (re)committed and now awaits its configure.
+    pub fn on_request(&mut self) {
+        self.dirty = true;
+    }
+
+    /// The configure landed (sctk acked before delivering): a draw is
+    /// owed. Also covers a configure for a strip that had no outstanding
+    /// request (the compositor re-configured a mapped surface).
+    pub fn on_configure(&mut self) {
+        self.configured = true;
+    }
+
+    /// A mapped strip owes a redraw (model/config change) — no new ack
+    /// is needed to attach the next same-size buffer.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// The strip's frame was attached and committed.
+    pub fn drawn(&mut self) {
+        self.dirty = false;
+    }
+
+    /// A buffer may attach now: the configure landed and a frame is owed.
+    pub fn ready(&self) -> bool {
+        self.configured && self.dirty && !self.failed
+    }
+
+    /// An allocation/attach failure parks the strip until a re-plan.
+    pub fn on_allocation_failure(&mut self) {
+        self.failed = true;
+        self.dirty = false;
+    }
+
+    /// A re-plan raised this strip's pool capacity (or recreated it):
+    /// clear the failure latch, one redraw.
+    pub fn reset_for_replan(&mut self) {
+        self.failed = false;
+        self.dirty = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The live surface set (composed from the policies above; its Wayland
+// interactions follow the bar/banner/OSD conventions and are exercised on
+// a real seat, like the rest of the shell's surface code).
+// ---------------------------------------------------------------------------
+
+/// One mapped strip surface: the layer surface, its pool and its input
+/// region (kept alive — `Region` destroys the wl_region on drop, the way
+/// the OSD keeps its empty region settable).
+struct Strip {
+    edge: Edge,
+    #[allow(dead_code)] // read by surface_edge (routing unit, next)
+    layer: LayerSurface,
+    pool: SlotPool,
+    /// The interactive area, surface-local (recreated when the plan
+    /// changes). `None` never routes pointer events.
+    region: Option<Region>,
+    /// The placement request currently asserted on the surface.
+    placement: Placement,
+}
+
+/// The framed desktop of one output: the rail strip plus the three frame
+/// strips, their shared plan and the rail's hit-test layout. Created by
+/// the shell instead of a horizontal bar whenever `desktop.enabled` —
+/// the horizontal path is untouched otherwise.
+pub struct DesktopFrame {
+    output: Option<wl_output::WlOutput>,
+    output_name: Option<String>,
+    /// Logical screen size (last known; configure adoption corrects it).
+    screen: (u32, u32),
+    scale: u32,
+    /// Logical geometry: placement, zones and input rects.
+    logical: FrameGeometry,
+    plan: FramePlan,
+    /// Painting space: [`device_geometry`] + [`scale_plan`], exactly what
+    /// `paint_strip` and the strip pixmaps speak.
+    device: FrameGeometry,
+    device_plan: FramePlan,
+    /// One optional surface per [`EDGES`] slot; `None` = empty strip or
+    /// failed setup (that edge simply never maps).
+    strips: [Option<Strip>; 4],
+    lifecycle: [StripLifecycle; 4],
+    /// The rail's hit-test layout of the last drawn frame (rail-local
+    /// logical px, the surface origin being the screen's top-left) —
+    /// exposed for the routing unit via [`DesktopFrame::rail_layout`].
+    rail_layout: Option<RailLayout>,
+    /// Cloned handle so surfaces and input regions can be (re)built on
+    /// demand, like the shell keeps one for the tray menu popup.
+    compositor: CompositorState,
+}
+
+impl DesktopFrame {
+    /// Creates and requests the output's strip surfaces. Every non-empty
+    /// strip commits once without a buffer; the compositor answers with a
+    /// configure and [`DesktopFrame::configure`] draws from there. A
+    /// disabled or degenerate profile maps nothing (an inert frame).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new<D>(
+        compositor: &CompositorState,
+        layer_shell: &LayerShell,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+        output: Option<wl_output::WlOutput>,
+        output_name: Option<String>,
+        screen: (u32, u32),
+        scale: u32,
+        config: &BarConfig,
+    ) -> Self
+    where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let scale = scale.max(1);
+        let desktop = &config.document.desktop;
+        let geometries = match (
+            FrameGeometry::from_config(desktop, screen.0, screen.1),
+            device_geometry(desktop, screen, scale),
+        ) {
+            (Some(logical), Some(device)) => (logical, device),
+            // Disabled profile or degenerate screen: an inert frame.
+            _ => {
+                return Self {
+                    output,
+                    output_name,
+                    screen,
+                    scale,
+                    logical: inert_geometry(),
+                    plan: inert_plan(),
+                    device: inert_geometry(),
+                    device_plan: inert_plan(),
+                    strips: Default::default(),
+                    lifecycle: Default::default(),
+                    rail_layout: None,
+                    compositor: compositor.clone(),
+                };
+            }
+        };
+        let (logical, device) = geometries;
+        let plan = logical.plan();
+        let device_plan = scale_plan(&plan, scale);
+        let zones = exclusive_zones(logical.reservations());
+        let mut frame = Self {
+            output,
+            output_name,
+            screen,
+            scale,
+            logical,
+            plan,
+            device,
+            device_plan,
+            strips: Default::default(),
+            lifecycle: Default::default(),
+            rail_layout: None,
+            compositor: compositor.clone(),
+        };
+        for index in 0..EDGES.len() {
+            let edge = EDGES[index];
+            let strip_plan = plan_edge(&frame.plan, edge);
+            if strip_plan.buffer.width == 0 || strip_plan.buffer.height == 0 {
+                continue; // empty strip: no surface at all
+            }
+            let strip_placement = placement(strip_plan.buffer, frame.screen, zones[index]);
+            if let Err(reason) =
+                frame.open_strip(index, strip_placement, shm, qh, layer_shell)
+            {
+                eprintln!("oh-shell desktop: {edge:?} strip stays unmapped: {reason}");
+            }
+        }
+        frame
+    }
+
+    /// Creates one strip's surface, pool and input region, applies its
+    /// placement, then commits bufferless to request the first configure.
+    /// Fail-closed: a missing pool or input region leaves the edge
+    /// unmapped (the OSD's rule — never a surface that swallows clicks).
+    fn open_strip<D>(
+        &mut self,
+        index: usize,
+        placement: Placement,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+        layer_shell: &LayerShell,
+    ) -> Result<(), String>
+    where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let edge = EDGES[index];
+        let device_rect = scale_rect(plan_edge(&self.plan, edge).buffer, self.scale);
+        let pool = SlotPool::new(strip_pool_bytes(device_rect), shm)
+            .map_err(|err| format!("cannot create the pool ({err})"))?;
+        let region =
+            build_region(&self.compositor, plan_edge(&self.plan, edge))
+                .ok_or_else(|| "cannot build the input region".to_string())?;
+        let surface = self.compositor.create_surface(qh);
+        let layer = layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Top,
+            Some(NAMESPACE),
+            self.output.as_ref(),
+        );
+        apply_placement(&layer, &placement);
+        // Initial commit without a buffer; the compositor answers with a
+        // configure (the bar's first-commit convention).
+        layer.commit();
+        self.lifecycle[index].on_request();
+        self.strips[index] =
+            Some(Strip { edge, layer, pool, region: Some(region), placement });
+        Ok(())
+    }
+
+    /// Whether this frame owns `layer` (configure/closed routing).
+    pub fn owns(&self, layer: &LayerSurface) -> bool {
+        self.strips
+            .iter()
+            .flatten()
+            .any(|strip| strip.layer == *layer)
+    }
+
+    /// The edge of the strip behind `surface` — the mapping the routing
+    /// unit consumes.
+    #[allow(dead_code)] // consumed by the routing unit (next)
+    pub fn surface_edge(&self, surface: &wl_surface::WlSurface) -> Option<Edge> {
+        self.strips.iter().flatten().find_map(|strip| {
+            (strip.layer.wl_surface() == surface).then_some(strip.edge)
+        })
+    }
+
+    /// The output proxy this frame rides (menu/banner targeting).
+    pub fn output(&self) -> Option<&wl_output::WlOutput> {
+        self.output.as_ref()
+    }
+
+    /// Whether this frame belongs to `output` (hotplug teardown).
+    pub fn output_matches(&self, output: &wl_output::WlOutput) -> bool {
+        self.output.as_ref() == Some(output)
+    }
+
+    /// The output's config name (`None` = compositor-chosen).
+    pub fn output_name(&self) -> Option<&str> {
+        self.output_name.as_deref()
+    }
+
+    /// The logical screen size this frame is currently planned for.
+    pub fn screen(&self) -> (u32, u32) {
+        self.screen
+    }
+
+    /// The rail's hit-test layout of the last drawn frame (the routing
+    /// unit hit-tests it; reserved targets stay inert until T6/T7).
+    #[allow(dead_code)] // consumed by the routing unit (next)
+    pub fn rail_layout(&self) -> Option<&RailLayout> {
+        self.rail_layout.as_ref()
+    }
+
+    /// Whether any strip owes a redraw.
+    pub fn any_dirty(&self) -> bool {
+        self.lifecycle.iter().any(|life| life.dirty)
+    }
+
+    /// Marks every strip dirty (a global data change: clock, workspaces).
+    pub fn mark_dirty(&mut self) {
+        for life in &mut self.lifecycle {
+            life.mark_dirty();
+        }
+    }
+
+    /// Feeds one configure. Marks the strip draw-able; folds a revealing
+    /// configure into the screen size (and re-plans) when the output's
+    /// true extents differ from the working assumption — clamped to
+    /// `max_screen`, the real output size, so a stale or mismatched echo
+    /// can never ratchet the geometry. Returns whether the surface was
+    /// ours. `layer_shell`/`shm`/`qh` let a re-plan recreate a strip that
+    /// had lost its buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure<D>(
+        &mut self,
+        layer: &LayerSurface,
+        new_size: (u32, u32),
+        config: &BarConfig,
+        max_screen: Option<(u32, u32)>,
+        layer_shell: Option<&LayerShell>,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+    ) -> bool
+    where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let Some(index) = self.strip_index(layer) else {
+            return false;
+        };
+        self.lifecycle[index].on_configure();
+        let (fill, margins) = self.strips[index]
+            .as_ref()
+            .map_or(((false, false), (0, 0, 0, 0)), |strip| {
+                (
+                    (strip.placement.size.0 == 0, strip.placement.size.1 == 0),
+                    strip.placement.margins,
+                )
+            });
+        if let Some(screen) =
+            adopt_configure_size(self.screen, fill, margins, new_size, max_screen)
+        {
+            self.reload(config, screen, self.scale, layer_shell, shm, qh);
+        }
+        true
+    }
+
+    /// Re-plans for a new config (live reload) and/or screen (configure
+    /// adoption): same surfaces, re-asserted placement, one redraw each;
+    /// strips whose buffer reappears are recreated through `layer_shell`.
+    pub fn reload<D>(
+        &mut self,
+        config: &BarConfig,
+        screen: (u32, u32),
+        scale: u32,
+        layer_shell: Option<&LayerShell>,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+    ) where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let scale = scale.max(1);
+        self.screen = screen;
+        self.scale = scale;
+        let Some((logical, device, plan, device_plan, zones)) =
+            replan(&config.document.desktop, screen, scale)
+        else {
+            // The profile turned off (or degenerate): unmap rather than
+            // draw nonsense. A later reload remaps.
+            self.hide();
+            return;
+        };
+        self.logical = logical;
+        self.device = device;
+        self.plan = plan;
+        self.device_plan = device_plan;
+        let wanted = wanted_strips(&self.plan);
+        for index in 0..EDGES.len() {
+            let edge = EDGES[index];
+            let strip_plan = plan_edge(&self.plan, edge);
+            if !wanted.contains(&edge) {
+                // The edge's buffer vanished (re-plan): unmap it. sctk
+                // offers no layer-surface destroy; the null-buffer commit
+                // unmaps and releases the reservation, and the dropped
+                // proxy leaves an inert server-side surface behind.
+                if let Some(strip) = self.strips[index].take() {
+                    strip.layer.wl_surface().attach(None, 0, 0);
+                    strip.layer.commit();
+                }
+                self.lifecycle[index] = StripLifecycle::new();
+                continue;
+            }
+            let strip_placement = placement(strip_plan.buffer, self.screen, zones[index]);
+            match self.strips[index].as_mut() {
+                Some(strip) => {
+                    if strip.placement != strip_placement {
+                        apply_placement(&strip.layer, &strip_placement);
+                        strip.placement = strip_placement;
+                        strip.layer.commit();
+                        self.lifecycle[index].on_request();
+                    }
+                    // The input rects may have moved with the plan.
+                    if let Some(region) = build_region(&self.compositor, strip_plan) {
+                        strip.region = Some(region);
+                    }
+                    // R4: transactional growth — sctk's resize records the
+                    // length before its fallible resize (poisonable), so a
+                    // fresh pool is swapped in ONLY on success; failure
+                    // parks the strip until a growth attempt succeeds.
+                    let required = strip_pool_bytes(scale_rect(strip_plan.buffer, self.scale));
+                    match transactional_growth(
+                        strip.pool.len(),
+                        required,
+                        |target| SlotPool::new(target, shm),
+                        |fresh| strip.pool = fresh,
+                    ) {
+                        GrowthOutcome::Grew => self.lifecycle[index].reset_for_replan(),
+                        GrowthOutcome::Failed => {
+                            eprintln!(
+                                "oh-shell desktop: {edge:?} pool growth failed; parked until the next replan"
+                            );
+                            self.lifecycle[index].on_allocation_failure();
+                        }
+                        // Capacity already sufficient: a failed latch holds
+                        // (ready() gates it) — only a growth can revive.
+                        GrowthOutcome::NoGrowth => self.lifecycle[index].mark_dirty(),
+                    }
+                }
+                None => {
+                    // The edge regained its buffer (or its setup failed at
+                    // startup): recreate it through the shell's handles.
+                    if let Some(layer_shell) = layer_shell {
+                        if let Err(reason) =
+                            self.open_strip(index, strip_placement, shm, qh, layer_shell)
+                        {
+                            eprintln!("oh-shell desktop: {edge:?} strip stays unmapped: {reason}");
+                        }
+                    } else {
+                        eprintln!("oh-shell desktop: {edge:?} strip needs a surface but the layer shell is gone");
+                    }
+                    // A recreated strip's fresh lifecycle is already
+                    // awaiting its configure.
+                    if self.strips[index].is_none() {
+                        self.lifecycle[index].mark_dirty();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Unmaps every strip and drops the handles. Used when the profile is
+    /// disabled live or the screen turns degenerate; the surfaces cannot
+    /// be destroyed (sctk limitation) and stay inert server-side.
+    pub fn hide(&mut self) {
+        for index in 0..EDGES.len() {
+            if let Some(strip) = self.strips[index].take() {
+                strip.layer.wl_surface().attach(None, 0, 0);
+                strip.layer.commit();
+            }
+            self.lifecycle[index] = StripLifecycle::new();
+        }
+        self.rail_layout = None;
+    }
+
+    /// Draws every ready strip: `paint_strip` (plus `paint_rail` on the
+    /// rail) into the strip's pool, then damage + input region + commit.
+    /// Returns whether anything was drawn.
+    pub fn draw(&mut self, engine: &mut TextEngine, model: &BarModel, config: &BarConfig) -> bool {
+        let paper = config.theme.bg;
+        let mut drew = false;
+        for index in 0..EDGES.len() {
+            let edge = EDGES[index];
+            let Some(strip) = self.strips[index].as_mut() else {
+                continue;
+            };
+            if !self.lifecycle[index].ready() {
+                continue;
+            }
+            let device_strip = plan_edge(&self.device_plan, edge);
+            let (width, height) = (device_strip.buffer.width, device_strip.buffer.height);
+            let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
+                self.lifecycle[index].on_allocation_failure();
+                eprintln!("oh-shell desktop: cannot allocate the {edge:?} canvas");
+                continue;
+            };
+            if !frame::paint_strip(&mut pixmap, &self.device, device_strip, paper) {
+                continue;
+            }
+            if edge == Edge::Left {
+                self.rail_layout =
+                    Some(rail::paint_rail(&mut pixmap, engine, model, config, self.scale as f32));
+            }
+            let stride = (width * 4) as i32;
+            let (buffer, canvas) = match strip.pool.create_buffer(
+                width as i32,
+                height as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    // R4: park the strip — no endless dirty retries; the
+                    // next re-plan (with growth) revives it.
+                    self.lifecycle[index].on_allocation_failure();
+                    eprintln!("oh-shell desktop: cannot create {edge:?} buffer: {err}");
+                    continue;
+                }
+            };
+            render_rgba_to_bgra(pixmap.data(), canvas);
+            let surface = strip.layer.wl_surface();
+            surface.set_buffer_scale(self.scale as i32);
+            surface.damage_buffer(0, 0, width as i32, height as i32);
+            if let Some(region) = strip.region.as_ref() {
+                surface.set_input_region(Some(region.wl_region()));
+            }
+            if let Err(err) = buffer.attach_to(surface) {
+                self.lifecycle[index].on_allocation_failure();
+                eprintln!("oh-shell desktop: cannot attach {edge:?} buffer: {err}");
+                continue;
+            }
+            strip.layer.commit();
+            self.lifecycle[index].drawn();
+            drew = true;
+        }
+        drew
+    }
+
+    /// Adopts the identity of the output a strip's surface entered
+    /// (compositor-chosen frames start nameless; the shell records the
+    /// resolved proxy + config name exactly like the bars do) and marks
+    /// the frame dirty: its workspace set may differ per output.
+    pub fn adopt_output(&mut self, output: wl_output::WlOutput, output_name: Option<String>) {
+        self.output = Some(output);
+        self.output_name = output_name;
+        self.mark_dirty();
+    }
+
+    fn strip_index(&self, layer: &LayerSurface) -> Option<usize> {
+        self.strips
+            .iter()
+            .position(|strip| strip.as_ref().is_some_and(|strip| strip.layer == *layer))
+    }
+}
+
+/// Re-asserts a placement request on the layer surface (all `set_*`
+/// requests are double-buffered surface state, applied on commit).
+fn apply_placement(layer: &LayerSurface, placement: &Placement) {
+    layer.set_anchor(placement.anchor);
+    // SCTK order: (top, right, bottom, left).
+    let (top, right, bottom, left) = placement.margins;
+    layer.set_margin(top, right, bottom, left);
+    layer.set_size(placement.size.0, placement.size.1);
+    layer.set_exclusive_zone(placement.exclusive_zone);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+}
+
+/// Builds a strip's input region from its surface-local rects.
+fn build_region(compositor: &CompositorState, strip: &StripPlan) -> Option<Region> {
+    let region = Region::new(compositor).ok()?;
+    for (x, y, width, height) in surface_local_inputs(strip) {
+        region.add(x, y, width, height);
+    }
+    Some(region)
+}
+
+/// The `tiny_skia` RGBA → shm BGRA row conversion. `render.rs`'s copy
+/// stays there — this module keeps its painting helpers local, like
+/// `osd/window.rs`, so nothing else of the shell's render pipeline is
+/// pulled into the desktop surface path.
+fn render_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+}
+
+/// Placeholder geometry for an inert frame (disabled or degenerate
+/// profile): one-pixel extents, an empty plan; nothing maps and every
+/// call no-ops.
+fn inert_geometry() -> FrameGeometry {
+    FrameGeometry::from_config(&DesktopConfig::default(), 1, 1)
+        .expect("a one-pixel screen always yields geometry")
+}
+
+fn inert_plan() -> FramePlan {
+    inert_geometry().plan()
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the policies this unit's surfaces are built from (written first;
+// the implementations above start as stubs so the RED run shows the
+// intended failures, not compile noise).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    /// The Ink preset's frame geometry for a 1920×1080 logical screen.
+    fn preset_geometry() -> FrameGeometry {
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        FrameGeometry::from_config(&doc.desktop, 1920, 1080).expect("the preset plans")
+    }
+
+    fn preset_plan() -> FramePlan {
+        preset_geometry().plan()
+    }
+
+    fn scale_one_config() -> DesktopConfig {
+        crate::desktop::profile::document().expect("the Ink preset parses").desktop
+    }
+
+    #[test]
+    fn every_strip_fills_its_rect_through_margins() {
+        let plan = preset_plan();
+        for edge in EDGES {
+            let strip = plan_edge(&plan, edge);
+            let p = placement(strip.buffer, (1920, 1080), -1);
+            let all = smithay_client_toolkit::shell::wlr_layer::Anchor::all();
+            assert_eq!(p.anchor, all, "{edge:?}: fill idiom anchors all four edges");
+            assert_eq!(p.size, (0, 0), "{edge:?}: both axes fill between margins");
+            // SCTK/protocol order: (top, right, bottom, left).
+            let (t, r, b, l) = p.margins;
+            assert_eq!(t, strip.buffer.y, "{edge:?}: top inset");
+            assert_eq!(l, strip.buffer.x, "{edge:?}: left inset");
+            assert_eq!(
+                r,
+                1920i32 - strip.buffer.x - strip.buffer.width as i32,
+                "{edge:?}: right inset"
+            );
+            assert_eq!(
+                b,
+                1080i32 - strip.buffer.y - strip.buffer.height as i32,
+                "{edge:?}: bottom inset"
+            );
+            assert_eq!(p.exclusive_zone, -1, "{edge:?}: strips never reserve");
+        }
+    }
+
+    #[test]
+    fn the_rail_anchors_one_horizontal_edge_with_explicit_width() {
+        // wlroots only accumulates an exclusive zone for an axis anchored
+        // to a single edge — all-four anchoring silently voids the 60 px
+        // reservation. The rail therefore anchors LEFT+TOP+BOTTOM with an
+        // explicit width, margins 0 (so the reserve is exactly the zone).
+        let geometry = preset_geometry();
+        let plan = preset_plan();
+        let zone = exclusive_zones(geometry.reservations())[0];
+        assert_eq!(zone, 60, "the preset rail reserves its configured width");
+        let p = placement(plan.left.buffer, (1920, 1080), zone);
+        use smithay_client_toolkit::shell::wlr_layer::Anchor;
+        assert_eq!(p.anchor, Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM);
+        assert_eq!(p.size, (plan.left.buffer.width as u32, 0), "explicit width, vertical fill");
+        // Generic rect insets in protocol order; on the LEFT-anchored
+        // explicit-width surface the right inset is ignored by the
+        // protocol (only the anchored edge's margin applies).
+        assert_eq!(p.margins.0, 0, "rail hugs the top edge");
+        assert_eq!(p.margins.2, 0, "rail fills the full height");
+        assert_eq!(p.margins.3, 0, "rail hugs the left edge");
+        assert_eq!(
+            p.margins.1,
+            1920 - plan.left.buffer.width as i32,
+            "right inset clears the screen"
+        );
+        assert_eq!(p.exclusive_zone, 60);
+    }
+
+    #[test]
+    fn only_the_rail_reserves_space() {
+        let geometry = preset_geometry();
+        let zones = exclusive_zones(geometry.reservations());
+        assert_eq!(zones[0], geometry.rail as i32, "rail reserves its width");
+        for zone in &zones[1..] {
+            assert_eq!(*zone, -1, "frame strips reserve nothing");
+        }
+    }
+
+    #[test]
+    fn input_rects_become_surface_local() {
+        let plan = preset_plan();
+        // The rail's buffer sits at the screen origin: its rects pass
+        // through unchanged.
+        let rail = surface_local_inputs(plan_edge(&plan, Edge::Left));
+        assert!(
+            rail.iter().any(|&(x, y, w, h)| x == 0 && y == 0 && w > 0 && h > 0),
+            "the rail keeps a rect at the surface origin: {rail:?}"
+        );
+        // Every other strip's buffer origin shifts its rects: the first
+        // paper band of the top strip starts at the surface origin.
+        for edge in [Edge::Top, Edge::Right, Edge::Bottom] {
+            let strip = plan_edge(&plan, edge);
+            if strip.buffer.width == 0 || strip.buffer.height == 0 {
+                continue;
+            }
+            let local = surface_local_inputs(strip);
+            assert!(!local.is_empty(), "{edge:?}: paper rects survive");
+            for &(x, y, w, h) in &local {
+                assert!(x >= 0 && y >= 0, "{edge:?}: rects stay inside: ({x},{y})");
+                assert!(
+                    x + w <= strip.buffer.width as i32 && y + h <= strip.buffer.height as i32,
+                    "{edge:?}: surface-local rect exceeds the buffer: ({x},{y},{w},{h})"
+                );
+            }
+            let (ox, oy) = (strip.buffer.x, strip.buffer.y);
+            let first = strip.input.first().copied();
+            let expected =
+                first.map(|r| (r.x - ox, r.y - oy, r.width as i32, r.height as i32));
+            assert_eq!(local.first().copied(), expected, "{edge:?}: origin subtracted");
+        }
+    }
+
+    #[test]
+    fn scaling_lifts_the_plan_into_device_pixels_once() {
+        let plan = preset_plan();
+        let device = scale_plan(&plan, 2);
+        let left = plan_edge(&plan, Edge::Left);
+        let device_left = plan_edge(&device, Edge::Left);
+        assert_eq!(device_left.buffer.x, left.buffer.x * 2);
+        assert_eq!(device_left.buffer.y, left.buffer.y * 2);
+        assert_eq!(device_left.buffer.width, left.buffer.width * 2);
+        assert_eq!(device_left.buffer.height, left.buffer.height * 2);
+        let (lx, ly, lw, lh) = surface_local_inputs(device_left)[0];
+        let (sx, sy, sw, sh) = surface_local_inputs(left)[0];
+        assert_eq!((lx, ly, lw, lh), (sx * 2, sy * 2, sw * 2, sh * 2));
+    }
+
+    #[test]
+    fn scale_rect_multiplies_every_component() {
+        let rect = PixelRect { x: 73, y: 19, width: 1847, height: 19 };
+        assert_eq!(scale_rect(rect, 1), rect);
+        assert_eq!(
+            scale_rect(rect, 2),
+            PixelRect { x: 146, y: 38, width: 3694, height: 38 }
+        );
+    }
+
+    #[test]
+    fn scaled_config_multiplies_only_pixel_thicknesses() {
+        let config = scale_one_config();
+        let device = scaled_config(&config, 2);
+        assert_eq!(device.rail.width, config.rail.width * 2);
+        assert_eq!(device.frame.border, config.frame.border * 2);
+        assert_eq!(device.frame.screen_radius, config.frame.screen_radius * 2);
+        assert_eq!(device.frame.drawer_radius, config.frame.drawer_radius * 2);
+        assert_eq!(device.rail.groups, config.rail.groups, "layout knobs untouched");
+        assert_eq!(device.fonts, config.fonts, "fonts untouched");
+        assert_eq!(device.motion, config.motion, "motion untouched");
+    }
+
+    #[test]
+    fn device_geometry_paints_at_the_screen_times_scale() {
+        let config = scale_one_config();
+        let device = device_geometry(&config, (1920, 1080), 2).expect("device geometry");
+        assert_eq!(device.width, 3840.0);
+        assert_eq!(device.height, 2160.0);
+        assert_eq!(device.rail, 120.0, "rail thickness in device px");
+        assert_eq!(device.border, 12.0, "frame border in device px");
+        // The device plan's buffers are device pixels too, and paint_strip
+        // takes them directly: pixmap dims == strip.buffer dims.
+        let device_plan = scale_plan(&preset_plan(), 2);
+        let strip = plan_edge(&device_plan, Edge::Left);
+        let mut pixmap = tiny_skia::Pixmap::new(strip.buffer.width, strip.buffer.height)
+            .expect("strip pixmap");
+        assert!(
+            crate::desktop::frame::paint_strip(
+                &mut pixmap,
+                &device,
+                strip,
+                crate::theme::Rgba::rgb(0xfc, 0xf5, 0xf3),
+            ),
+            "paint_strip accepts the scaled plan against the device geometry"
+        );
+    }
+
+    #[test]
+    fn pools_hold_two_idle_strip_buffers_not_a_full_screen() {
+        let plan = preset_plan();
+        let mut total = 0usize;
+        for edge in EDGES {
+            let strip = plan_edge(&plan, edge);
+            let bytes = strip_pool_bytes(strip.buffer);
+            assert_eq!(
+                bytes,
+                strip.buffer.width as usize
+                    * strip.buffer.height as usize
+                    * 4
+                    * POOL_SLOTS,
+                "{edge:?}: exactly two device buffers"
+            );
+            total += bytes;
+            let full = strip_pool_bytes(PixelRect { x: 0, y: 0, width: 1920, height: 1080 });
+            assert!(bytes < full, "{edge:?}: never a full-screen pool");
+        }
+        let fullscreen = 1920 * 1080 * 4 * POOL_SLOTS;
+        assert!(
+            total * 5 < fullscreen,
+            "idle strips stay under a fifth of one full-screen canvas: {total} vs {fullscreen}"
+        );
+    }
+
+    #[test]
+    fn empty_strips_get_no_surface() {
+        // A screen narrower than the rail degenerates: the plan clamps to
+        // empty buffers and the frame must not map them.
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        let geometry = FrameGeometry::from_config(&doc.desktop, 24, 24).expect("geometry clamps");
+        let plan = geometry.plan();
+        let wanted = wanted_strips(&plan);
+        let empty = |r: &PixelRect| r.width == 0 || r.height == 0;
+        for edge in EDGES {
+            let strip = plan_edge(&plan, edge);
+            assert_eq!(
+                wanted.contains(&edge),
+                !empty(&strip.buffer),
+                "{edge:?}: wanted iff its buffer is non-empty"
+            );
+        }
+        // The preset on a real screen maps all four.
+        assert_eq!(wanted_strips(&preset_plan()).len(), 4);
+    }
+
+    #[test]
+    fn a_configure_reveals_the_true_screen_size() {
+        // Created before the output reported its mode: the shell guesses
+        // 1920×1080, a fill strip's configure tells the truth.
+        let guessed = (1920u32, 1080u32);
+        // Frame strip: both axes fill; margins in protocol order
+        // (top, right, bottom, left).
+        let strip_fill = (true, true);
+        let strip_margins = (19i32, 73i32, 19i32, 73i32);
+        let bound = Some((2560u32, 2560u32));
+        let adopted = adopt_configure_size(guessed, strip_fill, strip_margins, (1847, 2160), bound)
+            .expect("both axes adopt");
+        assert_eq!(adopted, (1993, 2198), "echo plus its margins is the screen extent");
+        // The rail: only its height is a fill axis — its explicit width
+        // echo (a client-chosen size, also echoed on resolution changes)
+        // must never fold into the screen.
+        let rail = adopt_configure_size(guessed, (false, true), (0, 1847, 0, 0), (73, 2160), bound)
+            .expect("the rail's height adopts");
+        assert_eq!(rail, (1920, 2160), "width unchanged, height folded in");
+        // Nothing new: no adoption — the echo consistent with the current
+        // margins (width 1920 − 73 − 73, height 1080 − 19 − 19) is a fixpoint.
+        assert_eq!(
+            adopt_configure_size(guessed, strip_fill, strip_margins, (1774, 1042), bound),
+            None
+        );
+        // A zero dimension reports nothing for its axis — the other one
+        // still adopts.
+        assert_eq!(
+            adopt_configure_size(guessed, strip_fill, strip_margins, (0, 1080), bound),
+            Some((1920, 1118))
+        );
+    }
+
+    #[test]
+    fn a_mismatched_configure_cannot_ratchet_the_screen() {
+        // The F15 reproduction: a stale/mismatched echo folded into the
+        // screen on every configure, re-planning ever-wider buffers (niri
+        // logged width=17954 on a 1280×800 output). The adoption must be
+        // clamped to the real output dimensions and idempotent.
+        let real = Some((1280u32, 800u32));
+        let fill = (true, true);
+        let margins = (0i32, 0i32, 0i32, 73i32);
+        // A runaway echo clamps to the real output — and, equal to the
+        // current screen, adopts nothing: the loop terminates.
+        assert_eq!(adopt_configure_size((1280, 800), fill, margins, (17954, 800), real), None);
+        // Without a known output size nothing is adopted at all.
+        assert_eq!(adopt_configure_size((1280, 800), fill, margins, (17954, 800), None), None);
+        // A legitimate mode change still adopts, within the bound.
+        assert_eq!(
+            adopt_configure_size((1920, 1080), fill, margins, (1207, 800), real),
+            Some((1280, 800))
+        );
+        // Idempotent: the correct echo for the current plan changes nothing.
+        assert_eq!(adopt_configure_size((1280, 800), fill, margins, (1207, 800), real), None);
+        // A fixed-axis echo (the rail's width) never moves the screen, no
+        // matter how large — the width is not ours to read.
+        assert_eq!(
+            adopt_configure_size((1280, 800), (false, true), (0, 1207, 0, 0), (9999, 800), real),
+            None
+        );
+    }
+
+    #[test]
+    fn frame_events_reconcile_in_both_orders() {
+        let guess = (1920u32, 1080u32);
+        let real = Some((1280u32, 800u32));
+        // Order 1 (mode lands after association): the enter adopts with no
+        // size known yet; the later update reloads the frame.
+        let plan = frame_event_plan(FrameEvent::Enter, false, guess, None);
+        assert!(plan.adopt, "identity is the enter's");
+        assert_eq!(plan.reload, None, "mode unknown at enter");
+        let plan = frame_event_plan(FrameEvent::OutputUpdate, true, guess, real);
+        assert!(!plan.adopt, "updates never adopt");
+        assert_eq!(plan.reload, Some((1280, 800)), "the true size reloads");
+
+        // Order 2 (inverse reproduction): update_output delivers the true
+        // size BEFORE the frame is associated. A nameless frame's surfaces
+        // may enter any output, so the update cannot attribute it — and
+        // must not adopt. The enter then adopts AND reconciles in the same
+        // breath: no reliance on a later event.
+        let plan = frame_event_plan(FrameEvent::OutputUpdate, false, guess, real);
+        assert_eq!(plan, FrameEventPlan { adopt: false, reload: None });
+        let plan = frame_event_plan(FrameEvent::Enter, false, guess, real);
+        assert!(plan.adopt, "identity association");
+        assert_eq!(plan.reload, Some((1280, 800)), "the known size reloads on association");
+
+        // Steady state: an unchanged or unknown report reloads nothing,
+        // whatever the batch frequency.
+        assert_eq!(frame_event_plan(FrameEvent::OutputUpdate, true, (1280, 800), real).reload, None);
+        assert_eq!(frame_event_plan(FrameEvent::OutputUpdate, true, (1280, 800), None).reload, None);
+    }
+
+    #[test]
+    fn resolved_screen_falls_back_to_the_mode_when_logical_size_is_absent() {
+        use wayland_client::protocol::wl_output::Transform;
+        // R3-1 regression: zxdg_output's logical size is often absent
+        // entirely; the current wl_output mode (device px) adjusted for
+        // scale and transform is the reliable screen.
+        assert_eq!(resolved_screen(None, Some((1280, 800)), 1, Transform::Normal), Some((1280, 800)));
+        assert_eq!(resolved_screen(None, Some((1280, 800)), 2, Transform::Normal), Some((640, 400)));
+        assert_eq!(resolved_screen(None, Some((1280, 800)), 1, Transform::_90), Some((800, 1280)));
+        assert_eq!(resolved_screen(None, Some((1280, 800)), 1, Transform::Flipped270), Some((800, 1280)));
+        // The reported logical size wins when present; nothing known: none.
+        assert_eq!(
+            resolved_screen(Some((1920, 1080)), Some((1280, 800)), 1, Transform::Normal),
+            Some((1920, 1080))
+        );
+        assert_eq!(resolved_screen(None, None, 1, Transform::Normal), None);
+    }
+
+    #[test]
+    fn pool_growth_is_transactional_failure_parks_until_a_safe_replan() {
+        use std::cell::Cell;
+        use std::io;
+        // Failure: the fresh pool cannot be constructed — nothing is
+        // committed, the outcome is Failed.
+        let committed = Cell::new(false);
+        let outcome = transactional_growth(
+            100,
+            200,
+            |target| {
+                let _ = target;
+                Err::<usize, _>(io::Error::other("fd exhausted"))
+            },
+            |_| committed.set(true),
+        );
+        assert_eq!(outcome, GrowthOutcome::Failed);
+        assert!(!committed.get(), "a failed growth must not touch the pool");
+        // The caller parks: the latch holds through later global changes.
+        let mut life = StripLifecycle::new();
+        life.on_request();
+        life.on_configure();
+        life.drawn();
+        life.mark_dirty();
+        assert!(life.ready());
+        life.on_allocation_failure();
+        life.mark_dirty();
+        assert!(!life.ready(), "parked: no redraw until a safe replan");
+        // Recovery: a succeeding growth swaps the fresh pool in and the
+        // caller's reset revives exactly once.
+        let swapped = Cell::new(0);
+        let outcome = transactional_growth(
+            100,
+            200,
+            |target| Ok::<usize, io::Error>(target),
+            |pool| swapped.set(pool),
+        );
+        assert_eq!(outcome, GrowthOutcome::Grew);
+        assert_eq!(swapped.get(), 200);
+        life.reset_for_replan();
+        assert!(life.ready());
+        // No growth required: the pool is untouched (no construction).
+        let constructed = Cell::new(false);
+        let outcome = transactional_growth(
+            200,
+            200,
+            |_: usize| {
+                constructed.set(true);
+                Ok::<usize, io::Error>(200)
+            },
+            |_: usize| unreachable!(),
+        );
+        assert_eq!(outcome, GrowthOutcome::NoGrowth);
+        assert!(!constructed.get());
+    }
+
+    #[test]
+    fn an_allocation_failure_stops_the_dirty_retry_loop() {
+        // R4: a failed allocation must not leave the strip dirty — the
+        // sweep would retry forever. Parked until a re-plan revives it.
+        let mut life = StripLifecycle::new();
+        life.on_request();
+        life.on_configure();
+        life.drawn();
+        life.mark_dirty();
+        assert!(life.ready(), "the failing draw is about to run");
+        life.on_allocation_failure();
+        assert!(!life.ready(), "parked after the failure");
+        life.mark_dirty();
+        assert!(!life.ready(), "global changes do not revive a failed strip");
+        life.reset_for_replan();
+        assert!(life.ready(), "new capacity: one redraw");
+        life.drawn();
+        assert!(!life.ready());
+    }
+
+    #[test]
+    fn a_late_logical_size_reconciles_the_guessed_screen_once() {
+        // Created before the mode landed (the 1920×1080 fallback), then
+        // wl_output reports 1280×800: reconcile exactly once.
+        assert_eq!(
+            reconciled_screen((1920, 1080), Some((1280, 800))),
+            Some((1280, 800)),
+            "delayed mode adopts"
+        );
+        // Unchanged report: no churn — update_output fires on every batch.
+        assert_eq!(reconciled_screen((1280, 800), Some((1280, 800))), None);
+        // Mode still unknown: keep the plan.
+        assert_eq!(reconciled_screen((1920, 1080), None), None);
+        // A degenerate report clamps instead of collapsing the frame.
+        assert_eq!(reconciled_screen((1280, 800), Some((0, 800))), Some((1, 800)));
+    }
+
+    #[test]
+    fn replan_recomputes_the_whole_frame_or_turns_it_off() {
+        let config = scale_one_config();
+        let (logical, device, plan, device_plan, zones) =
+            replan(&config, (1920, 1080), 2).expect("an enabled profile replans");
+        assert_eq!((logical.width, logical.height), (1920.0, 1080.0));
+        assert_eq!((device.width, device.height), (3840.0, 2160.0));
+        assert_eq!(zones, exclusive_zones(logical.reservations()));
+        // The device plan is the logical plan scaled once.
+        for edge in EDGES {
+            assert_eq!(
+                plan_edge(&device_plan, edge).buffer,
+                scale_rect(plan_edge(&plan, edge).buffer, 2)
+            );
+        }
+        // A disabled profile replans to nothing: the caller unmaps.
+        let mut off = config.clone();
+        off.enabled = false;
+        assert!(replan(&off, (1920, 1080), 1).is_none());
+    }
+
+    #[test]
+    fn a_strip_draws_only_after_its_configure_lands() {
+        let mut life = StripLifecycle::new();
+        assert!(!life.ready(), "unmapped strips never draw");
+        life.on_request();
+        assert!(!life.ready(), "a committed strip waits for its configure");
+        life.on_configure();
+        assert!(life.ready(), "the acked configure opens the draw gate");
+        life.drawn();
+        assert!(!life.ready(), "drawn: nothing owed");
+        // The surface stays mapped; the next global change redraws at once.
+        life.mark_dirty();
+        assert!(life.ready(), "mapped strips redraw without a new roundtrip");
+    }
+
+    #[test]
+    fn a_configure_without_a_request_still_opens_the_gate() {
+        let mut life = StripLifecycle::new();
+        // The compositor re-configured a mapped surface we did not
+        // re-request: the ack landed, so a draw is legal.
+        life.on_configure();
+        life.mark_dirty();
+        assert!(life.ready());
+    }
+}

@@ -49,11 +49,12 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use chrono::{Datelike, Local};
+use desktop::window::{frame_event_plan, resolved_screen, FrameEvent};
 use serde::Deserialize;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
     delegate_dispatch2, delegate_registry,
-    output::{OutputHandler, OutputState},
+    output::{OutputHandler, OutputInfo, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
@@ -314,6 +315,7 @@ fn main() -> Result<()> {
         output_state: OutputState::new(&globals, &qh),
         shm,
         bars: Vec::new(),
+        desktop_frames: Vec::new(),
         active_bar: 0,
         popup_bar: 0,
         auto_hide_enabled: auto_hide,
@@ -416,42 +418,76 @@ fn main() -> Result<()> {
             outputs = state.output_state.outputs().take(1).collect();
         }
     }
-    if outputs.is_empty() {
-        // No outputs reported at all: one unanchored bar; its output arrives
-        // via surface_enter.
-        eprintln!("bar output: (compositor choice)");
-        create_bar(
-            &mut state.bars,
-            &state.shm,
-            state.bar_height,
-            state.scale,
-            &state.output_state,
-            &qh,
-            &compositor,
-            &layer_shell,
-            None,
-        )?;
-    }
-    for output in &outputs {
-        let name = state.output_state.info(output).and_then(|i| i.name);
-        eprintln!("bar output: {}", name.unwrap_or_default());
-        create_bar(
-            &mut state.bars,
-            &state.shm,
-            state.bar_height,
-            state.scale,
-            &state.output_state,
-            &qh,
-            &compositor,
-            &layer_shell,
-            Some(output),
-        )?;
+    if state.desktop_enabled() {
+        // F15 T4: the framed desktop replaces the horizontal bars — one
+        // strip set per output, created through the same discovery rules.
+        if outputs.is_empty() {
+            eprintln!("desktop output: (compositor choice)");
+            create_desktop_frame(
+                &mut state.desktop_frames,
+                &state.output_state,
+                &state.shm,
+                state.scale,
+                &state.bar_config,
+                &state.qh,
+                &compositor,
+                &layer_shell,
+                None,
+            )?;
+        }
+        for output in &outputs {
+            let name = state.output_state.info(output).and_then(|i| i.name);
+            eprintln!("desktop output: {}", name.unwrap_or_default());
+            create_desktop_frame(
+                &mut state.desktop_frames,
+                &state.output_state,
+                &state.shm,
+                state.scale,
+                &state.bar_config,
+                &state.qh,
+                &compositor,
+                &layer_shell,
+                Some(output),
+            )?;
+        }
+    } else {
+        if outputs.is_empty() {
+            // No outputs reported at all: one unanchored bar; its output arrives
+            // via surface_enter.
+            eprintln!("bar output: (compositor choice)");
+            create_bar(
+                &mut state.bars,
+                &state.shm,
+                state.bar_height,
+                state.scale,
+                &state.output_state,
+                &qh,
+                &compositor,
+                &layer_shell,
+                None,
+            )?;
+        }
+        for output in &outputs {
+            let name = state.output_state.info(output).and_then(|i| i.name);
+            eprintln!("bar output: {}", name.unwrap_or_default());
+            create_bar(
+                &mut state.bars,
+                &state.shm,
+                state.bar_height,
+                state.scale,
+                &state.output_state,
+                &qh,
+                &compositor,
+                &layer_shell,
+                Some(output),
+            )?;
+        }
     }
 
     // Notification banner: a second, simpler layer surface, created only when
     // the opt-in gate is on. It stays uncommitted until a notification arrives.
     if state.bar_config.theme.notifications.enabled {
-        let banner_output = state.bars.first().and_then(|bar| bar.output.clone());
+        let banner_output = primary_surface_output(&state);
         let banner_surface = compositor.create_surface(&qh);
         let banner_layer = layer_shell.create_layer_surface(
             &qh,
@@ -480,9 +516,9 @@ fn main() -> Result<()> {
     // F13 T3: the OSD's passive overlay — one pill, bottom center, painted
     // with the active theme. Created once, uncommitted: it stays unmapped
     // until the first indicator fires. Like the banner, it rides the first
-    // bar's output (the shell's primary display).
+    // surface's output (desktop frame in F15 desktop mode, else the bar).
     {
-        let osd_output = state.bars.first().and_then(|bar| bar.output.clone());
+        let osd_output = primary_surface_output(&state);
         let osd_surface = compositor.create_surface(&qh);
         let osd_layer = layer_shell.create_layer_surface(
             &qh,
@@ -512,7 +548,7 @@ fn main() -> Result<()> {
     update_clock(&mut state);
 
     // Kept for surfaces created after startup: the tray menu popup.
-    state.target_output = state.bars.first().and_then(|bar| bar.output.clone());
+    state.target_output = primary_surface_output(&state);
     state.compositor = Some(compositor);
     state.layer_shell = Some(layer_shell);
 
@@ -1715,10 +1751,27 @@ fn create_bar(
 /// outputs. The settings-panel test hooks may still pin a single bar via
 /// the same variable.
 fn output_wanted(name: Option<&str>) -> bool {
-    match std::env::var("OH_SHELL_OUTPUT") {
-        Ok(wanted) => name == Some(wanted.as_str()),
-        Err(_) => true,
+    output_wanted_pinned(name, std::env::var("OH_SHELL_OUTPUT").ok().as_deref())
+}
+
+/// The pin check as a pure function (`wanted` is the resolved
+/// `OH_SHELL_OUTPUT`, if any) so tests pin it without touching the env.
+fn output_wanted_pinned(name: Option<&str>, wanted: Option<&str>) -> bool {
+    match wanted {
+        Some(wanted) => name == Some(wanted),
+        None => true,
     }
+}
+
+/// The reload/hotplug reconciliation filter: a surface set exists for an
+/// output only when the `OH_SHELL_OUTPUT` pin names it AND the config
+/// enables it (the startup discovery rules, restated for reload).
+fn output_in_reload(
+    name: Option<&str>,
+    wanted: Option<&str>,
+    outputs: &std::collections::BTreeMap<String, config::OutputConfig>,
+) -> bool {
+    output_wanted_pinned(name, wanted) && output_enabled_in_config(outputs, name)
 }
 
 /// `[output."NAME"] enabled`: an output absent from the config gets a bar
@@ -1731,6 +1784,78 @@ fn output_enabled_in_config(
         None => true,
         Some(name) => outputs.get(name).map_or(true, |o| o.enabled),
     }
+}
+
+/// F15 T4: whether the framed desktop replaced the horizontal bars.
+impl Shell {
+    fn desktop_enabled(&self) -> bool {
+        self.bar_config.document.desktop.enabled
+    }
+}
+
+/// The output every secondary surface (banner, OSD, future menu) rides:
+/// the first desktop frame in desktop mode, else the first bar's.
+fn primary_surface_output(state: &Shell) -> Option<wl_output::WlOutput> {
+    state
+        .desktop_frames
+        .first()
+        .and_then(|frame| frame.output().cloned())
+        .or_else(|| state.bars.first().and_then(|bar| bar.output.clone()))
+}
+
+/// F15 T4: creates the framed desktop's strip set for one output. Takes
+/// the shell's parts like [`create_bar`] does — disjoint borrows, so the
+/// reload/hotplug paths can call it while holding compositor/layer_shell.
+/// The output's logical size may not be known before its first mode event;
+/// the guess is corrected by the first configure (the fill placement
+/// reveals the true extents). Like [`create_bar`], runs before the event
+/// loop at startup and from hotplug/reload paths afterwards.
+#[allow(clippy::too_many_arguments)]
+/// R3-1: the most reliable logical screen size for one output — the
+/// reported logical size (zxdg_output, often absent), else the current
+/// wl_output mode adjusted for transform and scale.
+fn output_screen_size(info: &OutputInfo) -> Option<(u32, u32)> {
+    let mode = info
+        .modes
+        .iter()
+        .find(|mode| mode.current)
+        .map(|mode| mode.dimensions);
+    resolved_screen(info.logical_size, mode, info.scale_factor, info.transform)
+}
+
+fn create_desktop_frame(
+    frames: &mut Vec<desktop::window::DesktopFrame>,
+    output_state: &OutputState,
+    shm: &Shm,
+    scale: u32,
+    config: &render::BarConfig,
+    qh: &QueueHandle<Shell>,
+    compositor: &CompositorState,
+    layer_shell: &LayerShell,
+    output: Option<&wl_output::WlOutput>,
+) -> Result<()> {
+    let output_name = output.and_then(|o| output_state.info(o).and_then(|i| i.name));
+    // The output's size may not be known before its first mode event; the
+    // guess is only a starting point — the reliable size reconciles it
+    // later (update_output / surface_enter / reload) and configure
+    // adoption stays clamped to it.
+    let screen = output
+        .and_then(|o| output_state.info(o))
+        .and_then(|info| output_screen_size(&info))
+        .unwrap_or((1920, 1080));
+    let frame = desktop::window::DesktopFrame::new(
+        compositor,
+        layer_shell,
+        shm,
+        qh,
+        output.cloned(),
+        output_name,
+        screen,
+        scale,
+        config,
+    );
+    frames.push(frame);
+    Ok(())
 }
 
 #[derive(Clone, Deserialize)]
@@ -2262,6 +2387,10 @@ struct Shell {
     shm: Shm,
     /// One bar surface per connected output (F5 S2).
     bars: Vec<BarState>,
+    /// F15 T4: one framed-desktop strip set per output — replaces the
+    /// horizontal bars whenever `desktop.enabled` (the default horizontal
+    /// path is untouched otherwise).
+    desktop_frames: Vec<desktop::window::DesktopFrame>,
     /// Bar the pointer/gesture currently acts on (gestures are serial).
     active_bar: usize,
     /// Bar a popout or the settings panel was opened on.
@@ -3282,6 +3411,30 @@ impl Shell {
                 self.draw_bar_surface(idx);
             }
         }
+        // F15 T4: the desktop strips consume the same dirty sweep with the
+        // real per-output BarModel (clock, workspaces, focus...).
+        self.draw_desktop();
+    }
+
+    /// F15 T4: redraws every dirty desktop strip set, one BarModel per
+    /// output. Strips whose configure has not landed yet stay parked (the
+    /// lifecycle gate) and draw on their configure instead.
+    fn draw_desktop(&mut self) {
+        for idx in 0..self.desktop_frames.len() {
+            if !self.desktop_frames[idx].any_dirty() {
+                continue;
+            }
+            let name = self.desktop_frames[idx].output_name().map(str::to_string);
+            let model = self.model_for_output(name.as_deref());
+            self.desktop_frames[idx].draw(&mut self.engine, &model, &self.bar_config);
+        }
+    }
+
+    /// F15 T4 (R3-1): the most reliable output size a frame must honor —
+    /// reported logical size, else current mode adjusted for transform
+    /// and scale; also the adoption clamp. `None` while neither is known.
+    fn desktop_max_screen(&self, output: Option<&wl_output::WlOutput>) -> Option<(u32, u32)> {
+        self.output_state.info(output?).and_then(|info| output_screen_size(&info))
     }
 
     /// Draws one bar surface: its own pool, canvas and hit-test layout.
@@ -3383,6 +3536,10 @@ impl Shell {
     fn dirty_all(&mut self) {
         for bar in &mut self.bars {
             bar.dirty = true;
+        }
+        // F15 T4: the desktop strips ride the same sweep.
+        for frame in &mut self.desktop_frames {
+            frame.mark_dirty();
         }
     }
 
@@ -4038,6 +4195,7 @@ impl Shell {
     /// Swaps a fully evaluated config in and repaints at once.
     fn apply_config(&mut self, config: render::BarConfig) {
         let height_changed = config.theme.bar_height != self.bar_height;
+        let desktop_before = self.desktop_enabled();
         self.bar_config = config;
         self.bar_height = self.bar_config.theme.bar_height;
         // F10: a reload may add or remove the audio module; the backend
@@ -4062,50 +4220,147 @@ impl Shell {
                 self.sync_bar_geometry(idx);
             }
         }
-        // Reconcile per-output bars with [output."NAME"] enabled, live.
+        // Reconcile per-output surfaces with [output."NAME"] enabled,
+        // live. Desktop mode (F15 T4) reconciles strip sets; the horizontal
+        // bars reconcile only when the desktop profile is off — under the
+        // desktop there are no bars, and creating them here would put a
+        // bar_height exclusive zone back on top of the rail's reservation.
         // The bar hosting the open panel is spared until the panel closes:
         // it is the only canvas the toggles live in, and removing it here
         // would strand the user mid-toggle (and kill the shell at zero
         // bars). close_settings_panel re-checks and removes it then.
         let doc_outputs = self.bar_config.document.outputs.clone();
-        let mut i = self.bars.len();
-        while i > 0 {
-            i -= 1;
-            let name = self.bars.get(i).and_then(|bar| bar.output_name.clone());
-            let disabled = !output_enabled_in_config(&doc_outputs, name.as_deref());
-            if disabled && !(self.settings.open && i == self.popup_bar) {
-                self.remove_bar(i, false);
-            }
-        }
-        let existing: Vec<Option<String>> =
-            self.bars.iter().map(|bar| bar.output_name.clone()).collect();
+        let pin = std::env::var("OH_SHELL_OUTPUT").ok();
         let enabled_outputs: Vec<wl_output::WlOutput> = self
             .output_state
             .outputs()
             .filter(|o| {
                 let name = self.output_state.info(o).and_then(|i| i.name);
-                output_enabled_in_config(&doc_outputs, name.as_deref())
+                output_in_reload(name.as_deref(), pin.as_deref(), &doc_outputs)
             })
             .collect();
-        for output in enabled_outputs {
-            let name = self.output_state.info(&output).and_then(|i| i.name);
-            // An unnamed bar may still be that output pending surface_enter.
-            let taken = existing.contains(&name) || (name.is_some() && existing.contains(&None));
-            if !taken {
-                if let (Some(compositor), Some(layer_shell)) =
-                    (self.compositor.as_ref(), self.layer_shell.as_ref())
-                {
-                    let _ = create_bar(
-                        &mut self.bars,
-                        &self.shm,
-                        self.bar_height,
+        if self.desktop_enabled() {
+            if !desktop_before {
+                // The profile switched on live: retire the horizontal bars
+                // first — their exclusive zone would stack onto the rail's.
+                while !self.bars.is_empty() {
+                    self.remove_bar(self.bars.len() - 1, false);
+                }
+            }
+            if !self.desktop_frames.is_empty() {
+                // Knob reload (rail width, frame, tokens): same surfaces,
+                // re-asserted placement, one redraw each. Screen changes
+                // arrive through the configure adoption instead — or, when
+                // wl_output speaks late, through the reported size here.
+                // Recreate needs the shell's handles.
+                let layer_shell = self.layer_shell.as_ref();
+                for frame in &mut self.desktop_frames {
+                    let reported = frame
+                        .output()
+                        .and_then(|o| self.output_state.info(o))
+                        .and_then(|info| output_screen_size(&info));
+                    // The shared event decision, associated-frame case:
+                    // reconcile to a differing report, else keep the plan.
+                    let screen = frame_event_plan(
+                        FrameEvent::OutputUpdate,
+                        true,
+                        frame.screen(),
+                        reported,
+                    )
+                    .reload
+                    .unwrap_or_else(|| frame.screen());
+                    frame.reload(
+                        &self.bar_config,
+                        screen,
                         self.scale,
-                        &self.output_state,
-                        &self.qh,
-                        compositor,
                         layer_shell,
-                        Some(&output),
+                        &self.shm,
+                        &self.qh,
                     );
+                }
+            }
+            // Reconcile per-output strip sets, like the bars below. The
+            // OH_SHELL_OUTPUT pin applies here too (never create a set for
+            // an output the pin excludes).
+            let existing: Vec<Option<String>> = self
+                .desktop_frames
+                .iter()
+                .map(|frame| frame.output_name().map(str::to_string))
+                .collect();
+            let mut i = self.desktop_frames.len();
+            while i > 0 {
+                i -= 1;
+                let name =
+                    self.desktop_frames.get(i).and_then(|frame| frame.output_name().map(str::to_string));
+                if !output_in_reload(name.as_deref(), pin.as_deref(), &doc_outputs) {
+                    if let Some(frame) = self.desktop_frames.get_mut(i) {
+                        frame.hide();
+                    }
+                    self.desktop_frames.remove(i);
+                }
+            }
+            for output in &enabled_outputs {
+                let name = self.output_state.info(output).and_then(|i| i.name);
+                let taken = existing.contains(&name) || (name.is_some() && existing.contains(&None));
+                if !taken {
+                    if let (Some(compositor), Some(layer_shell)) =
+                        (self.compositor.as_ref(), self.layer_shell.as_ref())
+                    {
+                        let _ = create_desktop_frame(
+                            &mut self.desktop_frames,
+                            &self.output_state,
+                            &self.shm,
+                            self.scale,
+                            &self.bar_config,
+                            &self.qh,
+                            compositor,
+                            layer_shell,
+                            Some(output),
+                        );
+                    }
+                }
+            }
+        } else {
+            if desktop_before && !self.desktop_frames.is_empty() {
+                // The profile switched off live: unmap the strips (their
+                // proxies cannot be destroyed) and hand the screen back to
+                // the bar path — the reconciliation below recreates bars.
+                for frame in &mut self.desktop_frames {
+                    frame.hide();
+                }
+                self.desktop_frames.clear();
+            }
+            let mut i = self.bars.len();
+            while i > 0 {
+                i -= 1;
+                let name = self.bars.get(i).and_then(|bar| bar.output_name.clone());
+                let disabled = !output_enabled_in_config(&doc_outputs, name.as_deref());
+                if disabled && !(self.settings.open && i == self.popup_bar) {
+                    self.remove_bar(i, false);
+                }
+            }
+            let existing: Vec<Option<String>> =
+                self.bars.iter().map(|bar| bar.output_name.clone()).collect();
+            for output in enabled_outputs {
+                let name = self.output_state.info(&output).and_then(|i| i.name);
+                // An unnamed bar may still be that output pending surface_enter.
+                let taken = existing.contains(&name) || (name.is_some() && existing.contains(&None));
+                if !taken {
+                    if let (Some(compositor), Some(layer_shell)) =
+                        (self.compositor.as_ref(), self.layer_shell.as_ref())
+                    {
+                        let _ = create_bar(
+                            &mut self.bars,
+                            &self.shm,
+                            self.bar_height,
+                            self.scale,
+                            &self.output_state,
+                            &self.qh,
+                            compositor,
+                            layer_shell,
+                            Some(&output),
+                        );
+                    }
                 }
             }
         }
@@ -4124,6 +4379,12 @@ impl Shell {
             }
         } else if !self.any_frame_pending() {
             self.draw();
+        }
+        // A knob-only reload under the desktop must repaint even when the
+        // bar-height branch ran (there are no bars to sync); any_frame_pending
+        // only tracks bars, so it is always false under the desktop.
+        if !self.desktop_frames.is_empty() && !self.any_frame_pending() {
+            self.draw_desktop();
         }
         // A reload can come from the panel's own write: refresh the displayed
         // values so a pending edit clears once the running config caught up.
@@ -4854,6 +5115,38 @@ impl CompositorHandler for Shell {
     ) {
         let name = self.output_state.info(output).and_then(|info| info.name);
         let output = output.clone();
+        // F15 T4: a compositor-chosen frame resolves its identity on the
+        // first enter — same rule as the bars below. The enter also
+        // reconciles the screen in the same breath: the output's true size
+        // may already be known (update_output ran first — the inverse-order
+        // reproduction), so the creation fallback cannot outlive the
+        // association even if no later output event arrives. The adopt
+        // marks the frame dirty; association and reload both redraw.
+        if let Some(idx) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.surface_edge(_surface).is_some())
+        {
+            let current = self.desktop_frames[idx].screen();
+            let reported = self
+                .output_state
+                .info(&output)
+                .and_then(|info| output_screen_size(&info));
+            let plan = frame_event_plan(FrameEvent::Enter, false, current, reported);
+            self.desktop_frames[idx].adopt_output(output.clone(), name.clone());
+            if let Some(screen) = plan.reload {
+                let layer_shell = self.layer_shell.as_ref();
+                self.desktop_frames[idx].reload(
+                    &self.bar_config,
+                    screen,
+                    self.scale,
+                    layer_shell,
+                    &self.shm,
+                    &self.qh,
+                );
+            }
+            self.draw_desktop();
+        }
         if let Some(bar) = self
             .bars
             .iter_mut()
@@ -5044,6 +5337,22 @@ impl OutputHandler for Shell {
         {
             return;
         }
+        // F15 T4: hotplug under the framed desktop gets a strip set, not a
+        // horizontal bar (F5 T5's bar hotplug is the disabled-profile path).
+        if self.desktop_enabled() {
+            let _ = create_desktop_frame(
+                &mut self.desktop_frames,
+                &self.output_state,
+                &self.shm,
+                self.scale,
+                &self.bar_config,
+                qh,
+                compositor,
+                layer_shell,
+                Some(&output),
+            );
+            return;
+        }
         let _ = create_bar(
             &mut self.bars,
             &self.shm,
@@ -5056,7 +5365,43 @@ impl OutputHandler for Shell {
             Some(&output),
         );
     }
-    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        // F15 T4: a frame created before the output reported its mode kept
+        // the 1920×1080 fallback (configure adoption is disabled without a
+        // known bound); reconcile it now that wl_output speaks. Fires on
+        // every output event batch: unchanged reports must not churn (the
+        // differs-only guard), and the reload's own configure echoes are a
+        // fixpoint (clamped adoption), so this cannot loop. No creation
+        // here — the OH_SHELL_OUTPUT pin stays with the creation paths.
+        if self.desktop_frames.is_empty() {
+            return;
+        }
+        let reported = self
+            .output_state
+            .info(&output)
+            .and_then(|info| output_screen_size(&info));
+        if let Some(idx) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.output_matches(&output))
+        {
+            // output_matches ⇒ the frame is associated with this output.
+            let current = self.desktop_frames[idx].screen();
+            let plan = frame_event_plan(FrameEvent::OutputUpdate, true, current, reported);
+            if let Some(screen) = plan.reload {
+                let layer_shell = self.layer_shell.as_ref();
+                self.desktop_frames[idx].reload(
+                    &self.bar_config,
+                    screen,
+                    self.scale,
+                    layer_shell,
+                    &self.shm,
+                    &self.qh,
+                );
+                self.draw_desktop();
+            }
+        }
+    }
     fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         // The compositor closes the layer surface on the dying output and
         // closed() removes the bar; this is housekeeping if that has not
@@ -5067,6 +5412,17 @@ impl OutputHandler for Shell {
             .position(|bar| bar.output.as_ref() == Some(&output))
         {
             self.remove_bar(idx, true);
+        }
+        // F15 T4: the same housekeeping for the desktop strips.
+        if let Some(pos) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.output_matches(&output))
+        {
+            self.desktop_frames.remove(pos);
+            if self.desktop_frames.is_empty() && self.desktop_enabled() {
+                self.exit_requested = true;
+            }
         }
     }
 }
@@ -5096,6 +5452,15 @@ impl LayerShellHandler for Shell {
                 overlay.closed();
                 return;
             }
+        }
+        // F15 T4: the desktop strip's output died. Removing the last frame
+        // leaves nothing to render — exit, like the last bar's death.
+        if let Some(pos) = self.desktop_frames.iter().position(|frame| frame.owns(layer)) {
+            self.desktop_frames.remove(pos);
+            if self.desktop_frames.is_empty() && self.desktop_enabled() {
+                self.exit_requested = true;
+            }
+            return;
         }
         if let Some(idx) = self.bar_index_by_layer(layer) {
             self.remove_bar(idx, true);
@@ -5148,6 +5513,34 @@ impl LayerShellHandler for Shell {
                 return;
             }
         }
+        // F15 T4: the desktop strips paint through their own lifecycle; a
+        // revealing configure folds the true screen extents back in,
+        // clamped to the real output size so a stale echo can never
+        // ratchet the geometry (F15 reproduction: width=17954 on 1280×800).
+        if !self.desktop_frames.is_empty() {
+            let mut ours = false;
+            for idx in 0..self.desktop_frames.len() {
+                if !self.desktop_frames[idx].owns(layer) {
+                    continue;
+                }
+                let output = self.desktop_frames[idx].output().cloned();
+                let max_screen = self.desktop_max_screen(output.as_ref());
+                self.desktop_frames[idx].configure(
+                    layer,
+                    configure.new_size,
+                    &self.bar_config,
+                    max_screen,
+                    self.layer_shell.as_ref(),
+                    &self.shm,
+                    &self.qh,
+                );
+                ours = true;
+            }
+            if ours {
+                self.draw_desktop();
+                return;
+            }
+        }
         let Some(idx) = self.bar_index_by_layer(layer) else {
             return;
         };
@@ -5197,6 +5590,31 @@ fn tray_menu_enabled(document: &config::Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // F15 T4: the reload reconciliation respects the OH_SHELL_OUTPUT pin.
+
+    #[test]
+    fn reload_output_filter_respects_the_output_pin() {
+        let outputs = std::collections::BTreeMap::from([
+            ("DP-1".to_string(), config::OutputConfig::default()),
+            ("eDP-1".to_string(), config::OutputConfig::default()),
+        ]);
+        // Unpinned: every config-enabled output passes.
+        assert!(output_in_reload(Some("DP-1"), None, &outputs));
+        assert!(output_in_reload(Some("eDP-1"), None, &outputs));
+        // Pinned to DP-1: eDP-1 must not get a surface set, however the
+        // config feels about it.
+        assert!(output_in_reload(Some("DP-1"), Some("DP-1"), &outputs));
+        assert!(!output_in_reload(Some("eDP-1"), Some("DP-1"), &outputs));
+        // A pin naming a missing output admits nothing.
+        assert!(!output_in_reload(Some("DP-1"), Some("HDMI-A-1"), &outputs));
+        // The config's disabled outputs stay out either way.
+        let mut off = std::collections::BTreeMap::from([
+            ("DP-1".to_string(), config::OutputConfig { enabled: false }),
+        ]);
+        assert!(!output_in_reload(Some("DP-1"), Some("DP-1"), &off));
+        assert!(!output_in_reload(Some("DP-1"), None, &off));
+    }
 
     // F15 T1: the Caelestia Ink desktop preset through the shared pipeline.
 

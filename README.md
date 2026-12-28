@@ -350,13 +350,22 @@ now-playing title shrinks, then tray chips drop one by one, then the
 optional slots yield (power always stays) — so content never leaves the
 screen.
 
-Status (F15 T3): parsing, validation, the preset and the rail's drawing
-are in — the vertical bar renders its configured groups, clock, media
-note, tray, the optional slots and the compact ladder over the T2 frame,
-with hit-testable regions for the next task. Wayland surface wiring and
-pointer routing (T4), the panels the slots open (T6/T7) and the launcher
-(T8) land in later F15 tasks; until then the drawing exists but nothing
-is interactive.
+Status (F15 T4): the desktop now maps. With `desktop.enabled = true`, the
+shell creates the T2 strips as real layer surfaces on every output — a
+full-height rail on the left (reserving its width from tiled windows) and
+the three paper strips pinned by margins, never double-offset by other
+surfaces' exclusive zones — and retires the horizontal bar while the
+profile is on. The rail paints the same real shell state the bar painted
+clock, workspaces, focused app, tray — from the shared per-output model,
+redrawn by the ordinary dirty sweep; config reloads, output hotplug and
+removal, and resolution changes (reported by the first configure) re-plan
+and repaint live. Each strip exposes its planned input area as a
+surface-local Wayland input region, so the transparent shadow and corner
+margins never intercept the pointer; idle memory stays at the four thin
+strip pools, never a full-screen canvas. Pointer routing, the panels the
+slots open (T6/T7) and the launcher (T8) land in later F15 tasks; until
+then the desktop renders but nothing is interactive. With the table
+omitted the horizontal bar behaves exactly as before.
 
 ### What the chips show
 
