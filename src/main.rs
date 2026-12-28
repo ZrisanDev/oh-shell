@@ -387,7 +387,7 @@ fn main() -> Result<()> {
         audio_generation: 0,
         audio_panel_open: false,
         audio_panel_bar: 0,
-        audio_slider_drag: None,
+        audio_drag: AudioDrag::new(),
         audio_status: None,
         audio_mic_stale: false,
         media_events: media_tx,
@@ -1319,6 +1319,8 @@ fn mic_stale_transition(stale: &mut bool, event: &audio::AudioEvent) -> bool {
     let next = match event {
         audio::AudioEvent::State(_) => false,
         audio::AudioEvent::StreamLost(_) => true,
+        // A write settlement says nothing about the mic's stream: keep.
+        audio::AudioEvent::VolumeSettled { .. } => *stale,
         audio::AudioEvent::WriteFailed { .. } => *stale,
     };
     let changed = *stale != next;
@@ -1483,6 +1485,220 @@ fn audio_drag_commit(drag: Option<f64>, output: &audio::DeviceState) -> Option<f
     match drag {
         Some(v) if output.available => Some(v),
         _ => None,
+    }
+}
+
+/// T2 S3: minimum spacing between a drag's pointer-driven live writes. The
+/// one-in-flight slot already bounds the queue at the source; the pace
+/// only keeps a fast backend from spawning `wpctl` once per pointer event.
+const AUDIO_LIVE_PACE: Duration = Duration::from_millis(100);
+
+/// T2 S3: the volume drag's write state machine — the ONE production
+/// implementation the Shell drives and the tests drive directly (no test
+/// mirror). Coalescing happens at the source: at most one tagged write is
+/// in flight and at most one latest value is pending, so neither the
+/// command channel nor the backend can ever accumulate a drag queue, no
+/// matter how slow `wpctl` is. Completion is correlated by unique tag and
+/// reported by the backend strictly after the write's resync snapshot
+/// (success or failure), which is what releases the held display value —
+/// never against an older snapshot, and never for unrelated failures
+/// (mute writes carry no tag and never settle).
+#[derive(Default)]
+struct AudioDrag {
+    /// Live preview: the pointer's fraction while the drag is active.
+    drag: Option<f64>,
+    /// The one in-flight write (tag, value), if the backend has it.
+    inflight: Option<(u64, f64)>,
+    /// The latest value waiting for the in-flight slot, with the tag its
+    /// write will carry (allocated once; later moves overwrite the value).
+    pending: Option<(u64, f64)>,
+    /// The value + tag held for display between the release and its
+    /// write's settlement.
+    hold: Option<(u64, f64)>,
+    /// When the last pointer-driven live write went out (pace floor).
+    last_live: Option<Instant>,
+    /// Set when the command channel rejected a send: the backend is gone;
+    /// nothing is written until the next reset.
+    dead: bool,
+    /// Monotonic tag source — every write gets a unique one, ever.
+    tags: u64,
+}
+
+impl AudioDrag {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_tag(&mut self) -> u64 {
+        self.tags += 1;
+        self.tags
+    }
+
+    /// The value the panel draws: the live drag, else the held final.
+    fn display(&self) -> Option<f64> {
+        self.drag.or(self.hold.map(|(_, value)| value))
+    }
+
+    fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// A new gesture: the fresh press supersedes any held value and any
+    /// queued intent of the previous one.
+    fn start_drag(&mut self, value: f64) {
+        self.drag = Some(value);
+        self.hold = None;
+        self.pending = None;
+    }
+
+    fn pace_ready(&self, now: Instant) -> bool {
+        self.last_live
+            .map_or(true, |at| now.saturating_duration_since(at) >= AUDIO_LIVE_PACE)
+    }
+
+    /// Arms the in-flight slot (consuming any pending intent's tag) and
+    /// stamps the pace. The caller sends the returned command.
+    fn begin_live(&mut self, value: f64, now: Instant) -> audio::AudioCommand {
+        let tag = match self.pending.take() {
+            Some((tag, _)) => tag, // the pending intent finally goes out
+            None => self.next_tag(),
+        };
+        self.inflight = Some((tag, value));
+        self.last_live = Some(now);
+        audio::AudioCommand::DragVolume {
+            device: audio::Device::Output,
+            value,
+            tag,
+        }
+    }
+
+    /// Pointer moved: the preview follows, and at most one paced live
+    /// write may start. Everything newer waits as THE single pending
+    /// value. Returns the command to send, if any.
+    fn move_to(&mut self, value: f64, now: Instant) -> Option<audio::AudioCommand> {
+        if !self.dragging() || self.dead {
+            return None;
+        }
+        self.drag = Some(value);
+        // The exact latest intent is already covered.
+        if self.pending.map(|(_, v)| v) == Some(value) {
+            return None;
+        }
+        if self.pending.is_none() && self.inflight.map(|(_, v)| v) == Some(value) {
+            return None;
+        }
+        // Slot free and pace elapsed: write now (a stale pending intent is
+        // superseded by this newer value under its tag).
+        if self.inflight.is_none() && self.pace_ready(now) {
+            return Some(self.begin_live(value, now));
+        }
+        let tag = self.pending.map_or_else(|| self.next_tag(), |(tag, _)| tag);
+        self.pending = Some((tag, value));
+        None
+    }
+
+    /// The drag ends (release or leave — exactly once): the latest preview
+    /// is the final value. It starts — or waits as — the last tagged
+    /// write, and is held for display until its settlement. A dead output
+    /// makes the pending value a fiction: nothing is committed (S2). A
+    /// dead channel (rejected sends latched [`AudioDrag::dead`]) commits
+    /// nothing either. Returns the command to send, if any.
+    fn finish(&mut self, output: &audio::DeviceState) -> Option<audio::AudioCommand> {
+        let value = audio_drag_commit(self.drag.take(), output)?;
+        if self.dead {
+            return None;
+        }
+        let tag = match self.pending.take() {
+            Some((tag, _)) => tag, // the pending intent becomes the final
+            None => self.next_tag(),
+        };
+        self.hold = Some((tag, value));
+        if self.inflight.is_none() {
+            self.inflight = Some((tag, value));
+            return Some(audio::AudioCommand::DragVolume {
+                device: audio::Device::Output,
+                value,
+                tag,
+            });
+        }
+        self.pending = Some((tag, value));
+        None
+    }
+
+    /// One resync snapshot landed. A snapshot that killed the output
+    /// cancels the drag and everything held or pending — the release must
+    /// have nothing stale to commit (S2) and nothing stale to hold. The
+    /// in-flight write is forgotten too: its settlement carries a dead tag
+    /// and changes nothing. Returns whether the display state changed (the
+    /// caller redraws).
+    fn on_state(&mut self, output: &audio::DeviceState) -> bool {
+        if output.available {
+            return false;
+        }
+        let changed = self.drag.is_some() || self.hold.is_some();
+        self.drag = None;
+        self.pending = None;
+        self.hold = None;
+        self.inflight = None;
+        changed
+    }
+
+    /// The backend settled one tagged write — strictly after its resync
+    /// snapshot (success) or the forced one (failure). A tag that does not
+    /// match the in-flight write (stale, unknown, a dead gesture's) is
+    /// ignored entirely; the matching one frees the slot, releases the
+    /// hold when it waited for exactly this write, and dispatches the
+    /// pending value — the queued final or the failure retry. Settle-
+    /// driven sends need no pace gate: they space themselves by wpctl's
+    /// own duration. Returns the command to send (if any) and whether the
+    /// hold was released (the caller redraws).
+    fn on_settled(&mut self, tag: u64, failed: bool) -> (Option<audio::AudioCommand>, bool) {
+        let _ = failed; // the outcome rode the WriteFailed/State events
+        // A stale or unknown settlement (an older gesture's write, a dead
+        // gesture's straggler) must neither free the slot nor dispatch the
+        // pending value: only the matching tag does.
+        if self.inflight.as_ref().map(|(t, _)| *t) != Some(tag) {
+            return (None, false);
+        }
+        self.inflight = None;
+        let mut released = false;
+        if self.hold.map(|(t, _)| t) == Some(tag) {
+            self.hold = None;
+            released = true;
+        }
+        let command = self.pending.take().map(|(tag, value)| {
+            self.inflight = Some((tag, value));
+            audio::AudioCommand::DragVolume {
+                device: audio::Device::Output,
+                value,
+                tag,
+            }
+        });
+        (command, released)
+    }
+
+    /// The command channel rejected a send — the backend is gone. Nothing
+    /// will settle: drop every transient state and latch shut until the
+    /// next reset. Deterministic, no retry storm.
+    fn on_rejected(&mut self) {
+        self.dead = true;
+        self.drag = None;
+        self.inflight = None;
+        self.pending = None;
+        self.hold = None;
+    }
+
+    /// A fresh context (panel opened, backend respawned or re-enabled):
+    /// writes may start over. Tags keep counting — a straggler settlement
+    /// of a previous session on the same backend can never collide with a
+    /// new tag.
+    fn reset(&mut self) {
+        self.drag = None;
+        self.inflight = None;
+        self.pending = None;
+        self.hold = None;
+        self.last_live = None;
+        self.dead = false;
     }
 }
 
@@ -3099,7 +3315,10 @@ struct Shell {
     /// line, and the mic-stale mark (R1-1).
     audio_panel_open: bool,
     audio_panel_bar: usize,
-    audio_slider_drag: Option<f64>,
+    /// T2 S3: the volume drag's write state machine — live preview, one
+    /// tagged in-flight write, one pending value, the held final until its
+    /// post-snapshot settlement, and the rejection latch.
+    audio_drag: AudioDrag,
     audio_status: Option<String>,
     audio_mic_stale: bool,
     /// F11 S2: event channel of the media backend, registered once for
@@ -3336,7 +3555,10 @@ impl Shell {
             media: self.media.players.clone(),
             audio_mic_stale: self.audio_mic_stale,
             audio_panel: self.audio_panel_open.then(|| render::AudioPanelModel {
-                slider_drag: self.audio_slider_drag,
+                // T2 S3: the drawn value prefers the live drag and, after
+                // the release, the committed final value — a snapshot that
+                // raced the commit never pulls the slider back.
+                slider_drag: self.audio_drag.display(),
                 status: self.audio_status.clone(),
                 media_status: self.media_status.clone(),
                 // T4: the card for the EXACT snapshot this frame renders,
@@ -3462,7 +3684,7 @@ impl Shell {
         // host's submitted frame rebinds it immediately (the open tail
         // draws before returning).
         self.audio_panel_card = None;
-        self.audio_slider_drag = None;
+        self.audio_drag.reset();
         // A stale failure line must not greet a fresh open (either one).
         self.audio_status = None;
         self.media_status = None;
@@ -3490,7 +3712,7 @@ impl Shell {
             return;
         }
         self.audio_panel_open = false;
-        self.audio_slider_drag = None;
+        self.audio_drag.reset();
         self.audio_status = None;
         self.media_status = None;
         // T4: cancel-on-close — the loader is cancelled (its generation
@@ -3508,6 +3730,28 @@ impl Shell {
         self.refresh_auto_hidden(self.audio_panel_bar);
         self.schedule_pool_shrink_and_trim(self.audio_panel_bar);
         self.mark_active_dirty();
+    }
+
+    /// T2 S3: sends one machine-issued drag write. A rejected send — the
+    /// backend stopped — feeds the machine, which drops its transient
+    /// state and latches shut until the next reset.
+    fn send_drag_write(&mut self, command: audio::AudioCommand) {
+        let accepted = self.audio_commands.as_ref().is_some_and(|c| c.send(command));
+        if !accepted {
+            self.audio_drag.on_rejected();
+        }
+    }
+
+    /// T2 S3: the shared end-of-drag seam — pointer release and pointer
+    /// leave both finalize the machine exactly once (T1's brightness
+    /// contract). The last preview becomes the final tagged write (or
+    /// joins the pending slot behind the in-flight one) and is held for
+    /// display until its post-snapshot settlement.
+    fn finish_audio_drag(&mut self) {
+        if let Some(command) = self.audio_drag.finish(&self.audio_state.output) {
+            self.send_drag_write(command);
+        }
+        self.redraw_bar();
     }
 
     /// Applies one notification event (push-driven from the D-Bus worker).
@@ -3590,10 +3834,10 @@ impl Shell {
                 self.audio_status = None;
                 self.audio_state = state;
                 // A snapshot that arrived mid-drag and killed the output
-                // cancels the pending drag (verifier blocker): the release
-                // must have nothing stale to commit (S2: never retry).
-                self.audio_slider_drag =
-                    audio_drag_commit(self.audio_slider_drag, &self.audio_state.output);
+                // cancels the drag and everything held or pending through
+                // the machine (verifier blocker): the release must have
+                // nothing stale to commit (S2: never retry).
+                self.audio_drag.on_state(&self.audio_state.output);
                 // F13 S2: the same snapshot feeds the OSD — any source's
                 // change (media keys, external apps, the panel's writes)
                 // pops the indicator; identical forced snapshots don't.
@@ -3626,12 +3870,35 @@ impl Shell {
                 // lifecycle — so the status line is the fallback (S2).
                 // Verification: the audio write failure reclaims the row
                 // from a lingering media line — the newest outcome wins.
+                // T2 S3: the machine is deliberately NOT touched here — a
+                // failure (including a mute toggle's) never clears the
+                // held final value; only the write's own tagged settlement
+                // does, after the forced snapshot below has been applied.
                 self.audio_status = Some(audio_write_status(device, &reason));
                 self.media_status = None;
                 eprintln!("oh-shell audio: write failed on {device:?}: {reason}");
                 self.dirty_all();
                 if !self.any_frame_pending() {
                     self.draw();
+                }
+            }
+            audio::AudioEvent::VolumeSettled { tag, failed, .. } => {
+                // T2 S3: the write settled AFTER its resync snapshot — the
+                // hold releases with the truth already applied (releasing
+                // earlier would redraw the older state). Correlated by tag:
+                // a stale write's settlement (an older gesture) changes
+                // nothing, and mute failures never arrive here at all. A
+                // pending value — the queued final or the failure retry —
+                // dispatches on the freed slot.
+                let (retry, released) = self.audio_drag.on_settled(tag, failed);
+                if let Some(command) = retry {
+                    self.send_drag_write(command);
+                }
+                if released {
+                    self.dirty_all();
+                    if !self.any_frame_pending() {
+                        self.draw();
+                    }
                 }
             }
         }
@@ -3682,7 +3949,7 @@ impl Shell {
                     self.audio_state = audio::AudioState::default();
                     self.audio_mic_stale = false;
                     self.audio_status = None;
-                    self.audio_slider_drag = None;
+                    self.audio_drag.reset();
                     // F13: both devices are unknown now — re-baseline the
                     // OSD silently, so the next backend's first snapshot is
                     // a fresh startup baseline, never an indicator pop.
@@ -3879,7 +4146,7 @@ impl Shell {
     /// treatment either way: cancel everything outstanding, drop the
     /// loaded image, clear the card and both status lines.
     fn reset_panel_state(&mut self) {
-        self.audio_slider_drag = None;
+        self.audio_drag.reset();
         self.audio_status = None;
         self.media_status = None;
         if self.artwork.close() {
@@ -5007,14 +5274,19 @@ impl Shell {
             return;
         }
         if self.audio_panel_open {
-            // F10: the drawn value follows the pointer live; the one
-            // SetVolume commit happens at release (the panel's edge).
-            if self.audio_slider_drag.is_some() {
+            // T2 S3: the drawn value follows the pointer live AND the real
+            // volume follows it — the machine coalesces at the source (one
+            // tagged in-flight write, one pending value), so a slow wpctl
+            // can never queue the gesture; the final value is guaranteed by
+            // the release/leave commit (`finish_audio_drag`).
+            if self.audio_drag.dragging() {
                 if let Some(panel) = self.active_layout().and_then(|l| l.audio_panel) {
                     let next = render::audio_slider_fraction(x, panel.groove);
-                    if self.audio_slider_drag != Some(next) {
-                        self.audio_slider_drag = Some(next);
+                    if self.audio_drag.display() != Some(next) {
                         self.mark_active_dirty();
+                    }
+                    if let Some(command) = self.audio_drag.move_to(next, Instant::now()) {
+                        self.send_drag_write(command);
                     }
                 }
             }
@@ -5109,8 +5381,10 @@ impl Shell {
                         // S2: an unavailable output never retries — the
                         // disabled control consumes the press silently.
                         if self.audio_state.output.available {
-                            self.audio_slider_drag =
-                                Some(render::audio_slider_fraction(x, panel.groove));
+                            // T2 S3: the machine supersedes any held value
+                            // of the previous gesture and starts fresh.
+                            self.audio_drag
+                                .start_drag(render::audio_slider_fraction(x, panel.groove));
                             self.redraw_bar();
                         }
                     }
@@ -5285,22 +5559,11 @@ impl Shell {
             self.settings_release();
             return;
         }
-        // F10: the drag commits exactly one SetVolume at the panel's edge
-        // — but only if the output is STILL available (verifier blocker:
-        // a mid-drag snapshot may have killed it; the pending value is
-        // then a fiction and the release must not retry, S2).
+        // T2 S3: release finalizes the drag — the latest preview commits
+        // as the final SetVolume and the confirmation latch arms, exactly
+        // once, shared with pointer leave (`finish_audio_drag`).
         if self.audio_panel_open {
-            let commit =
-                audio_drag_commit(self.audio_slider_drag.take(), &self.audio_state.output);
-            if let Some(v) = commit {
-                if let Some(commands) = &self.audio_commands {
-                    let _ =
-                        commands.send(audio::AudioCommand::SetVolume(audio::Device::Output, v));
-                }
-            }
-            // Redraw either way: a cancelled drag snaps back to the
-            // snapshot's value before the panel goes away.
-            self.redraw_bar();
+            self.finish_audio_drag();
             return;
         }
         if self.slider_drag {
@@ -6502,13 +6765,12 @@ impl PointerHandler for Shell {
                     if self.settings.drag.is_some() {
                         self.settings_release();
                     }
-                    // F10 (verifier advisory): a volume drag that leaves the
-                    // surface terminates WITHOUT a command — an abandoned
-                    // gesture must not write; the slider snaps back to the
-                    // snapshot value.
-                    if self.audio_slider_drag.take().is_some() {
-                        self.redraw_bar();
-                    }
+                    // T2 S3 (supersedes the F10 cancel advisory): a volume
+                    // drag that leaves the surface finalizes exactly like a
+                    // release — the live writes already moved the real
+                    // volume, so the latest preview commits once and the
+                    // latch cannot leak into stale later events.
+                    self.finish_audio_drag();
                     // T1 S2: a brightness drag that leaves the surface
                     // finalizes exactly as on release — the value was applied
                     // live, so the final commit lands once and the latch
@@ -8846,6 +9108,9 @@ mod audio_pipeline {
                     self.drag = audio_drag_commit(self.drag, &self.state.output);
                 }
                 audio::AudioEvent::StreamLost(_) => {}
+                // T2 S3: settlements belong to the drag machine — the
+                // mirror pins only the transient-mark layer here.
+                audio::AudioEvent::VolumeSettled { .. } => {}
                 audio::AudioEvent::WriteFailed { device, reason } => {
                     self.status = Some(audio_write_status(device, &reason));
                 }
@@ -9300,6 +9565,238 @@ mod audio_pipeline {
         // In-flight snapshots of the dead generation cannot repopulate it.
         view.handle(1, audio::AudioEvent::State(live()));
         assert_eq!(view.state, audio::AudioState::default());
+    }
+
+    // --- T2 S3: drag-write behavior lives in the production `AudioDrag`
+    // --- machine; it is tested directly in `audio_drag_machine` below.
+}
+
+
+/// T2 S3: the production [`AudioDrag`] write state machine, driven exactly
+/// as the Shell drives it — pointer events in, backend events in, issued
+/// commands collected by a sink that can also reject them (a closed
+/// command channel). One implementation, no test mirror: whatever these
+/// tests pin is the code the Shell runs.
+#[cfg(test)]
+mod audio_drag_machine {
+    use super::*;
+
+    /// An available output at `volume` (the normal snapshot).
+    fn available(volume: f64) -> audio::DeviceState {
+        audio::DeviceState {
+            volume: Some(volume),
+            muted: false,
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn gone() -> audio::DeviceState {
+        audio::DeviceState::default()
+    }
+
+    fn drag_cmd(value: f64, tag: u64) -> audio::AudioCommand {
+        audio::AudioCommand::DragVolume { device: audio::Device::Output, value, tag }
+    }
+
+    /// The harness: the production machine plus the send seam. The sink
+    /// collects commands; `reject_next` simulates a closed command channel
+    /// (the backend stopped) — the rejection is fed back exactly like
+    /// `Shell::send_drag_write` does.
+    #[derive(Default)]
+    struct Rig {
+        machine: AudioDrag,
+        sent: Vec<audio::AudioCommand>,
+        reject_next: bool,
+    }
+
+    impl Rig {
+        fn issue(&mut self, command: Option<audio::AudioCommand>) {
+            let Some(command) = command else { return };
+            if self.reject_next {
+                self.reject_next = false;
+                self.machine.on_rejected();
+                return;
+            }
+            self.sent.push(command);
+        }
+
+        fn move_to(&mut self, value: f64, now: Instant) {
+            let command = self.machine.move_to(value, now);
+            self.issue(command);
+        }
+
+        fn finish(&mut self, output: &audio::DeviceState) {
+            let command = self.machine.finish(output);
+            self.issue(command);
+        }
+
+        fn settled(&mut self, tag: u64, failed: bool) -> bool {
+            let (command, released) = self.machine.on_settled(tag, failed);
+            self.issue(command);
+            released
+        }
+    }
+
+    /// Coalescing happens at the source: against a backend that never
+    /// settles, any number of moves cost exactly ONE write and one pending
+    /// slot; the release joins that same slot; the settle dispatches the
+    /// final. The command channel can never accumulate a drag queue,
+    /// however slow `wpctl` is.
+    #[test]
+    fn t2_moves_coalesce_at_the_source_under_a_slow_backend() {
+        let mut rig = Rig::default();
+        let t0 = Instant::now();
+
+        rig.machine.start_drag(0.25);
+        rig.move_to(0.30, t0);
+        assert_eq!(rig.sent, [drag_cmd(0.30, 1)]);
+
+        // 50 moves against a stuck backend: still exactly one write.
+        for i in 1..=50u32 {
+            let value = 0.30 + f64::from(i) / 100.0;
+            rig.move_to(value, t0 + Duration::from_millis(u64::from(i) * 5));
+        }
+        assert_eq!(rig.sent, [drag_cmd(0.30, 1)], "a slow backend cannot queue a drag");
+
+        // Release while the write is in flight: the final WAITS in the one
+        // pending slot (held for display), no second command yet.
+        rig.finish(&available(0.80));
+        assert_eq!(rig.sent.len(), 1);
+        assert_eq!(rig.machine.display(), Some(0.80), "the held final outranks snapshots");
+
+        // The in-flight write settles: the pending final goes out now.
+        assert!(!rig.settled(1, false), "a live write's settle never releases the final hold");
+        assert_eq!(rig.sent[1], drag_cmd(0.80, 2));
+
+        // Its settlement releases the hold; the display falls to the (now
+        // applied) snapshot.
+        assert!(rig.settled(2, false));
+        assert_eq!(rig.machine.display(), None);
+    }
+
+    /// The hold correlates by TAG, not value: an older live write with the
+    /// same value settling late must not release the final's hold, a dead
+    /// output cancels everything (S2), unknown tags change nothing, and a
+    /// second end-of-drag event is a no-op.
+    #[test]
+    fn t2_hold_is_tag_correlated_and_stale_events_change_nothing() {
+        let mut rig = Rig::default();
+        let t0 = Instant::now();
+
+        rig.machine.start_drag(0.50);
+        rig.move_to(0.50, t0); // live write tag 1
+        // Release at the SAME value the live write carries: the final gets
+        // its own tag and waits behind the in-flight live write.
+        rig.finish(&available(0.50));
+        assert_eq!(rig.sent.len(), 1);
+        assert_eq!(rig.machine.display(), Some(0.50));
+
+        // The live write (value == final value, tag 1 != hold tag 2)
+        // settles late: value-only matching would release the hold here.
+        assert!(!rig.settled(1, false), "a same-value live settle must not clear the final hold");
+        assert_eq!(rig.sent[1], drag_cmd(0.50, 2), "the repeated final is a distinct write");
+        assert_eq!(rig.machine.display(), Some(0.50));
+
+        // An available snapshot of the queued write (older truth, the
+        // final not yet settled) does not move the display; the machine
+        // only reacts when the output DIES. (A MUTE failure — WriteFailed
+        // on the output — has no machine input at all: it can never clear
+        // the hold, structurally.)
+        assert!(!rig.machine.on_state(&available(0.50)));
+        assert_eq!(rig.machine.display(), Some(0.50));
+
+        // An UNKNOWN tag (nothing in flight) changes nothing at all.
+        assert!(!rig.settled(99, false));
+        assert!(rig.machine.display().is_some());
+
+        // The final's own settlement releases the hold exactly once.
+        assert!(rig.settled(2, false));
+        assert_eq!(rig.machine.display(), None);
+        // A trailing duplicate end-event finds no drag: no double commit.
+        rig.finish(&available(0.50));
+        assert_eq!(rig.sent.len(), 2);
+
+        // A live write BEFORE the kill is ordinary; the kill snapshot then
+        // cancels drag, hold and pending: the release afterwards can never
+        // become a command (S2: never retry).
+        rig.machine.start_drag(0.90);
+        rig.move_to(0.90, t0 + Duration::from_secs(1));
+        assert_eq!(rig.sent.len(), 3, "the pre-kill live write went out (tag 3)");
+        assert!(rig.machine.on_state(&gone()), "the killing snapshot cancels the drag");
+        assert_eq!(rig.machine.display(), None);
+        rig.finish(&gone());
+        assert_eq!(rig.sent.len(), 3, "no command for the dead gesture");
+        // Its settlement carries a tag the machine already forgot (the
+        // kill dropped the slot): ignored — nothing dispatches, nothing
+        // releases.
+        assert!(!rig.settled(3, false));
+    }
+
+    /// Failure recovery and channel rejection: a failed write frees the
+    /// slot and the pending latest value retries; a rejected send (backend
+    /// stopped) drops every transient state and latches until reset; tags
+    /// keep counting across resets so a straggler settlement of a previous
+    /// session can never collide with a new hold.
+    #[test]
+    fn t2_failure_retries_rejection_latches_and_tags_survive_resets() {
+        let mut rig = Rig::default();
+        let t0 = Instant::now();
+
+        // A failed live write: the pending latest value retries as soon as
+        // the slot frees (settle-driven, so it needs no pace gate).
+        rig.machine.start_drag(0.50);
+        rig.move_to(0.50, t0);
+        rig.move_to(0.60, t0 + Duration::from_millis(150));
+        assert_eq!(rig.sent.len(), 1, "the second move waits in the pending slot");
+        assert!(!rig.settled(1, true), "a live write's failure never releases the final hold");
+        assert_eq!(rig.sent[1], drag_cmd(0.60, 2), "the failure retries the latest value");
+
+        // Rejection: the failure's retry dispatch lands on a backend that
+        // just stopped (send rejected) — nothing will settle: the machine
+        // drops its transient state and latches shut.
+        rig.machine.start_drag(0.70);
+        rig.move_to(0.70, t0 + Duration::from_secs(1)); // waits in the pending slot
+        assert_eq!(rig.sent.len(), 2);
+        rig.reject_next = true;
+        assert!(!rig.settled(2, true), "a live write's failure never releases the final hold");
+        assert_eq!(rig.machine.display(), None, "a rejected write leaves nothing held");
+        rig.move_to(0.80, t0 + Duration::from_secs(2));
+        rig.finish(&available(0.80));
+        assert_eq!(rig.sent.len(), 2, "no further writes while latched");
+
+        // Reset (a fresh backend via panel reopen / respawn): writes may
+        // start over — and tags keep counting (4, not 1), so a straggler
+        // settlement of the previous session can never collide.
+        rig.machine.reset();
+        rig.machine.start_drag(0.80);
+        rig.move_to(0.80, t0 + Duration::from_secs(3));
+        assert_eq!(rig.sent[2], drag_cmd(0.80, 4), "tags survive resets");
+    }
+
+    /// Pointer-driven writes stay pace-gated; settle-driven dispatch (the
+    /// pending final / retry) bypasses the pace so the guaranteed final
+    /// never waits for it.
+    #[test]
+    fn t2_pace_gates_pointer_moves_but_never_the_settled_final() {
+        let mut rig = Rig::default();
+        let t0 = Instant::now();
+
+        rig.machine.start_drag(0.25);
+        rig.move_to(0.30, t0); // tag 1
+        // Inside the pace window, a free slot still waits.
+        rig.move_to(0.40, t0 + Duration::from_millis(50));
+        // Slot busy: the value waits as pending regardless of pace.
+        rig.move_to(0.50, t0 + Duration::from_millis(60));
+        assert_eq!(rig.sent, [drag_cmd(0.30, 1)]);
+
+        // Release joins as the pending final; the live write's settle
+        // dispatches it on the freed slot, and the final's OWN settle
+        // releases the hold. Pace never delays the guaranteed final.
+        rig.finish(&available(0.50));
+        assert!(!rig.settled(1, false));
+        assert_eq!(rig.sent[1], drag_cmd(0.50, 2));
+        assert!(rig.settled(2, false));
     }
 }
 

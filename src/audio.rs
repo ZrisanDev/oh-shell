@@ -123,6 +123,12 @@ pub enum AudioEvent {
     /// A volume/mute write could not be applied; the State snapshot that
     /// follows is forced (even if unchanged) so the UI resyncs with reality.
     WriteFailed { device: Device, reason: String },
+    /// T2 S3: a tagged drag write settled — `failed` says whether the write
+    /// was applied. Sent AFTER the write's resync snapshot (forced on
+    /// failure), so the Shell releases its held value with the resync
+    /// already applied — never against an older snapshot. Ordinary
+    /// SetVolume commands carry no tag and never settle.
+    VolumeSettled { tag: u64, device: Device, failed: bool },
 }
 
 /// Commands from the UI to the backend; all of them are nonblocking sends.
@@ -130,6 +136,12 @@ pub enum AudioEvent {
 pub enum AudioCommand {
     /// Set the absolute volume of one device (clamped to `0.0..=MAX_VOLUME`).
     SetVolume(Device, f64),
+    /// T2 S3: one drag-sourced volume write carrying the Shell's unique
+    /// tag. The Shell keeps exactly one of these in flight (plus one
+    /// pending value at the source), and its settlement — success or
+    /// failure, always AFTER the resync snapshot — arrives as
+    /// [`AudioEvent::VolumeSettled`] with the same tag.
+    DragVolume { device: Device, value: f64, tag: u64 },
     /// Toggle mute on one device.
     ToggleMute(Device),
     /// Re-read state now and emit the snapshot even if unchanged; also
@@ -442,6 +454,14 @@ fn apply_command(
             );
             finish_write(&result, device, events, exec, last_emitted)
         }
+        AudioCommand::DragVolume { device, value, tag } => {
+            let clamped = clamp_volume(value);
+            let result = exec.run(
+                WPCTL,
+                &["set-volume", device.alias(), &format!("{clamped:.3}")],
+            );
+            finish_drag_write(&result, device, tag, events, exec, last_emitted)
+        }
         AudioCommand::ToggleMute(device) => {
             let result = exec.run(WPCTL, &["set-mute", device.alias(), "toggle"]);
             finish_write(&result, device, events, exec, last_emitted)
@@ -480,6 +500,49 @@ fn finish_write(
     }
     let state = refresh(exec);
     !emit(events, &state, last_emitted, failed.is_some())
+}
+
+/// T2 S3: [`finish_write`] for a tagged drag write. Identical outcome
+/// surface (WriteFailed + forced resync on failure, deduped snapshot on
+/// success), plus exactly one [`AudioEvent::VolumeSettled`] with the tag —
+/// emitted AFTER the snapshot either way, so the Shell releases its held
+/// value with the resync already applied. Returns `false` when the receiver
+/// is gone and the backend should stop.
+fn finish_drag_write(
+    result: &io::Result<QueryOutput>,
+    device: Device,
+    tag: u64,
+    events: &Sender<AudioEvent>,
+    exec: &mut dyn Executor,
+    last_emitted: &mut Option<AudioState>,
+) -> bool {
+    let failed = match result {
+        Err(err) => Some(bounded_reason(err.to_string())),
+        Ok(output) if !output.success => {
+            let detail = output.stderr.trim();
+            Some(bounded_reason(if detail.is_empty() {
+                format!("{WPCTL} write failed")
+            } else {
+                detail.to_string()
+            }))
+        }
+        Ok(_) => None,
+    };
+    if let Some(reason) = &failed {
+        let _ = events.send(AudioEvent::WriteFailed {
+            device,
+            reason: reason.clone(),
+        });
+    }
+    let state = refresh(exec);
+    let alive = emit(events, &state, last_emitted, failed.is_some());
+    // Completion, correlated by tag, strictly after the snapshot.
+    let _ = events.send(AudioEvent::VolumeSettled {
+        tag,
+        device,
+        failed: failed.is_some(),
+    });
+    !alive
 }
 
 /// Absorbs a pulse burst, serving commands meanwhile, then refreshes once.
@@ -848,6 +911,7 @@ mod tests {
         stream_blocks: Mutex<bool>,
         repeat_line: Mutex<Option<(String, Duration)>>,
         hold_change: Mutex<Option<(String, QueryOutput)>>,
+        flip_after_write: Mutex<Option<(Device, String)>>,
         subscribe_error: Mutex<Option<io::ErrorKind>>,
         flags: Mutex<StreamFlags>,
         signal: Condvar,
@@ -865,6 +929,7 @@ mod tests {
                     stream_blocks: Mutex::new(true),
                     repeat_line: Mutex::new(None),
                     hold_change: Mutex::new(None),
+                    flip_after_write: Mutex::new(None),
                     subscribe_error: Mutex::new(None),
                     flags: Mutex::new(StreamFlags::default()),
                     signal: Condvar::new(),
@@ -892,6 +957,27 @@ mod tests {
 
         fn script_volume(&self, device: Device, line: &str) {
             self.script(&vol_key(device), output(true, line));
+        }
+
+        /// Arms a flip: when the device's next `set-volume` runs, its
+        /// scripted `get-volume` line changes to `line` — the write "took
+        /// effect" on the fake device, so the post-write resync observes a
+        /// real change instead of a deduped identical state.
+        fn script_volume_after_set(&self, device: Device, line: &str) {
+            *self.inner.flip_after_write.lock().unwrap() = Some((device, line.to_string()));
+        }
+
+        /// Applies an armed [`FakeBackend::script_volume_after_set`] flip.
+        fn flip_after_write(&self, program: &str, args: &[&str]) {
+            if program != WPCTL || args.first() != Some(&"set-volume") {
+                return;
+            }
+            let Some((device, line)) = self.inner.flip_after_write.lock().unwrap().take() else {
+                return;
+            };
+            if args.get(1).is_some_and(|alias| *alias == device.alias()) {
+                self.script(&vol_key(device), output(true, &line));
+            }
         }
 
         fn script_name(&self, device: Device, name: &str) {
@@ -966,6 +1052,7 @@ mod tests {
             let key = format!("{program} {}", args.join(" "));
             self.inner.queries.lock().unwrap().push(key.clone());
             self.inner.signal.notify_all(); // wakes probe-gated streams
+            self.flip_after_write(program, args);
             if let Some(kind) = self.inner.key_errors.lock().unwrap().get(&key) {
                 return Err(io::Error::from(*kind));
             }
@@ -1480,8 +1567,8 @@ mod tests {
         // Successful writes: no WriteFailed, and unchanged state stays quiet.
         for key in [
             "wpctl set-volume @DEFAULT_AUDIO_SINK@ 1.500",
-            "wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.000",
             "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.000",
+            "wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.000",
             "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.300",
         ] {
             fake.script(key, output(true, ""));
@@ -1490,6 +1577,9 @@ mod tests {
         let (handle, rx) = serve_with(&fake);
         recv_event(&rx); // initial State
 
+        // One write per round, separated by a Refresh sentinel: rounds pin
+        // clamping and alias targeting independently while every command
+        // applies in order — the ordinary path has no drag coalescing.
         assert!(handle.send(AudioCommand::SetVolume(Device::Output, 2.0)));
         assert!(handle.send(AudioCommand::SetVolume(Device::Mic, -0.5)));
         assert!(handle.send(AudioCommand::SetVolume(Device::Output, f64::NAN)));
@@ -1505,8 +1595,8 @@ mod tests {
 
         let queries = fake.queries();
         assert!(queries.contains(&"wpctl set-volume @DEFAULT_AUDIO_SINK@ 1.500".to_string()));
-        assert!(queries.contains(&"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.000".to_string()));
         assert!(queries.contains(&"wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.000".to_string()));
+        assert!(queries.contains(&"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.000".to_string()));
         assert!(queries.contains(&"wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.300".to_string()));
     }
 
@@ -1582,6 +1672,117 @@ mod tests {
         let queries = fake.queries();
         assert!(queries.contains(&"wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle".to_string()));
         assert!(queries.contains(&"wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle".to_string()));
+    }
+
+    // --- T2 S3: tagged drag writes settle after their resync snapshot ----
+
+    /// A drag write's settlement — success or failure — arrives AFTER its
+    /// resync snapshot, so the Shell releases its held value with the
+    /// resync already applied (releasing before it would redraw the older
+    /// state). The ordinary SetVolume path stays untouched: no settlement
+    /// event, no drag machinery.
+    #[test]
+    fn t2_drag_volume_settles_after_its_resync_snapshot() {
+        let fake = FakeBackend::new();
+        script_both_devices(&fake);
+        // Startup reads 0.40; the drag write moves the fake device to 0.60,
+        // so the resync snapshot after the write is a real change.
+        fake.script_volume(Device::Output, "Volume: 0.40\n");
+        fake.script(
+            "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.600",
+            output(true, ""),
+        );
+        fake.script_volume_after_set(Device::Output, "Volume: 0.60\n");
+        fake.push_stream_lines(&["Event 'change' on sink #42"]); // confirms startup
+        let (handle, rx) = serve_with(&fake);
+        recv_event(&rx); // initial State
+
+        assert!(handle.send(AudioCommand::DragVolume {
+            device: Device::Output,
+            value: 0.60,
+            tag: 7,
+        }));
+        let AudioEvent::State(state) = recv_event(&rx) else {
+            panic!("expected the resync snapshot first");
+        };
+        assert_eq!(state.output.volume, Some(0.60));
+        assert_eq!(
+            recv_event(&rx),
+            AudioEvent::VolumeSettled {
+                tag: 7,
+                device: Device::Output,
+                failed: false
+            },
+            "the settlement follows the snapshot"
+        );
+        assert!(drain_events(&rx).is_empty());
+
+        // The ordinary command path is preserved: a plain SetVolume writes
+        // and resyncs but emits NO settlement.
+        fake.script(
+            "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.400",
+            output(true, ""),
+        );
+        assert!(handle.send(AudioCommand::SetVolume(Device::Output, 0.40)));
+        assert!(handle.send(AudioCommand::Refresh)); // sentinel
+        let AudioEvent::State(_) = recv_event(&rx) else {
+            panic!("expected the refresh state");
+        };
+        assert!(
+            drain_events(&rx)
+                .iter()
+                .all(|event| !matches!(event, AudioEvent::VolumeSettled { .. })),
+            "the ordinary path emits no settlement"
+        );
+        assert!(
+            fake.queries()
+                .contains(&"wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.400".to_string())
+        );
+
+        handle.shutdown();
+        assert!(wait_disconnected(&rx, TIMEOUT));
+    }
+
+    /// A failed drag write surfaces WriteFailed and the forced resync, and
+    /// settles with `failed: true` only AFTER that snapshot — the Shell
+    /// drops its held value with the truth already applied.
+    #[test]
+    fn t2_failed_drag_volume_settles_after_the_forced_snapshot() {
+        let fake = FakeBackend::new();
+        script_both_devices(&fake);
+        fake.script(
+            "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.400",
+            failing("wpctl exited 1"),
+        );
+        fake.push_stream_lines(&["Event 'change' on sink #42"]);
+        let (handle, rx) = serve_with(&fake);
+        recv_event(&rx); // initial State
+
+        assert!(handle.send(AudioCommand::DragVolume {
+            device: Device::Output,
+            value: 0.40,
+            tag: 9,
+        }));
+        let AudioEvent::WriteFailed { device, .. } = recv_event(&rx) else {
+            panic!("expected the write failure");
+        };
+        assert_eq!(device, Device::Output);
+        let AudioEvent::State(_) = recv_event(&rx) else {
+            panic!("expected the forced resync snapshot");
+        };
+        assert_eq!(
+            recv_event(&rx),
+            AudioEvent::VolumeSettled {
+                tag: 9,
+                device: Device::Output,
+                failed: true
+            },
+            "failure settles after the forced snapshot too"
+        );
+        assert!(drain_events(&rx).is_empty());
+
+        handle.shutdown();
+        assert!(wait_disconnected(&rx, TIMEOUT));
     }
 
     // --- Cleanup ---------------------------------------------------------
