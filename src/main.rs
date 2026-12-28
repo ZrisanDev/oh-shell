@@ -2870,7 +2870,9 @@ fn update_clock(state: &mut Shell) {
     );
     state.time_text = now.format("%H:%M").to_string();
     state.date_text = date_text;
-    state.dirty_all();
+    // T10: the tick dirties the clock strip only — no full-frame sweep
+    // for a time string.
+    state.dirty_clock();
     if !state.any_frame_pending() {
         state.draw();
     }
@@ -4168,7 +4170,8 @@ impl Shell {
         }
     }
 
-    /// Marks every bar dirty (a global data change: clock, tray, niri event).
+    /// Marks every bar dirty (a global data change: tray, niri event —
+    /// the clock rides the narrower [`Self::dirty_clock`]).
     fn dirty_all(&mut self) {
         for bar in &mut self.bars {
             bar.dirty = true;
@@ -4176,6 +4179,23 @@ impl Shell {
         // F15 T4: the desktop strips ride the same sweep.
         for frame in &mut self.desktop_frames {
             frame.mark_dirty();
+        }
+    }
+
+    /// T10: marks the clock surfaces dirty only — the 10s tick changes
+    /// the time string, and no other pixels depend on it. On the
+    /// desktop that is the LEFT strip's rail clock
+    /// ([`DesktopFrame::mark_clock_strip_dirty`]); on the horizontal-bar
+    /// path the clock rides the bars as always. Workspaces, tray and
+    /// the drawer pages keep their `dirty_all` sweeps, and the drawer
+    /// dashboard's own clock updates at the drawer's next driven
+    /// redraw.
+    fn dirty_clock(&mut self) {
+        for bar in &mut self.bars {
+            bar.dirty = true;
+        }
+        for frame in &mut self.desktop_frames {
+            frame.mark_clock_strip_dirty();
         }
     }
 

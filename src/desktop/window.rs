@@ -51,8 +51,9 @@
 //! - **No full-screen idle allocation.** Each strip's pool starts at its
 //!   idle buffer bytes ([`strip_pool_bytes`], double-buffered); the
 //!   preset's four strips stay under a tenth of one full-screen canvas.
-//!   Drawers grow their own edge's pool on demand (sctk slot pools are
-//!   grow-only).
+//!   Drawers grow their own edge's pool on demand, and a closed drawer
+//!   swaps it back down (T10: the pool rides the CURRENT plan, never
+//!   the historical maximum).
 //! - **Redraw lifecycle.** [`StripLifecycle`] is the per-strip ack gate:
 //!   a strip draws only once its configure has landed (sctk acks before
 //!   delivering, the bar's convention), every configure and every
@@ -72,7 +73,7 @@ use crate::desktop::DesktopConfig;
 use crate::render::controls::{self, ControlTarget, ControlsLayout, Panel, PanelHole, SliderKind};
 use crate::render::dashboard::{self, DashLayout, DashTab, DashTarget};
 use crate::render::launcher::{self, LauncherEntry, LauncherItem, LauncherLayout, LauncherTarget};
-use crate::render::rail::{self, RailLayout};
+use crate::render::rail::{self, RailItem, RailLayout};
 use crate::render::{BarConfig, BarModel, Rect, TextEngine};
 use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -458,6 +459,24 @@ pub enum GrowthOutcome {
     Failed,
 }
 
+/// What a strip's pool must do to satisfy the CURRENT plan (T10
+/// buffers-under-demand). The pool rides the plan instead of the
+/// historical maximum: a drawer's open plan grows it, the idle plan
+/// shrinks it back, and an already-right-sized pool swaps nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolResize {
+    /// The pool already matches the plan: nothing to swap, no park.
+    SameSize,
+    /// The plan needs more bytes: a transactional growth; a failed
+    /// construction parks the strip as today (R4).
+    Grow { bytes: usize },
+    /// The plan needs fewer bytes (a drawer closed): a transactional
+    /// shrink back to exactly the plan's size; a failed construction
+    /// keeps the oversized pool — it still satisfies the plan, so the
+    /// strip never parks for a shrink.
+    Shrink { bytes: usize },
+}
+
 /// Transactional pool growth (R4): sctk's `resize` records the new
 /// length before its fallible resize (raw.rs), so a failed in-place
 /// growth would leave a poisoned pool trusting unaddressed bytes —
@@ -482,6 +501,33 @@ pub fn transactional_growth<P, E>(
         }
         Err(_) => GrowthOutcome::Failed,
     }
+}
+
+/// The pool resize one replan demands for one strip. Pure so tests pin
+/// the byte deltas across a drawer cycle without Wayland.
+pub fn pool_resize(current_len: usize, required: usize) -> PoolResize {
+    if current_len < required {
+        PoolResize::Grow { bytes: required }
+    } else if current_len > required {
+        PoolResize::Shrink { bytes: required }
+    } else {
+        PoolResize::SameSize
+    }
+}
+
+/// The shrink counterpart of [`transactional_growth`] (T10): a fresh
+/// pool at the plan's size is constructed and handed to `commit` ONLY
+/// on success; a failure commits nothing and the caller keeps the
+/// current oversized pool — it still satisfies the plan, so a shrink
+/// never parks (that remains a growth failure's outcome, as today).
+pub fn transactional_shrink<P, E>(
+    required_bytes: usize,
+    construct: impl FnOnce(usize) -> Result<P, E>,
+    mut commit: impl FnMut(P),
+) -> Result<(), E> {
+    construct(required_bytes).map(|pool| {
+        commit(pool);
+    })
 }
 
 /// The pure re-plan core shared by creation and reload: geometries,
@@ -571,6 +617,44 @@ fn page_hits_after<T>(
 /// page and its published hits share.
 fn dashboard_hole_strip_local(hole: dashboard::DashHole, strip_x: f32) -> dashboard::DashHole {
     dashboard::DashHole { from: hole.from - strip_x, to: hole.to - strip_x, depth: hole.depth }
+}
+
+/// The clock tick's damage rects (T10): the painted clock item boxes,
+/// inflated by a slack margin (text antialiasing), lifted to device px
+/// with outward rounding and clamped to the strip buffer — a too-large
+/// damage is safe, a too-small one risks stale pixels. `None` — no
+/// layout, no clock item, or a clock entirely outside the buffer —
+/// means "no confident box": the caller falls back to full-strip
+/// damage (over-damage, never stale pixels). The rail's items are
+/// rail-local logical px and the left strip's buffer origin is the
+/// screen's top-left, so the lift is a plain multiply. Pure so tests
+/// pin the numbers without Wayland.
+fn clock_damage_rects(
+    layout: Option<&RailLayout>,
+    scale: u32,
+    buffer: PixelRect,
+) -> Option<Vec<(i32, i32, i32, i32)>> {
+    const CLOCK_DAMAGE_MARGIN: f32 = 12.0;
+    let layout = layout?;
+    let scale = scale.max(1) as f32;
+    let mut rects = Vec::new();
+    for item in &layout.items {
+        if !matches!(item.target, rail::RailTarget::Clock) {
+            continue;
+        }
+        let (x, y, w, h) = item.rect;
+        let x0 = (((x - CLOCK_DAMAGE_MARGIN) * scale).floor() as i32).max(buffer.x);
+        let y0 = (((y - CLOCK_DAMAGE_MARGIN) * scale).floor() as i32).max(buffer.y);
+        let x1 = (((x + w + CLOCK_DAMAGE_MARGIN) * scale).ceil() as i32)
+            .min(buffer.x + buffer.width as i32);
+        let y1 = (((y + h + CLOCK_DAMAGE_MARGIN) * scale).ceil() as i32)
+            .min(buffer.y + buffer.height as i32);
+        let (width, height) = (x1 - x0, y1 - y0);
+        if width > 0 && height > 0 {
+            rects.push((x0, y0, width, height));
+        }
+    }
+    (!rects.is_empty()).then_some(rects)
 }
 
 /// F15 T7: the notification corner's strip-local hole for one showing
@@ -941,8 +1025,11 @@ pub enum RailHitsEvent {
 /// Wayland order a strip cares about: the client commits (with or
 /// without a buffer), the compositor configures, sctk acks and delivers
 /// (the bar's convention), and only then may the next buffer attach.
-/// Global data changes (clock, workspaces) arrive between events and
-/// only mark the surface dirty; the shell's draw sweep consumes it.
+/// Global data changes (workspaces, tray) arrive between events and
+/// only mark the surface dirty; the shell's draw sweep consumes it. The
+/// clock tick arrives through the narrower [`mark_clock_only`](StripLifecycle::mark_clock_only)
+/// (T10): the rail's time string is the only pending evidence, so its
+/// draw may damage just the clock box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StripLifecycle {
     configured: bool,
@@ -950,6 +1037,10 @@ pub struct StripLifecycle {
     /// A buffer allocation or attach failed: the strip stays parked so
     /// the dirty sweep cannot retry endlessly; only a re-plan revives it.
     failed: bool,
+    /// The only pending redraw evidence is a clock refresh (the rail's
+    /// time string): the draw may damage just the clock box. Any
+    /// coarser mark clears it; the drawn commit consumes it.
+    clock_only: bool,
 }
 
 impl StripLifecycle {
@@ -961,24 +1052,48 @@ impl StripLifecycle {
     /// The strip was (re)committed and now awaits its configure.
     pub fn on_request(&mut self) {
         self.dirty = true;
+        self.clock_only = false;
     }
 
     /// The configure landed (sctk acked before delivering): a draw is
     /// owed. Also covers a configure for a strip that had no outstanding
-    /// request (the compositor re-configured a mapped surface).
+    /// request (the compositor re-configured a mapped surface). A
+    /// configure usually rides a geometry change: the pending redraw
+    /// covers the strip, not just the clock.
     pub fn on_configure(&mut self) {
         self.configured = true;
+        self.clock_only = false;
     }
 
     /// A mapped strip owes a redraw (model/config change) — no new ack
     /// is needed to attach the next same-size buffer.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.clock_only = false;
+    }
+
+    /// A clock refresh is the ONLY pending evidence: the rail's time
+    /// string changed, nothing else (T10). Narrower than
+    /// [`mark_dirty`](Self::mark_dirty) — the draw may damage just the
+    /// clock box. While a coarser mark is already pending it claims
+    /// nothing: that redraw stays full (never under-damage).
+    pub fn mark_clock_only(&mut self) {
+        if !self.dirty {
+            self.clock_only = true;
+        }
+        self.dirty = true;
+    }
+
+    /// Whether the pending redraw may damage only the clock box: a
+    /// clock-only mark is pending and nothing coarser since.
+    pub fn clock_only_draw(&self) -> bool {
+        self.dirty && self.clock_only
     }
 
     /// The strip's frame was attached and committed.
     pub fn drawn(&mut self) {
         self.dirty = false;
+        self.clock_only = false;
     }
 
     /// A buffer may attach now: the configure landed and a frame is owed.
@@ -990,6 +1105,7 @@ impl StripLifecycle {
     pub fn on_allocation_failure(&mut self) {
         self.failed = true;
         self.dirty = false;
+        self.clock_only = false;
     }
 
     /// A re-plan raised this strip's pool capacity (or recreated it):
@@ -997,6 +1113,19 @@ impl StripLifecycle {
     pub fn reset_for_replan(&mut self) {
         self.failed = false;
         self.dirty = true;
+        self.clock_only = false;
+    }
+}
+
+/// T10: a clock refresh dirties ONLY the rail strip's lifecycle — the
+/// clock lives on the left edge and no other strip's pixels depend on a
+/// time string. Pure over the lifecycle array so tests pin the exact
+/// scope (the other strips stay byte-untouched) without Wayland.
+fn mark_clock_strip_lifecycles(lifecycle: &mut [StripLifecycle; 4]) {
+    for (index, edge) in EDGES.iter().enumerate() {
+        if *edge == Edge::Left {
+            lifecycle[index].mark_clock_only();
+        }
     }
 }
 
@@ -1513,11 +1642,21 @@ impl DesktopFrame {
         self.lifecycle.iter().any(|life| life.dirty)
     }
 
-    /// Marks every strip dirty (a global data change: clock, workspaces).
+    /// Marks every strip dirty (a global data change: workspaces, tray
+    /// — the clock rides the narrower [`Self::mark_clock_strip_dirty`]).
     pub fn mark_dirty(&mut self) {
         for life in &mut self.lifecycle {
             life.mark_dirty();
         }
+    }
+
+    /// T10: a clock refresh dirties ONLY the rail strip — the shell's
+    /// 10s tick rides this instead of [`Self::mark_dirty`], so the tick
+    /// redraws the rail clock and never the three frame strips. The
+    /// drawer dashboard's own clock updates at the drawer's next driven
+    /// redraw (the drawer repaints on driven instants only).
+    pub fn mark_clock_strip_dirty(&mut self) {
+        mark_clock_strip_lifecycles(&mut self.lifecycle);
     }
 
     /// Feeds one configure. Marks the strip draw-able; folds a revealing
@@ -1631,9 +1770,10 @@ impl DesktopFrame {
     /// Syncs the live strips to the CURRENT plan and zones — the one
     /// strip loop shared by reload and the per-frame drawer replans:
     /// unmaps edges whose buffer vanished, re-asserts moved placements,
-    /// rebuilds input regions, grows pools transactionally (capacity
-    /// persists across drawer closes — no per-frame reallocation, never
-    /// shrunk), recreates regained edges — and settles the published
+    /// rebuilds input regions, sizes pools to the CURRENT plan
+    /// transactionally (T10: a drawer's open plan grows them, the idle
+    /// plan shrinks them back — a same-size replan swaps nothing),
+    /// recreates regained edges — and settles the published
     /// rail hits fail-closed (only an unchanged, live, unparked left
     /// strip keeps routing its layout).
     fn sync_strips<D>(
@@ -1696,31 +1836,59 @@ impl DesktopFrame {
                     if let Some(region) = build_region(&self.compositor, strip_plan) {
                         strip.region = Some(region);
                     }
-                    // R4: transactional growth — sctk's resize records the
-                    // length before its fallible resize (poisonable), so a
-                    // fresh pool is swapped in ONLY on success; failure
-                    // parks the strip until a growth attempt succeeds.
+                    // T10: the pool rides the CURRENT plan, never the
+                    // historical maximum. An open drawer grows its edge
+                    // transactionally (R4: sctk's resize records the
+                    // length before its fallible resize (poisonable), so
+                    // a fresh pool is swapped in ONLY on success; failure
+                    // parks the strip until a growth attempt succeeds); a
+                    // closed drawer swaps back down to the plan's size;
+                    // a same-size replan swaps nothing. A failed SHRINK
+                    // keeps the oversized pool — it still satisfies the
+                    // plan, so the strip never parks for one; a park
+                    // latched by an earlier failed growth holds either
+                    // way (only a growth revives it).
                     let required = strip_pool_bytes(scale_rect(strip_plan.buffer, self.scale));
-                    match transactional_growth(
-                        strip.pool.len(),
-                        required,
-                        |target| SlotPool::new(target, shm),
-                        |fresh| strip.pool = fresh,
-                    ) {
-                        GrowthOutcome::Grew => self.lifecycle[index].reset_for_replan(),
-                        GrowthOutcome::Failed => {
-                            eprintln!(
-                                "oh-shell desktop: {edge:?} pool growth failed; parked until the next replan"
-                            );
-                            self.lifecycle[index].on_allocation_failure();
-                            // A parked rail cannot redraw its pixels into
-                            // agreement with the plan: remember it for the
-                            // post-loop rail-hits verdict.
-                            left_parked |= park_blinds_rail(edge);
+                    if let PoolResize::Shrink { bytes } = pool_resize(strip.pool.len(), required)
+                    {
+                        match transactional_shrink(
+                            bytes,
+                            |target| SlotPool::new(target, shm),
+                            |fresh| strip.pool = fresh,
+                        ) {
+                            // Either way the strip still owes its replan
+                            // redraw — the fresh or the kept oversized
+                            // pool both satisfy the plan.
+                            Ok(()) => self.lifecycle[index].mark_dirty(),
+                            Err(err) => {
+                                eprintln!(
+                                    "oh-shell desktop: {edge:?} pool shrink failed ({err}); keeping the oversized pool"
+                                );
+                                self.lifecycle[index].mark_dirty();
+                            }
                         }
-                        // Capacity already sufficient: a failed latch holds
-                        // (ready() gates it) — only a growth can revive.
-                        GrowthOutcome::NoGrowth => self.lifecycle[index].mark_dirty(),
+                    } else {
+                        match transactional_growth(
+                            strip.pool.len(),
+                            required,
+                            |target| SlotPool::new(target, shm),
+                            |fresh| strip.pool = fresh,
+                        ) {
+                            GrowthOutcome::Grew => self.lifecycle[index].reset_for_replan(),
+                            GrowthOutcome::Failed => {
+                                eprintln!(
+                                    "oh-shell desktop: {edge:?} pool growth failed; parked until the next replan"
+                                );
+                                self.lifecycle[index].on_allocation_failure();
+                                // A parked rail cannot redraw its pixels into
+                                // agreement with the plan: remember it for the
+                                // post-loop rail-hits verdict.
+                                left_parked |= park_blinds_rail(edge);
+                            }
+                            // Capacity already sufficient: a failed latch holds
+                            // (ready() gates it) — only a growth can revive.
+                            GrowthOutcome::NoGrowth => self.lifecycle[index].mark_dirty(),
+                        }
                     }
                 }
                 None => {
@@ -1786,7 +1954,9 @@ impl DesktopFrame {
     /// rail, since T6 the chosen tab's dashboard page over the top
     /// strip's carved paper, and since T7 the three panels' pages over
     /// their own strips' carved paper) into the strip's pool, then
-    /// damage + input region + commit. The rail's hit-test layout
+    /// damage + input region + commit. A clock-only redraw (the shell's
+    /// 10s tick) damages only the painted clock boxes; every other
+    /// redraw damages the full strip. The rail's hit-test layout
     /// publishes ONLY through [`rail_hits_after`]: a committed left draw
     /// publishes what it painted, any failed step of a left draw
     /// invalidates (fail-closed — the input region may already carry the
@@ -1985,6 +2155,18 @@ impl DesktopFrame {
                     });
                 }
                 let stride = (width * 4) as i32;
+                // T10: single-copy redraw — a clock-only redraw damages
+                // just the painted clock boxes (the rest of the strip's
+                // pixels are identical to the committed frame — nothing
+                // but the time string changed since it); every other
+                // redraw damages the full strip exactly as before, and
+                // so does a clock draw with no confident clock box.
+                let damage = if edge == Edge::Left && self.lifecycle[index].clock_only_draw() {
+                    clock_damage_rects(painted_rail.as_ref(), self.scale, device_strip.buffer)
+                        .unwrap_or_else(|| vec![(0, 0, width as i32, height as i32)])
+                } else {
+                    vec![(0, 0, width as i32, height as i32)]
+                };
                 let (buffer, canvas) = match strip.pool.create_buffer(
                     width as i32,
                     height as i32,
@@ -2004,7 +2186,9 @@ impl DesktopFrame {
                 render_rgba_to_bgra(pixmap.data(), canvas);
                 let surface = strip.layer.wl_surface();
                 surface.set_buffer_scale(self.scale as i32);
-                surface.damage_buffer(0, 0, width as i32, height as i32);
+                for (dx, dy, dw, dh) in &damage {
+                    surface.damage_buffer(*dx, *dy, *dw, *dh);
+                }
                 if let Some(region) = strip.region.as_ref() {
                     surface.set_input_region(Some(region.wl_region()));
                 }
@@ -3468,6 +3652,211 @@ mod policy_tests {
         assert!(!life.ready());
     }
 
+    // -- T10: buffers under demand + single-copy clock redraws ----------
+
+    fn rail_layout_fixture() -> RailLayout {
+        RailLayout {
+            width: 73.0,
+            height: 1080.0,
+            items: vec![
+                RailItem {
+                    rect: (12.0, 20.0, 48.0, 90.0),
+                    group: 0,
+                    module: "clock".into(),
+                    target: rail::RailTarget::Clock,
+                },
+                RailItem {
+                    rect: (12.0, 120.0, 48.0, 24.0),
+                    group: 1,
+                    module: "workspaces".into(),
+                    target: rail::RailTarget::Workspace { index: 0 },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn pool_resize_decides_grow_shrink_or_nothing() {
+        // The pool rides the CURRENT plan: never grows below the need,
+        // never swaps (or parks) on a same-size replan, and follows the
+        // plan back DOWN when a drawer closes (buffers under demand).
+        assert_eq!(pool_resize(100, 200), PoolResize::Grow { bytes: 200 });
+        assert_eq!(
+            pool_resize(200, 200),
+            PoolResize::SameSize,
+            "same size: no swap, no park"
+        );
+        assert_eq!(pool_resize(200, 100), PoolResize::Shrink { bytes: 100 });
+        assert_eq!(pool_resize(0, 0), PoolResize::SameSize);
+    }
+
+    #[test]
+    fn pool_bytes_follow_the_plan_across_a_drawer_cycle() {
+        // T10: the pool decision follows the replan's byte deltas — an
+        // open drawer grows its edge's need, a closed drawer shrinks
+        // back to the exact idle bytes, idle stays idle-size.
+        let idle_geometry = preset_geometry();
+        let idle = idle_geometry.plan();
+        let mut open_geometry = idle_geometry.clone();
+        let mut open_device = idle_geometry.clone();
+        apply_drawer_spans(&mut open_geometry, &mut open_device, &session_spans(), 1);
+        let open = open_geometry.plan();
+        // The right edge's need grows with the drawer and shrinks back.
+        let idle_bytes = strip_pool_bytes(scale_rect(plan_edge(&idle, Edge::Right).buffer, 1));
+        let open_bytes = strip_pool_bytes(scale_rect(plan_edge(&open, Edge::Right).buffer, 1));
+        assert!(open_bytes > idle_bytes, "an open drawer grows its edge's pool need");
+        // Idle pools are already idle-size: no swap at all (no park).
+        assert_eq!(pool_resize(idle_bytes, idle_bytes), PoolResize::SameSize);
+        // Opening: grow to exactly the open plan's bytes.
+        assert_eq!(
+            pool_resize(idle_bytes, open_bytes),
+            PoolResize::Grow { bytes: open_bytes }
+        );
+        // Closing: shrink back to exactly the idle bytes.
+        assert_eq!(
+            pool_resize(open_bytes, idle_bytes),
+            PoolResize::Shrink { bytes: idle_bytes }
+        );
+        // Every idle strip stays at its own plan size.
+        for edge in EDGES {
+            let bytes = strip_pool_bytes(scale_rect(plan_edge(&idle, edge).buffer, 1));
+            assert_eq!(
+                pool_resize(bytes, bytes),
+                PoolResize::SameSize,
+                "{edge:?}: idle stays idle-size"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_shrink_keeps_the_oversized_pool_and_never_parks() {
+        // The shrink counterpart of transactional_growth: the fresh pool
+        // is committed ONLY on success; a failure keeps the oversized
+        // pool — it still satisfies the plan, so the strip stays
+        // drawable (a park is reserved for growth failures, as today).
+        use std::cell::Cell;
+        use std::io;
+        let committed = Cell::new(false);
+        let outcome = transactional_shrink(
+            100,
+            |target| {
+                let _ = target;
+                Err::<usize, _>(io::Error::other("fd exhausted"))
+            },
+            |_| committed.set(true),
+        );
+        assert!(outcome.is_err(), "the failure surfaces");
+        assert!(!committed.get(), "a failed shrink must not touch the pool");
+        // And no park: the oversized pool can still serve draws — only
+        // the failure latch parks, and a shrink never sets it.
+        let mut life = StripLifecycle::new();
+        life.on_request();
+        life.on_configure();
+        life.drawn();
+        life.mark_dirty();
+        assert!(
+            life.ready(),
+            "an oversized pool keeps drawing through a shrink failure"
+        );
+        // Success swaps the fresh pool in.
+        let swapped = Cell::new(0);
+        transactional_shrink(100, |target| Ok::<usize, io::Error>(target), |pool| {
+            swapped.set(pool)
+        })
+        .expect("the swap succeeds");
+        assert_eq!(swapped.get(), 100);
+    }
+
+    #[test]
+    fn a_clock_mark_dirties_only_the_rail_lifecycle() {
+        // T10: the 10s tick's narrow mark — the left edge owes a
+        // clock-only redraw; the other three strips are byte-untouched
+        // (no dirty flag, ready stays false), so the tick never
+        // repaints the frame strips.
+        let mut lifecycle = [StripLifecycle::new(); 4];
+        // Every strip settled: configured, drawn, nothing owed.
+        for life in &mut lifecycle {
+            life.on_request();
+            life.on_configure();
+            life.drawn();
+        }
+        assert!(!lifecycle[0].ready());
+        mark_clock_strip_lifecycles(&mut lifecycle);
+        // Left: owed, and narrowed to the clock box.
+        assert!(lifecycle[0].ready(), "the rail redraws");
+        assert!(
+            lifecycle[0].clock_only_draw(),
+            "the redraw may damage only the clock"
+        );
+        // The others: untouched — no dirty flag, no narrow claim.
+        for index in [1, 2, 3] {
+            assert!(!lifecycle[index].ready(), "strip {index} does not redraw");
+            assert!(!lifecycle[index].clock_only_draw());
+        }
+        // A coarser mark absorbs the narrow claim (never under-damage).
+        lifecycle[0].mark_dirty();
+        assert!(!lifecycle[0].clock_only_draw(), "a global mark redraws in full");
+        assert!(lifecycle[0].ready());
+        // The drawn redraw consumes the narrow claim.
+        lifecycle[0].drawn();
+        assert!(!lifecycle[0].ready());
+        assert!(!lifecycle[0].clock_only_draw());
+        // A second tick while the narrow mark is pending stays narrow.
+        let mut pending = [StripLifecycle::new(); 4];
+        for life in &mut pending {
+            life.on_request();
+            life.on_configure();
+            life.drawn();
+        }
+        mark_clock_strip_lifecycles(&mut pending);
+        mark_clock_strip_lifecycles(&mut pending);
+        assert!(pending[0].clock_only_draw(), "consecutive ticks stay narrow");
+        // But any other strip's mark never leaks onto the rail's claim.
+        pending[1].mark_dirty();
+        assert!(pending[0].clock_only_draw(), "another strip's mark is unrelated");
+        assert!(pending[1].ready());
+    }
+
+    #[test]
+    fn clock_damage_lands_on_the_painted_clock_box_in_device_pixels() {
+        // The left strip's device buffer at scale 2: 73 logical × 2 wide.
+        let buffer = PixelRect { x: 0, y: 0, width: 146, height: 2160 };
+        let rects = clock_damage_rects(Some(&rail_layout_fixture()), 2, buffer)
+            .expect("a clock item narrows the damage");
+        assert_eq!(rects.len(), 1, "one clock item, one rect");
+        // Logical (12, 20, 48, 90) + a 12px margin, scale 2, rounded
+        // outward: x0=(12−12)·2=0, y0=(20−12)·2=16, x1=(60+12)·2=144,
+        // y1=(110+12)·2=244.
+        assert_eq!(rects[0], (0, 16, 144, 228));
+    }
+
+    #[test]
+    fn clock_damage_without_a_confident_clock_box_falls_back_to_full_damage() {
+        let buffer = PixelRect { x: 0, y: 0, width: 73, height: 1080 };
+        // No layout at all: no confident clock box.
+        assert_eq!(clock_damage_rects(None, 1, buffer), None);
+        // A layout without a clock item: the same fallback (the
+        // workspace item is not clock evidence).
+        let mut others = rail_layout_fixture();
+        others.items.retain(|item| !matches!(item.target, rail::RailTarget::Clock));
+        assert_eq!(clock_damage_rects(Some(&others), 1, buffer), None);
+        // A clock that straddles the buffer edge clamps to it — never a
+        // negative origin, never an out-of-buffer extent.
+        let mut partial = rail_layout_fixture();
+        partial.items[0].rect = (-30.0, 1050.0, 48.0, 90.0);
+        let rects = clock_damage_rects(Some(&partial), 1, buffer).expect("clamped");
+        assert_eq!(
+            rects[0],
+            (0, 1038, 30, 42),
+            "clamped to the buffer bounds"
+        );
+        // A clock entirely outside the buffer: no confident box — the
+        // full-strip fallback (over-damage, never stale pixels).
+        let mut outside = rail_layout_fixture();
+        outside.items[0].rect = (-30.0, 2000.0, 48.0, 90.0);
+        assert_eq!(clock_damage_rects(Some(&outside), 1, buffer), None);
+    }
+
     #[test]
     fn a_late_logical_size_reconciles_the_guessed_screen_once() {
         // Created before the mode landed (the 1920×1080 fallback), then
@@ -3653,7 +4042,8 @@ mod policy_tests {
         // PRESERVE + bounded memory: the idle bridge reproduces the
         // untouched plan byte for byte, and closing a drawer returns to
         // it — so the pools' required capacity returns to what it was,
-        // and the grow-only pool never reallocates across a cycle.
+        // and T10's pool decision follows it back down (a shrink to the
+        // exact idle bytes; see pool_bytes_follow_the_plan_across_a_drawer_cycle).
         let idle_geometry = preset_geometry();
         let idle = idle_geometry.plan();
         let idle_bytes = pool_bytes(&idle);
