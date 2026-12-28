@@ -289,6 +289,55 @@ live in the settings panel: auto-hide is not there (edit the file),
 the click switch is the **Cambio por click** toggle under
 **Comportamiento**.
 
+### Desktop profile (`[desktop]`)
+
+An optional table that configures the framed desktop: a vertical rail on
+one edge, a paper frame around the screen edges, drawers that grow out
+of the edges, hot edges that peek them open, and the motion timings.
+The table is generic and palette-independent — colors keep coming from
+`[tokens]`, so the same profile serves any theme. Omitting the table
+changes nothing: the horizontal bar behaves exactly as before.
+
+```toml
+[desktop]
+enabled = true
+hot_edges = true            # drawers peek while the pointer rests at an edge
+
+[desktop.rail]
+width = 60                  # the vertical rail, 32–120 px
+
+[[desktop.rail.group]]      # rail sections, top to bottom (max 8, names
+name = "workspaces"         # unique); each id must name a declared module
+modules = ["workspaces", "focused_app"]
+
+[desktop.frame]
+border = 6                  # frame around the screen edges, 0–32 px
+screen_radius = 12          # wallpaper window corners, 0–64 px
+drawer_radius = 25          # drawer corners + concave fillets, 0–64 px
+
+[desktop.motion]
+open_ms = 420               # drawer open transition, 0–2000 ms
+close_ms = 240              # drawer close transition, 0–2000 ms
+leave_ms = 220              # hover-off grace before a peek closes, 0–2000 ms
+
+[desktop.fonts]
+sans = "Rubik"              # UI faces (max 64 chars each)
+mono = "Cascadia Code"      # monospaced faces, e.g. the rail clock
+fallback = "Noto Sans"      # used when a configured family is missing
+```
+
+Every knob is validated on parse and on live reload: out-of-range values,
+unknown keys and rail groups naming undeclared modules are config errors,
+and a rejected candidate keeps the running config (the same atomicity as
+every other table). A ready-to-load preset with the Caelestia Ink palette
+is shipped at `src/caelestia_ink.toml` — point `OH_SHELL_CONFIG` at it.
+
+Status (F15 T1): this covers the configuration surface — parsing,
+validation and the preset. The framed-desktop rendering (vertical rail,
+frame, drawers, hot edges, transitions, Wayland surfaces) lands in later
+F15 tasks; until then the horizontal bar keeps drawing, in the preset's
+case with the Ink palette and fonts.
+
 ### What the chips show
 
 - **workspaces** — one chip per workspace; the focused one accented, a

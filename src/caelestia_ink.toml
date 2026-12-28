@@ -1,0 +1,134 @@
+# oh-shell Caelestia Ink desktop preset (F15 T1).
+#
+# A ready-to-load config: point OH_SHELL_CONFIG at this file and the bar
+# picks up the Ink palette immediately. The `[desktop]` table (the framed
+# vertical-rail profile) parses and validates here, but its rendering lands
+# in later F15 tasks — until then the horizontal bar keeps drawing with
+# these colors.
+#
+# Palette values are verbatim from the upstream caelestia-ink `theme.rs`
+# (crabshell desktops/caelestia-ink, pinned 5bed682); the comment on each
+# line names the upstream constant the token carries.
+
+[tokens]
+# The seven theme colors (the same slots the settings panel writes).
+bg = "#fcf5f3"          # SURFACE — the paper
+fg = "#251b1a"          # INK
+accent = "#8a4136"      # ACCENT — cinnabar
+hover = "#f1dcd8"       # HOVER
+card = "#f8e7e4"        # CARD — raised chips
+muted = "#76625f"       # MUTED — secondary ink
+on_accent = "#fff8f6"   # ON_ACCENT — ink over cinnabar
+# Extra Ink colors, declared so later desktop tasks can reference them.
+urgent = "#5c3431"      # ACCENT_DEEP — the urgency dot color
+pill = "#f6e1dc"        # PILL
+selected = "#ece2df"    # SELECTED
+divider = "#eadcd8"     # DIVIDER
+faint = "#b4a4a0"       # FAINT
+accent_deep = "#5c3431" # ACCENT_DEEP
+blush = "#f6cfc8"       # BLUSH
+track = "#f7d9d3"       # TRACK
+umber = "#6e5153"       # UMBER
+olive = "#7d7341"       # OLIVE
+# Typography: the desktop profile's Rubik/Cascadia Code pairing, with the
+# shell's default family as the fallback; it also drives the horizontal bar.
+font = "Rubik"
+font_size = 12
+line_height = 16
+# Horizontal-bar geometry: unchanged from the default config so the
+# horizontal fallback keeps its proven shape.
+pill_radius = 15
+chip_width = 26
+chip_height = 20
+chip_radius = 10
+chip_gap = 4
+island_y = 5
+island_height = 30
+ws_padding = 10
+text_padding = 14
+
+[module.workspaces]
+type = "workspaces"
+
+[module.focused_app]
+type = "focused_app"
+hide_empty = true
+
+[module.media]
+type = "media"
+
+[module.clock]
+type = "clock"
+format = "%H:%M"
+
+[module.notifications]
+type = "notifications"
+
+[module.audio]
+type = "audio"
+
+[module.tray]
+type = "tray"
+icon_size = 18
+menu = true
+
+[bar]
+height = 40
+gap = 10
+
+# One island per slot, left to right — the default composition, now in Ink.
+[[slot]]
+modules = ["workspaces"]
+
+[[slot]]
+modules = ["focused_app"]
+
+[[slot]]
+modules = ["media"]
+
+[[slot]]
+modules = ["clock"]
+
+[[slot]]
+modules = ["notifications", "audio", "tray"]
+
+# F15: the framed desktop profile. An absent table means the unchanged
+# horizontal bar; this preset enables it with the reference geometry.
+# Colors stay out of this table on purpose — the layout is generic and the
+# palette is whatever [tokens] declares.
+[desktop]
+enabled = true
+# Drawers peek open while the pointer rests near a screen edge.
+hot_edges = true
+
+[desktop.rail]
+width = 60  # the vertical rail (the reference bar's width)
+
+# Rail sections, top to bottom. Every id must name a declared module, so a
+# typo here is a config error, not a silently missing section.
+[[desktop.rail.group]]
+name = "workspaces"
+modules = ["workspaces", "focused_app"]
+
+[[desktop.rail.group]]
+name = "clock"
+modules = ["clock", "media"]
+
+[[desktop.rail.group]]
+name = "system"
+modules = ["notifications", "audio", "tray"]
+
+[desktop.frame]
+border = 6          # the paper frame around the screen edges
+screen_radius = 12  # the wallpaper window's corner radius
+drawer_radius = 25  # drawer corners and their concave fillets
+
+[desktop.motion]
+open_ms = 420   # drawer open: a long, soft landing
+close_ms = 240  # drawer close: a quick exit
+leave_ms = 220  # hover-off grace before a peeked drawer closes
+
+[desktop.fonts]
+sans = "Rubik"
+mono = "Cascadia Code"
+fallback = "Noto Sans"

@@ -13,6 +13,7 @@ mod brightness;
 #[allow(dead_code)] // consumed starting T4 (panel artwork on open)
 mod artwork;
 mod config;
+mod desktop;
 mod icons;
 mod layout;
 #[allow(dead_code)] // commands + panel API still consumed in T3/T4; the
@@ -5196,6 +5197,51 @@ fn tray_menu_enabled(document: &config::Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // F15 T1: the Caelestia Ink desktop preset through the shared pipeline.
+
+    #[test]
+    fn caelestia_ink_preset_resolves_through_the_reload_pipeline() {
+        // The exact candidate pipeline that startup and live reload share:
+        // either the whole document resolves or the caller keeps what it
+        // had.
+        let config = eval_bar_config(include_str!("caelestia_ink.toml"))
+            .expect("the Ink preset resolves as a whole document");
+        let desktop = &config.document.desktop;
+        assert!(desktop.enabled, "the preset enables the desktop profile");
+        assert!(desktop.hot_edges);
+        assert_eq!(desktop.rail.width, 60);
+        assert_eq!(desktop.rail.groups.len(), 3);
+        assert_eq!(desktop.frame.border, 6);
+        assert_eq!(desktop.frame.screen_radius, 12);
+        assert_eq!(desktop.frame.drawer_radius, 25);
+        assert_eq!(
+            (desktop.motion.open_ms, desktop.motion.close_ms, desktop.motion.leave_ms),
+            (420, 240, 220)
+        );
+        assert_eq!(desktop.fonts.sans, "Rubik");
+        assert_eq!(desktop.fonts.mono, "Cascadia Code");
+        assert_eq!(desktop.fonts.fallback, "Noto Sans");
+    }
+
+    #[test]
+    fn invalid_desktop_bound_rejected_by_the_reload_candidate() {
+        let err = eval_bar_config("[desktop]\n[desktop.rail]\nwidth = 999\n")
+            .expect_err("an out-of-range knob must fail the reload candidate");
+        assert!(err.contains("desktop.rail.width"), "error names the knob: {err}");
+    }
+
+    #[test]
+    fn broken_desktop_config_keeps_the_running_config_on_reload() {
+        // The running config resolves fine...
+        eval_bar_config("[module.clock]\ntype = \"clock\"\n[[slot]]\nmodules = [\"clock\"]\n")
+            .expect("the running config resolves");
+        // ...and the broken candidate is rejected whole by the reload
+        // gate, so `reload_config` keeps whatever was running.
+        let err = watch::try_reload("[desktop]\n[desktop.rail]\nwidth = 999\n", eval_bar_config)
+            .expect_err("a candidate with an out-of-range knob is rejected");
+        assert!(err.to_string().contains("desktop.rail.width"), "{err}");
+    }
 
     #[test]
     fn osd_style_takes_its_dim_from_the_theme_muted_token() {
