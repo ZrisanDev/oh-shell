@@ -67,6 +67,7 @@
 use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState};
 use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
 use crate::desktop::DesktopConfig;
+use crate::render::dashboard::{self, DashLayout, DashTab, DashTarget};
 use crate::render::rail::{self, RailLayout};
 use crate::render::{BarConfig, BarModel, TextEngine};
 use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
@@ -524,6 +525,45 @@ fn park_blinds_rail(edge: Edge) -> bool {
     edge == Edge::Left
 }
 
+/// F15 T6: the dashboard slot a top-strip press resolves to. `Target`
+/// is a routable hit off the published page layout; `Slider` is the
+/// media page's seek slider (no command exists for it yet — the seek
+/// slice wires the value).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DashSlot {
+    Target(DashTarget),
+    Slider,
+}
+
+/// F15 T6: the dashboard page's PUBLISHED hit-test layout after one
+/// top-strip draw — the rail's fail-closed rule applied to the page: a
+/// committed draw publishes exactly what it painted (a commit with no
+/// hole publishes nothing: a closed drawer has no routable page), a
+/// failed draw invalidates (the input region may already carry the new
+/// plan while the pixels do not), and a skipped draw holds (a strip
+/// that did not attempt a redraw still shows its last committed
+/// pixels). Pure so tests pin it without Wayland.
+fn dash_hits_after(
+    outcome: StripDrawOutcome,
+    painted: Option<DashLayout>,
+    published: Option<DashLayout>,
+) -> Option<DashLayout> {
+    match outcome {
+        StripDrawOutcome::Committed => painted,
+        StripDrawOutcome::Failed => None,
+        StripDrawOutcome::Skipped => published,
+    }
+}
+
+/// F15 T6: translates the output-space drawer hole into the top strip's
+/// pixmap-local coordinates (the pixmap's origin rides the strip
+/// buffer's left edge; its y origin is the screen's top row, so the
+/// depth rides verbatim). Pure so tests pin the coordinate contract the
+/// page and its published hits share.
+fn dashboard_hole_strip_local(hole: dashboard::DashHole, strip_x: f32) -> dashboard::DashHole {
+    dashboard::DashHole { from: hole.from - strip_x, to: hole.to - strip_x, depth: hole.depth }
+}
+
 /// The post-reload verdict for the left edge's PUBLISHED rail hits: do
 /// they still describe what a click hits? The layout came from the
 /// PREVIOUS commit, so it holds only while the left edge kept its
@@ -692,6 +732,13 @@ pub struct DesktopFrame {
     /// The drawer hit the pointer last routed on this frame (T5) — the
     /// routing memory the next enter/motion/leave decides against.
     pointer_hit: Option<DrawerHit>,
+    /// F15 T6: the drawer's chosen tab, per output — the reference's
+    /// drawer component keeps its page alive across open/close.
+    dash_tab: DashTab,
+    /// F15 T6: the dashboard's PUBLISHED hit-test layout of the last
+    /// committed top-strip draw (strip-local logical px) — the rail's
+    /// fail-closed publish rule applied to the page.
+    dash_layout: Option<DashLayout>,
     /// Cloned handle so surfaces and input regions can be (re)built on
     /// demand, like the shell keeps one for the tray menu popup.
     compositor: CompositorState,
@@ -745,6 +792,8 @@ impl DesktopFrame {
                     // draw re-measures from the output's content.
                     drawer_sizes: measured_sizes(1),
                     pointer_hit: None,
+                    dash_tab: DashTab::Dashboard,
+                    dash_layout: None,
                     compositor: compositor.clone(),
                 };
             }
@@ -770,6 +819,8 @@ impl DesktopFrame {
             // re-measures from the output's content.
             drawer_sizes: measured_sizes(1),
             pointer_hit: None,
+            dash_tab: DashTab::Dashboard,
+            dash_layout: None,
             compositor: compositor.clone(),
         };
         for index in 0..EDGES.len() {
@@ -839,7 +890,8 @@ impl DesktopFrame {
     }
 
     /// The edge of the strip behind `surface` — the routing unit routes
-    /// only the rail (left) strip; the paper strips carry no items.
+    /// the rail (left) strip's items and, since T6, the top strip's
+    /// dashboard page (the other paper strips carry no items).
     pub fn surface_edge(&self, surface: &wl_surface::WlSurface) -> Option<Edge> {
         self.strips.iter().flatten().find_map(|strip| {
             (strip.layer.wl_surface() == surface).then_some(strip.edge)
@@ -895,6 +947,58 @@ impl DesktopFrame {
     /// [`DesktopFrame::apply_drawers`] to re-plan the strips.
     pub fn drawers_mut(&mut self) -> &mut DrawerState {
         &mut self.drawers
+    }
+
+    /// The drawer's chosen tab (per output — the reference's drawer
+    /// component keeps its page alive across open/close).
+    pub fn dash_tab(&self) -> DashTab {
+        self.dash_tab
+    }
+
+    /// Switches the drawer's chosen tab: marks the frame dirty (one
+    /// redraw; the page paints only in the top strip). Returns whether
+    /// the tab changed — a same-tab press repaints nothing.
+    pub fn set_dash_tab(&mut self, tab: DashTab) -> bool {
+        if tab == self.dash_tab {
+            return false;
+        }
+        self.dash_tab = tab;
+        self.mark_dirty();
+        true
+    }
+
+    /// The dashboard slot a pointer press on this frame's strips
+    /// resolves to: a hit target off the PUBLISHED page layout, the
+    /// seek slider (no command exists yet — the seek slice), or `None`
+    /// (a rail pixel, a strip before its first page draw, or page
+    /// pixels outside every routable region). Fail-closed like the
+    /// rail: only a committed top draw routes. The top strip's surface
+    /// origin is the screen's top row and its buffer's left edge, so a
+    /// surface-local position IS a layout coordinate (logical px).
+    pub fn dashboard_slot_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<DashSlot> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Top {
+            return None;
+        }
+        let (x, y) = (x as f32, y as f32);
+        let layout = self.dash_layout.as_ref()?;
+        if let Some(item) = layout.hit_at(x, y) {
+            return Some(DashSlot::Target(item.target.clone()));
+        }
+        layout
+            .slider
+            .as_ref()
+            .filter(|slider| crate::render::rect_contains(slider.groove, x, y))
+            .map(|_| DashSlot::Slider)
     }
 
     /// Replaces the measured drawer boxes (the shell may override the
@@ -1152,6 +1256,10 @@ impl DesktopFrame {
                     strip.layer.commit();
                 }
                 self.lifecycle[index] = StripLifecycle::new();
+                if edge == Edge::Top {
+                    // The page's surface is gone: no routable dashboard.
+                    self.dash_layout = None;
+                }
                 continue;
             }
             let strip_placement = placement(strip_plan.buffer, self.screen, zones[index]);
@@ -1243,17 +1351,22 @@ impl DesktopFrame {
         }
         // No live rail surface, no routable hits.
         self.rail_layout = rail_hits_after(RailHitsEvent::Unmapped, self.rail_layout.take());
+        // No live page surface either: no routable dashboard.
+        self.dash_layout = None;
         // No routable pointer either: the strips it rode are gone.
         self.pointer_hit = None;
     }
 
     /// Draws every ready strip: `paint_strip` (plus `paint_rail` on the
-    /// rail) into the strip's pool, then damage + input region + commit.
-    /// The rail's hit-test layout publishes ONLY through
-    /// [`rail_hits_after`]: a committed left draw publishes what it
-    /// painted, any failed step of a left draw invalidates (fail-closed
+    /// rail and, since T6, the chosen tab's dashboard page over the top
+    /// strip's carved paper) into the strip's pool, then damage + input
+    /// region + commit. The rail's hit-test layout publishes ONLY
+    /// through [`rail_hits_after`]: a committed left draw publishes what
+    /// it painted, any failed step of a left draw invalidates (fail-closed
     /// — the input region may already carry the new plan), and every
-    /// other strip's outcome leaves the published value untouched.
+    /// other strip's outcome leaves the published value untouched. The
+    /// dashboard page's published hits follow the same rule through
+    /// [`dash_hits_after`], fed by the top strip's own draw truth.
     /// Returns whether anything was drawn.
     pub fn draw(&mut self, engine: &mut TextEngine, model: &BarModel, config: &BarConfig) -> bool {
         let paper = config.theme.bg;
@@ -1267,9 +1380,24 @@ impl DesktopFrame {
         if sizes != self.drawer_sizes {
             self.drawer_sizes = sizes;
         }
+        // F15 T6: the page paints only while the top span (the dashboard
+        // drawer's box) shows; read once per draw from the same spans
+        // the geometry carries. `None` — closed drawer, or the corner
+        // having swallowed the top edge — paints nothing.
+        let dash_hole = drawer::frame_spans(
+            &config.document.desktop,
+            self.screen,
+            &self.drawer_sizes,
+            &self.drawers,
+        )
+        .as_ref()
+        .and_then(dashboard::dashboard_hole);
+        let dash_scale = self.scale as f32;
         let mut drew = false;
         for index in 0..EDGES.len() {
             let edge = EDGES[index];
+            let mut painted_dash = None;
+            let mut strip_draw = StripDrawOutcome::Skipped;
             let outcome = 'draw: {
                 let Some(strip) = self.strips[index].as_mut() else {
                     break 'draw RailHitsEvent::Other;
@@ -1281,10 +1409,12 @@ impl DesktopFrame {
                 let (width, height) = (device_strip.buffer.width, device_strip.buffer.height);
                 let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
                     self.lifecycle[index].on_allocation_failure();
+                    strip_draw = StripDrawOutcome::Failed;
                     eprintln!("oh-shell desktop: cannot allocate the {edge:?} canvas");
                     break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
                 };
                 if !frame::paint_strip(&mut pixmap, &self.device, device_strip, paper) {
+                    strip_draw = StripDrawOutcome::Failed;
                     break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
                 }
                 // The rail's layout is PAINTED here but PUBLISHED only on
@@ -1292,6 +1422,26 @@ impl DesktopFrame {
                 let painted_rail = (edge == Edge::Left).then(|| {
                     rail::paint_rail(&mut pixmap, engine, model, config, self.scale as f32)
                 });
+                // F15 T6: the chosen tab's page over the carved paper,
+                // clipped to the hole in THIS strip's coordinates (the
+                // pixmap's origin rides the strip buffer's left edge; y
+                // starts at the screen's top row). No hole paints
+                // nothing — and the commit then publishes no page
+                // either: a closed drawer has no routable dashboard.
+                if edge == Edge::Top {
+                    painted_dash = dash_hole.map(|hole| {
+                        let strip_x = plan_edge(&self.plan, edge).buffer.x as f32;
+                        dashboard::paint_dashboard(
+                            &mut pixmap,
+                            engine,
+                            model,
+                            config,
+                            self.dash_tab,
+                            dashboard_hole_strip_local(hole, strip_x),
+                            dash_scale,
+                        )
+                    });
+                }
                 let stride = (width * 4) as i32;
                 let (buffer, canvas) = match strip.pool.create_buffer(
                     width as i32,
@@ -1304,6 +1454,7 @@ impl DesktopFrame {
                         // R4: park the strip — no endless dirty retries; the
                         // next re-plan (with growth) revives it.
                         self.lifecycle[index].on_allocation_failure();
+                        strip_draw = StripDrawOutcome::Failed;
                         eprintln!("oh-shell desktop: cannot create {edge:?} buffer: {err}");
                         break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
                     }
@@ -1317,18 +1468,27 @@ impl DesktopFrame {
                 }
                 if let Err(err) = buffer.attach_to(surface) {
                     self.lifecycle[index].on_allocation_failure();
+                    strip_draw = StripDrawOutcome::Failed;
                     eprintln!("oh-shell desktop: cannot attach {edge:?} buffer: {err}");
                     break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
                 }
                 strip.layer.commit();
                 self.lifecycle[index].drawn();
                 drew = true;
+                strip_draw = StripDrawOutcome::Committed;
                 break 'draw match painted_rail {
                     Some(layout) => RailHitsEvent::Committed(layout),
                     None => RailHitsEvent::Other,
                 };
             };
             self.rail_layout = rail_hits_after(outcome, self.rail_layout.take());
+            // F15 T6: the page's published hits follow the TOP strip's
+            // own draw truth — another edge's draw (or failure) is no
+            // evidence about the page (the rail's rail_event_for rule,
+            // mirrored).
+            let dash_outcome =
+                if edge == Edge::Top { strip_draw } else { StripDrawOutcome::Skipped };
+            self.dash_layout = dash_hits_after(dash_outcome, painted_dash, self.dash_layout.take());
         }
         drew
     }
@@ -1634,6 +1794,220 @@ mod policy_tests {
         // touches the rail's published hits — and never invents one.
         assert_eq!(rail_hits_after(RailHitsEvent::Other, published.clone()), published.clone());
         assert_eq!(rail_hits_after(RailHitsEvent::Other, None), None);
+    }
+
+    // -----------------------------------------------------------------
+    // F15 T6: the dashboard page's published hits
+    // -----------------------------------------------------------------
+
+    use crate::audio::{AudioState, DeviceState};
+    use crate::media::{PlaybackStatus, PlayerState, TrackMeta};
+
+    fn dash_config() -> BarConfig {
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        BarConfig::new(doc).expect("the preset resolves")
+    }
+
+    fn dash_device(volume: f64, muted: bool) -> DeviceState {
+        DeviceState {
+            name: Some("test".into()),
+            volume: Some(volume),
+            muted,
+            available: true,
+            reason: None,
+        }
+    }
+
+    /// A quiet model with one drawn player — enough for the header and
+    /// the media card to paint real state.
+    fn dash_model() -> BarModel {
+        BarModel {
+            workspaces: Vec::new(),
+            focused_app: String::new(),
+            focused_app_title: String::new(),
+            focused_app_icon: None,
+            today: Some((2026, 12, 4)),
+            notif_unseen: 0,
+            notif_center: None,
+            time_text: "10:30".into(),
+            date_text: "vie 4 dic".into(),
+            popup_open: false,
+            brightness: 100.0,
+            hover_hora: false,
+            hover_button: None,
+            tray: Vec::new(),
+            audio: AudioState {
+                output: dash_device(0.75, false),
+                mic: dash_device(0.5, true),
+            },
+            media: vec![PlayerState {
+                identity: "mpd".into(),
+                bus_name: "org.mpris.MediaPlayer2.mpd".into(),
+                owner: ":1.2".into(),
+                status: PlaybackStatus::Playing,
+                track: TrackMeta {
+                    title: "Ink".into(),
+                    artists: vec!["Kitaro".into()],
+                    album: "Silk Road".into(),
+                    art_url: String::new(),
+                    length_micros: Some(180_000_000),
+                },
+                position_micros: Some(90_000_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: true,
+                can_go_previous: true,
+            }],
+            audio_mic_stale: false,
+            audio_panel: None,
+            output_bars: Vec::new(),
+            settings: None,
+        }
+    }
+
+    #[test]
+    fn dash_hits_publish_exactly_the_committed_page() {
+        // A committed top draw publishes exactly what it painted — never
+        // a guess, the same fail-closed rule the rail's hits follow.
+        let painted = Some(DashLayout::default());
+        assert_eq!(
+            dash_hits_after(StripDrawOutcome::Committed, painted.clone(), None),
+            painted,
+            "a committed draw publishes what it painted"
+        );
+        // A commit with no page (the hole had closed) publishes nothing:
+        // a closed drawer has no routable dashboard.
+        let stale = Some(DashLayout::default());
+        assert_eq!(
+            dash_hits_after(StripDrawOutcome::Committed, None, stale.clone()),
+            None,
+            "a closed drawer's commit blinds the page"
+        );
+        // A failed draw invalidates even a fresh painting: the pixels
+        // did not commit while the input region may already carry the
+        // new plan, so a stale page must never route clicks.
+        assert_eq!(
+            dash_hits_after(StripDrawOutcome::Failed, painted.clone(), stale.clone()),
+            None
+        );
+        assert_eq!(dash_hits_after(StripDrawOutcome::Failed, None, stale.clone()), None);
+        // A skipped draw holds: the strip still shows its last committed
+        // pixels, so its published page stays routable (no churn).
+        assert_eq!(
+            dash_hits_after(StripDrawOutcome::Skipped, None, stale.clone()),
+            stale
+        );
+        assert_eq!(dash_hits_after(StripDrawOutcome::Skipped, painted, None), None);
+    }
+
+    #[test]
+    fn the_dashboard_hole_shifts_into_the_strip_coordinates() {
+        // The pinned 1920×1080 box, centered: 589..1389 on screen; the
+        // top strip's buffer starts at the rail width (60), so the
+        // page's origin shifts left by exactly that. The depth rides
+        // verbatim — the strip's y origin is the screen's top row.
+        let hole = dashboard::DashHole { from: 589.0, to: 1389.0, depth: 446.0 };
+        assert_eq!(
+            dashboard_hole_strip_local(hole, 60.0),
+            dashboard::DashHole { from: 529.0, to: 1329.0, depth: 446.0 }
+        );
+    }
+
+    #[test]
+    fn the_painted_page_routes_presses_in_strip_coordinates() {
+        // The full draw-path rehearsal, offline: planned spans → the
+        // strip-local hole → paint into the planned top strip → the
+        // returned layout answers strip-local presses.
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.open_direct(drawer::Drawer::Dashboard, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        let spans = drawer::frame_spans(&desktop, screen, &measured_sizes(1), &drawers)
+            .expect("an open drawer plans");
+        let hole = dashboard::dashboard_hole(&spans).expect("the open dashboard shows a hole");
+        let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
+        let mut device = logical.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, 1);
+        let plan = logical.plan();
+        let top = plan_edge(&plan, Edge::Top);
+        let local = dashboard_hole_strip_local(hole, top.buffer.x as f32);
+        // The shift is exactly the strip buffer's own x origin.
+        assert_eq!(local.from, hole.from - top.buffer.x as f32);
+        assert_eq!(local.to, hole.to - top.buffer.x as f32);
+        assert_eq!(local.depth, hole.depth);
+        // The shifted hole stays inside the strip's pixmap.
+        assert!(local.from >= 0.0 && local.to <= top.buffer.width as f32);
+
+        let config = dash_config();
+        let model = dash_model();
+        let page = dashboard::layout_dashboard(&config, &model, DashTab::Dashboard);
+        let (w, h) = (top.buffer.width, top.buffer.height);
+        let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("top strip canvas");
+        let device_plan = device.plan();
+        assert!(frame::paint_strip(
+            &mut pixmap,
+            &device,
+            plan_edge(&device_plan, Edge::Top),
+            config.theme.bg
+        ));
+        let mut engine = TextEngine::new();
+        let layout = dashboard::paint_dashboard(
+            &mut pixmap,
+            &mut engine,
+            &model,
+            &config,
+            DashTab::Dashboard,
+            local,
+            1.0,
+        );
+        // Every page item lands on the strip exactly `local.from` right
+        // of its page position — the coordinate contract the press
+        // routing rides — carrying the same target.
+        for (page_item, strip_item) in page.items.iter().zip(&layout.items) {
+            assert_eq!(
+                strip_item.rect,
+                (
+                    page_item.rect.0 + local.from,
+                    page_item.rect.1,
+                    page_item.rect.2,
+                    page_item.rect.3
+                )
+            );
+            assert_eq!(strip_item.target, page_item.target);
+        }
+        // A press at the Media tab's drawn rect resolves to that tab.
+        let media = page
+            .items
+            .iter()
+            .find(|item| matches!(item.target, DashTarget::Tab(DashTab::Media)))
+            .expect("the header draws the Media tab");
+        let (x, y) = (
+            media.rect.0 + media.rect.2 / 2.0 + local.from,
+            media.rect.1 + media.rect.3 / 2.0,
+        );
+        assert_eq!(
+            layout.hit_at(x, y).expect("the drawn tab hits").target,
+            media.target
+        );
+        // And the page really painted: ink over the carved paper.
+        let paper = config.theme.bg;
+        let mut differing = 0u32;
+        'scan: for y in 0..(local.depth.min(top.buffer.height as f32) as u32) {
+            for x in (local.from as u32)..(local.to.min(top.buffer.width as f32) as u32) {
+                let Some(px) = pixmap.pixel(x, y) else { continue };
+                let px = px.demultiply();
+                if px.alpha() > 0
+                    && (px.red() != paper.r || px.green() != paper.g || px.blue() != paper.b)
+                {
+                    differing += 1;
+                    if differing > 50 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        assert!(differing > 50, "the page painted ink over the paper");
     }
 
     #[test]

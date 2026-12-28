@@ -2228,6 +2228,80 @@ fn rail_media_command(
     })
 }
 
+/// F15 T6: what one dashboard page press means. `slot` is the resolved
+/// press site (`None` = page pixels outside every routable region),
+/// `model` the per-output model the published page was painted from,
+/// `current_tab` the frame's shown tab. Pure so tests pin the routing:
+/// a tab switch only when the tab really changes (a same-tab press
+/// repaints nothing), a transport press binds the EXACT player the card
+/// rendered — identity + owner verbatim, capability-gated by that
+/// player's own state, never retargeted to another player — and the
+/// slider press is consumed with no command yet
+/// (`media::MediaCommand` has no SetPosition; the seek slice wires the
+/// value). This is where the rail's pause-only contract completes: the
+/// rail press only ever pauses; a PAUSED player resumes here (CanPlay).
+fn dash_press_decision(
+    slot: Option<desktop::window::DashSlot>,
+    model: &render::BarModel,
+    current_tab: render::dashboard::DashTab,
+) -> DashPress {
+    let Some(slot) = slot else {
+        return DashPress::Outside;
+    };
+    match slot {
+        desktop::window::DashSlot::Slider => DashPress::Inert,
+        desktop::window::DashSlot::Target(render::dashboard::DashTarget::Tab(tab)) => {
+            if tab == current_tab {
+                DashPress::Inert
+            } else {
+                DashPress::SwitchTab(tab)
+            }
+        }
+        desktop::window::DashSlot::Target(target) => {
+            let (button, identity, owner) = match &target {
+                render::dashboard::DashTarget::Previous { identity, owner } => {
+                    (render::dashboard::DashButton::Previous, identity, owner)
+                }
+                render::dashboard::DashTarget::PlayPause { identity, owner } => {
+                    (render::dashboard::DashButton::PlayPause, identity, owner)
+                }
+                render::dashboard::DashTarget::Next { identity, owner } => {
+                    (render::dashboard::DashButton::Next, identity, owner)
+                }
+                render::dashboard::DashTarget::Tab(_) => unreachable!("tabs decided above"),
+            };
+            // The exact player the card rendered, by identity + owner;
+            // gone between draw and press = inert, never a retarget.
+            let Some(player) = model
+                .media
+                .iter()
+                .find(|player| player.identity == *identity && player.owner == *owner)
+            else {
+                return DashPress::Inert;
+            };
+            match render::dashboard::transport_press(player, button) {
+                Some(command) => DashPress::Command(command),
+                None => DashPress::Inert,
+            }
+        }
+    }
+}
+
+/// F15 T6: the action one dashboard press resolves to (see
+/// [`dash_press_decision`]).
+#[derive(Clone, Debug, PartialEq)]
+enum DashPress {
+    /// Switch the drawer's page: that output's frame repaints once.
+    SwitchTab(render::dashboard::DashTab),
+    /// Send this transport command to the exact drawn player.
+    Command(media::MediaCommand),
+    /// Consumed inside the page but nothing to do: a same-tab press, a
+    /// missing capability, a dead player, or the seek slider.
+    Inert,
+    /// Page pixels outside every routable region.
+    Outside,
+}
+
 /// F15 T4: the mute command one rail speaker/mic press sends, if any —
 /// the panel's mute-row gating, verbatim: an unavailable device and a
 /// stale mic never retry (R1-1: a stale mic state must not be backed
@@ -4157,8 +4231,9 @@ impl Shell {
     /// BY SURFACE IDENTITY per event — frames vanish (closed, output
     /// death) and are re-created between events, so a cached index could
     /// route a stale click into a retired surface or charge the wrong
-    /// output. Only the rail strip routes (the paper strips carry no
-    /// items); a failed strip still routes what its last drawn frame
+    /// output. Only the rail strip routes here (the dashboard page's top
+    /// strip resolves through [`Self::desktop_dashboard_hit`]); a failed
+    /// strip still routes what its last drawn frame
     /// shows. `None` when no live frame owns the surface, the rail has
     /// not drawn yet, or the point misses every item (frame-border
     /// pixels stay inert).
@@ -4270,6 +4345,58 @@ impl Shell {
             }
         }
         self.apply_desktop_drawers();
+    }
+
+    /// F15 T6: the dashboard slot under a pointer press on a desktop
+    /// strip — the top strip's PUBLISHED page layout (fail-closed: only
+    /// a committed page draw routes). The frame is resolved BY SURFACE
+    /// IDENTITY per event, the rail route's rule — frames vanish and are
+    /// re-created between events. `None` off the top strip, before the
+    /// first committed page draw, or outside every routable region.
+    fn desktop_dashboard_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, desktop::window::DashSlot)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        let slot = frame.dashboard_slot_at(surface, position.0, position.1)?;
+        Some((index, slot))
+    }
+
+    /// F15 T6: one dashboard page press: a changed tab repaints that
+    /// output's frame only (a same-tab press repaints nothing), a
+    /// transport press sends the capability-gated command to the exact
+    /// drawn player (the backend echo repaints through the model
+    /// sweep), and slider presses stay consumed-but-inert until the
+    /// seek slice. The rail's pause-only press is untouched: resume
+    /// lives here, on the dashboard.
+    fn desktop_dashboard_press(&mut self, index: usize, slot: desktop::window::DashSlot) {
+        let Some(frame) = self.desktop_frames.get(index) else {
+            return;
+        };
+        let current_tab = frame.dash_tab();
+        let output_name = frame.output_name().map(str::to_string);
+        let model = self.model_for_output(output_name.as_deref());
+        match dash_press_decision(Some(slot), &model, current_tab) {
+            DashPress::SwitchTab(tab) => {
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.set_dash_tab(tab);
+                }
+                self.draw_desktop();
+            }
+            DashPress::Command(command) => {
+                if let Some(backend) = &self.media.backend {
+                    // Explicit trait call: the seam IS the contract
+                    // (inherent method resolution would bypass it).
+                    MediaBackendHandle::send(backend, command);
+                }
+            }
+            DashPress::Inert | DashPress::Outside => {}
+        }
     }
 
     /// F15 T5: pointer enter/motion on a desktop strip. The surface
@@ -5871,6 +5998,13 @@ impl PointerHandler for Shell {
                             self.desktop_hit(&event.surface, event.position)
                         {
                             self.desktop_press(index, output_name, target);
+                        } else if let Some((index, slot)) =
+                            self.desktop_dashboard_hit(&event.surface, event.position)
+                        {
+                            // F15 T6: the top strip routes the drawn
+                            // dashboard page (tabs, transport, slider);
+                            // the rail route above stays untouched.
+                            self.desktop_dashboard_press(index, slot);
                         }
                     }
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -6626,6 +6760,265 @@ mod tests {
         assert_eq!(
             rail_media_command("mpd", ":1.2", media::PlaybackStatus::Stopped, true),
             None
+        );
+    }
+
+    // -- F15 T6: dashboard press routing ----------------------------------
+
+    fn dash_player(identity: &str, status: media::PlaybackStatus) -> media::PlayerState {
+        media::PlayerState {
+            identity: identity.into(),
+            bus_name: format!("org.mpris.MediaPlayer2.{identity}"),
+            owner: ":1.2".into(),
+            status,
+            track: media::TrackMeta {
+                title: "Ink".into(),
+                artists: vec!["Kitaro".into()],
+                album: "Silk Road".into(),
+                art_url: String::new(),
+                length_micros: Some(180_000_000),
+            },
+            position_micros: Some(90_000_000),
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+        }
+    }
+
+    fn dash_model(players: Vec<media::PlayerState>) -> render::BarModel {
+        render::BarModel {
+            workspaces: Vec::new(),
+            focused_app: String::new(),
+            focused_app_title: String::new(),
+            focused_app_icon: None,
+            today: Some((2026, 12, 4)),
+            notif_unseen: 0,
+            notif_center: None,
+            time_text: "10:30".into(),
+            date_text: "vie 4 dic".into(),
+            popup_open: false,
+            brightness: 100.0,
+            hover_hora: false,
+            hover_button: None,
+            tray: Vec::new(),
+            audio: audio::AudioState {
+                output: audio::DeviceState {
+                    name: Some("test".into()),
+                    volume: Some(0.75),
+                    muted: false,
+                    available: true,
+                    reason: None,
+                },
+                mic: audio::DeviceState {
+                    name: Some("test".into()),
+                    volume: Some(0.5),
+                    muted: true,
+                    available: true,
+                    reason: None,
+                },
+            },
+            media: players,
+            audio_mic_stale: false,
+            audio_panel: None,
+            output_bars: Vec::new(),
+            settings: None,
+        }
+    }
+
+    fn dash_config() -> render::BarConfig {
+        eval_bar_config(include_str!("caelestia_ink.toml")).expect("the Ink preset resolves")
+    }
+
+    /// The media page's REAL pinned geometry for the model — the slots
+    /// ride the exact identity/owner the drawn cards render.
+    fn dash_media_layout(model: &render::BarModel) -> render::dashboard::DashLayout {
+        let config = dash_config();
+        render::dashboard::layout_dashboard(&config, model, render::dashboard::DashTab::Media)
+    }
+
+    fn transport_target(
+        layout: &render::dashboard::DashLayout,
+        wanted: impl Fn(&render::dashboard::DashTarget) -> bool,
+    ) -> render::dashboard::DashTarget {
+        layout
+            .items
+            .iter()
+            .find(|item| wanted(&item.target))
+            .map(|item| item.target.clone())
+            .expect("the media page draws the transport")
+    }
+
+    #[test]
+    fn dashboard_tab_press_repaints_only_a_real_change() {
+        let config = dash_config();
+        let model = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
+        let layout = render::dashboard::layout_dashboard(
+            &config,
+            &model,
+            render::dashboard::DashTab::Dashboard,
+        );
+        let media_tab = layout
+            .items
+            .iter()
+            .find(|item| {
+                matches!(
+                    item.target,
+                    render::dashboard::DashTarget::Tab(render::dashboard::DashTab::Media)
+                )
+            })
+            .expect("the header draws the Media tab")
+            .target
+            .clone();
+        // A different tab: switch, and the frame repaints once.
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(media_tab.clone())),
+                &model,
+                render::dashboard::DashTab::Dashboard
+            ),
+            DashPress::SwitchTab(render::dashboard::DashTab::Media)
+        );
+        // PRESERVE: the same tab again — consumed, nothing repaints.
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(media_tab)),
+                &model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert,
+            "a same-tab press repaints nothing"
+        );
+    }
+
+    #[test]
+    fn dashboard_transport_press_binds_the_drawn_player_and_resumes() {
+        // Playing: play/pause pauses THAT player — identity and owner
+        // verbatim off the drawn card (the never-retarget rule).
+        let playing = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
+        let play_pause = transport_target(
+            &dash_media_layout(&playing),
+            |target| matches!(target, render::dashboard::DashTarget::PlayPause { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(play_pause.clone())),
+                &playing,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Command(media::MediaCommand::Pause {
+                identity: "mpd".into(),
+                owner: ":1.2".into()
+            })
+        );
+        // THE RESUME: a paused player with CanPlay plays — the dashboard
+        // side of the rail's pause-only contract (the rail never
+        // resumes; the dashboard is where resume lands).
+        let paused = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Paused)]);
+        let paused_press = transport_target(
+            &dash_media_layout(&paused),
+            |target| matches!(target, render::dashboard::DashTarget::PlayPause { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(paused_press.clone())),
+                &paused,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Command(media::MediaCommand::Play {
+                identity: "mpd".into(),
+                owner: ":1.2".into()
+            })
+        );
+        // Capability-gated, exactly the drawn card's dimmed glyphs: a
+        // player without CanGoPrevious never sends Previous, one
+        // without CanPlay never sends Play.
+        let mut limited = dash_player("mpd", media::PlaybackStatus::Paused);
+        limited.can_go_previous = false;
+        let limited_model = dash_model(vec![limited]);
+        let previous = transport_target(
+            &dash_media_layout(&limited_model),
+            |target| matches!(target, render::dashboard::DashTarget::Previous { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(previous)),
+                &limited_model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert
+        );
+        let mut mute = dash_player("mpd", media::PlaybackStatus::Paused);
+        mute.can_play = false;
+        let mute_model = dash_model(vec![mute]);
+        let muted_press = transport_target(
+            &dash_media_layout(&mute_model),
+            |target| matches!(target, render::dashboard::DashTarget::PlayPause { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(muted_press)),
+                &mute_model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert
+        );
+        // Triangulate: next/previous travel verbatim when capable.
+        let next = transport_target(
+            &dash_media_layout(&paused),
+            |target| matches!(target, render::dashboard::DashTarget::Next { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(next.clone())),
+                &paused,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Command(media::MediaCommand::Next {
+                identity: "mpd".into(),
+                owner: ":1.2".into()
+            })
+        );
+    }
+
+    #[test]
+    fn dashboard_press_never_retargets_a_dead_player() {
+        // The drawn card named "gone"; the model now only carries a
+        // capable "mpd". The press binds the DRAWN player or nothing —
+        // never the model's remaining player (the rail's rule).
+        let model = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
+        let target = render::dashboard::DashTarget::Next {
+            identity: "gone".into(),
+            owner: ":9.9".into(),
+        };
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(target)),
+                &model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert
+        );
+    }
+
+    #[test]
+    fn dashboard_slider_and_outside_presses_stay_inert() {
+        let model = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
+        // The slider carries no command yet (media::MediaCommand has no
+        // SetPosition): consumed, nothing to send — the seek slice
+        // wires the value.
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Slider),
+                &model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert
+        );
+        // Page pixels outside every routable region route nothing.
+        assert_eq!(
+            dash_press_decision(None, &model, render::dashboard::DashTab::Media),
+            DashPress::Outside
         );
     }
 
