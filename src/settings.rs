@@ -109,7 +109,7 @@ pub enum SettingsError {
     NotATable { path: String },
     /// A slider value that TOML cannot represent (NaN or infinite).
     InvalidNumber(f64),
-    /// `apply_theme` was given a token that is not one of the four colors.
+    /// `apply_theme` was given a token that is not one of the theme colors.
     UnknownColorToken { name: String, valid: String },
     /// `apply_theme` was given a value that is not a hex color.
     InvalidColor { name: String, value: String, problem: String },
@@ -165,8 +165,10 @@ const NUMBER_CONTROLS: &[(&str, &str)] = &[
     ("tokens", "font_size"),
 ];
 
-/// The four tokens a theme preset swaps; everything else in `[tokens]` stays.
-const THEME_COLORS: &[&str] = &["bg", "fg", "accent", "hover"];
+/// The tokens a theme preset swaps: the four core colors plus the F14
+/// contrast trio (card surface, muted ink, on-accent content); everything
+/// else in `[tokens]` (font, geometry, custom tokens) stays.
+const THEME_COLORS: &[&str] = &["bg", "fg", "accent", "hover", "card", "muted", "on_accent"];
 
 /// Sets one v1 boolean control, preserving all comments and formatting.
 ///
@@ -214,29 +216,30 @@ pub fn set_output_enabled(text: &str, name: &str, value: bool) -> Result<String>
     Ok(doc.to_string())
 }
 
-/// Replaces only the four theme colors in `[tokens]` from a preset palette.
+/// Replaces only the theme colors in `[tokens]` from a preset palette.
 ///
-/// `color_tokens` is plain `(name, value)` data, so the caller's preset source
-/// stays independent. Every other token (`font`, `font_size`, geometry, ...)
-/// and every comment is left exactly as it was.
-pub fn apply_theme(text: &str, color_tokens: &[(&str, &str)]) -> Result<String> {
-    for &(name, value) in color_tokens {
+/// `color_tokens` is plain `(name, value)` data, so the caller's preset
+/// source stays independent (the gallery hands over owned strings for its
+/// derived contrast trio). Every other token (`font`, `font_size`,
+/// geometry, custom tokens) and every comment is left exactly as it was.
+pub fn apply_theme<T: AsRef<str>>(text: &str, color_tokens: &[(&str, T)]) -> Result<String> {
+    for &(name, ref value) in color_tokens {
         if !THEME_COLORS.contains(&name) {
             return Err(SettingsError::UnknownColorToken {
                 name: name.to_string(),
                 valid: THEME_COLORS.join(", "),
             });
         }
-        Color::parse_hex(value).map_err(|problem| SettingsError::InvalidColor {
+        Color::parse_hex(value.as_ref()).map_err(|problem| SettingsError::InvalidColor {
             name: name.to_string(),
-            value: value.to_string(),
+            value: value.as_ref().to_string(),
             problem,
         })?;
     }
     let mut document = parse_document(text)?;
     let tokens = table_mut(&mut document, "tokens")?;
-    for &(name, value) in color_tokens {
-        set_item(tokens, name, toml_edit::value(value));
+    for &(name, ref value) in color_tokens {
+        set_item(tokens, name, toml_edit::value(value.as_ref()));
     }
     Ok(document.to_string())
 }
@@ -532,7 +535,7 @@ enabled = false # daemon off
     }
 
     #[test]
-    fn apply_theme_replaces_only_the_four_colors() {
+    fn apply_theme_replaces_only_the_theme_colors() {
         let theme =
             [("bg", "#101010"), ("fg", "#202020"), ("accent", "#303030"), ("hover", "#404040")];
         let out = apply_theme(USER_CONFIG, &theme).expect("theme applies");
@@ -577,6 +580,65 @@ enabled = false # daemon off
         // it; check the raw structure with toml_edit instead.
         let edited: toml_edit::DocumentMut = out.parse().expect("still valid TOML");
         assert_eq!(edited["module"]["tray"]["menu"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn apply_theme_writes_the_contrast_trio_and_keeps_custom_tokens() {
+        // Caelestia Ink: all seven theme tokens (four core colors plus the
+        // contrast trio), on a config that already declares the trio
+        // the trio (every changed line edits in place, comments survive).
+        let with_trio = r##"# ink config
+[tokens]
+bg = "#fcf5f3" # surface
+fg = "#251b1a"
+accent = "#8a4136"
+hover = "#f1dcd8"
+card = "#f8e7e4"
+muted = "#76625f"
+on_accent = "#fff8f6"
+font = "Noto Sans"
+pill_radius = 15
+"##;
+        let ink = [
+            ("bg", "#101010"),
+            ("fg", "#202020"),
+            ("accent", "#303030"),
+            ("hover", "#404040"),
+            ("card", "#505050"),
+            ("muted", "#606060"),
+            ("on_accent", "#707070"),
+        ];
+        let out = apply_theme(with_trio, &ink).expect("theme applies");
+        assert_only_lines_changed(
+            with_trio,
+            &out,
+            &["bg", "fg", "accent", "hover", "card", "muted", "on_accent"],
+        );
+        let document = parse(&out);
+        assert_eq!(document.tokens["card"], Expr::Lit(Lit::Color(Color::rgb(0x50, 0x50, 0x50))));
+        assert_eq!(document.tokens["muted"], Expr::Lit(Lit::Color(Color::rgb(0x60, 0x60, 0x60))));
+        assert_eq!(
+            document.tokens["on_accent"],
+            Expr::Lit(Lit::Color(Color::rgb(0x70, 0x70, 0x70)))
+        );
+        // Custom tokens survive: the theme swaps palette colors only.
+        assert_eq!(document.tokens["font"], Expr::Lit(Lit::Str("Noto Sans".into())));
+        assert_eq!(document.tokens["pill_radius"], Expr::Lit(Lit::Num(15.0)));
+        assert!(out.contains("# ink config"));
+
+        // A config without the trio gains the derived lines, once, in [tokens].
+        let bare = "[tokens]\nfont_size = 12\n";
+        let out = apply_theme(bare, &ink).expect("theme applies");
+        let document = parse(&out);
+        assert_eq!(document.tokens["font_size"], Expr::Lit(Lit::Num(12.0)));
+        for (key, value) in ink {
+            assert_eq!(
+                document.tokens[key],
+                Expr::Lit(Lit::Color(Color::parse_hex(value).expect("test hex"))),
+                "[{key}]"
+            );
+        }
+        assert_eq!(apply_theme(&out, &ink).expect("idempotent"), out);
     }
 
     #[test]

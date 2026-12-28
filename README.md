@@ -66,6 +66,39 @@ Modules: `workspaces`, `focused_app`, `clock`, `notifications`, `audio`,
 true`, also the **Notificaciones** toggle in the settings panel — and
 skipped politely if another daemon already owns the bus name.
 
+### Themes
+
+The settings panel's **Tema** grid carries six built-in presets: Tokyo
+Night (the default), Catppuccin Mocha, Gruvbox Dark, Nord, Rosé Pine and
+the light paper-and-ink **Caelestia Ink** (its palette comes verbatim
+from Caelestia's ink theme). Clicking a swatch rewrites only the theme
+tokens in your config — comments, fonts and geometry survive — and the
+live reload repaints the bar, popout, panels and OSD in the new palette.
+
+Beyond the four core colors, a theme may declare a contrast trio; each
+absent member derives from that theme's own resolved colors, so even a
+four-token custom theme gets its own chip, dim-ink and on-accent colors
+— never another theme's defaults:
+
+- `card` — raised chip surfaces (popup power buttons, media transport
+  chips). Default: `hover`.
+- `muted` — secondary ink: calendar weekday initials, notification
+  timestamps and detail lines, the OSD's dim meter/label. Default: a
+  readable 2/3 `fg` + 1/3 `bg` blend — never the hover fill, which would
+  vanish on light surfaces.
+- `on_accent` — content drawn on an accent fill (switch knobs in the on
+  position). Default: `fg`.
+
+The popout's reboot and power glyphs keep their Tokyo palette colors on
+dark surfaces (legible there) and mix toward the theme's ink on light
+ones. Each ladder rung is verified against the 3:1 graphics floor, and
+the glyph falls back to opaque black/white if the theme's ink itself
+cannot read on its own surface.
+
+The panel draws real pointer feedback too: the hovered swatch gets a
+thin ring, the selected preset an accent one — pending edits show
+immediately and roll back to the running theme if the write fails.
+
 ### Audio indicators
 
 The `audio` module adds two always-visible chips to its island — speaker

@@ -199,6 +199,49 @@ fn speaker_mic_and_sun_glyphs_are_mutually_distinct() {
 }
 
 // ---------------------------------------------------------------------------
+// Caelestia Ink (F14 T1): the light paper-and-ink palette end to end.
+// ---------------------------------------------------------------------------
+
+/// Verified upstream: crabshell desktops/caelestia-ink/src/theme.rs.
+const INK_BG: [u8; 4] = [0xfc, 0xf5, 0xf3, 0xff];
+const INK_FG: [u8; 4] = [0x25, 0x1b, 0x1a, 0xff];
+const INK_ACCENT: [u8; 4] = [0x8a, 0x41, 0x36, 0xff];
+const INK_HOVER: [u8; 4] = [0xf1, 0xdc, 0xd8, 0xff];
+const INK_MUTED: [u8; 4] = [0x76, 0x62, 0x5f, 0xff];
+
+fn ink_style() -> OsdStyle {
+    OsdStyle {
+        bg: INK_BG,
+        fg: INK_FG,
+        accent: INK_ACCENT,
+        hover: INK_HOVER,
+        dim: INK_MUTED,
+        family: "Noto Sans".to_string(),
+        pct_size: 14.0,
+    }
+}
+
+#[test]
+fn caelestia_ink_palette_renders_readable_contrast() {
+    let mut v = OsdView::new_with(ink_style(), 1.0);
+    let pixmap = v.paint(OsdKind::Output { volume: Some(0.75), muted: false });
+    assert!(near(at(&pixmap, 1.0, 40.0, 22.0), INK_BG, 8), "pill surface is ink paper");
+    assert!(near(at(&pixmap, 1.0, 60.0, 22.0), INK_ACCENT, 8), "fill is the ink accent");
+    assert!(near(at(&pixmap, 1.0, 100.0, 22.0), INK_HOVER, 8), "groove reads on paper");
+    assert!(count_diff(&pixmap, 1.0, LABEL, INK_BG, 24) > 40, "75% label drawn in ink");
+
+    // Muted state: the meter keeps the level but swaps accent for the muted
+    // ink — readable on paper (every channel well clear of the surface).
+    let muted = v.paint(OsdKind::Output { volume: Some(0.75), muted: true });
+    assert!(near(at(&muted, 1.0, 60.0, 22.0), INK_MUTED, 8), "muted fill is muted ink");
+    for i in 0..3 {
+        let delta = (INK_MUTED[i] as i32 - INK_BG[i] as i32).abs();
+        assert!(delta >= 32, "muted ink stays readable on paper (channel {i}: {delta})");
+    }
+    assert!(near(at(&muted, 1.0, 100.0, 22.0), INK_HOVER, 8));
+}
+
+// ---------------------------------------------------------------------------
 // HiDPI.
 // ---------------------------------------------------------------------------
 

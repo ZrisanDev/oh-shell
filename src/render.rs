@@ -25,22 +25,6 @@ use crate::settings::SettingsState;
 use crate::theme::{self, Rgba, Theme, ThemeError};
 use crate::themes;
 
-/// Tokyo Night palette used by the quickshell config (RGBA, opaque).
-#[derive(Clone, Copy)]
-pub struct Colors {
-    pub bg: [u8; 4],
-    pub fg: [u8; 4],
-    pub accent: [u8; 4],
-    pub hover: [u8; 4],
-}
-
-pub const TOKYO_NIGHT: Colors = Colors {
-    bg: [26, 27, 38, 255],        // #1a1b26
-    fg: [192, 202, 245, 255],     // #c0caf5
-    accent: [122, 162, 247, 255], // #7aa2f7
-    hover: [47, 51, 77, 255],     // #2f334d
-};
-
 /// Geometry copied from the quickshell shell.qml (logical pixels).
 pub const BAR_HEIGHT: u32 = 40;
 const TEXT_SIZE: f32 = 12.0;
@@ -129,7 +113,9 @@ const MESES_FULL: [&str; 12] = [
     "septiembre", "octubre", "noviembre", "diciembre",
 ];
 
-/// Reboot/power icon colors from the quickshell action model.
+/// Reboot/power icon colors from the quickshell action model. VERBATIM on
+/// dark cards, where both are legible; on light cards the draw path mixes
+/// them toward the theme's ink (see [`glyph_color`]).
 const REBOOT_COLOR: [u8; 4] = [224, 175, 104, 255]; // #e0af68
 const POWER_COLOR: [u8; 4] = [247, 118, 142, 255]; // #f7768e
 
@@ -1117,8 +1103,10 @@ pub fn draw_bar(
     }
 
     // --- popout: still the F0 control center, now with the calendar (S4) ---
+    // F14 T1: styled from the ACTIVE theme — the old fixed Tokyo Night
+    // palette painted a dark popout on a light paper bar.
     if let Some(popup) = layout.popup.clone() {
-        draw_popup(pixmap, engine, model, popup, TOKYO_NIGHT, s);
+        draw_popup(pixmap, engine, model, popup, theme, s);
     }
     if let (Some(panel), Some(settings)) = (layout.settings.as_ref(), model.settings.as_ref()) {
         draw_settings_panel(pixmap, engine, panel, settings, theme, s);
@@ -1356,11 +1344,11 @@ fn draw_popup(
     engine: &mut TextEngine,
     model: &BarModel,
     popup: PopupLayout,
-    colors: Colors,
+    theme: &Theme,
     s: f32,
 ) {
     let (px, py, pw, ph) = popup.rect;
-    fill_rounded(pixmap, px * s, py * s, pw * s, ph * s, POPUP_RADIUS * s, colors.hover);
+    fill_rounded(pixmap, px * s, py * s, pw * s, ph * s, POPUP_RADIUS * s, rgba(theme.hover));
     fill_rounded(
         pixmap,
         (px + 1.0) * s,
@@ -1368,40 +1356,47 @@ fn draw_popup(
         (pw - 2.0) * s,
         (ph - 2.0) * s,
         (POPUP_RADIUS - 1.0) * s,
-        colors.bg,
+        rgba(theme.bg),
     );
 
     // Row 1: Brillo | slider | NN%
     let text_y = (py + POPUP_MARGIN + 2.0) * s;
-    engine.draw_text(pixmap, "Brillo", (px + POPUP_MARGIN) * s, text_y, SPIKE_TEXT, s, colors.fg);
+    engine.draw_text(pixmap, "Brillo", (px + POPUP_MARGIN) * s, text_y, SPIKE_TEXT, s, rgba(theme.fg));
 
     let (gx, gy, gw, gh) = popup.groove;
-    fill_rounded(pixmap, gx * s, gy * s, gw * s, gh * s, 2.0 * s, colors.hover);
+    fill_rounded(pixmap, gx * s, gy * s, gw * s, gh * s, 2.0 * s, rgba(theme.hover));
     let frac = ((model.brightness - SLIDER_MIN) / (SLIDER_MAX - SLIDER_MIN)).clamp(0.0, 1.0);
     if frac > 0.0 {
-        fill_rounded(pixmap, gx * s, gy * s, gw * frac * s, gh * s, 2.0 * s, colors.accent);
+        fill_rounded(pixmap, gx * s, gy * s, gw * frac * s, gh * s, 2.0 * s, rgba(theme.accent));
     }
-    fill_circle(pixmap, popup.handle_cx * s, popup.handle_cy * s, popup.handle_r * s, colors.fg);
+    fill_circle(pixmap, popup.handle_cx * s, popup.handle_cy * s, popup.handle_r * s, rgba(theme.fg));
 
     let pct = format!("{:.0}%", model.brightness);
     let pct_x = px + pw - POPUP_MARGIN - PCT_COLUMN;
-    engine.draw_text(pixmap, &pct, pct_x * s, text_y, SPIKE_TEXT, s, colors.fg);
+    engine.draw_text(pixmap, &pct, pct_x * s, text_y, SPIKE_TEXT, s, rgba(theme.fg));
 
-    // Row 2: power buttons + the settings gear.
-    let icons: [[u8; 4]; POPUP_BUTTONS] =
-        [colors.fg, colors.fg, REBOOT_COLOR, POWER_COLOR, colors.fg];
+    // Row 2: power buttons + the settings gear. The chips are the theme's
+    // raised card surface (hover stays reserved for pointer feedback); the
+    // reboot/power glyphs mix toward the ink when the card is light.
+    let icons: [[u8; 4]; POPUP_BUTTONS] = [
+        rgba(theme.fg),
+        rgba(theme.fg),
+        glyph_color(REBOOT_COLOR, theme),
+        glyph_color(POWER_COLOR, theme),
+        rgba(theme.fg),
+    ];
     for (i, (bx, by, bw, bh)) in popup.buttons.into_iter().enumerate() {
         let cx = (bx + bw / 2.0) * s;
         let cy = (by + bh / 2.0) * s;
         let r = (bw / 2.0 - 1.0) * s;
-        fill_circle(pixmap, cx, cy, r, colors.hover);
+        fill_circle(pixmap, cx, cy, r, rgba(theme.card));
         if model.hover_button == Some(i) {
-            stroke_circle_outline(pixmap, cx, cy, r - 0.5 * s, 1.0 * s, colors.accent);
+            stroke_circle_outline(pixmap, cx, cy, r - 0.5 * s, 1.0 * s, rgba(theme.accent));
         }
         if i == GEAR_BUTTON {
             draw_gear_icon(pixmap, cx, cy, s, icons[i]);
         } else {
-            draw_power_icon(pixmap, i, cx, cy, s, icons[i], colors.hover);
+            draw_power_icon(pixmap, i, cx, cy, s, icons[i], rgba(theme.card));
         }
     }
 
@@ -1415,7 +1410,7 @@ fn draw_popup(
             cal.header.1 * s,
             SPIKE_TEXT,
             s,
-            colors.fg,
+            rgba(theme.fg),
         );
         for (i, r) in cal.weekdays.iter().enumerate() {
             let w = engine.measure(DIAS_INICIALES[i], SPIKE_TEXT, 1.0);
@@ -1426,7 +1421,9 @@ fn draw_popup(
                 r.1 * s,
                 SPIKE_TEXT,
                 s,
-                colors.hover,
+                // Secondary ink: the hover fill would vanish on light
+                // surfaces (F14 contrast).
+                rgba(theme.muted),
             );
         }
         for (row, week) in cal.cells.iter().enumerate() {
@@ -1434,7 +1431,7 @@ fn draw_popup(
                 let Some(d) = d else { continue };
                 let text = d.to_string();
                 let tw = engine.measure(&text, SPIKE_TEXT, 1.0);
-                let color = if cal.today == Some((row, col)) { colors.accent } else { colors.fg };
+                let color = if cal.today == Some((row, col)) { rgba(theme.accent) } else { rgba(theme.fg) };
                 engine.draw_text(
                     pixmap,
                     &text,
@@ -1565,11 +1562,19 @@ fn draw_notification_center(
     let lx = layout.dnd_switch.0 - 8.0 - lw;
     let ly = layout.dnd_switch.1 + (PANEL_SWITCH_H - spec.line_height) / 2.0;
     engine.draw_text(pixmap, label, lx * s, ly * s, spec, s, rgba(theme.fg));
-    // Switch: rounded track + knob (on = accent, knob right).
+    // Switch: rounded track + knob (on = accent, knob right). The knob
+    // rides the accent fill, so it draws in on_accent (F14: ink-on-ink
+    // would vanish on light accents).
     let (sx, sy, sw, sh) = layout.dnd_switch;
     fill_rounded(pixmap, sx * s, sy * s, sw * s, sh * s, sh * s / 2.0, rgba(if model.dnd { theme.accent } else { theme.hover }));
     let knob_x = if model.dnd { sx + sw - sh / 2.0 } else { sx + sh / 2.0 };
-    fill_circle(pixmap, knob_x * s, (sy + sh / 2.0) * s, (sh / 2.0 - 2.0) * s, rgba(theme.fg));
+    fill_circle(
+        pixmap,
+        knob_x * s,
+        (sy + sh / 2.0) * s,
+        (sh / 2.0 - 2.0) * s,
+        rgba(if model.dnd { theme.on_accent } else { theme.fg }),
+    );
 
     // Rows (or the empty state).
     if model.rows.is_empty() {
@@ -1583,7 +1588,7 @@ fn draw_notification_center(
             (row.1 + (row.3 - spec.line_height) / 2.0) * s,
             spec,
             s,
-            rgba(theme.hover),
+            rgba(theme.muted),
         );
     }
     for (row_rect, row) in layout.rows.iter().zip(&model.rows) {
@@ -1597,7 +1602,7 @@ fn draw_notification_center(
             row_rect.1 * s,
             spec,
             s,
-            rgba(theme.hover),
+            rgba(theme.muted),
         );
         // Line 2: app · body snippet (dim).
         engine.draw_text(
@@ -1607,7 +1612,7 @@ fn draw_notification_center(
             (row_rect.1 + 17.0) * s,
             spec,
             s,
-            rgba(theme.hover),
+            rgba(theme.muted),
         );
         // Separator.
         stroke_polyline(
@@ -2200,6 +2205,10 @@ impl ToggleControl {
 pub struct SettingsModel {
     pub state: SettingsState,
     pub selected_theme: Option<usize>,
+    /// Preset the pointer hovers over (F14): the chip draws a hover ring
+    /// so the grid has real pointer feedback, distinct from the selected
+    /// preset's accent ring.
+    pub hover_swatch: Option<usize>,
     /// Per-output bar toggles: (output name, enabled).
     pub output_bars: Vec<(String, bool)>,
 }
@@ -2699,6 +2708,7 @@ enum MediaGlyph {
 
 /// One media button: a rounded chip with the glyph centered. Disabled
 /// buttons draw dimmed (the same no-claim convention as the mute rows).
+/// The chip is the theme's raised card surface (F14), not the hover fill.
 fn draw_media_button(
     pixmap: &mut Pixmap,
     rect: Rect,
@@ -2708,7 +2718,7 @@ fn draw_media_button(
     s: f32,
 ) {
     let (x, y, w, h) = rect;
-    let bg = if enabled { rgba(theme.hover) } else { dimmed(theme.hover) };
+    let bg = if enabled { rgba(theme.card) } else { dimmed(theme.card) };
     fill_rounded(pixmap, x * s, y * s, w * s, h * s, (h / 2.0) * s, bg);
     let color = if enabled { rgba(theme.fg) } else { dimmed(theme.fg) };
     let cx = (x + w / 2.0) * s;
@@ -2822,9 +2832,10 @@ fn draw_mute_row(
             dimmed(theme.fg),
         );
     }
-    // Switch: on = muted (accent, knob right), off = live (knob left),
-    // unknown = dimmed neutral. On means silencing active — the same
-    // convention as the center's "No molestar" switch.
+    // Switch: on = muted (accent track, on_accent knob), off = live (knob
+    // left, fg knob), unknown = dimmed neutral. On means silencing active —
+    // the same convention as the center's "No molestar" switch. The on
+    // knob rides the accent fill, so it draws in on_accent (F14).
     let (sx, sy, sw, sh) = switch;
     let track = match display.muted {
         Some(true) => rgba(theme.accent),
@@ -2837,7 +2848,11 @@ fn draw_mute_row(
         Some(false) => sx + sh / 2.0,
         None => sx + sw / 2.0,
     };
-    let knob = if display.muted.is_some() { rgba(theme.fg) } else { dimmed(theme.fg) };
+    let knob = match display.muted {
+        Some(true) => rgba(theme.on_accent),
+        Some(false) => rgba(theme.fg),
+        None => dimmed(theme.fg),
+    };
     fill_circle(pixmap, knob_x * s, (sy + sh / 2.0) * s, (sh / 2.0 - 2.0) * s, knob);
 }
 
@@ -3206,7 +3221,10 @@ pub fn draw_settings_panel(
         engine.draw_text(pixmap, title, x * s, y * s, spec, s, rgba(theme.accent));
     }
 
-    // Theme swatches: preset bg, accent + hover dots, name in the preset fg.
+    // Theme swatches: preset bg, accent + hover dots, name in the preset
+    // fg. The SELECTED preset gets the accent ring; the HOVERED one a 1px
+    // fg ring (F14): real pointer feedback, never confounded with the
+    // pending selection.
     for chip in &layout.swatches {
         let Some(preset) = themes::PRESETS.get(chip.preset) else {
             continue;
@@ -3214,6 +3232,7 @@ pub fn draw_settings_panel(
         let (x, y, cw, ch) = chip.rect;
         let bg = preset_color(preset.bg);
         let selected = model.selected_theme == Some(chip.preset);
+        let hovered = !selected && model.hover_swatch == Some(chip.preset);
         if selected {
             fill_rounded(pixmap, x * s, y * s, cw * s, ch * s, PANEL_SWATCH_RADIUS * s, rgba(theme.accent));
             fill_rounded(
@@ -3223,6 +3242,17 @@ pub fn draw_settings_panel(
                 (cw - 4.0) * s,
                 (ch - 4.0) * s,
                 (PANEL_SWATCH_RADIUS - 2.0) * s,
+                bg,
+            );
+        } else if hovered {
+            fill_rounded(pixmap, x * s, y * s, cw * s, ch * s, PANEL_SWATCH_RADIUS * s, rgba(theme.fg));
+            fill_rounded(
+                pixmap,
+                (x + 1.0) * s,
+                (y + 1.0) * s,
+                (cw - 2.0) * s,
+                (ch - 2.0) * s,
+                (PANEL_SWATCH_RADIUS - 1.0) * s,
                 bg,
             );
         } else {
@@ -3312,7 +3342,8 @@ pub fn draw_settings_panel(
             knob_x * s,
             (y + sh / 2.0) * s,
             (sh / 2.0 - 2.0) * s,
-            rgba(theme.fg),
+            // On-accent knob (F14): the on knob rides the accent fill.
+            if on { rgba(theme.on_accent) } else { rgba(theme.fg) },
         );
     }
 
@@ -3343,7 +3374,8 @@ pub fn draw_settings_panel(
             knob_x * s,
             (y + sh / 2.0) * s,
             (sh / 2.0 - 2.0) * s,
-            rgba(theme.fg),
+            // On-accent knob (F14), same as the main toggles.
+            if on { rgba(theme.on_accent) } else { rgba(theme.fg) },
         );
     }
 }
@@ -3358,6 +3390,54 @@ fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
         channel(a[2], b[2]),
         255,
     ]
+}
+
+/// Relative luminance (WCAG): sRGB channels linearized and weighted.
+fn luminance(color: [u8; 4]) -> f32 {
+    let channel = |value: u8| {
+        let c = f32::from(value) / 255.0;
+        if c <= 0.039_28 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+}
+
+/// WCAG contrast ratio between two opaque colors (always >= 1.0).
+fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
+    let (light, dark) = if luminance(a) >= luminance(b) { (a, b) } else { (b, a) };
+    (luminance(light) + 0.05) / (luminance(dark) + 0.05)
+}
+
+/// A fixed Tokyo palette glyph color on the theme's card: raw when it
+/// clears 3:1, else a VERIFIED ink-mix ladder (50% → 75% → full fg);
+/// opaque black/white when even fg fails on its own surface.
+fn glyph_color(fixed: [u8; 4], theme: &Theme) -> [u8; 4] {
+    let card = rgba(theme.card);
+    if contrast_ratio(fixed, card) >= 3.0 {
+        return fixed;
+    }
+    let fg = rgba(theme.fg);
+    for t in [0.5, 0.75] {
+        let mixed = mix(fixed, fg, t);
+        if contrast_ratio(mixed, card) >= 3.0 {
+            return mixed;
+        }
+    }
+    if contrast_ratio(fg, card) >= 3.0 {
+        return fg;
+    }
+    // Even fg fails on its own card: opaque black/white, whichever reads
+    // better — that choice is always >= ~4.6:1, so the floor still holds.
+    let black = contrast_ratio([0, 0, 0, 255], card);
+    let white = contrast_ratio([255, 255, 255, 255], card);
+    if black >= white {
+        [0, 0, 0, 255]
+    } else {
+        [255, 255, 255, 255]
+    }
 }
 
 /// Converts a premultiplied RGBA8 tiny-skia canvas into little-endian
@@ -3381,6 +3461,25 @@ pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tokyo Night palette the bar styles with by default (RGBA, opaque):
+    /// test probes for the pre-F14 pixel look, identical to
+    /// `Theme::tokyo_night()`.
+    const TOKYO_NIGHT: Colors = Colors {
+        bg: [26, 27, 38, 255],        // #1a1b26
+        fg: [192, 202, 245, 255],     // #c0caf5
+        accent: [122, 162, 247, 255], // #7aa2f7
+        hover: [47, 51, 77, 255],     // #2f334d
+    };
+
+    /// Pre-F14 probe shape kept so the pinned pixel tests stay readable.
+    #[derive(Clone, Copy)]
+    struct Colors {
+        bg: [u8; 4],
+        fg: [u8; 4],
+        accent: [u8; 4],
+        hover: [u8; 4],
+    }
 
     pub(crate) fn test_model() -> BarModel {
         BarModel {
@@ -4471,6 +4570,173 @@ mod tests {
     }
 
     #[test]
+    fn popup_paints_with_the_active_theme_not_a_fixed_palette() {
+        // Caelestia Ink: a LIGHT surface. A popup still painted from the
+        // Tokyo Night const would put a dark panel on the paper bar — the
+        // F4-era bypass this test pins shut.
+        let default = config();
+        let mut theme = default.theme.clone();
+        theme.bg = Rgba::rgb(0xfc, 0xf5, 0xf3);
+        theme.fg = Rgba::rgb(0x25, 0x1b, 0x1a);
+        theme.accent = Rgba::rgb(0x8a, 0x41, 0x36);
+        theme.hover = Rgba::rgb(0xf1, 0xdc, 0xd8);
+        theme.card = Rgba::rgb(0xf8, 0xe7, 0xe4);
+        theme.muted = Rgba::rgb(0x76, 0x62, 0x5f);
+        theme.on_accent = Rgba::rgb(0xff, 0xf8, 0xf6);
+        let config = BarConfig { document: default.document, theme };
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.popup_open = true;
+        model.today = Some((2026, 12, 25));
+        let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_POPUP as u32).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+        let popup = layout.popup.expect("popup");
+
+        // The panel surface itself: the ACTIVE bg (ink paper).
+        let px = pixmap
+            .pixel(
+                (popup.rect.0 + popup.rect.2 / 2.0) as u32,
+                (popup.rect.1 + popup.rect.3 - 6.0) as u32,
+            )
+            .expect("pixel");
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [0xfc, 0xf5, 0xf3],
+            "popup surface follows the active theme"
+        );
+
+        // Calendar weekday initials: secondary ink (muted), never the hover
+        // fill — #f1dcd8 on #fcf5f3 paper would be invisible.
+        let cal = popup.calendar.expect("calendar");
+        let mut muted_px = 0;
+        for (rx, ry, rw, rh) in cal.weekdays {
+            for y in (ry as u32)..((ry + rh) as u32) {
+                for x in (rx as u32)..((rx + rw) as u32) {
+                    if let Some(p) = pixmap.pixel(x, y) {
+                        if [p.red(), p.green(), p.blue()] == [0x76, 0x62, 0x5f] && p.alpha() > 0 {
+                            muted_px += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(muted_px >= 2, "weekday initials draw in muted ink, got {muted_px}");
+    }
+
+    #[test]
+    fn glyph_fallback_verifies_every_rung_and_climbs_to_black_or_white() {
+        // R3-001: the halfway mix is VERIFIED, not assumed. Mid rung:
+        // white card, fg #808080 — raw and 50% stay under 3:1, the stronger
+        // mix holds. End rung: fg #cccccc reads ~1.6:1 on its own card, so
+        // the glyph ends on opaque black/white.
+        let theme = theme::Theme::from_toml(
+            "[tokens]\nbg = \"#ffffff\"\nfg = \"#808080\"\nhover = \"#ffffff\"\n",
+        )
+        .expect("gray theme resolves");
+        let glyph = glyph_color(REBOOT_COLOR, &theme);
+        assert!(contrast_ratio(glyph, rgba(theme.card)) >= 3.0, "mid rung under the floor");
+        assert_ne!(glyph, mix(REBOOT_COLOR, rgba(theme.fg), 0.5), "50% was under too");
+        let theme = theme::Theme::from_toml(
+            "[tokens]\nbg = \"#ffffff\"\nfg = \"#cccccc\"\nhover = \"#ffffff\"\n",
+        )
+        .expect("white theme resolves");
+        for fixed in [REBOOT_COLOR, POWER_COLOR] {
+            let ratio = contrast_ratio(glyph_color(fixed, &theme), rgba(theme.card));
+            assert!(ratio >= 3.0, "glyph ratio {ratio:.2}:1 below the floor");
+            let glyph = glyph_color(fixed, &theme);
+            assert!(
+                glyph == [0, 0, 0, 255] || glyph == [255, 255, 255, 255],
+                "fg fails on its own card: expected black/white, got {glyph:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn popup_reboot_and_power_glyphs_mix_toward_ink_on_light_cards() {
+        // Verifier finding: the fixed Tokyo palette glyphs (#e0af68,
+        // #f7768e) land at 1.67:1 and 2.21:1 on Caelestia Ink's card
+        // #f8e7e4 — illegible. On a light card they must mix toward the
+        // theme's ink; the raw palette colors never land there.
+        let default = config();
+        let mut theme = default.theme.clone();
+        theme.bg = Rgba::rgb(0xfc, 0xf5, 0xf3);
+        theme.fg = Rgba::rgb(0x25, 0x1b, 0x1a);
+        theme.accent = Rgba::rgb(0x8a, 0x41, 0x36);
+        theme.hover = Rgba::rgb(0xf1, 0xdc, 0xd8);
+        theme.card = Rgba::rgb(0xf8, 0xe7, 0xe4);
+        theme.muted = Rgba::rgb(0x76, 0x62, 0x5f);
+        theme.on_accent = Rgba::rgb(0xff, 0xf8, 0xf6);
+        let config = BarConfig { document: default.document, theme: theme.clone() };
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.popup_open = true;
+        let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_POPUP as u32).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+        let popup = layout.popup.expect("popup");
+        let scan = |pixmap: &Pixmap, rect: (f32, f32, f32, f32), target: [u8; 4]| -> usize {
+            let mut hits = 0;
+            for y in (rect.1 as u32)..((rect.1 + rect.3) as u32) {
+                for x in (rect.0 as u32)..((rect.0 + rect.2) as u32) {
+                    if let Some(p) = pixmap.pixel(x, y) {
+                        if [p.red(), p.green(), p.blue(), p.alpha()] == target {
+                            hits += 1;
+                        }
+                    }
+                }
+            }
+            hits
+        };
+        // The ink-mixed glyphs land (solid opaque fills, core stroke pixels).
+        let mixed_reboot = mix(REBOOT_COLOR, rgba(theme.fg), 0.5);
+        let mixed_power = mix(POWER_COLOR, rgba(theme.fg), 0.5);
+        assert!(
+            scan(&pixmap, popup.buttons[2], mixed_reboot) > 10,
+            "reboot glyph draws ink-mixed on a light card"
+        );
+        assert!(
+            scan(&pixmap, popup.buttons[3], mixed_power) > 10,
+            "power glyph draws ink-mixed on a light card"
+        );
+        // And the raw Tokyo palette colors never appear there.
+        assert_eq!(
+            scan(&pixmap, popup.buttons[2], REBOOT_COLOR),
+            0,
+            "raw Tokyo reboot color on a light card"
+        );
+        assert_eq!(
+            scan(&pixmap, popup.buttons[3], POWER_COLOR),
+            0,
+            "raw Tokyo power color on a light card"
+        );
+    }
+
+    #[test]
+    fn popup_reboot_and_power_glyphs_keep_the_dark_palette() {
+        // PRESERVE: dark cards keep the fixed Tokyo palette glyphs verbatim.
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.popup_open = true;
+        let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_POPUP as u32).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
+        let popup = layout.popup.expect("popup");
+        let scan = |pixmap: &Pixmap, rect: (f32, f32, f32, f32), target: [u8; 4]| -> usize {
+            let mut hits = 0;
+            for y in (rect.1 as u32)..((rect.1 + rect.3) as u32) {
+                for x in (rect.0 as u32)..((rect.0 + rect.2) as u32) {
+                    if let Some(p) = pixmap.pixel(x, y) {
+                        if [p.red(), p.green(), p.blue(), p.alpha()] == target {
+                            hits += 1;
+                        }
+                    }
+                }
+            }
+            hits
+        };
+        assert!(scan(&pixmap, popup.buttons[2], REBOOT_COLOR) > 10, "reboot keeps #e0af68");
+        assert!(scan(&pixmap, popup.buttons[3], POWER_COLOR) > 10, "power keeps #f7768e");
+    }
+
+    #[test]
     fn button_hover_ring_is_accent() {
         let mut engine = TextEngine::new();
         let mut model = test_model();
@@ -5077,6 +5343,103 @@ mod tests {
     }
 
     #[test]
+    fn settings_panel_draws_a_hover_ring_on_the_hovered_swatch() {
+        let mut engine = TextEngine::new();
+        let theme = config().theme;
+        let layout = panel_layout();
+        let model = SettingsModel {
+            state: SettingsState::default(),
+            selected_theme: Some(0),
+            hover_swatch: Some(1),
+            output_bars: Vec::new(),
+        };
+        let mut pixmap = Pixmap::new(1440, settings_surface_height(0)).expect("pixmap");
+        draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
+
+        // The hovered (unselected) chip carries a 1px fg outline on its top
+        // edge; the unhovered unselected chip does not.
+        let hovered = layout.swatches[1].rect;
+        let px = pixmap
+            .pixel((hovered.0 + hovered.2 / 2.0) as u32, hovered.1 as u32)
+            .expect("pixel");
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [theme.fg.r, theme.fg.g, theme.fg.b],
+            "hovered swatch shows a fg ring"
+        );
+        let plain = layout.swatches[3].rect;
+        let px = pixmap
+            .pixel((plain.0 + plain.2 / 2.0) as u32, plain.1 as u32)
+            .expect("pixel");
+        let own = preset_color(themes::PRESETS[3].bg);
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [own[0], own[1], own[2]],
+            "unhovered unselected swatch keeps its own surface"
+        );
+    }
+
+    #[test]
+    fn switch_knobs_over_an_accent_track_use_on_accent() {
+        // Ink accent: an fg knob (ink-on-ink #251b1a over #8a4136) would
+        // vanish; the knob over an accent track draws in on_accent.
+        let mut theme = config().theme;
+        theme.accent = Rgba::rgb(0x8a, 0x41, 0x36);
+        theme.fg = Rgba::rgb(0x25, 0x1b, 0x1a);
+        theme.on_accent = Rgba::rgb(0xff, 0xf8, 0xf6);
+        let mut engine = TextEngine::new();
+        let layout = panel_layout();
+        let model = SettingsModel {
+            state: SettingsState::default(),
+            selected_theme: None,
+            hover_swatch: None,
+            output_bars: Vec::new(),
+        };
+        let mut pixmap = Pixmap::new(1440, settings_surface_height(0)).expect("pixmap");
+        draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
+
+        // "Menú del tray" defaults on: accent track, knob right.
+        let (sx, sy, sw, sh) = layout.toggles[1].switch;
+        let px = pixmap
+            .pixel((sx + sw - sh / 2.0) as u32, (sy + sh / 2.0) as u32)
+            .expect("pixel");
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [0xff, 0xf8, 0xf6],
+            "on-accent knob uses on_accent, never fg"
+        );
+        // The off knob (over the hover track) stays fg.
+        let (sx, sy, sw, sh) = layout.toggles[0].switch;
+        let px = pixmap
+            .pixel((sx + sh / 2.0) as u32, (sy + sh / 2.0) as u32)
+            .expect("pixel");
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [theme.fg.r, theme.fg.g, theme.fg.b],
+            "off knob over the hover track keeps fg"
+        );
+    }
+
+    #[test]
+    fn swatch_grid_fits_six_presets_in_three_rows() {
+        let layout = panel_layout();
+        assert_eq!(layout.swatches.len(), 6, "the gallery carries six presets");
+        let ys: Vec<f32> = layout.swatches.iter().map(|chip| chip.rect.1).collect();
+        let mut distinct = ys.clone();
+        distinct.sort_by(|a, b| a.partial_cmp(b).expect("finite y"));
+        distinct.dedup();
+        assert_eq!(distinct.len(), 3, "two columns wrap into three rows: {ys:?}");
+        // Every chip stays inside the panel: no sixth-swatch overflow.
+        for chip in &layout.swatches {
+            let (x, y, w, h) = chip.rect;
+            assert!(x >= layout.origin.0);
+            assert!(x + w <= layout.origin.0 + layout.size.0);
+            assert!(y >= layout.origin.1);
+            assert!(y + h <= layout.origin.1 + layout.size.1, "chip overflows the panel");
+        }
+    }
+
+    #[test]
     fn slider_mapping_hits_edges_and_clamps() {
         let layout = panel_layout();
         assert_eq!(layout.sliders.len(), SliderControl::ALL.len());
@@ -5122,6 +5485,7 @@ mod tests {
         let model = SettingsModel {
             state: SettingsState::default(),
             selected_theme: Some(0),
+            hover_swatch: None,
             output_bars: vec![("DP-2".into(), true), ("HDMI-A-2".into(), false)],
         };
         let mut pixmap =

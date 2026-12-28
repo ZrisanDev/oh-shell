@@ -256,6 +256,8 @@ struct SettingsPanel {
     output_bars: Vec<(String, bool)>,
     /// Theme preset clicked but not yet seen in the running config.
     pending_theme: Option<usize>,
+    /// Preset the pointer hovers over (F14): panel hover feedback.
+    hover_swatch: Option<usize>,
     /// Slider currently being dragged, if any.
     drag: Option<usize>,
     /// Quiet-window debounce for slider writes.
@@ -1378,25 +1380,20 @@ where
 
 /// F13 S3: the OSD pill painted with the shell's ACTIVE theme — every
 /// token it shows comes from the resolved `Theme` behind the bar. `dim`
-/// has no theme token: it is pre-blended secondary text (fg over bg, the
-/// launcher's `ViewStyle` convention), so the pill stays opaque per theme.
+/// is the theme's `muted` token (F14): pre-blended opaque secondary ink
+/// (the launcher's `ViewStyle` convention), so the pill stays opaque per
+/// theme.
 fn osd_style(t: &theme::Theme) -> osd::view::OsdStyle {
     let rgba = |c: &theme::Rgba| [c.r, c.g, c.b, c.a];
-    let blend = |a: [u8; 4], b: [u8; 4]| -> [u8; 4] {
-        const FG: f32 = 2.0 / 3.0;
-        [
-            ((a[0] as f32 * FG) + (b[0] as f32 * (1.0 - FG))).round() as u8,
-            ((a[1] as f32 * FG) + (b[1] as f32 * (1.0 - FG))).round() as u8,
-            ((a[2] as f32 * FG) + (b[2] as f32 * (1.0 - FG))).round() as u8,
-            0xff,
-        ]
-    };
     osd::view::OsdStyle {
         bg: rgba(&t.bg),
         fg: rgba(&t.fg),
         accent: rgba(&t.accent),
         hover: rgba(&t.hover),
-        dim: blend(rgba(&t.fg), rgba(&t.bg)),
+        // F14: dim is the theme's muted ink. The Tokyo Night default IS
+        // the historic 2/3 fg + 1/3 bg blend, so the pill is byte-identical
+        // unless the theme (or preset) declares its own muted color.
+        dim: rgba(&t.muted),
         family: t.text.family.clone(),
         // The label size stays the view's own default; only colors are themed.
         ..osd::view::OsdStyle::default()
@@ -2597,6 +2594,7 @@ impl Shell {
             settings: self.settings.open.then(|| render::SettingsModel {
                 state: self.settings.view,
                 selected_theme: self.settings.selected_theme,
+                hover_swatch: self.settings.hover_swatch,
                 output_bars: self.settings.output_bars.clone(),
             }),
         };
@@ -3474,6 +3472,7 @@ impl Shell {
             if self.settings.open {
                 self.settings.open = false;
                 self.settings.drag = None;
+                self.settings.hover_swatch = None;
             }
         }
         self.target_output = self.bars.first().and_then(|bar| bar.output.clone());
@@ -3503,6 +3502,7 @@ impl Shell {
             // popout height below is the final one.
             self.settings.open = false;
             self.settings.drag = None;
+            self.settings.hover_swatch = None;
             // F10 (verifier advisory): the audio panel joins the same
             // exclusivity, same no-commit rule — the popout height below
             // is the final one. Verification: the artwork/card teardown
@@ -3673,6 +3673,17 @@ impl Shell {
         if self.settings.open {
             if self.settings.drag.is_some() {
                 self.settings_move(x);
+            }
+            // F14: the hovered swatch draws its ring; changes repaint.
+            let new_hover = match self.active_layout() {
+                Some(layout) => {
+                    layout.settings.as_ref().and_then(|panel| panel.swatch_at(x, y))
+                }
+                None => None,
+            };
+            if new_hover != self.settings.hover_swatch {
+                self.settings.hover_swatch = new_hover;
+                self.mark_active_dirty();
             }
             return;
         }
@@ -4443,6 +4454,7 @@ impl Shell {
         }
         self.settings.open = false;
         self.settings.drag = None;
+        self.settings.hover_swatch = None;
         self.mark_active_dirty();
         // Verifier final block: height AND exclusive zone together, like
         // every other close.
@@ -4571,6 +4583,8 @@ impl Shell {
         self.settings.selected_theme = Some(index);
         self.settings.pending_theme = Some(index);
         self.redraw_bar();
+        // Owned values: derived contrast trio entries are computed, not
+        // preset literals (apply_theme takes any string-ish value).
         let pairs = themes::token_pairs(&preset);
         self.write_settings(|text| settings::apply_theme(text, &pairs));
     }
@@ -4732,21 +4746,34 @@ impl Shell {
         self.settings.pending_theme = None;
     }
 
-    /// Index of the preset whose four colors match the running `[tokens]`.
+    /// Index of the preset whose palette matches the running `[tokens]`.
+    ///
+    /// The four core colors must be declared and equal. The F14 contrast
+    /// trio follows: a preset-DECLARED token (Caelestia Ink's card/muted/
+    /// on_accent) must exist in the config and match, while a DERIVED one
+    /// stays optional — an absent token resolves to the same derived
+    /// default, so the stock config (no trio lines) still matches Tokyo
+    /// Night. A config that declares a DIFFERENT trio matches nothing:
+    /// the panel then shows no selection, truthfully.
     fn matching_theme(&self) -> Option<usize> {
         let context = self.bar_config.document.eval_context().ok()?;
         let token = |name: &str| context.token(name).and_then(|value| value.as_color());
         themes::PRESETS.iter().position(|preset| {
-            let same = |name: &str, hex: &str| {
-                let Some(current) = token(name) else {
-                    return false;
-                };
-                config::Color::parse_hex(hex).is_ok_and(|color| color == current)
+            let required = |key: &str| match key {
+                "card" => preset.card.is_some(),
+                "muted" => preset.muted.is_some(),
+                "on_accent" => preset.on_accent.is_some(),
+                _ => true,
             };
-            same("bg", preset.bg)
-                && same("fg", preset.fg)
-                && same("accent", preset.accent)
-                && same("hover", preset.hover)
+            themes::token_pairs(preset).iter().all(|(key, value)| {
+                match token(key) {
+                    Some(current) => {
+                        config::Color::parse_hex(value).is_ok_and(|color| color == current)
+                    }
+                    // Absent: fine only when the preset derives the value.
+                    None => !required(key),
+                }
+            })
         })
     }
 
@@ -5169,6 +5196,40 @@ fn tray_menu_enabled(document: &config::Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osd_style_takes_its_dim_from_the_theme_muted_token() {
+        // The OSD's dim (unknown-level/muted emphasis) is the theme's muted
+        // token — the same readable secondary ink the panels draw with.
+        // Default theme: muted IS the historic blend, so the pill is
+        // byte-identical to the F13 look.
+        let default = osd_style(&theme::Theme::tokyo_night());
+        assert_eq!(default.dim, [0x89, 0x90, 0xb0, 0xff]);
+        let mut ink = theme::Theme::tokyo_night();
+        ink.bg = theme::Rgba::rgb(0xfc, 0xf5, 0xf3);
+        ink.fg = theme::Rgba::rgb(0x25, 0x1b, 0x1a);
+        ink.accent = theme::Rgba::rgb(0x8a, 0x41, 0x36);
+        ink.hover = theme::Rgba::rgb(0xf1, 0xdc, 0xd8);
+        ink.card = theme::Rgba::rgb(0xf8, 0xe7, 0xe4);
+        ink.muted = theme::Rgba::rgb(0x76, 0x62, 0x5f);
+        ink.on_accent = theme::Rgba::rgb(0xff, 0xf8, 0xf6);
+        let style = osd_style(&ink);
+        assert_eq!(style.dim, [0x76, 0x62, 0x5f, 0xff], "dim follows muted");
+        assert_eq!(style.bg, [0xfc, 0xf5, 0xf3, 0xff]);
+        assert_eq!(style.hover, [0xf1, 0xdc, 0xd8, 0xff]);
+    }
+
+    #[test]
+    fn osd_dim_stays_readable_on_a_four_token_light_theme() {
+        // Verifier scenario: a config declaring only the ink core colors
+        // must derive ITS OWN muted — the OSD dim follows (#6d6362, ~4.9:1
+        // on paper), never Tokyo Night's fixed #8990b0 (2.92:1 on paper).
+        let ink = theme::Theme::from_toml(
+            "[tokens]\nbg = \"#fcf5f3\"\nfg = \"#251b1a\"\naccent = \"#8a4136\"\nhover = \"#f1dcd8\"\n",
+        )
+        .expect("four-token ink theme resolves");
+        assert_eq!(osd_style(&ink).dim, [0x6d, 0x64, 0x62, 0xff]);
+    }
 
     #[test]
     fn audio_events_from_old_generations_never_apply() {
