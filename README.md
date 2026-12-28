@@ -366,7 +366,16 @@ margins never intercept the pointer. The strips stay cheap by design
 full-screen canvas — and a clock tick damages only the clock strip
 instead of repainting everything. Measured live on one session: idle
 PSS **43022→17973 kB (-58%)**, stable across restarts; idle CPU **2
-ticks/20 s** (was ~64); swap 0.
+ticks/20 s** (was ~64); swap 0. F15 T11 holds that line while cutting
+churn: scratch pixmaps and text buffers are pooled across draws, and
+font loading is curated to the theme's own glyph pages — Sans CJK
+faces never map (~1 MiB of resident maps gone plus 3.5 MiB of
+transient startup regions; only the seal's own two Serif CJK regions,
+~1.4 MB, stay). Measured: PSS stable across restarts (heap 7.18 MiB
+unchanged) and idle CPU down to **1 tick/15 s**. One trade-off: user
+CJK content outside the seal renders as tofu; if the seal font is
+missing, the curation degrades to full CJK fallback so nothing
+breaks.
 
 The rail is interactive: a left press acts like the bar's chips.
 Workspace slots focus that workspace of the rail's own output — real
