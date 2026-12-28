@@ -36,8 +36,10 @@ mod themes;
 mod tray;
 mod watch;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::num::NonZeroU32;
+use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1541,6 +1543,7 @@ fn spawn_media_feed_thread(
 }
 
 /// One left-click on a tray icon, routed to the activation worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ActivateRequest {
     service: String,
     path: String,
@@ -1945,33 +1948,252 @@ fn ws_chip_index_at(
     Some(index)
 }
 
-/// F7 S2 args: take the keyboard to the chip's output first (focus-output
-/// is a no-op when already there), then the workspace index — niri's
-/// focus-workspace Index resolves against the focused output, so the
-/// pairing must arrive in this order.
-fn workspace_switch_args(output: &str, idx: u32) -> (Vec<String>, Vec<String>) {
-    (
-        vec!["msg".into(), "action".into(), "focus-output".into(), output.into()],
-        vec![
-            "msg".into(),
-            "action".into(),
-            "focus-workspace".into(),
-            idx.to_string(),
-        ],
-    )
+/// The JSON-IPC request focusing a workspace by its stable niri id —
+/// positional-free: the id addresses the workspace on its own output
+/// wherever focus currently sits. Wire shape confirmed on the running
+/// niri (26.04): `FocusWorkspace` by reference `Id` — the parent's live
+/// round trip was answered `{"Ok":"Handled"}` and workspace 2 took
+/// focus.
+fn niri_focus_workspace_by_id_request(id: u64) -> serde_json::Value {
+    serde_json::json!({ "Action": { "FocusWorkspace": { "reference": { "Id": id } } } })
 }
 
-/// Spawns the two `niri msg` invocations sequentially — niri processes
-/// IPC connections in order, so the pairing is deterministic. Fire and
-/// forget: a missing niri binary must never take the bar down.
-fn spawn_workspace_switch(output: &str, idx: u32) {
-    let (focus_output, focus_workspace) = workspace_switch_args(output, idx);
-    for args in [focus_output, focus_workspace] {
-        if let Err(err) = Command::new("niri").args(&args).spawn() {
-            eprintln!("oh-shell: workspace switch spawn failed: {err}");
-            break;
+/// The JSON-IPC request focusing a workspace by its 1-based index on
+/// the focused output (the placeholder's second command). The CLI's
+/// `focus-workspace <REFERENCE>` takes an index — its `--by-id` flag is
+/// rejected by the installed niri — and the IPC expresses that as the
+/// `Index` reference of the same `FocusWorkspace` action.
+fn niri_focus_workspace_by_index_request(number: u32) -> serde_json::Value {
+    serde_json::json!({ "Action": { "FocusWorkspace": { "reference": { "Index": number } } } })
+}
+
+/// The JSON-IPC request moving the keyboard to one output by name (the
+/// placeholder's first command). niri 26.04 has NO focus-output action
+/// (the CLI names it unrecognized); the supported action is
+/// `FocusMonitor`, taking the output's name.
+fn niri_focus_output_request(output: &str) -> serde_json::Value {
+    serde_json::json!({ "Action": { "FocusMonitor": { "output": output } } })
+}
+
+/// One niri JSON-IPC round trip on the socket at `path`: connect, send
+/// the request line, half-close the write side (the confirmed protocol
+/// — the server answers once the request is complete), then read one
+/// reply line. `true` only when the reply reports `Ok` (niri answers
+/// `{"Ok":"Handled"}` for actions); an `Err` reply, an empty stream or
+/// any transport failure is `false`.
+fn niri_send(path: &str, request: &serde_json::Value) -> bool {
+    let Some(mut stream) = niri_connect_bounded(path) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
+    {
+        return false;
+    }
+    // One JSON line — exactly the bytes the `niri msg` client sends.
+    let mut line = request.to_string();
+    line.push('\n');
+    if stream.write_all(line.as_bytes()).is_err() {
+        return false;
+    }
+    // Half-close the write side (the confirmed protocol): the server
+    // answers once the request is complete; the reply direction stays.
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut reply = String::new();
+    if BufReader::new(&mut stream).read_line(&mut reply).is_err() {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(&reply) {
+        Ok(value) => value.get("Ok").is_some(),
+        Err(_) => false,
+    }
+}
+
+/// Bound on every niri-IPC op: the connect wait, the write and the
+/// read each get at most this long, and every `niri_send` call runs on
+/// an off-loop thread — a wedged compositor can never stall the UI.
+const NIRI_IPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// R3-2: bounded nonblocking connect inside the single worker's dispatch — no helper threads.
+fn niri_connect_bounded(path: &str) -> Option<UnixStream> {
+    let addr = rustix::net::SocketAddrUnix::new(path).ok()?;
+    let fd = rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
+        None,
+    ).ok()?;
+    if let Err(error) = rustix::net::connect(&fd, &addr) {
+        if error != rustix::io::Errno::INPROGRESS {
+            return None;
+        }
+        let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::OUT)];
+        let wait = rustix::event::Timespec { tv_sec: NIRI_IPC_TIMEOUT.as_secs() as _, tv_nsec: 0 };
+        if rustix::event::poll(&mut fds, Some(&wait)) != Ok(1)
+            || rustix::net::sockopt::socket_error(&fd) != Ok(Ok(()))
+        {
+            return None;
         }
     }
+    let stream = UnixStream::from(fd);
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
+    {
+        return None;
+    }
+    Some(stream)
+}
+
+/// The placeholder pairing over one socket path: focus the output
+/// first, then — only after that round trip reported `Ok` — focus the
+/// workspace number. The second command can never race (or follow a
+/// failed) first. Returns whether both landed.
+fn niri_placeholder_pairing(path: &str, output: &str, number: u32) -> bool {
+    if !niri_send(path, &niri_focus_output_request(output)) {
+        return false;
+    }
+    niri_send(path, &niri_focus_workspace_by_index_request(number))
+}
+
+/// The niri socket path this shell talks to (`NIRI_SOCKET`, exactly the
+/// variable the `niri` tools themselves honor). `None` when unset.
+fn niri_socket_path() -> Option<String> {
+    std::env::var("NIRI_SOCKET").ok().filter(|path| !path.is_empty())
+}
+
+/// R3-2: ONE FIFO worker serializes all focus actions (never a thread
+/// per click): a later click's command runs only after the earlier
+/// click's finished; try_send never blocks and drops on full/closed queues.
+fn enqueue_workspace_focus(focus: RailWorkspaceFocus) {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<RailWorkspaceFocus>> = std::sync::OnceLock::new();
+    let sender = QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8); // bounded FIFO
+        let _ = std::thread::Builder::new().name("niri-focus".into()).spawn(move || {
+            for focus in receiver {
+                let Some(path) = niri_socket_path() else { continue };
+                let ok = match &focus {
+                    RailWorkspaceFocus::ById { id } => niri_send(&path, &niri_focus_workspace_by_id_request(*id)),
+                    RailWorkspaceFocus::Placeholder { output, number } => {
+                        niri_placeholder_pairing(&path, output, *number)
+                    }
+                };
+                if !ok { eprintln!("oh-shell: workspace focus failed: {focus:?}"); }
+            }
+        });
+        sender
+    });
+    if sender.try_send(focus).is_err() {
+        eprintln!("oh-shell: focus queue full or worker gone; click dropped");
+    }
+}
+
+/// The workspace one rail slot click focuses. Real workspaces carry
+/// their stable niri id (a positional-free command — no focus-output
+/// pairing, no inter-process race); a padded placeholder slot has no id,
+/// so it falls back to the output-paired index commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RailWorkspaceFocus {
+    ById { id: u64 },
+    Placeholder { output: String, number: u32 },
+}
+
+/// F15 T4: the workspace a rail slot click focuses. The slot resolves
+/// against the frame's output's CURRENT workspace list — re-filtered at
+/// press time, never a draw-time snapshot (the model may have changed
+/// under the pointer; a stale index must not switch a stale workspace).
+/// Past the list's end the slot is one of the configured placeholder
+/// pads: its own workspace number. `None` on a nameless frame — with no
+/// output to target there is nothing to switch.
+fn rail_workspace_focus(
+    output: Option<&str>,
+    workspaces: &[NiriWorkspace],
+    index: usize,
+) -> Option<RailWorkspaceFocus> {
+    let output = output?;
+    let local: Vec<&NiriWorkspace> =
+        workspaces.iter().filter(|ws| ws.output == output).collect();
+    Some(match local.get(index) {
+        Some(ws) => RailWorkspaceFocus::ById { id: ws.id },
+        None => RailWorkspaceFocus::Placeholder {
+            output: output.to_string(),
+            number: (index + 1) as u32,
+        },
+    })
+}
+
+/// R3-1: the workspace one horizontal chip click focuses — its
+/// output's nth real stable id; NOTHING on a nameless bar (restored
+/// unknown-output guard), never a placeholder.
+fn horizontal_workspace_focus(
+    output: Option<&str>,
+    workspaces: &[NiriWorkspace],
+    index: usize,
+) -> Option<u64> {
+    match rail_workspace_focus(output, workspaces, index) {
+        Some(RailWorkspaceFocus::ById { id }) => Some(id),
+        _ => None,
+    }
+}
+
+/// F15 T4: the media command one rail media press means. The payload is
+/// the exact player the drawn column rendered — identity and owner travel
+/// verbatim (the audio panel's never-retarget rule). PAUSE-ONLY: a rail
+/// press stops playback (CanPause); resume belongs to T6's dashboard
+/// media tab, so a paused player's press is inert.
+fn rail_media_command(
+    identity: &str,
+    owner: &str,
+    status: media::PlaybackStatus,
+    can_pause: bool,
+) -> Option<media::MediaCommand> {
+    // Pause-only: a playing player with CanPause stops. Resuming is T6's
+    // dashboard media tab, so a paused player's press is inert — as are
+    // unknown statuses and missing capabilities (a dimmed button).
+    if status != media::PlaybackStatus::Playing || !can_pause {
+        return None;
+    }
+    Some(media::MediaCommand::Pause {
+        identity: identity.to_string(),
+        owner: owner.to_string(),
+    })
+}
+
+/// F15 T4: the mute command one rail speaker/mic press sends, if any —
+/// the panel's mute-row gating, verbatim: an unavailable device and a
+/// stale mic never retry (R1-1: a stale mic state must not be backed
+/// blindly). Returns `None` on a non-actionable device.
+fn rail_mute_request(
+    state: &audio::AudioState,
+    mic_stale: bool,
+    device: audio::Device,
+) -> Option<audio::AudioCommand> {
+    let row = match device {
+        audio::Device::Output => render::mute_row_display(
+            state.output.available,
+            state.output.muted,
+            false,
+        ),
+        audio::Device::Mic => render::mute_row_display(
+            state.mic.available,
+            state.mic.muted,
+            mic_stale,
+        ),
+    };
+    row.enabled.then_some(audio::AudioCommand::ToggleMute(device))
+}
+
+/// F15 T4: the activation one rail tray-chip press sends — the SNI item
+/// matching the drawn chip's key, verbatim; `None` (inert) when the item
+/// is gone.
+fn rail_tray_request(items: &[tray::TrayItem], key: &str) -> Option<ActivateRequest> {
+    items
+        .iter()
+        .find(|item| item.key == key)
+        .map(|item| ActivateRequest {
+            service: item.service.clone(),
+            path: item.path.clone(),
+        })
 }
 
 /// F7 bugfix: a workspace became its output's active one. Marks the
@@ -3826,6 +4048,90 @@ impl Shell {
         self.refresh_auto_hidden(idx);
     }
 
+    /// F15 T4: the rail target under a pointer press on a desktop strip,
+    /// with the frame's output name. The frame is resolved BY SURFACE
+    /// IDENTITY per event — frames vanish (closed, output death) and are
+    /// re-created between events, so a cached index could route a stale
+    /// click into a retired surface or charge the wrong output. Only the
+    /// rail strip routes (the paper strips carry no items); a failed
+    /// strip still routes what its last drawn frame shows. `None` when no
+    /// live frame owns the surface, the rail has not drawn yet, or the
+    /// point misses every item (frame-border pixels stay inert).
+    fn desktop_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(Option<String>, render::rail::RailTarget)> {
+        let frame = self
+            .desktop_frames
+            .iter()
+            .find(|frame| frame.owns_surface(surface))?;
+        if frame.surface_edge(surface) != Some(desktop::frame::Edge::Left) {
+            return None;
+        }
+        // The rail surface's origin is the screen's top-left corner, so
+        // the surface-local pointer position IS the rail-local hit point
+        // (both logical px; the layout is rail-local logical too).
+        let target = frame
+            .rail_layout()?
+            .hit_at(position.0 as f32, position.1 as f32)?
+            .target
+            .clone();
+        Some((frame.output_name().map(str::to_string), target))
+    }
+
+    /// F15 T4: one rail press's real actions — the same ones the
+    /// horizontal bar routes: workspace focus, SNI activate, mute
+    /// toggles and the drawn player's play/pause. The panel-opening
+    /// targets stay reserved until their desktop surfaces land: Clock/
+    /// Dashboard for T6, Status/Session and the desktop notification
+    /// surface for T7, Layout once compositor layout state exists.
+    fn desktop_press(&mut self, output_name: Option<String>, target: render::rail::RailTarget) {
+        match target {
+            render::rail::RailTarget::Workspace { index } => {
+                // F7 S2's gate: the knob exists to disable click-switch.
+                if !self.bar_config.theme.behavior.workspace_click_switch {
+                    return;
+                }
+                match rail_workspace_focus(output_name.as_deref(), &self.workspaces, index) {
+                    Some(focus) => enqueue_workspace_focus(focus),
+                    None => {}
+                }
+            }
+            render::rail::RailTarget::Tray { key } => {
+                if let Some(request) = rail_tray_request(&self.tray_items, &key) {
+                    let _ = self.tray_activator.send(request);
+                }
+            }
+            render::rail::RailTarget::Audio { device } => {
+                if let Some(command) = rail_mute_request(&self.audio_state, self.audio_mic_stale, device) {
+                    if let Some(commands) = &self.audio_commands {
+                        let _ = commands.send(command);
+                    }
+                    // The rail paints device state: one redraw now, the
+                    // backend echo confirming (or correcting) later.
+                    self.dirty_all();
+                    self.draw_desktop();
+                }
+            }
+            render::rail::RailTarget::Media { identity, owner, status, can_pause } => {
+                if let Some(command) = rail_media_command(&identity, &owner, status, can_pause) {
+                    if let Some(backend) = &self.media.backend {
+                        // Explicit trait call: the seam IS the contract
+                        // (inherent method resolution would bypass it).
+                        MediaBackendHandle::send(backend, command);
+                    }
+                }
+            }
+            render::rail::RailTarget::Clock
+            | render::rail::RailTarget::Dashboard
+            | render::rail::RailTarget::Layout
+            | render::rail::RailTarget::Status
+            | render::rail::RailTarget::Session
+            | render::rail::RailTarget::Notifications => {}
+        }
+    }
+
     fn handle_move(&mut self, x: f32, y: f32) {
         self.pointer_pos = (x, y);
         if self.settings.open {
@@ -4097,13 +4403,14 @@ impl Shell {
                     count,
                 );
                 if let Some(index) = index {
-                    let ws = self
-                        .workspaces
-                        .iter()
-                        .filter(|ws| output.as_deref().is_none_or(|o| ws.output == o))
-                        .nth(index);
-                    if let (Some(ws), Some(output)) = (ws, output.as_deref()) {
-                        spawn_workspace_switch(output, ws.idx);
+                    let ws = horizontal_workspace_focus(output.as_deref(), &self.workspaces, index);
+                    if let Some(ws) = ws {
+                        // The stable id is positional-free: ONE command
+                        // targets the right workspace of its own output
+                        // wherever focus sits — no focus-output pairing,
+                        // no inter-process race (the T4 verifier fix,
+                        // shared with the rail's routing).
+                        enqueue_workspace_focus(RailWorkspaceFocus::ById { id: ws });
                     }
                 }
             }
@@ -5244,6 +5551,23 @@ impl PointerHandler for Shell {
                 }
                 continue;
             }
+            // F15 T4: the framed desktop routes its own hits. Its strips
+            // are not bars — under an enabled profile every remaining
+            // surface here belongs to a frame, and the bar path below is
+            // unreachable (a disabled profile never enters this branch,
+            // so the horizontal paths are untouched).
+            if self.desktop_enabled() {
+                if let PointerEventKind::Press { button, .. } = event.kind {
+                    if button == BTN_LEFT {
+                        if let Some((output_name, target)) =
+                            self.desktop_hit(&event.surface, event.position)
+                        {
+                            self.desktop_press(output_name, target);
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(bar_idx) = self.bar_index_by_surface(&event.surface) else {
                 continue;
             };
@@ -5593,6 +5917,354 @@ mod tests {
 
     // F15 T4: the reload reconciliation respects the OH_SHELL_OUTPUT pin.
 
+    // The rail routes its hits through the same decision helpers the bar
+    // uses — resolved at PRESS time, never from a stale snapshot.
+
+    fn ws(output: &str, idx: u32, id: u64) -> NiriWorkspace {
+        NiriWorkspace {
+            id,
+            idx,
+            name: None,
+            output: output.into(),
+            focused: false,
+            active: false,
+            active_window_id: None,
+            urgent: false,
+        }
+    }
+
+    #[test]
+    fn rail_workspace_focus_resolves_the_current_output_list() {
+        // ids deliberately differ from idx: the focus must be by STABLE
+        // id (non-positional), never an index into a snapshot.
+        let workspaces = vec![ws("DP-1", 1, 100), ws("DP-1", 2, 101), ws("eDP-1", 1, 200)];
+        // In bounds: THAT workspace of THIS output, by stable id.
+        assert_eq!(
+            rail_workspace_focus(Some("DP-1"), &workspaces, 0),
+            Some(RailWorkspaceFocus::ById { id: 100 })
+        );
+        assert_eq!(
+            rail_workspace_focus(Some("DP-1"), &workspaces, 1),
+            Some(RailWorkspaceFocus::ById { id: 101 })
+        );
+        // The other output's workspaces never leak into the index.
+        assert_eq!(
+            rail_workspace_focus(Some("eDP-1"), &workspaces, 0),
+            Some(RailWorkspaceFocus::ById { id: 200 })
+        );
+        // Past the end: the padded placeholder slot pairs its output with
+        // its own workspace number.
+        assert_eq!(
+            rail_workspace_focus(Some("DP-1"), &workspaces, 2),
+            Some(RailWorkspaceFocus::Placeholder {
+                output: "DP-1".into(),
+                number: 3
+            })
+        );
+        // A nameless frame targets nothing (the horizontal chip's rule).
+        assert_eq!(rail_workspace_focus(None, &workspaces, 0), None);
+    }
+
+    #[test]
+    fn horizontal_chip_focus_guards_the_unknown_output() {
+        // R3-1: known output → nth stable id; nameless/past-end → none.
+        let workspaces = vec![ws("DP-1", 1, 100), ws("DP-1", 2, 101), ws("eDP-1", 1, 200)];
+        assert_eq!(horizontal_workspace_focus(Some("DP-1"), &workspaces, 0), Some(100));
+        assert_eq!(horizontal_workspace_focus(Some("DP-1"), &workspaces, 1), Some(101));
+        assert_eq!(horizontal_workspace_focus(Some("eDP-1"), &workspaces, 0), Some(200));
+        assert_eq!(horizontal_workspace_focus(None, &workspaces, 0), None);
+        assert_eq!(horizontal_workspace_focus(Some("DP-1"), &workspaces, 2), None);
+    }
+
+    #[test]
+    fn a_real_workspace_focus_is_one_positional_free_command() {
+        // The stable id addresses the workspace on its own output wherever
+        // focus sits: ONE command, no focus-output pairing, no race. The
+        // installed niri rejects the CLI's `--by-id`, so the command is
+        // the JSON-IPC `FocusWorkspace` by reference `Id` — the wire shape
+        // confirmed on the running compositor (the parent's live round
+        // trip was answered `{"Ok":"Handled"}` and workspace 2 took
+        // focus).
+        assert_eq!(
+            niri_focus_workspace_by_id_request(7),
+            serde_json::json!({"Action":{"FocusWorkspace":{"reference":{"Id":7}}}})
+        );
+    }
+
+    #[test]
+    fn placeholder_requests_pin_the_v26_wire() {
+        // A placeholder slot has no id: its second command targets the
+        // index on the freshly focused output (CLI terms:
+        // `focus-workspace <INDEX>` — the installed niri rejects
+        // `--by-id`).
+        assert_eq!(
+            niri_focus_workspace_by_index_request(3),
+            serde_json::json!({"Action":{"FocusWorkspace":{"reference":{"Index":3}}}})
+        );
+        // Its first command: niri 26.04 has no focus-output action; the
+        // CLI's `focus-monitor <OUTPUT>` maps to `FocusMonitor` by name.
+        assert_eq!(
+            niri_focus_output_request("DP-1"),
+            serde_json::json!({"Action":{"FocusMonitor":{"output":"DP-1"}}})
+        );
+    }
+
+    /// One real niri-IPC-shaped socket: binds a Unix listener at a
+    /// unique path, accepts one connection per configured `reply`, reads
+    /// the request line off the wire, answers, closes — and hands back
+    /// everything it received for the wire-shape assertions.
+    fn spawn_replies(
+        path: &str,
+        replies: Vec<&'static str>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind test socket");
+        listener.set_nonblocking(true).expect("unblock test listener");
+        std::thread::spawn(move || {
+            let mut received = Vec::new();
+            for reply in replies {
+                // A bounded accept: a command that must NOT fire (the
+                // pairing's gated index) leaves nothing to accept, and
+                // this thread must not wait forever for it.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return received;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("accept test connection: {error}"),
+                    }
+                };
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .expect("read test request");
+                received.push(line);
+                stream.write_all(reply.as_bytes()).expect("write test reply");
+            }
+            received
+        })
+    }
+
+    /// A unique socket path per test run (no cleanup, no collisions).
+    fn ipc_socket_path(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!(
+            "{}/oh-shell-ipc-{tag}-{}-{nanos}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )
+    }
+
+    #[test]
+    fn niri_send_round_trips_one_bounded_line_and_requires_ok() {
+        // An actual socket: success is the reply line reporting `Ok` —
+        // and the wire carried exactly one JSON line, newline-terminated.
+        let path = ipc_socket_path("ok");
+        let server = spawn_replies(&path, vec!["{\"Ok\":\"Handled\"}\n"]);
+        assert!(niri_send(&path, &niri_focus_workspace_by_id_request(7)));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":7}}}}\n"]
+        );
+        // An `Err` reply is not a success.
+        let path = ipc_socket_path("err");
+        let server = spawn_replies(&path, vec!["{\"Err\":\"unknown output\"}\n"]);
+        assert!(!niri_send(&path, &niri_focus_workspace_by_id_request(7)));
+        server.join().unwrap();
+        // An empty stream (the server never replies) is not a success.
+        let path = ipc_socket_path("eof");
+        let server = spawn_replies(&path, vec![]);
+        assert!(!niri_send(&path, &niri_focus_workspace_by_id_request(7)));
+        server.join().unwrap();
+        // Neither is a socket that is not there.
+        assert!(!niri_send(
+            &ipc_socket_path("missing"),
+            &niri_focus_workspace_by_id_request(7)
+        ));
+    }
+
+    #[test]
+    fn placeholder_pairing_gates_the_index_on_the_monitor_round_trip() {
+        // Both round trips land, in order: monitor by name, then the
+        // index. Each command is its own connection and the second opens
+        // only after the first reported `Ok`, so nothing races.
+        let path = ipc_socket_path("pair-ok");
+        let server = spawn_replies(
+            &path,
+            vec!["{\"Ok\":\"Handled\"}\n", "{\"Ok\":\"Handled\"}\n"],
+        );
+        assert!(niri_placeholder_pairing(&path, "DP-1", 3));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "{\"Action\":{\"FocusMonitor\":{\"output\":\"DP-1\"}}}\n",
+                "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Index\":3}}}}\n"
+            ]
+        );
+        // A failed monitor focus stops the pairing: the index command is
+        // never sent — it can never race (or follow) a failed first.
+        let path = ipc_socket_path("pair-gate");
+        let server = spawn_replies(
+            &path,
+            vec!["{\"Err\":\"unknown output\"}\n", "{\"Ok\":\"Handled\"}\n"],
+        );
+        assert!(!niri_placeholder_pairing(&path, "DP-1", 3));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["{\"Action\":{\"FocusMonitor\":{\"output\":\"DP-1\"}}}\n"]
+        );
+    }
+
+    #[test]
+    fn workspace_focus_actions_serialize_fifo_across_clicks() {
+        // One FIFO worker (R3-2): while click 1's monitor ack is held,
+        // click 2 (stable id) queues — the wire sees Monitor → Index → Id.
+        let path = ipc_socket_path("fifo");
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind test socket");
+        listener.set_nonblocking(true).expect("unblock test listener");
+        let server = std::thread::spawn(move || {
+            let accept = |listener: &std::os::unix::net::UnixListener| {
+                for _ in 0..500 {
+                    if let Ok((stream, _)) = listener.accept() {
+                        return Some(stream);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                None
+            };
+            let read_line = |stream: &mut std::os::unix::net::UnixStream| {
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).expect("read test request");
+                line
+            };
+            let mut received = Vec::new();
+            let mut held = accept(&listener).expect("monitor connection");
+            received.push(read_line(&mut held));
+            held_tx.send(()).expect("signal held");
+            release_rx.recv_timeout(Duration::from_secs(5)).expect("release");
+            held.write_all(b"{\"Ok\":\"Handled\"}\n").expect("ack monitor");
+            for _ in 0..2 {
+                let Some(mut stream) = accept(&listener) else { break };
+                received.push(read_line(&mut stream));
+                stream.write_all(b"{\"Ok\":\"Handled\"}\n").expect("reply");
+            }
+            received
+        });
+        unsafe { std::env::set_var("NIRI_SOCKET", &path) };
+        // Click 1: a placeholder pairing whose monitor ack is held.
+        enqueue_workspace_focus(RailWorkspaceFocus::Placeholder { output: "DP-1".into(), number: 3 });
+        held_rx.recv_timeout(Duration::from_secs(5)).expect("monitor line received");
+        // Click 2 enqueues while click 1 is still held open.
+        enqueue_workspace_focus(RailWorkspaceFocus::ById { id: 7 });
+        release_tx.send(()).expect("release the ack");
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "{\"Action\":{\"FocusMonitor\":{\"output\":\"DP-1\"}}}\n",
+                "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Index\":3}}}}\n",
+                "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":7}}}}\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn rail_media_press_is_pause_only_until_t6() {
+        // Playing with CanPause: pause THAT player, identity and owner
+        // verbatim — never the currently-first player (no retargeting).
+        assert_eq!(
+            rail_media_command("mpd", ":1.2", media::PlaybackStatus::Playing, true),
+            Some(media::MediaCommand::Pause {
+                identity: "mpd".into(),
+                owner: ":1.2".into()
+            })
+        );
+        // Resume is T6's dashboard media tab: a paused player's rail
+        // press is inert (documented pause-only).
+        assert_eq!(
+            rail_media_command("mpd", ":1.2", media::PlaybackStatus::Paused, true),
+            None
+        );
+        // Missing capability or unknown status: inert (a dimmed button).
+        assert_eq!(
+            rail_media_command("mpd", ":1.2", media::PlaybackStatus::Playing, false),
+            None
+        );
+        assert_eq!(
+            rail_media_command("mpd", ":1.2", media::PlaybackStatus::Stopped, true),
+            None
+        );
+    }
+
+    #[test]
+    fn rail_mute_press_gates_each_device() {
+        let device = |available: bool| audio::DeviceState {
+            name: Some("test".into()),
+            volume: Some(0.5),
+            muted: false,
+            available,
+            reason: None,
+        };
+        let live = audio::AudioState {
+            output: device(true),
+            mic: device(true),
+        };
+        // Healthy devices toggle.
+        assert_eq!(
+            rail_mute_request(&live, false, audio::Device::Output),
+            Some(audio::AudioCommand::ToggleMute(audio::Device::Output))
+        );
+        assert_eq!(
+            rail_mute_request(&live, false, audio::Device::Mic),
+            Some(audio::AudioCommand::ToggleMute(audio::Device::Mic))
+        );
+        // R1-1: a stale mic snapshot never backs a blind mute.
+        assert_eq!(rail_mute_request(&live, true, audio::Device::Mic), None);
+        // An unavailable device never retries (the output is exempt from
+        // staleness, not from availability).
+        let mut dead_output = live.clone();
+        dead_output.output.available = false;
+        assert_eq!(rail_mute_request(&dead_output, false, audio::Device::Output), None);
+        let mut dead_mic = live.clone();
+        dead_mic.mic.available = false;
+        assert_eq!(rail_mute_request(&dead_mic, false, audio::Device::Mic), None);
+    }
+
+    #[test]
+    fn rail_tray_press_targets_the_drawn_item_or_nothing() {
+        let items = vec![tray::TrayItem {
+            key: "nm-applet".into(),
+            service: "org.kde.StatusNotifierItem-100".into(),
+            owner: ":1.5".into(),
+            path: "/StatusNotifierItem".into(),
+            id: "nm-applet".into(),
+            title: "Network".into(),
+            status: tray::TrayStatus::Active,
+            icon_pixmap: Vec::new(),
+            icon_name: "network-wireless-symbolic".into(),
+            menu: None,
+        }];
+        // The drawn chip's key activates that exact item.
+        assert_eq!(
+            rail_tray_request(&items, "nm-applet"),
+            Some(ActivateRequest {
+                service: "org.kde.StatusNotifierItem-100".into(),
+                path: "/StatusNotifierItem".into(),
+            })
+        );
+        // An item retired between draw and press: inert, never a lookup
+        // by stale state.
+        assert_eq!(rail_tray_request(&items, "gone"), None);
+    }
+
     #[test]
     fn reload_output_filter_respects_the_output_pin() {
         let outputs = std::collections::BTreeMap::from([
@@ -5914,7 +6586,7 @@ mod tests {
 
     #[test]
     #[test]
-    fn ws_chip_hit_test_and_switch_args() {
+    fn ws_chip_hit_test() {
         // Chips: padding 10, width 26, gap 4 → columns [10,36), [40,66).
         let at = |x: f32| ws_chip_index_at(x, 0.0, 26.0, 4.0, 10.0, 2);
         assert_eq!(at(10.0), Some(0));
@@ -5925,10 +6597,6 @@ mod tests {
         assert_eq!(at(9.9), None, "left padding is a dead zone");
         assert_eq!(at(66.0), None, "trailing padding is a dead zone");
         assert_eq!(ws_chip_index_at(40.0, 0.0, 26.0, 4.0, 10.0, 1), None, "past the last chip");
-
-        let (out_args, ws_args) = workspace_switch_args("HDMI-A-2", 3);
-        assert_eq!(out_args, vec!["msg", "action", "focus-output", "HDMI-A-2"]);
-        assert_eq!(ws_args, vec!["msg", "action", "focus-workspace", "3"]);
     }
 
     #[test]

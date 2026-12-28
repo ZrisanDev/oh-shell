@@ -77,7 +77,7 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::Shm;
 use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::protocol::wl_output::Transform;
-use wayland_client::{Dispatch, QueueHandle};
+use wayland_client::{Dispatch, Proxy, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 // ---------------------------------------------------------------------------
@@ -418,6 +418,84 @@ pub fn replan(
     Some((logical, device, plan, device_plan, zones))
 }
 
+/// The rail's PUBLISHED hit-test layout after one rail-hits event. Only
+/// a committed left draw publishes — and exactly what that commit
+/// painted, so the pixels and the input region certainly agree.
+/// Failures and unmaps invalidate (fail-closed); everything else holds
+/// (no new evidence, no churn — and one strip's failure never blinds
+/// the others).
+pub fn rail_hits_after(event: RailHitsEvent, published: Option<RailLayout>) -> Option<RailLayout> {
+    match event {
+        RailHitsEvent::Committed(layout) => Some(layout),
+        RailHitsEvent::DrawFailed | RailHitsEvent::Unmapped => None,
+        RailHitsEvent::Other => published,
+    }
+}
+
+/// A strip failure only concerns the published rail hits on the rail's
+/// own edge; another edge's failure is unrelated evidence.
+fn rail_event_for(edge: Edge, event: RailHitsEvent) -> RailHitsEvent {
+    if edge == Edge::Left {
+        event
+    } else {
+        RailHitsEvent::Other
+    }
+}
+
+/// Whether one reload's pool-growth failure is evidence against the
+/// published rail hits: only a failure that parked the rail's own edge
+/// (the left strip) is; another edge's park is unrelated evidence.
+fn park_blinds_rail(edge: Edge) -> bool {
+    edge == Edge::Left
+}
+
+/// The post-reload verdict for the left edge's PUBLISHED rail hits: do
+/// they still describe what a click hits? The layout came from the
+/// PREVIOUS commit, so it holds only while the left edge kept its
+/// surface, its input rects and its ability to redraw. A retired or
+/// recreated rail, moved rail input rects, or a strip parked by a
+/// failed pool growth blind the old layout (fail-closed): a parked
+/// strip's pixels froze while the shell's scale, the plan and the
+/// pending input region moved on, and identical input rects do not
+/// save them — only an unchanged, live, unparked strip holds.
+fn rail_hits_hold_after_reload(
+    strip_before: bool,
+    strip_after: bool,
+    inputs_before: &[(i32, i32, i32, i32)],
+    inputs_after: &[(i32, i32, i32, i32)],
+    parked: bool,
+) -> bool {
+    strip_before && strip_after && !parked && inputs_before == inputs_after
+}
+
+/// One strip draw's end state — the evidence the rail-hits policy acts
+/// on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripDrawOutcome {
+    /// Buffer attached and committed: pixels and input region agree.
+    Committed,
+    /// A draw step failed: the strip parked, its pixels are stale.
+    Failed,
+    /// Nothing was attempted (strip absent or not ready yet).
+    Skipped,
+}
+
+/// A strip event that can change the rail's published hit-test layout.
+#[derive(Clone, Debug)]
+pub enum RailHitsEvent {
+    /// A left-strip draw committed: publish exactly what was painted.
+    Committed(RailLayout),
+    /// A left-strip draw failed: invalidate. The input region may
+    /// already carry the new plan while the pixels do not, so a stale
+    /// layout must never route.
+    DrawFailed,
+    /// The rail strip unmapped — retired by a re-plan, hidden with the
+    /// profile, or the whole frame dropped: no live surface, no hits.
+    Unmapped,
+    /// Another edge drew, or the left strip skipped: no new evidence.
+    Other,
+}
+
 /// Per-strip redraw lifecycle: the ack gate plus the dirty flag.
 ///
 /// Wayland order a strip cares about: the client commits (with or
@@ -493,7 +571,6 @@ impl StripLifecycle {
 /// the OSD keeps its empty region settable).
 struct Strip {
     edge: Edge,
-    #[allow(dead_code)] // read by surface_edge (routing unit, next)
     layer: LayerSurface,
     pool: SlotPool,
     /// The interactive area, surface-local (recreated when the plan
@@ -664,13 +741,23 @@ impl DesktopFrame {
             .any(|strip| strip.layer == *layer)
     }
 
-    /// The edge of the strip behind `surface` — the mapping the routing
-    /// unit consumes.
-    #[allow(dead_code)] // consumed by the routing unit (next)
+    /// The edge of the strip behind `surface` — the routing unit routes
+    /// only the rail (left) strip; the paper strips carry no items.
     pub fn surface_edge(&self, surface: &wl_surface::WlSurface) -> Option<Edge> {
         self.strips.iter().flatten().find_map(|strip| {
             (strip.layer.wl_surface() == surface).then_some(strip.edge)
         })
+    }
+
+    /// Whether one of this frame's LIVE strip surfaces is `surface` — the
+    /// routing unit's identity check, made fresh per event: frames are
+    /// removed (closed, output death) and re-created between events, so
+    /// a retired surface can never match and route a stale click.
+    pub fn owns_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.strips
+            .iter()
+            .flatten()
+            .any(|strip| strip.layer.wl_surface().id() == surface.id())
     }
 
     /// The output proxy this frame rides (menu/banner targeting).
@@ -693,9 +780,9 @@ impl DesktopFrame {
         self.screen
     }
 
-    /// The rail's hit-test layout of the last drawn frame (the routing
-    /// unit hit-tests it; reserved targets stay inert until T6/T7).
-    #[allow(dead_code)] // consumed by the routing unit (next)
+    /// The rail's hit-test layout of the last drawn frame (rail-local
+    /// logical px, the surface origin being the screen's top-left) — the
+    /// routing unit hit-tests [`RailLayout::hit_at`] against it.
     pub fn rail_layout(&self) -> Option<&RailLayout> {
         self.rail_layout.as_ref()
     }
@@ -774,6 +861,14 @@ impl DesktopFrame {
         let scale = scale.max(1);
         self.screen = screen;
         self.scale = scale;
+        // The published rail hits describe the PREVIOUS pixels and input
+        // region: they are valid only while the left edge keeps its
+        // surface AND its input rects AND its ability to redraw
+        // (checked after the strip loop) — a retired, moved or parked
+        // rail invalidates them (fail-closed).
+        let left_strip_before = self.strips[0].is_some();
+        let left_inputs_before = surface_local_inputs(&self.plan.left);
+        let mut left_parked = false;
         let Some((logical, device, plan, device_plan, zones)) =
             replan(&config.document.desktop, screen, scale)
         else {
@@ -832,6 +927,10 @@ impl DesktopFrame {
                                 "oh-shell desktop: {edge:?} pool growth failed; parked until the next replan"
                             );
                             self.lifecycle[index].on_allocation_failure();
+                            // A parked rail cannot redraw its pixels into
+                            // agreement with the plan: remember it for the
+                            // post-loop rail-hits verdict.
+                            left_parked |= park_blinds_rail(edge);
                         }
                         // Capacity already sufficient: a failed latch holds
                         // (ready() gates it) — only a growth can revive.
@@ -858,6 +957,20 @@ impl DesktopFrame {
                 }
             }
         }
+        // Retired left edge, moved rail input rects, or a rail parked by
+        // a failed pool growth: the old published layout no longer
+        // describes what a click hits. An unchanged, live, unparked
+        // left edge holds — no churn on a no-op reload.
+        let left_holds = rail_hits_hold_after_reload(
+            left_strip_before,
+            self.strips[0].is_some(),
+            &left_inputs_before,
+            &surface_local_inputs(&self.plan.left),
+            left_parked,
+        );
+        if !left_holds {
+            self.rail_layout = rail_hits_after(RailHitsEvent::Unmapped, self.rail_layout.take());
+        }
     }
 
     /// Unmaps every strip and drops the handles. Used when the profile is
@@ -871,68 +984,82 @@ impl DesktopFrame {
             }
             self.lifecycle[index] = StripLifecycle::new();
         }
-        self.rail_layout = None;
+        // No live rail surface, no routable hits.
+        self.rail_layout = rail_hits_after(RailHitsEvent::Unmapped, self.rail_layout.take());
     }
 
     /// Draws every ready strip: `paint_strip` (plus `paint_rail` on the
     /// rail) into the strip's pool, then damage + input region + commit.
+    /// The rail's hit-test layout publishes ONLY through
+    /// [`rail_hits_after`]: a committed left draw publishes what it
+    /// painted, any failed step of a left draw invalidates (fail-closed
+    /// — the input region may already carry the new plan), and every
+    /// other strip's outcome leaves the published value untouched.
     /// Returns whether anything was drawn.
     pub fn draw(&mut self, engine: &mut TextEngine, model: &BarModel, config: &BarConfig) -> bool {
         let paper = config.theme.bg;
         let mut drew = false;
         for index in 0..EDGES.len() {
             let edge = EDGES[index];
-            let Some(strip) = self.strips[index].as_mut() else {
-                continue;
-            };
-            if !self.lifecycle[index].ready() {
-                continue;
-            }
-            let device_strip = plan_edge(&self.device_plan, edge);
-            let (width, height) = (device_strip.buffer.width, device_strip.buffer.height);
-            let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
-                self.lifecycle[index].on_allocation_failure();
-                eprintln!("oh-shell desktop: cannot allocate the {edge:?} canvas");
-                continue;
-            };
-            if !frame::paint_strip(&mut pixmap, &self.device, device_strip, paper) {
-                continue;
-            }
-            if edge == Edge::Left {
-                self.rail_layout =
-                    Some(rail::paint_rail(&mut pixmap, engine, model, config, self.scale as f32));
-            }
-            let stride = (width * 4) as i32;
-            let (buffer, canvas) = match strip.pool.create_buffer(
-                width as i32,
-                height as i32,
-                stride,
-                wl_shm::Format::Argb8888,
-            ) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    // R4: park the strip — no endless dirty retries; the
-                    // next re-plan (with growth) revives it.
-                    self.lifecycle[index].on_allocation_failure();
-                    eprintln!("oh-shell desktop: cannot create {edge:?} buffer: {err}");
-                    continue;
+            let outcome = 'draw: {
+                let Some(strip) = self.strips[index].as_mut() else {
+                    break 'draw RailHitsEvent::Other;
+                };
+                if !self.lifecycle[index].ready() {
+                    break 'draw RailHitsEvent::Other;
                 }
+                let device_strip = plan_edge(&self.device_plan, edge);
+                let (width, height) = (device_strip.buffer.width, device_strip.buffer.height);
+                let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
+                    self.lifecycle[index].on_allocation_failure();
+                    eprintln!("oh-shell desktop: cannot allocate the {edge:?} canvas");
+                    break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                };
+                if !frame::paint_strip(&mut pixmap, &self.device, device_strip, paper) {
+                    break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                }
+                // The rail's layout is PAINTED here but PUBLISHED only on
+                // the commit below — never while the pixels are uncertain.
+                let painted_rail = (edge == Edge::Left).then(|| {
+                    rail::paint_rail(&mut pixmap, engine, model, config, self.scale as f32)
+                });
+                let stride = (width * 4) as i32;
+                let (buffer, canvas) = match strip.pool.create_buffer(
+                    width as i32,
+                    height as i32,
+                    stride,
+                    wl_shm::Format::Argb8888,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        // R4: park the strip — no endless dirty retries; the
+                        // next re-plan (with growth) revives it.
+                        self.lifecycle[index].on_allocation_failure();
+                        eprintln!("oh-shell desktop: cannot create {edge:?} buffer: {err}");
+                        break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                    }
+                };
+                render_rgba_to_bgra(pixmap.data(), canvas);
+                let surface = strip.layer.wl_surface();
+                surface.set_buffer_scale(self.scale as i32);
+                surface.damage_buffer(0, 0, width as i32, height as i32);
+                if let Some(region) = strip.region.as_ref() {
+                    surface.set_input_region(Some(region.wl_region()));
+                }
+                if let Err(err) = buffer.attach_to(surface) {
+                    self.lifecycle[index].on_allocation_failure();
+                    eprintln!("oh-shell desktop: cannot attach {edge:?} buffer: {err}");
+                    break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                }
+                strip.layer.commit();
+                self.lifecycle[index].drawn();
+                drew = true;
+                break 'draw match painted_rail {
+                    Some(layout) => RailHitsEvent::Committed(layout),
+                    None => RailHitsEvent::Other,
+                };
             };
-            render_rgba_to_bgra(pixmap.data(), canvas);
-            let surface = strip.layer.wl_surface();
-            surface.set_buffer_scale(self.scale as i32);
-            surface.damage_buffer(0, 0, width as i32, height as i32);
-            if let Some(region) = strip.region.as_ref() {
-                surface.set_input_region(Some(region.wl_region()));
-            }
-            if let Err(err) = buffer.attach_to(surface) {
-                self.lifecycle[index].on_allocation_failure();
-                eprintln!("oh-shell desktop: cannot attach {edge:?} buffer: {err}");
-                continue;
-            }
-            strip.layer.commit();
-            self.lifecycle[index].drawn();
-            drew = true;
+            self.rail_layout = rail_hits_after(outcome, self.rail_layout.take());
         }
         drew
     }
@@ -1087,6 +1214,78 @@ mod policy_tests {
         for zone in &zones[1..] {
             assert_eq!(*zone, -1, "frame strips reserve nothing");
         }
+    }
+
+    #[test]
+    fn rail_hits_publish_only_after_a_committed_left_draw() {
+        // F15 T4 verifier fix: the hit-test layout may only go live once
+        // the pixels carrying it are committed — a painted-but-uncommitted
+        // layout must never route.
+        let painted = RailLayout { width: 60.0, height: 1080.0, items: Vec::new() };
+        assert_eq!(
+            rail_hits_after(RailHitsEvent::Committed(painted.clone()), None),
+            Some(painted.clone()),
+            "a committed draw publishes what it painted"
+        );
+        // A failed draw invalidates what was published: the strip parked
+        // and the pixels are stale while the input region may already be
+        // the new plan — a stale layout must not route clicks.
+        let stale = Some(RailLayout { width: 60.0, height: 1080.0, items: Vec::new() });
+        assert_eq!(rail_hits_after(RailHitsEvent::DrawFailed, stale), None);
+    }
+
+    #[test]
+    fn rail_hits_invalidate_on_unmap_and_hold_without_new_evidence() {
+        let published = Some(RailLayout { width: 60.0, height: 1080.0, items: Vec::new() });
+        // Removed surface: a retired/hidden rail routes nothing.
+        assert_eq!(rail_hits_after(RailHitsEvent::Unmapped, published.clone()), None);
+        // Individual rail: another edge's draw (or a skipped strip) never
+        // touches the rail's published hits — and never invents one.
+        assert_eq!(rail_hits_after(RailHitsEvent::Other, published.clone()), published.clone());
+        assert_eq!(rail_hits_after(RailHitsEvent::Other, None), None);
+    }
+
+    #[test]
+    fn a_parked_rail_blinds_its_published_hits_even_with_identical_input_rects() {
+        // F15 T4 verifier fix: a scale-only reload whose pool growth
+        // failed leaves the logical plan — and so the input rects —
+        // untouched and the surface in place, yet parks the strip: its
+        // pixels froze while the shell's scale, the plan and the
+        // pending input region moved on. The published hits describe
+        // pixels the strip can no longer reconcile, so they must not
+        // route (fail-closed, exactly like a failed draw).
+        let rects = vec![(0, 0, 60, 1080)];
+        assert!(
+            !rail_hits_hold_after_reload(true, true, &rects, &rects, true),
+            "a parked rail must not keep routing its published hits"
+        );
+        assert!(
+            park_blinds_rail(Edge::Left),
+            "a growth failure on the rail's own edge is evidence against its hits"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_live_rail_keeps_its_published_hits() {
+        // PRESERVE: unchanged geometry (same input rects) on a live,
+        // unparked strip — a no-op reload must not churn the layout.
+        let rects = vec![(0, 0, 60, 1080)];
+        assert!(rail_hits_hold_after_reload(true, true, &rects, &rects, false));
+    }
+
+    #[test]
+    fn reload_hits_blind_only_on_real_rail_evidence() {
+        // TRIANGULATE: the pre-existing failure conditions still blind…
+        let before = vec![(0, 0, 60, 1080)];
+        let moved = vec![(0, 0, 80, 1080)];
+        assert!(!rail_hits_hold_after_reload(false, true, &before, &before, false), "retired rail");
+        assert!(!rail_hits_hold_after_reload(true, false, &before, &before, false), "recreated rail");
+        assert!(!rail_hits_hold_after_reload(true, true, &before, &moved, false), "moved rail rects");
+        assert!(!rail_hits_hold_after_reload(true, true, &before, &moved, true), "moved and parked");
+        // …and another edge's parked strip never blinds the rail's hits.
+        assert!(!park_blinds_rail(Edge::Top));
+        assert!(!park_blinds_rail(Edge::Right));
+        assert!(!park_blinds_rail(Edge::Bottom));
     }
 
     #[test]

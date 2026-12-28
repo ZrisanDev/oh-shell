@@ -165,14 +165,17 @@ fn sans_spec(config: &BarConfig, size: f32) -> TextSpec<'_> {
 
 // --- hit-test model ------------------------------------------------------
 
-/// What a click on a rail item means. T4 routes these to the same actions
-/// the horizontal bar routes (workspace focus, SNI activate, notification
-/// center, audio panel); the reserved targets stay no-ops until their
-/// desktop panels land: `Dashboard`/`Media`/`Clock` for T6, `Status` and
-/// `Session` for T7, `Layout` once compositor layout state exists. A
+/// What a click on a rail item means. T4 routes the actionable ones to
+/// the horizontal bar's real actions: workspace focus (real workspaces
+/// by stable id), SNI activate, mute toggles, and a PAUSE on the exact
+/// player the drawn column rendered — resume belongs to T6's dashboard
+/// media tab. The reserved targets stay no-ops until their desktop
+/// panels land: `Dashboard`/`Clock` for T6, `Status`,
+/// `Session` and `Notifications` (a desktop surface, not the bar's
+/// center) for T7, `Layout` once compositor layout state exists. A
 /// workspace index beyond the model's length (a padded placeholder slot
 /// from `desktop.rail.min_workspaces`) means "focus that workspace
-/// number" — compositors create it on demand; T4 decides.
+/// number" — via the serialized output pairing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RailTarget {
     /// Focus the workspace at this index of `BarModel::workspaces` (or,
@@ -180,9 +183,18 @@ pub enum RailTarget {
     Workspace { index: usize },
     /// The stacked clock block (reserved; T6 decides the desktop action).
     Clock,
-    /// The now-playing note + rotated title (reserved; T6's dashboard
-    /// media tab).
-    Media,
+    /// The now-playing note + rotated title. The payload is the exact
+    /// playing player the drawn column rendered — a press commands THAT
+    /// player, never a retargeted one (the audio panel's never-retarget
+    /// rule; a dead player is rejected by the backend's owner check).
+    /// PAUSE-ONLY: the press stops playback (CanPause); resume lands
+    /// with T6's dashboard media tab.
+    Media {
+        identity: String,
+        owner: String,
+        status: PlaybackStatus,
+        can_pause: bool,
+    },
     /// Toggle the notification center (the horizontal bell's action).
     Notifications,
     /// Open the shared audio panel for this device.
@@ -425,15 +437,20 @@ impl RailState {
     }
 }
 
-/// The first playing track's title — the media module's real data.
-fn playing_title(model: &BarModel) -> Option<&str> {
+/// The first PLAYING player with a title — the media module's real data
+/// and the identity a media press must command (the drawn pixels' owner).
+fn playing_player(model: &BarModel) -> Option<&crate::media::PlayerState> {
     model
         .media
         .iter()
         .find(|player| {
             player.status == PlaybackStatus::Playing && !player.track.title.is_empty()
         })
-        .map(|player| player.track.title.as_str())
+}
+
+/// The first playing track's title — the media module's real data.
+fn playing_title(model: &BarModel) -> Option<&str> {
+    playing_player(model).map(|player| player.track.title.as_str())
 }
 
 /// One configuration of the rail: every group's content at its own y
@@ -746,7 +763,20 @@ fn media(
         (NOTE, None)
     };
     let rect = (cx_in(rail_w, TITLE_W), 0.0, TITLE_W, column_h);
-    let item = RailItem { rect, group, module: module.to_string(), target: RailTarget::Media };
+    // The hit captures the drawn player: a press commands THAT player,
+    // never whatever happens to play when the click lands.
+    let player = playing_player(model);
+    let item = RailItem {
+        rect,
+        group,
+        module: module.to_string(),
+        target: RailTarget::Media {
+            identity: player.map_or(String::new(), |p| p.identity.clone()),
+            owner: player.map_or(String::new(), |p| p.owner.clone()),
+            status: player.map_or(PlaybackStatus::default(), |p| p.status),
+            can_pause: player.is_some_and(|p| p.can_pause),
+        },
+    };
     plan.push_module(
         rail_w,
         group,
@@ -1639,6 +1669,30 @@ mod tests {
             assert_eq!(clock_y - top, bell_y - (clock_y + 102.0), "equal gaps at {height}");
             assert!(clock_y - top >= 0.0, "non-negative gap at {height}");
         }
+    }
+
+    #[test]
+    fn the_media_hit_captures_the_drawn_player() {
+        // F15 T4: a media press must command the EXACT player the drawn
+        // column rendered — identity and owner captured at layout time,
+        // capability-gated (the panel's never-retarget rule). The routing
+        // unit maps this payload to one backend command, verbatim.
+        let layout = layout_rail(&config(), &full_model(), 1080.0);
+        assert_eq!(
+            item(&layout, "media", 0).target,
+            RailTarget::Media {
+                identity: "mpd".into(),
+                owner: ":1.2".into(),
+                status: PlaybackStatus::Playing,
+                can_pause: true,
+            }
+        );
+        // Nothing playing: no media item at all, so nothing to route —
+        // a paused player draws nothing and must not capture either.
+        let mut paused = full_model();
+        paused.media[0].status = PlaybackStatus::Paused;
+        let layout = layout_rail(&config(), &paused, 1080.0);
+        assert!(layout.items.iter().all(|item| item.module != "media"));
     }
 
     #[test]

@@ -362,10 +362,22 @@ removal, and resolution changes (reported by the first configure) re-plan
 and repaint live. Each strip exposes its planned input area as a
 surface-local Wayland input region, so the transparent shadow and corner
 margins never intercept the pointer; idle memory stays at the four thin
-strip pools, never a full-screen canvas. Pointer routing, the panels the
-slots open (T6/T7) and the launcher (T8) land in later F15 tasks; until
-then the desktop renders but nothing is interactive. With the table
-omitted the horizontal bar behaves exactly as before.
+strip pools, never a full-screen canvas.
+
+The rail is interactive: a left press acts like the bar's chips.
+Workspace slots focus that workspace of the rail's own output — real
+workspaces by their stable niri id (one positional-free command), a
+padded placeholder slot via the output-paired number commands — tray
+icons activate their SNI item, the speaker and mic toggle mute when the
+device is actionable, and the now-playing column pauses the exact
+player it rendered, never a retargeted one (resume lands with the T6
+dashboard's media tab). The panel-opening slots stay reserved until
+their desktop surfaces land (clock/dashboard T6, status, session and
+notifications T7, layout once compositor layout state exists), and the
+rail's modules count like bar slots for backend startup: an audio or
+media module composed only by an enabled rail still spawns its backend.
+The launcher (T8) lands later. With the table omitted the horizontal
+bar behaves exactly as before.
 
 ### What the chips show
 

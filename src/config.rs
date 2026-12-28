@@ -563,16 +563,35 @@ impl Document {
         EvalContext::from_document(self)
     }
 
-    /// Whether any slot actually composes a module of `kind`.
+    /// Whether any slot actually composes a module of `kind` — or, while
+    /// the desktop profile is enabled, any rail group.
     ///
     /// Usage is the contract, not declarations (F10 S5): a declared but
-    /// never-slotted module must not spawn backend work, so the audio
-    /// backend exists exactly while some slot shows the indicators.
+    /// never-composed module must not spawn backend work, so the audio
+    /// backend exists exactly while some slot shows the indicators. F15
+    /// T4: the rail composes modules too (`desktop.rail.group` entries
+    /// reference declared ids), so an enabled profile's rail counts like
+    /// a slot — a rail-only speaker still speaks for a live backend. A
+    /// disabled profile ignores its rail entirely: nothing renders from
+    /// it, and the horizontal path stays byte-identical.
     pub fn uses_kind(&self, kind: ModuleKind) -> bool {
         self.slots
             .iter()
             .flat_map(|slot| slot.modules.iter())
             .any(|id| self.modules.get(id).is_some_and(|decl| decl.kind == kind))
+            || self.rail_uses_kind(kind)
+    }
+
+    /// Whether the enabled desktop rail composes a module of `kind`.
+    fn rail_uses_kind(&self, kind: ModuleKind) -> bool {
+        self.desktop.enabled
+            && self
+                .desktop
+                .rail
+                .groups
+                .iter()
+                .flat_map(|group| group.modules.iter())
+                .any(|id| self.modules.get(id).is_some_and(|decl| decl.kind == kind))
     }
 }
 
@@ -1865,6 +1884,32 @@ enabled = true
         );
         assert!(slotted.uses_kind(ModuleKind::Audio));
         assert!(!slotted.uses_kind(ModuleKind::Tray));
+    }
+
+    #[test]
+    fn uses_kind_counts_enabled_rail_modules() {
+        // F15 T4: a rail-only composition needs its backends exactly like
+        // a slotted one — the rail's speaker/mic/note draw real state.
+        let doc = parse_ok(
+            "[module.audio]\ntype = \"audio\"\n\n[desktop]\nenabled = true\n\n\
+             [[desktop.rail.group]]\nname = \"system\"\nmodules = [\"audio\"]\n",
+        );
+        assert!(doc.uses_kind(ModuleKind::Audio), "an enabled rail group counts");
+        assert!(!doc.uses_kind(ModuleKind::Tray), "uncomposed kinds stay false");
+    }
+
+    #[test]
+    fn uses_kind_ignores_rail_groups_while_the_desktop_is_disabled() {
+        // The horizontal path is preserved: a disabled profile's rail
+        // renders nothing, so it spawns nothing — even when the same
+        // composition would count under `enabled = true`.
+        let doc = parse_ok(
+            "[module.clock]\ntype = \"clock\"\n[module.audio]\ntype = \"audio\"\n\n\
+             [[slot]]\nmodules = [\"clock\"]\n\n[desktop]\n\n\
+             [[desktop.rail.group]]\nname = \"system\"\nmodules = [\"audio\"]\n",
+        );
+        assert!(!doc.uses_kind(ModuleKind::Audio), "disabled rail spawns nothing");
+        assert!(doc.uses_kind(ModuleKind::Clock), "slots keep deciding alone");
     }
 
     #[test]
