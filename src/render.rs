@@ -25,6 +25,10 @@ use crate::settings::SettingsState;
 use crate::theme::{self, Rgba, Theme, ThemeError};
 use crate::themes;
 
+/// F15 T3: the configurable vertical rail (the reference bar) — sections,
+/// hits and the stacked clock, drawn with this module's text/icon machinery.
+pub mod rail;
+
 /// Geometry copied from the quickshell shell.qml (logical pixels).
 pub const BAR_HEIGHT: u32 = 40;
 const TEXT_SIZE: f32 = 12.0;
