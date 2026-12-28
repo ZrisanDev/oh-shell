@@ -379,6 +379,27 @@ media module composed only by an enabled rail still spawns its backend.
 The launcher (T8) lands later. With the table omitted the horizontal
 bar behaves exactly as before.
 
+The dashboard drawer (F15 T6) draws the reference's tabbed page inside
+its top-edge hole: a three-tab header — Dashboard · Media · Performance,
+with the active tab's accent underline — and the pinned card grid under
+it. Real shell state drives what exists: the stacked clock and
+Monday-first month calendar (today on its accent disc) come from the
+bar's own clock module strings, and the media card and media tab bind to
+the exact player the bar's media panel would show — title, album,
+artists, a progress ring and slider from the track's position/length,
+the player chip, and a transport that **completes the rail's
+pause-only rule**: a rail press only pauses, while a dashboard press
+resumes a paused player (CanPlay) and pauses a playing one (CanPause),
+never retargeting. What the shell doesn't track yet degrades the way the
+reference itself does: the weather card shows the UNSET look, the user
+card and performance gauges show the no-data dash, resource tracks draw
+without fills, and artwork uses the reference's folder-music fallback
+until the art hand-off lands. Pages paint strictly inside the planned
+drawer spans — a mid-animation reveal clips at the shown box — and the
+click APIs (`DashLayout::hit_at`, `transport_press`) are exposed for the
+routing slice, which also owns per-tab drawer heights, tab memory and
+the rail's dashboard button.
+
 ### What the chips show
 
 - **workspaces** — one chip per workspace; the focused one accented, a

@@ -29,6 +29,11 @@ use crate::themes;
 /// hits and the stacked clock, drawn with this module's text/icon machinery.
 pub mod rail;
 
+/// F15 T6: the tabbed dashboard drawer (the reference dashboard) — header
+/// tabs, the Dashboard/Media/Performance pages and the press APIs, drawn
+/// with this module's text/icon machinery inside the T5 drawer hole.
+pub mod dashboard;
+
 /// Geometry copied from the quickshell shell.qml (logical pixels).
 pub const BAR_HEIGHT: u32 = 40;
 const TEXT_SIZE: f32 = 12.0;
