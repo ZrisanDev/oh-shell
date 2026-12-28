@@ -2037,11 +2037,18 @@ const PANEL_SWATCH_COLUMNS: usize = 2;
 const PANEL_SWATCH_GAP: f32 = 8.0;
 const PANEL_SWATCH_HEIGHT: f32 = 36.0;
 const PANEL_SWATCH_RADIUS: f32 = 8.0;
-const PANEL_SLIDER_HEIGHT: f32 = 32.0;
-const PANEL_SLIDER_GAP: f32 = 4.0;
-const PANEL_SLIDER_TRACK_Y: f32 = 22.0;
+const PANEL_SLIDER_HEIGHT: f32 = 24.0;
+const PANEL_SLIDER_GAP: f32 = 0.0;
+const PANEL_SLIDER_TRACK_Y: f32 = 16.0;
 const PANEL_SLIDER_TRACK_H: f32 = 4.0;
 const PANEL_SLIDER_THUMB_R: f32 = 7.0;
+
+/// Dedicated compact panel text metrics (T2 verifier fix): panel rows are
+/// tighter than the bar's, so the theme's line_height — user-scalable to
+/// 24 for banner typography — must not resize panel labels. With a 14px
+/// line box the 12px label/value ink ends above the track groove at
+/// y+16 in every slider row, at every theme setting.
+const SETTINGS_TEXT_LINE: f32 = 14.0;
 const PANEL_TOGGLE_HEIGHT: f32 = 30.0;
 const PANEL_TOGGLE_GAP: f32 = 6.0;
 const PANEL_SWITCH_W: f32 = 40.0;
@@ -2054,20 +2061,31 @@ pub const SLIDER_COUNT: usize = SliderControl::ALL.len();
 pub const TOGGLE_COUNT: usize = ToggleControl::ALL.len();
 
 /// One slider of the "Apariencia" section: where it writes and its range.
+///
+/// F14 T2 adds the shape (pill radius), spacing (chip gap) and typography
+/// (line height) controls alongside the v1 four: they write the same
+/// `[tokens]` keys the theme reads, so a drag repaints the real bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderControl {
     BarHeight,
     TrayIconSize,
     FontSize,
+    PillRadius,
+    ChipGap,
+    LineHeight,
     BarGap,
 }
 
 impl SliderControl {
-    /// Display order (S6: bar height, tray icon, font size, gap).
-    pub const ALL: [SliderControl; 4] = [
+    /// Display order: bar height, tray icon, typography (size + line
+    /// height), shape (pill radius) and spacing (chip gap, bar gap).
+    pub const ALL: [SliderControl; 7] = [
         SliderControl::BarHeight,
         SliderControl::TrayIconSize,
         SliderControl::FontSize,
+        SliderControl::LineHeight,
+        SliderControl::PillRadius,
+        SliderControl::ChipGap,
         SliderControl::BarGap,
     ];
 
@@ -2076,6 +2094,9 @@ impl SliderControl {
             SliderControl::BarHeight => "Altura de la barra",
             SliderControl::TrayIconSize => "Ícono del tray",
             SliderControl::FontSize => "Tamaño de fuente",
+            SliderControl::LineHeight => "Altura de línea",
+            SliderControl::PillRadius => "Redondeo de islas",
+            SliderControl::ChipGap => "Espacio entre chips",
             SliderControl::BarGap => "Separación",
         }
     }
@@ -2085,7 +2106,10 @@ impl SliderControl {
         match self {
             SliderControl::BarHeight | SliderControl::BarGap => "bar",
             SliderControl::TrayIconSize => "module.tray",
-            SliderControl::FontSize => "tokens",
+            SliderControl::FontSize
+            | SliderControl::PillRadius
+            | SliderControl::ChipGap
+            | SliderControl::LineHeight => "tokens",
         }
     }
 
@@ -2095,16 +2119,24 @@ impl SliderControl {
             SliderControl::BarHeight => "height",
             SliderControl::TrayIconSize => "icon_size",
             SliderControl::FontSize => "font_size",
+            SliderControl::PillRadius => "pill_radius",
+            SliderControl::ChipGap => "chip_gap",
+            SliderControl::LineHeight => "line_height",
             SliderControl::BarGap => "gap",
         }
     }
 
-    /// Inclusive range of the slider (S6).
+    /// Inclusive range of the slider (S6 + F14 T2).
     pub fn range(self) -> (f32, f32) {
         match self {
             SliderControl::BarHeight => (32.0, 64.0),
             SliderControl::TrayIconSize => (12.0, 28.0),
             SliderControl::FontSize => (10.0, 16.0),
+            // Line box ≥ the 10px minimum font: readable at both ends.
+            SliderControl::LineHeight => (10.0, 24.0),
+            // 0 = square islands; 15 = the full-height pill default.
+            SliderControl::PillRadius => (0.0, 15.0),
+            SliderControl::ChipGap => (0.0, 12.0),
             SliderControl::BarGap => (4.0, 20.0),
         }
     }
@@ -2115,6 +2147,9 @@ impl SliderControl {
             SliderControl::BarHeight => state.bar_height as f32,
             SliderControl::TrayIconSize => state.tray_icon_size as f32,
             SliderControl::FontSize => state.font_size as f32,
+            SliderControl::PillRadius => state.pill_radius as f32,
+            SliderControl::ChipGap => state.chip_gap as f32,
+            SliderControl::LineHeight => state.line_height as f32,
             SliderControl::BarGap => state.bar_gap as f32,
         }
     }
@@ -2127,6 +2162,9 @@ impl SliderControl {
             SliderControl::BarHeight => state.bar_height = value,
             SliderControl::TrayIconSize => state.tray_icon_size = value,
             SliderControl::FontSize => state.font_size = value,
+            SliderControl::PillRadius => state.pill_radius = value,
+            SliderControl::ChipGap => state.chip_gap = value,
+            SliderControl::LineHeight => state.line_height = value,
             SliderControl::BarGap => state.bar_gap = value,
         }
     }
@@ -3047,7 +3085,8 @@ pub fn layout_settings_panel(bounds: (f32, f32), output_bars: &[(String, bool)])
         + swatch_rows.saturating_sub(1) as f32 * PANEL_SWATCH_GAP
         + PANEL_SECTION_GAP;
 
-    // "Apariencia": four labeled sliders.
+    // "Apariencia": labeled sliders (bar/tray geometry, typography and
+    // the F14 T2 shape/spacing controls).
     headers.push(((left, y), "Apariencia"));
     y += PANEL_HEADER_HEIGHT + PANEL_HEADER_GAP;
     for (index, control) in SliderControl::ALL.into_iter().enumerate() {
@@ -3059,12 +3098,10 @@ pub fn layout_settings_panel(bounds: (f32, f32), output_bars: &[(String, bool)])
         );
         sliders.push(SliderRow {
             rect: (left, y, content_w, PANEL_SLIDER_HEIGHT),
-            hit: (
-                left,
-                track.1 - PANEL_SLIDER_THUMB_R - 3.0,
-                content_w,
-                PANEL_SLIDER_TRACK_H + (PANEL_SLIDER_THUMB_R + 3.0) * 2.0,
-            ),
+            // Row-bound grab: the band is exactly the row, so a click in
+            // any row (label included) starts only THAT row's slider —
+            // never the preceding row's.
+            hit: (left, y, content_w, PANEL_SLIDER_HEIGHT),
             track,
             control,
         });
@@ -3195,7 +3232,10 @@ pub fn draw_settings_panel(
         rgba(theme.bg),
     );
 
-    let spec = TextSpec::from_theme(theme);
+    // Dedicated compact metrics (see SETTINGS_TEXT_LINE): panel label
+    // and value ink stays clear of the slider tracks at any theme
+    // line_height.
+    let spec = TextSpec { line_height: SETTINGS_TEXT_LINE, ..TextSpec::from_theme(theme) };
     // Close affordance: a hover circle with an X.
     let (close_x, close_y, close_w, close_h) = layout.close;
     fill_circle(
@@ -5453,11 +5493,321 @@ mod tests {
             let mid = ((min + max) / 2.0).round();
             assert_eq!(layout.slider_value_at(index, tx + tw / 2.0), Some(mid));
 
-            // The thumb band starts a drag; well above it does not.
+            // Row-bound grab: the row's own area (label included)
+            // starts its drag; the row ABOVE's band never does. Exact
+            // edge ownership is asserted in the T2 layout test.
             assert_eq!(layout.slider_at(tx + tw / 2.0, ty + 2.0), Some(index));
-            assert_eq!(layout.slider_at(tx + tw / 2.0, ty - 13.0), None);
+            assert_eq!(layout.slider_at(tx + tw / 2.0, row.rect.1 + 1.0), Some(index));
         }
         assert_eq!(layout.slider_value_at(layout.sliders.len(), 10.0), None);
+    }
+
+    // -- F14 T2: shape, spacing and typography sliders ---------------------
+
+    #[test]
+    fn t2_slider_controls_carry_shape_spacing_and_typography() {
+        assert_eq!(SliderControl::ALL.len(), 7, "four v1 sliders + the T2 trio");
+        let trio = [
+            (SliderControl::PillRadius, "pill_radius", "Redondeo de islas", 15.0),
+            (SliderControl::ChipGap, "chip_gap", "Espacio entre chips", 4.0),
+            (SliderControl::LineHeight, "line_height", "Altura de línea", 16.0),
+        ];
+        for (control, key, label, default) in trio {
+            assert_eq!(control.table(), "tokens", "{key} lives in [tokens]");
+            assert_eq!(control.key(), key);
+            // Spanish labels, same convention as the v1 controls.
+            assert_eq!(control.label(), label);
+            let (min, max) = control.range();
+            assert!(
+                min <= default && default <= max,
+                "{key} default {default} outside the slider range ({min}, {max})",
+            );
+            // value/set round trip through the read view.
+            let mut state = SettingsState::default();
+            assert_eq!(control.value(&state), default, "{key} default reads through");
+            control.set(&mut state, min);
+            assert_eq!(control.value(&state), min);
+            control.set(&mut state, max + 99.0);
+            assert_eq!(control.value(&state), max, "{key} clamps to the range");
+        }
+    }
+
+    #[test]
+    fn t2_panel_layouts_seven_sliders_without_overlap() {
+        let layout = panel_layout();
+        assert_eq!(layout.sliders.len(), 7);
+        let panel = layout.rect();
+        // Every slider (row, hit band, track) stays inside the panel: no
+        // clipped rows from the grown content.
+        let inside = |r: Rect| {
+            r.0 >= panel.0
+                && r.1 >= panel.1
+                && r.0 + r.2 <= panel.0 + panel.2
+                && r.1 + r.3 <= panel.1 + panel.3
+        };
+        for row in &layout.sliders {
+            assert!(inside(row.rect), "row outside panel: {:?}", row.rect);
+            assert!(inside(row.hit), "hit band outside panel: {:?}", row.hit);
+            assert!(inside(row.track), "track outside panel: {:?}", row.track);
+        }
+        // Hit bands never overlap each other.
+        for (i, a) in layout.sliders.iter().enumerate() {
+            for b in &layout.sliders[i + 1..] {
+                let disjoint = a.hit.1 + a.hit.3 <= b.hit.1 || b.hit.1 + b.hit.3 <= a.hit.1;
+                assert!(disjoint, "overlapping hit bands: {:?} vs {:?}", a.hit, b.hit);
+            }
+        }
+        // Row-bound hit geometry: each band is EXACTLY its own row, so a
+        // click in a row's label area can never activate the preceding
+        // slider's drag.
+        for row in &layout.sliders {
+            assert_eq!(row.hit, row.rect, "band must be row-bound: {:?}", row.control);
+        }
+        // Exact row boundaries: the top edge is inclusive, the bottom
+        // edge is exclusive and owned by the NEXT row; rows are packed
+        // with no gaps.
+        for (index, row) in layout.sliders.iter().enumerate() {
+            let cx = row.rect.0 + row.rect.2 / 2.0;
+            assert_eq!(layout.slider_at(cx, row.rect.1), Some(index), "top edge");
+            assert_eq!(
+                layout.slider_at(cx, row.rect.1 + row.rect.3 - 0.5),
+                Some(index),
+                "own bottom pixel",
+            );
+            if index + 1 < layout.sliders.len() {
+                let next = &layout.sliders[index + 1];
+                assert_eq!(row.rect.1 + row.rect.3, next.rect.1, "rows packed without gaps");
+                // Three pixels below the shared edge: only the NEXT row.
+                assert_eq!(layout.slider_at(cx, next.rect.1 + 3.0), Some(index + 1));
+            }
+        }
+        // Outside the packed section no slider starts: above row 0 (the
+        // section header area) and below the last row.
+        let first = layout.sliders.first().expect("sliders");
+        assert_eq!(
+            layout.slider_at(first.rect.0 + 1.0, first.rect.1 - 1.0),
+            None,
+            "above the section no drag starts",
+        );
+        let last = layout.sliders.last().expect("sliders");
+        assert_eq!(
+            layout.slider_at(last.rect.0 + 1.0, last.rect.1 + last.rect.3),
+            None,
+            "below the section no drag starts",
+        );
+        // Sliders never reach the toggles section.
+        for slider in &layout.sliders {
+            for toggle in &layout.toggles {
+                let disjoint =
+                    slider.hit.1 + slider.hit.3 <= toggle.rect.1 || toggle.rect.1 + toggle.rect.3 <= slider.hit.1;
+                assert!(disjoint, "slider band {:?} overlaps toggle {:?}", slider.hit, toggle.rect);
+            }
+        }
+        // The compact 7-row section fits the PREVIOUS height budget: the
+        // panel stays at its pre-T2 552px, so no screen regresses.
+        assert_eq!(SETTINGS_PANEL_HEIGHT, 552.0);
+        assert_eq!(layout.size.1, settings_panel_height(0));
+        assert_eq!(settings_surface_height(0), BAR_HEIGHT + 552);
+    }
+
+    #[test]
+    fn t2_settings_labels_stay_clear_of_tracks_even_at_max_line() {
+        // Dedicated compact panel metrics: the theme's line_height (user
+        // scalable to 24 for banners) must not push slider label ink into
+        // the 4px track groove at y+16. The value text shares the same
+        // spec and top (digits have no descenders), so label clearance
+        // proves value clearance.
+        let mut engine = TextEngine::new();
+        let tall = themed("line_height", "24");
+        let layout = panel_layout();
+        let model = SettingsModel {
+            state: SettingsState::default(),
+            selected_theme: Some(0),
+            hover_swatch: None,
+            output_bars: vec![],
+        };
+        let mut pixmap = Pixmap::new(1440, settings_surface_height(0)).expect("pixmap");
+        draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &tall.theme, 1.0);
+        let fg = rgba(tall.theme.fg);
+
+        // Decoupling proof: theme line_height must not move PANEL label
+        // ink at all. Render three panels with line_height 8/16/24 and
+        // require pixel-identical label zones (left 60px of every slider
+        // row; the track/thumb pixels there are theme-independent).
+        let mut panels = Vec::new();
+        for line in ["8", "16", "24"] {
+            let theme = themed("line_height", line).theme;
+            let mut pixmap = Pixmap::new(1440, settings_surface_height(0)).expect("pixmap");
+            draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
+            panels.push(pixmap);
+        }
+        for row in &layout.sliders {
+            let (rx, ry, _rw, _rh) = row.rect;
+            for y in (ry as u32)..((ry + PANEL_SLIDER_HEIGHT) as u32) {
+                for x in (rx as u32)..((rx + 60.0) as u32) {
+                    let a = panels[0].pixel(x, y).expect("pixel");
+                    for panel in &panels[1..] {
+                        let b = panel.pixel(x, y).expect("pixel");
+                        assert_eq!(
+                            [a.red(), a.green(), a.blue(), a.alpha()],
+                            [b.red(), b.green(), b.blue(), b.alpha()],
+                            "panel label ink of {:?} moves with theme line_height at {},{}",
+                            row.control,
+                            x,
+                            y,
+                        );
+                    }
+                }
+            }
+        }
+
+        for row in &layout.sliders {
+            let (ty, _tw, _th) = (row.track.1, row.track.2, row.track.3);
+            let rx = row.rect.0;
+            // The groove band itself: no label ink may enter it (thumbs
+            // sit at ≥ 82px for the default values, clear of the 60px
+            // label zone).
+            for y in (ty as u32)..((ty + PANEL_SLIDER_TRACK_H) as u32) {
+                for x in (rx as u32)..((rx + 60.0) as u32) {
+                    let px = pixmap.pixel(x, y).expect("pixel");
+                    assert_ne!(
+                        [px.red(), px.green(), px.blue()],
+                        [fg[0], fg[1], fg[2]],
+                        "label ink in the track groove of {:?} at {},{}",
+                        row.control,
+                        x,
+                        y,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t2_panel_fits_a_720px_screen_with_outputs() {
+        // Headless regression (verifier advisory): strip + panel + the
+        // "Monitores" section must stay inside a 720px screen for 0, 1
+        // and 2 outputs — checking the ACTUAL last hit bands, not the
+        // height constants.
+        for outputs in 0..=2usize {
+            let bars: Vec<(String, bool)> =
+                (0..outputs).map(|i| (format!("OUT-{i}"), true)).collect();
+            let layout = layout_settings_panel((1280.0, 720.0), &bars);
+            let panel_bottom = layout.origin.1 + layout.size.1;
+            assert!(
+                panel_bottom <= 720.0,
+                "{outputs} outputs: panel bottom {panel_bottom} exceeds 720",
+            );
+            assert_eq!(panel_bottom, settings_surface_height(outputs) as f32);
+            // The actual last interactive hit region of each section.
+            let last_slider = layout.sliders.last().expect("sliders");
+            assert!(
+                last_slider.hit.1 + last_slider.hit.3 <= 720.0,
+                "{outputs} outputs: last slider band {:?} exceeds 720",
+                last_slider.hit,
+            );
+            for row in &layout.toggles {
+                assert!(row.rect.1 + row.rect.3 <= 720.0, "{outputs} toggles exceed 720");
+            }
+            if let Some(row) = layout.output_rows.last() {
+                assert!(
+                    row.rect.1 + row.rect.3 <= 720.0,
+                    "{outputs} outputs: last monitor toggle exceeds 720",
+                );
+            }
+        }
+    }
+
+    /// The embedded default config with one `[tokens]` line overridden:
+    /// a full document (slots and modules included) so islands actually
+    /// lay out and draw.
+    fn themed(token: &str, value: &str) -> BarConfig {
+        let source = crate::theme::DEFAULT_CONFIG
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with(&format!("{token} =")) {
+                    format!("{token} = {value}")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let document = crate::config::Document::parse(&source).expect("token config parses");
+        BarConfig::new(document).expect("token config resolves")
+    }
+
+    #[test]
+    fn t2_pill_radius_changes_drawn_corners() {
+        let mut engine = TextEngine::new();
+        let round = themed("pill_radius", "15");
+        let square = themed("pill_radius", "0");
+        let mut a = Pixmap::new(400, 40).expect("pixmap");
+        let mut b = Pixmap::new(400, 40).expect("pixmap");
+        let la = draw_bar(&mut a, &mut engine, &test_model(), &round, 1.0);
+        draw_bar(&mut b, &mut engine, &test_model(), &square, 1.0);
+        // The first island's top-left corner: fully rounded leaves it
+        // transparent, radius 0 fills it.
+        let corner = (la.ws_pill.0 as u32 + 1, la.ws_pill.1 as u32 + 1);
+        let pa = a.pixel(corner.0, corner.1).expect("pixel");
+        let pb = b.pixel(corner.0, corner.1).expect("pixel");
+        assert_eq!(pa.alpha(), 0, "radius 15 leaves the corner transparent");
+        assert!(pb.alpha() > 0, "radius 0 fills the corner");
+    }
+
+    #[test]
+    fn t2_chip_gap_spreads_the_workspace_chips() {
+        let mut engine = TextEngine::new();
+        let tight = themed("chip_gap", "4");
+        let wide = themed("chip_gap", "12");
+        let mut a = Pixmap::new(400, 40).expect("pixmap");
+        let mut b = Pixmap::new(400, 40).expect("pixmap");
+        let la = draw_bar(&mut a, &mut engine, &test_model(), &tight, 1.0);
+        let lb = draw_bar(&mut b, &mut engine, &test_model(), &wide, 1.0);
+        // Two chips + one extra 8px of gap widen the island and shift the
+        // second chip: real layout, not just a stored number.
+        assert!(lb.ws_pill.2 > la.ws_pill.2, "wider gap widens the pill");
+        let theme = &tight.theme;
+        let chip1 = (la.ws_pill.0 + theme.island.ws_padding) as u32 + 2;
+        let chip_y = (la.ws_pill.1 + (theme.island.height - theme.chip.height) / 2.0) as u32 + 6;
+        let accent = rgba(tight.theme.accent);
+        let focused = |pixmap: &Pixmap| {
+            pixmap.pixel(chip1, chip_y).map(|p| [p.red(), p.green(), p.blue()]) == Some([accent[0], accent[1], accent[2]])
+        };
+        assert!(focused(&a), "chip 1 accent on the tight layout");
+        // With a 12px gap the sampled point still belongs to chip 1 (the
+        // chip itself never moves), proving the GAP moved chip 2 only.
+        assert!(focused(&b), "chip 1 stays put when the gap grows");
+    }
+
+    #[test]
+    fn t2_line_height_retypesets_wrapped_text() {
+        let mut engine = TextEngine::new();
+        let normal = themed("line_height", "16");
+        let tall = themed("line_height", "24");
+        assert_eq!(
+            TextSpec::from_theme(&normal.theme).size,
+            TextSpec::from_theme(&tall.theme).size,
+            "font_size held constant",
+        );
+        // Multi-line text is where the line box is user-visible: the
+        // notification banner's wrapped summary/body use line_height as
+        // the line pitch (banner height grows with it).
+        let note = notification("cron scheduled", "dialog-information");
+        let mut a = Pixmap::new(400, 160).expect("pixmap");
+        let mut b = Pixmap::new(400, 160).expect("pixmap");
+        let la = draw_banner(&mut a, &mut engine, &note, &normal.theme, 1.0);
+        let lb = draw_banner(&mut b, &mut engine, &note, &tall.theme, 1.0);
+        assert!(lb.height > la.height, "taller line pitch grows the banner");
+        let mut differing = 0;
+        for y in 0..160 {
+            for x in 0..400 {
+                if a.pixel(x, y) != b.pixel(x, y) {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 0, "line_height must change the drawn text block");
     }
 
     #[test]

@@ -3,16 +3,17 @@
 //! Two halves:
 //!
 //! - [`settings_from_document`] is the typed read view the panel renders: the
-//!   exact v1 controls (two toggles, four sliders) with the same defaults the
-//!   config model uses when a key is absent.
+//!   toggles and sliders (four v1 sliders plus the F14 T2 shape/spacing/
+//!   typography trio) with the same defaults the config model uses when a
+//!   key is absent.
 //! - [`set_bool`], [`set_number`] and [`apply_theme`] are round-trip edits over
 //!   the RAW TOML text using `toml_edit`: only the edited values change, so
 //!   every comment and every other formatting detail survives (S2 never
 //!   rewrites the file wholesale). The panel writes the file and the existing
 //!   live-reload (F3) applies it.
 //!
-//! The op surface is deliberately narrow: only the v1 controls are accepted, so
-//! a buggy UI cannot rewrite arbitrary config keys.
+//! The op surface is deliberately narrow: only the panel controls are
+//! accepted, so a buggy UI cannot rewrite arbitrary config keys.
 
 use std::fmt;
 
@@ -25,8 +26,14 @@ pub const DEFAULT_TRAY_MENU: bool = true;
 pub const DEFAULT_TRAY_ICON_SIZE: f64 = 18.0;
 /// `[tokens] font_size` default, matching the embedded default config.
 pub const DEFAULT_FONT_SIZE: f64 = 12.0;
+/// `[tokens] pill_radius` default (F14 T2): the island pill's corner radius.
+pub const DEFAULT_PILL_RADIUS: f64 = 15.0;
+/// `[tokens] chip_gap` default (F14 T2): spacing between workspace chips.
+pub const DEFAULT_CHIP_GAP: f64 = 4.0;
+/// `[tokens] line_height` default (F14 T2): text line box of the bar labels.
+pub const DEFAULT_LINE_HEIGHT: f64 = 16.0;
 
-/// The v1 panel controls (S6): two toggles and four sliders.
+/// The panel controls (S6 + F14 T2): toggles and numeric sliders.
 ///
 /// No free color picker, no module add/remove and no per-slot layout editing:
 /// the panel only exposes what this struct carries.
@@ -41,6 +48,12 @@ pub struct SettingsState {
     pub bar_height: f64,
     pub tray_icon_size: f64,
     pub font_size: f64,
+    /// `[tokens] pill_radius` (F14 T2): island corner rounding (shape).
+    pub pill_radius: f64,
+    /// `[tokens] chip_gap` (F14 T2): workspace chip spacing.
+    pub chip_gap: f64,
+    /// `[tokens] line_height` (F14 T2): bar text line box (typography).
+    pub line_height: f64,
     pub bar_gap: f64,
 }
 
@@ -54,14 +67,17 @@ impl Default for SettingsState {
 /// Typed read view over a parsed [`Document`].
 ///
 /// `[bar] height`/`gap` and `[notifications] enabled` come from the model's
-/// own defaults; `[module.tray] menu`/`icon_size` and `[tokens] font_size` are
-/// free-form parameters, so their absent-key defaults mirror the embedded
-/// `default_config.toml`.
+/// own defaults; `[module.tray] menu`/`icon_size` and the `[tokens]`
+/// typography/geometry numbers are free-form parameters, so their absent-key
+/// defaults mirror the embedded `default_config.toml`.
 pub fn settings_from_document(document: &Document) -> SettingsState {
     let context = document.eval_context().ok();
+    let eval = |expr: &crate::config::Expr| -> Option<Value> {
+        context.as_ref().and_then(|ctx| ctx.eval(expr).ok())
+    };
     let param = |module: &str, key: &str| -> Option<Value> {
         let expr = document.modules.get(module)?.params.get(key)?;
-        context.as_ref()?.eval(expr).ok()
+        eval(expr)
     };
     let bool_param = |module: &str, key: &str, default: bool| match param(module, key) {
         Some(Value::Bool(flag)) => flag,
@@ -71,12 +87,14 @@ pub fn settings_from_document(document: &Document) -> SettingsState {
         Some(Value::Num(number)) => number,
         _ => default,
     };
-    let font_size = match document.tokens.get("font_size") {
-        Some(expr) => match context.as_ref().and_then(|ctx| ctx.eval(expr).ok()) {
+    // One shared `[tokens]` reader: a declared token evaluates through the
+    // same context the theme uses, an absent key falls back to the default.
+    let token_number = |key: &str, default: f64| match document.tokens.get(key) {
+        Some(expr) => match eval(expr) {
             Some(Value::Num(number)) => number,
-            _ => DEFAULT_FONT_SIZE,
+            _ => default,
         },
-        None => DEFAULT_FONT_SIZE,
+        None => default,
     };
     SettingsState {
         notifications_enabled: document.notifications.enabled,
@@ -85,7 +103,10 @@ pub fn settings_from_document(document: &Document) -> SettingsState {
         show_title: bool_param("focused_app", "show_title", false),
         bar_height: f64::from(document.bar.height),
         tray_icon_size: number_param("tray", "icon_size", DEFAULT_TRAY_ICON_SIZE),
-        font_size,
+        font_size: token_number("font_size", DEFAULT_FONT_SIZE),
+        pill_radius: token_number("pill_radius", DEFAULT_PILL_RADIUS),
+        chip_gap: token_number("chip_gap", DEFAULT_CHIP_GAP),
+        line_height: token_number("line_height", DEFAULT_LINE_HEIGHT),
         bar_gap: f64::from(document.bar.gap),
     }
 }
@@ -157,12 +178,16 @@ const BOOL_CONTROLS: &[(&str, &str)] = &[
     ("module.focused_app", "show_title"),
 ];
 
-/// The v1 numeric controls: bar height/gap, tray icon size and font size.
+/// The v1 numeric controls: bar height/gap, tray icon size, font size and
+/// the F14 T2 trio (pill radius, chip gap, line height).
 const NUMBER_CONTROLS: &[(&str, &str)] = &[
     ("bar", "height"),
     ("bar", "gap"),
     ("module.tray", "icon_size"),
     ("tokens", "font_size"),
+    ("tokens", "pill_radius"),
+    ("tokens", "chip_gap"),
+    ("tokens", "line_height"),
 ];
 
 /// The tokens a theme preset swaps: the four core colors plus the F14
@@ -425,6 +450,9 @@ enabled = false # daemon off
                 bar_height: 40.0,
                 tray_icon_size: 18.0,
                 font_size: 12.0,
+                pill_radius: 15.0,
+                chip_gap: 4.0,
+                line_height: 16.0,
                 bar_gap: 10.0,
             }
         );
@@ -438,6 +466,26 @@ enabled = false # daemon off
         assert!(state.tray_menu);
         assert_eq!((state.bar_height, state.bar_gap), (40.0, 10.0));
         assert_eq!((state.tray_icon_size, state.font_size), (18.0, 12.0));
+    }
+
+    #[test]
+    fn read_view_carries_shape_spacing_and_typography() {
+        // Declared token wins; the other two fall back to the embedded
+        // default config's values (pill_radius = 15, chip_gap = 4,
+        // line_height = 16).
+        let state = settings_from_document(&parse(USER_CONFIG));
+        assert_eq!(state.pill_radius, 15.0, "declared pill_radius reads through");
+        assert_eq!(state.chip_gap, 4.0);
+        assert_eq!(state.line_height, 16.0);
+
+        // Defaults: absent tokens resolve exactly like the theme does.
+        let state = settings_from_document(&parse(""));
+        assert_eq!((state.pill_radius, state.chip_gap, state.line_height), (15.0, 4.0, 16.0));
+
+        // A user override reads through for every key.
+        let text = "[tokens]\npill_radius = 6\nchip_gap = 9\nline_height = 20\n";
+        let state = settings_from_document(&parse(text));
+        assert_eq!((state.pill_radius, state.chip_gap, state.line_height), (6.0, 9.0, 20.0));
     }
 
     // -- Round-trip edits (S2) ---------------------------------------------
@@ -532,6 +580,82 @@ enabled = false # daemon off
         let out = set_number(USER_CONFIG, "tokens", "font_size", 14.0).expect("edit applies");
         assert_only_lines_changed(USER_CONFIG, &out, &["font_size"]);
         assert_eq!(parse(&out).tokens["font_size"], Expr::Lit(Lit::Num(14.0)));
+    }
+
+    #[test]
+    fn set_number_edits_shape_spacing_and_typography() {
+        // F14 T2: the three new sliders write the same `[tokens]` keys the
+        // theme reads, with the same comment-preserving round trip.
+        let out = set_number(USER_CONFIG, "tokens", "pill_radius", 10.0).expect("edit applies");
+        assert!(out.contains("pill_radius = 10"));
+        assert_only_lines_changed(USER_CONFIG, &out, &["pill_radius"]);
+
+        // Absent keys are created inside the existing [tokens] table.
+        let out = set_number(&out, "tokens", "chip_gap", 8.0).expect("edit applies");
+        assert!(out.contains("chip_gap = 8"));
+        let document = parse(&out);
+        assert_eq!(document.tokens["chip_gap"], Expr::Lit(Lit::Num(8.0)));
+
+        let out = set_number(&out, "tokens", "line_height", 18.0).expect("edit applies");
+        assert!(out.contains("line_height = 18"));
+        let document = parse(&out);
+        assert_eq!(document.tokens["line_height"], Expr::Lit(Lit::Num(18.0)));
+        assert_eq!(document.tokens["pill_radius"], Expr::Lit(Lit::Num(10.0)));
+        assert!(out.contains("font_size = 12"), "typography edit must not touch font_size");
+
+        // Round trip: the read view reflects every written value.
+        let state = settings_from_document(&document);
+        assert_eq!((state.pill_radius, state.chip_gap, state.line_height), (10.0, 8.0, 18.0));
+    }
+
+    #[test]
+    fn set_number_still_rejects_geometry_outside_the_controls() {
+        // The control surface stays narrow: real tokens that no slider owns
+        // are rejected, so a buggy UI cannot rewrite arbitrary geometry.
+        for key in ["chip_width", "chip_radius", "island_height", "ws_padding"] {
+            let err = set_number(USER_CONFIG, "tokens", key, 9.0).expect_err("rejected");
+            assert_eq!(
+                err,
+                SettingsError::UnknownKey {
+                    table: "tokens".into(),
+                    key: key.into(),
+                    valid: "font_size, pill_radius, chip_gap, line_height".into(),
+                },
+                "`{key}` must stay outside the v1+T2 surface",
+            );
+        }
+    }
+
+    #[test]
+    fn apply_theme_preserves_geometry_and_typography() {
+        // A preset swaps palette colors ONLY: shape, spacing and typography
+        // survive the swap verbatim (T1 contract extended to the T2 tokens).
+        let styled = r##"# styled config
+[tokens]
+bg = "#1a1b26"
+fg = "#c0caf5"
+accent = "#7aa2f7"
+hover = "#2f334d"
+font = "Noto Sans"
+font_size = 13
+line_height = 20
+pill_radius = 9
+chip_gap = 7
+"##;
+        let theme =
+            [("bg", "#101010"), ("fg", "#202020"), ("accent", "#303030"), ("hover", "#404040")];
+        let out = apply_theme(styled, &theme).expect("theme applies");
+        assert_only_lines_changed(styled, &out, &["bg", "fg", "accent", "hover"]);
+        let document = parse(&out);
+        for (key, value) in
+            [("font_size", 13.0), ("line_height", 20.0), ("pill_radius", 9.0), ("chip_gap", 7.0)]
+        {
+            assert_eq!(
+                document.tokens[key],
+                Expr::Lit(Lit::Num(value)),
+                "preset must keep [{key}]",
+            );
+        }
     }
 
     #[test]
@@ -719,6 +843,9 @@ pill_radius = 15
         text = set_number(&text, "bar", "gap", 6.0).expect("edit applies");
         text = set_number(&text, "module.tray", "icon_size", 22.0).expect("edit applies");
         text = set_number(&text, "tokens", "font_size", 13.0).expect("edit applies");
+        text = set_number(&text, "tokens", "pill_radius", 9.0).expect("edit applies");
+        text = set_number(&text, "tokens", "chip_gap", 7.0).expect("edit applies");
+        text = set_number(&text, "tokens", "line_height", 19.0).expect("edit applies");
         text = apply_theme(
             &text,
             &[("bg", "#000000"), ("fg", "#ffffff"), ("accent", "#ff0000"), ("hover", "#00ff00")],
@@ -735,6 +862,9 @@ pill_radius = 15
                 bar_height: 48.0,
                 tray_icon_size: 22.0,
                 font_size: 13.0,
+                pill_radius: 9.0,
+                chip_gap: 7.0,
+                line_height: 19.0,
                 bar_gap: 6.0,
             }
         );

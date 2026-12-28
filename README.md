@@ -43,7 +43,8 @@ oh-shell reads a TOML document: the embedded Tokyo Night default, or
 **live-reloads**: save it and the bar redraws instantly — a broken file
 keeps the running bar and logs the parse error, no restart ever.
 Don't want to hand-edit? Click the clock to open the popout, then the
-**gear button**: a settings panel (themes, sliders, toggles) that edits
+**gear button**: a settings panel (themes, sliders, toggles — shape,
+spacing and typography included) that edits
 this same file in place — your comments survive.
 
 ```toml
@@ -74,6 +75,28 @@ the light paper-and-ink **Caelestia Ink** (its palette comes verbatim
 from Caelestia's ink theme). Clicking a swatch rewrites only the theme
 tokens in your config — comments, fonts and geometry survive — and the
 live reload repaints the bar, popout, panels and OSD in the new palette.
+Presets swap palette colors only: your geometry and typography tokens
+stay exactly as you set them.
+
+### Shape, spacing and typography
+
+The panel's **Apariencia** sliders write the same tokens the bar reads,
+and the live reload repaints on every write:
+
+- **Redondeo de islas** (`[tokens] pill_radius`, 0–15) — corner rounding
+  of the bar islands: 0 gives square blocks, 15 the full-height pill.
+- **Espacio entre chips** (`[tokens] chip_gap`, 0–12) — the spacing
+  between workspace chips; the island widens as the gap grows.
+- **Altura de línea** (`[tokens] line_height`, 10–24) — the text line
+  box: it retypesets wrapped notification banners (line pitch and
+  banner height). Lists with fixed row layouts — the notification
+  center rows, the OSD detail line — keep their geometry; the bar's
+  single-line labels stay vertically centered regardless.
+- **Tamaño de fuente** (`[tokens] font_size`, 10–16) — the label size
+  shared by the bar, popout and panels.
+
+Bar and tray geometry (`[bar] height`/`gap`, `[module.tray] icon_size`)
+keep their existing sliders in the same section.
 
 Beyond the four core colors, a theme may declare a contrast trio; each
 absent member derives from that theme's own resolved colors, so even a
