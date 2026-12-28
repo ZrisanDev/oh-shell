@@ -1894,6 +1894,42 @@ fn rail_drawer_target(target: &render::rail::RailTarget) -> Option<desktop::draw
     }
 }
 
+/// F15 T5: the model events the drawer bridge rides. The drawers'
+/// measured boxes re-measure from the bar model on every strip draw
+/// (the unseen notification count today; T7's real panel replaces the
+/// proxy) and the motion timings ride the config, so those model
+/// changes must re-drive the bridge even with the pointer idle and the
+/// animation timer dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawerModelEvent {
+    /// A notification landed with a moved unseen count: the bell badge
+    /// repaints and an open notifications drawer re-measures. An entry
+    /// the open center saw (count unchanged) routes nothing.
+    Notifications { count_changed: bool },
+    /// A config reload: `DesktopFrame::reload` re-adopted the motion
+    /// timings and the fresh knobs may have moved the boxes under a
+    /// live drawer. A live profile switch (on or off) rides this too.
+    Reload,
+    /// A Niri model event (workspace/focus tail): the fresh model
+    /// re-measures at the drive; an idle bridge costs nothing.
+    Focus,
+}
+
+/// F15 T5: whether a model event owes the drawer bridge — the routing
+/// rule, decided here so tests pin it: a live desktop frame set is
+/// required (the horizontal bar path routes nothing and stays
+/// untouched), and the event must be one the drawers ride. The drive
+/// itself is idle-safe: an identical plan re-plans nothing, strips that
+/// did not re-plan draw nothing, and the pace timer arms only while
+/// some frame owes a wakeup — model events never idle-wake.
+fn model_event_drawer_drive(frames: usize, event: DrawerModelEvent) -> bool {
+    frames > 0
+        && match event {
+            DrawerModelEvent::Notifications { count_changed } => count_changed,
+            DrawerModelEvent::Reload | DrawerModelEvent::Focus => true,
+        }
+}
+
 #[derive(Clone, Deserialize)]
 struct NiriWorkspace {
     #[serde(default)]
@@ -2483,6 +2519,12 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
     if !state.any_frame_pending() {
         state.draw();
     }
+    // F15 T5: the Niri model tail re-drives the drawer bridge (focus and
+    // workspace changes ride it) — the fresh model re-measures the boxes
+    // and idle drawers make the drive a no-op that arms no timer.
+    if model_event_drawer_drive(state.desktop_frames.len(), DrawerModelEvent::Focus) {
+        state.drive_desktop_drawers();
+    }
 }
 
 /// WindowFocusChanged: derives the focused-app island from the windows map.
@@ -2520,6 +2562,11 @@ fn apply_focus_change(state: &mut Shell, id: Option<u64>) {
     state.dirty_all();
     if !state.any_frame_pending() {
         state.draw();
+    }
+    // F15 T5: the focus tail re-drives the drawer bridge like every
+    // Niri model event — idle drawers cost nothing, arm nothing.
+    if model_event_drawer_drive(state.desktop_frames.len(), DrawerModelEvent::Focus) {
+        state.drive_desktop_drawers();
     }
 }
 
@@ -3164,6 +3211,7 @@ impl Shell {
                 let at = Instant::now();
                 self.notif_history.push_front(NotifEntry { notification, at });
                 self.notif_history.truncate(NOTIF_HISTORY_CAP);
+                let unseen_before = self.notif_unseen;
                 if self.center_open {
                     let rows = self.notif_history.len().min(render::CENTER_MAX_ROWS);
                     self.set_center_surface_height(rows);
@@ -3171,6 +3219,23 @@ impl Shell {
                     self.notif_unseen = self.notif_unseen.saturating_add(1);
                 }
                 self.mark_active_dirty();
+                // F15 T5: the desktop route — the count is the drawer
+                // boxes' measurement input, so the strips repaint the
+                // fresh badge and an open notifications drawer re-plans
+                // at this drive. An unchanged count (the open center saw
+                // the entry) routes nothing, and without desktop frames
+                // the horizontal path above stays the only one taken.
+                if model_event_drawer_drive(
+                    self.desktop_frames.len(),
+                    DrawerModelEvent::Notifications {
+                        count_changed: self.notif_unseen != unseen_before,
+                    },
+                ) {
+                    for frame in &mut self.desktop_frames {
+                        frame.mark_dirty();
+                    }
+                    self.drive_desktop_drawers();
+                }
             }
         }
     }
@@ -4281,6 +4346,17 @@ impl Shell {
         self.apply_desktop_drawers();
     }
 
+    /// F15 T5: the model-event drawer drive — repaints the dirty strips
+    /// with the fresh model (the draw re-measures the drawers' boxes),
+    /// then bridges the drawer state into the geometry and re-arms the
+    /// pace timer. Idle-safe by construction: a strip set that did not
+    /// re-plan draws nothing, an identical plan re-plans nothing, and
+    /// the timer arms only while some frame owes a wakeup.
+    fn drive_desktop_drawers(&mut self) {
+        self.draw_desktop();
+        self.apply_desktop_drawers();
+    }
+
     /// F15 T5: bridges every frame's drawer state into its geometry and
     /// redraws the strips that re-planned, then arms the pace timer
     /// while any frame still owes a wakeup. An idle bridge re-plans
@@ -4910,9 +4986,17 @@ impl Shell {
         }
         // A knob-only reload under the desktop must repaint even when the
         // bar-height branch ran (there are no bars to sync); any_frame_pending
-        // only tracks bars, so it is always false under the desktop.
-        if !self.desktop_frames.is_empty() && !self.any_frame_pending() {
+        // only tracks bars, so it is always false under the desktop. F15 T5:
+        // the same tail re-drives the drawer bridge (Reload routes here, a
+        // live profile switch included): `frame.reload` re-adopted the
+        // motion timings and the fresh config re-measures the boxes, so
+        // the strips re-plan over them; idle drawers re-plan nothing and
+        // arm no timer.
+        if model_event_drawer_drive(self.desktop_frames.len(), DrawerModelEvent::Reload)
+            && !self.any_frame_pending()
+        {
             self.draw_desktop();
+            self.apply_desktop_drawers();
         }
         // A reload can come from the panel's own write: refresh the displayed
         // values so a pending edit clears once the running config caught up.
@@ -6218,6 +6302,47 @@ mod tests {
             Some(Duration::from_millis(220)),
             "a lone grace waits for its exact deadline"
         );
+    }
+
+    // -- F15 T5 close: model events route the drawer bridge ---------------
+
+    #[test]
+    fn notification_count_routes_the_drawer_bridge() {
+        // A moved unseen count with live desktop frames: the drive runs —
+        // the bell badge repaints and an open notifications drawer
+        // re-measures over its new card count.
+        assert!(model_event_drawer_drive(
+            1,
+            DrawerModelEvent::Notifications { count_changed: true }
+        ));
+        // An entry the open center saw: the count did not move, so the
+        // boxes cannot have changed — no drive.
+        assert!(!model_event_drawer_drive(
+            1,
+            DrawerModelEvent::Notifications { count_changed: false }
+        ));
+        // The horizontal bar path (no desktop frames) routes nothing,
+        // whatever the count did — the bar behavior is untouched.
+        assert!(!model_event_drawer_drive(
+            0,
+            DrawerModelEvent::Notifications { count_changed: true }
+        ));
+    }
+
+    #[test]
+    fn reload_focus_and_profile_switch_route_the_drawer_bridge() {
+        // A reload under a live desktop re-drives the bridge (motion was
+        // re-adopted, knobs may have moved the boxes).
+        assert!(model_event_drawer_drive(2, DrawerModelEvent::Reload));
+        // The Niri model tail (workspace/focus) re-drives too — idle
+        // drawers make the drive itself a no-op.
+        assert!(model_event_drawer_drive(2, DrawerModelEvent::Focus));
+        // Profile switched ON live (0 -> N frames): the fresh set routes.
+        assert!(model_event_drawer_drive(1, DrawerModelEvent::Reload));
+        // Profile switched OFF live (N -> 0 frames): nothing is left to
+        // drive — the horizontal path takes over untouched.
+        assert!(!model_event_drawer_drive(0, DrawerModelEvent::Reload));
+        assert!(!model_event_drawer_drive(0, DrawerModelEvent::Focus));
     }
 
     fn ws(output: &str, idx: u32, id: u64) -> NiriWorkspace {
