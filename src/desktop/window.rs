@@ -92,6 +92,38 @@ pub const NAMESPACE: &str = "oh-shell-desktop";
 /// Screen edges in canonical order ([`FramePlan`] field order).
 pub const EDGES: [Edge; 4] = [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom];
 
+// ---------------------------------------------------------------------------
+// Drawer sizes measured from content (F15 T5 S3)
+// ---------------------------------------------------------------------------
+
+/// The notification drawer's card-row pitch: the pinned 184 px card plus
+/// its 16 px of list padding — the reference measures `notes_height`
+/// from the cards, and one row measures 200 (the pinned box).
+pub const NOTES_ROW_PITCH: f32 = 200.0;
+
+/// The launcher drawer's measured height: its four in-view rows with the
+/// border band (reference `launcher::height` at the pinned content). T8
+/// feeds live rows; the measured viewport rules until then.
+pub const LAUNCHER_HEIGHT: f32 = 325.0;
+
+/// Measures the drawer boxes from the content they will draw — the
+/// reference measures its panels at runtime; `DrawerSizes::reference`
+/// pinned the boxes until this measurement existed. The notification
+/// drawer grows one card pitch per card (today the unseen count stands
+/// in for the card list, never below one row: an empty drawer still fits
+/// its backdrop); the launcher and session contents are fixed (four
+/// in-view rows; the fixed action set), so their measured boxes stay
+/// the pinned constants until T7/T8 feed live panels. Pure arithmetic:
+/// no clocks, channels or surfaces.
+pub fn measured_sizes(notification_cards: u32) -> DrawerSizes {
+    let cards = notification_cards.max(1);
+    DrawerSizes {
+        dashboard: drawer::DASHBOARD_SIZE,
+        launcher_height: LAUNCHER_HEIGHT,
+        notes_height: cards as f32 * NOTES_ROW_PITCH,
+    }
+}
+
 /// One strip's layer-surface placement request: the anchor/margins/size
 /// triple sent with `set_*` before the first commit. `size` is logical;
 /// `0` marks a fill axis (anchored on both ends). Margins follow SCTK's
@@ -652,8 +684,10 @@ pub struct DesktopFrame {
     /// drives with edge/hover/IPC events and animation ticks, applied to
     /// the geometry by [`DesktopFrame::apply_drawers`].
     drawers: DrawerState,
-    /// The measured drawer boxes the spans are computed from (the pinned
-    /// reference values until the shell measures the real panels).
+    /// The measured drawer boxes the spans are computed from —
+    /// re-measured from the output's content on every
+    /// [`DesktopFrame::draw`] (T5 S3); the pinned boot box rules until
+    /// the first draw.
     drawer_sizes: DrawerSizes,
     /// The drawer hit the pointer last routed on this frame (T5) — the
     /// routing memory the next enter/motion/leave decides against.
@@ -707,7 +741,9 @@ impl DesktopFrame {
                     lifecycle: Default::default(),
                     rail_layout: None,
                     drawers: DrawerState::new(desktop.motion.clone()),
-                    drawer_sizes: DrawerSizes::reference(),
+                    // Boot at the pinned one-card measurement; every
+                    // draw re-measures from the output's content.
+                    drawer_sizes: measured_sizes(1),
                     pointer_hit: None,
                     compositor: compositor.clone(),
                 };
@@ -730,7 +766,9 @@ impl DesktopFrame {
             lifecycle: Default::default(),
             rail_layout: None,
             drawers: DrawerState::new(desktop.motion.clone()),
-            drawer_sizes: DrawerSizes::reference(),
+            // Boot at the pinned one-card measurement; every draw
+            // re-measures from the output's content.
+            drawer_sizes: measured_sizes(1),
             pointer_hit: None,
             compositor: compositor.clone(),
         };
@@ -859,8 +897,8 @@ impl DesktopFrame {
         &mut self.drawers
     }
 
-    /// Replaces the measured drawer boxes (the shell measures the real
-    /// panels later; the pinned reference values rule until then).
+    /// Replaces the measured drawer boxes (the shell may override the
+    /// content measurement; T7/T8 feed real panel sizes through here).
     pub fn set_drawer_sizes(&mut self, sizes: DrawerSizes) {
         self.drawer_sizes = sizes;
     }
@@ -1219,6 +1257,16 @@ impl DesktopFrame {
     /// Returns whether anything was drawn.
     pub fn draw(&mut self, engine: &mut TextEngine, model: &BarModel, config: &BarConfig) -> bool {
         let paper = config.theme.bg;
+        // Sizes ride the content (F15 T5 S3): the notification drawer's
+        // height measures its cards — today the unseen count stands in
+        // for the card list, and T7's panel replaces the proxy. Stored
+        // per output; the next `apply_drawers` re-plans the strips over
+        // the measured boxes, so an open drawer resizes at its next
+        // driven instant instead of mid-frame.
+        let sizes = measured_sizes(model.notif_unseen);
+        if sizes != self.drawer_sizes {
+            self.drawer_sizes = sizes;
+        }
         let mut drew = false;
         for index in 0..EDGES.len() {
             let edge = EDGES[index];
@@ -2064,6 +2112,24 @@ mod policy_tests {
             .iter()
             .map(|edge| strip_pool_bytes(scale_rect(plan_edge(plan, *edge).buffer, 1)))
             .sum()
+    }
+
+    #[test]
+    fn drawer_sizes_measure_from_content() {
+        // The pinned reference content — one notification card, the
+        // launcher's four in-view rows, the fixed session actions —
+        // measures to the pinned reference boxes exactly.
+        assert_eq!(measured_sizes(1), DrawerSizes::reference());
+        // Each further card adds its row pitch (the 184 px card + its
+        // 16 px of list padding).
+        assert_eq!(measured_sizes(4).notes_height, 4.0 * NOTES_ROW_PITCH);
+        // An empty history still fits one card row: the drawer never
+        // collapses below its own backdrop.
+        assert_eq!(measured_sizes(0), measured_sizes(1));
+        // Fixed contents keep their measured boxes.
+        let sizes = measured_sizes(2);
+        assert_eq!(sizes.launcher_height, LAUNCHER_HEIGHT);
+        assert_eq!(sizes.dashboard, drawer::DASHBOARD_SIZE);
     }
 
     #[test]

@@ -7,8 +7,13 @@
 //! rounded corners meet the frame, the stacked ink shadow that falls into
 //! the wallpaper, and any drawer growing out of that edge (its buffer
 //! extends edge-locally only while the drawer is open). Pixels beyond the
-//! paper (shadow, corner curves, drawer margins) stay transparent and are
-//! never part of the input regions, so they never intercept the pointer.
+//! paper stay transparent while the desktop idles; while a drawer shows
+//! they carry the drawer scrim (T5 S3) — the reference's dimmed desktop,
+//! laid first so the shadow rings and the lit drawer bodies stack over
+//! it, and committed strictly inside the planned spans (the wallpaper
+//! interior between the strips belongs to no surface and is never
+//! touched). Scrimmed pixels are never part of the input regions, so
+//! they never intercept the pointer.
 //!
 //! Geometry is a direct restatement of the reference measurements: rail 60,
 //! frame 6, screen radius 12, drawer radius 25, shadow rings reaching
@@ -17,7 +22,8 @@
 //! any path is generated, so rasterization (which clips edges against each
 //! surface's bounds) cannot drift between the strips and the monolithic
 //! frame. The four buffer rects partition the painted frame, so
-//! compositing the strips equals painting one surface (tested byte-exact).
+//! compositing the strips equals painting one surface within the planned
+//! buffers (tested byte-exact; the scrim plays by the same rule).
 //! Everything else takes its thicknesses from [`DesktopConfig`] and its
 //! paper color as a parameter — palette-independent, like the rest of
 //! `desktop`.
@@ -41,6 +47,14 @@ pub const SHADOW_REACH: f32 = 9.0;
 const SHADOW_RINGS: [(f32, u8); 4] = [(9.0, 6), (5.5, 9), (3.0, 12), (1.25, 16)];
 /// The ink shadow tone the rings stack into (reference `shape.rs::paint`).
 const SHADOW_INK: (u8, u8, u8) = (0x2b, 0x1a, 0x16);
+
+/// The scrim pulled over the wallpaper while a drawer shows (the
+/// reference's dimmed desktop): the frame's own ink tone at 40%. The
+/// pinned reference ships no scrim token, so the tone stays the one the
+/// frame already casts its shadows with — one ink everywhere — and 40%
+/// keeps the wallpaper readable under the drawer's lit body. Layered
+/// first: the shadow rings and the bodies stack over it.
+const DIM_ALPHA: u8 = 102;
 
 /// A drawer span on one edge: `from..to` along the edge, `depth` inward
 /// from the screen edge, notch corners rounded with `radius` (0 falls back
@@ -455,6 +469,15 @@ fn paint_region(pixmap: &mut Pixmap, geometry: &FrameGeometry, region: PixelRect
         .map(|(x, y, r)| (x + ox, y + oy, r))
         .collect();
     let (bw, bh) = (region.width as f32, region.height as f32);
+    // The scrim first, over the wallpaper the strips own — the drawer
+    // bodies (carved bites) sit outside this path and stay lit. The
+    // pixmap clips the fill to the region, so a strip's scrimmed pixels
+    // match the same region of one full-screen painting byte for byte.
+    if shows_drawer(geometry) {
+        if let Some(dim) = hole_path(&hole) {
+            pixmap.fill_path(&dim, &solid(SHADOW_INK, DIM_ALPHA), FillRule::EvenOdd, Transform::identity(), None);
+        }
+    }
     for (reach, alpha) in SHADOW_RINGS {
         if let Some(ring) = region_minus_outline(&hole, reach, bw, bh) {
             pixmap.fill_path(&ring, &solid(SHADOW_INK, alpha), FillRule::EvenOdd, Transform::identity(), None);
@@ -465,6 +488,29 @@ fn paint_region(pixmap: &mut Pixmap, geometry: &FrameGeometry, region: PixelRect
     };
     pixmap.fill_path(&paper, &solid((surface.r, surface.g, surface.b), 255), FillRule::EvenOdd, Transform::identity(), None);
     true
+}
+
+/// Whether any drawer body currently shows: a span passes its edge's
+/// activation threshold on any edge (the reference's `drawers` memo,
+/// read straight off the drawing geometry — no extra state).
+fn shows_drawer(g: &FrameGeometry) -> bool {
+    let (w, h) = (g.width, g.height);
+    g.drawn(g.left, (g.border, h - g.border), w - g.border, g.rail).is_some()
+        || g.drawn(g.top, (g.rail, w - g.border), h - g.border, g.border).is_some()
+        || g.drawn(g.right, (g.border, h - g.border), w - g.rail, g.border).is_some()
+        || g.drawn(g.bottom, (g.rail, w - g.border), h - g.border, g.border).is_some()
+        || g.drawn(g.corner, (g.rail, w - g.border), h - g.border, g.border).is_some()
+}
+
+/// The bare hole outline as one closed path (layer-local coordinates):
+/// the scrim's fill region — the wallpaper minus every drawer body.
+fn hole_path(hole: &[(f32, f32, f32)]) -> Option<tiny_skia::Path> {
+    if hole.len() < 3 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    add_outline(&mut pb, hole);
+    pb.finish()
 }
 
 /// `rect(0, 0, w, h) ∖ hole(inset)` as one EvenOdd path, layer-local
@@ -702,19 +748,156 @@ mod tests {
     }
 
     /// Strips blitted at their buffers must reproduce one full painting
-    /// byte-exactly, integer spans and fractional arcs alike.
+    /// byte-exactly within the planned spans. The four buffers partition
+    /// the painted frame exactly once per pixel; the wallpaper interior
+    /// between them belongs to no surface, and the drawer scrim — which
+    /// only commits inside planned spans — stays out of it by design.
     fn assert_composite_matches(g: &FrameGeometry, w: u32, h: u32) {
         let plan = g.plan();
         let mut full = Pixmap::new(w, h).expect("pixmap");
         paint_region(&mut full, g, PixelRect { x: 0, y: 0, width: w, height: h }, SURFACE);
         let mut mixed = Pixmap::new(w, h).expect("pixmap");
+        let mut owned = vec![false; (w as usize) * (h as usize) * 4];
         for strip in [&plan.left, &plan.top, &plan.right, &plan.bottom] {
             let mut layer = Pixmap::new(strip.buffer.width, strip.buffer.height).expect("strip");
             assert!(paint_strip(&mut layer, g, strip, SURFACE));
             blit(&mut mixed, &layer, strip.buffer);
+            for y in strip.buffer.y..strip.buffer.y + strip.buffer.height as i32 {
+                let row = y as usize * w as usize * 4;
+                for x in strip.buffer.x..strip.buffer.x + strip.buffer.width as i32 {
+                    let at = row + x as usize * 4;
+                    owned[at..at + 4].fill(true);
+                }
+            }
         }
-        let max = full.data().iter().zip(mixed.data()).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
-        assert_eq!(max, 0, "strips must composite byte-exactly: max {max}");
+        let max = full
+            .data()
+            .iter()
+            .zip(mixed.data())
+            .zip(&owned)
+            .filter(|(_, owned)| **owned)
+            .enumerate()
+            .map(|(i, ((x, y), _))| (x.abs_diff(*y), i))
+            .max()
+            .unwrap_or((0, 0));
+        if max.0 != 0 {
+            let px = max.1 / 4;
+            panic!(
+                "strips must composite byte-exactly: max {} at ({}, {}) full {:?} mixed {:?}",
+                max.0,
+                (px % w as usize),
+                (px / w as usize),
+                &full.data()[max.1 - max.1 % 4..max.1 - max.1 % 4 + 4],
+                &mixed.data()[max.1 - max.1 % 4..max.1 - max.1 % 4 + 4]
+            );
+        }
+        assert_eq!(max.0, 0, "strips must composite byte-exactly: max {}", max.0);
+    }
+
+    /// tiny_skia's rounded premultiply (`premultiply_u8`), mirrored so
+    /// the scrim proofs can spell the exact committed bytes.
+    fn premul(c: u8, a: u8) -> u8 {
+        let prod = u32::from(c) * u32::from(a) + 128;
+        ((prod + (prod >> 8)) >> 8) as u8
+    }
+
+    /// The scrim bytes the strips commit over transparent wallpaper:
+    /// the frame's ink tone at [`DIM_ALPHA`], premultiplied.
+    fn dim_bytes() -> [u8; 4] {
+        [
+            premul(SHADOW_INK.0, DIM_ALPHA),
+            premul(SHADOW_INK.1, DIM_ALPHA),
+            premul(SHADOW_INK.2, DIM_ALPHA),
+            DIM_ALPHA,
+        ]
+    }
+
+    #[test]
+    fn an_open_drawer_dims_the_wallpaper_outside_its_body() {
+        let mut g = ink_geometry(1920, 1080);
+        g.top = drawer(800.0, 1120.0, 90.0);
+        let plan = g.plan();
+        let mut layer = Pixmap::new(plan.top.buffer.width, plan.top.buffer.height).expect("strip");
+        assert!(paint_strip(&mut layer, &g, &plan.top, SURFACE));
+        let dim = dim_bytes();
+        // The drawer body stays lit paper — the scrim never covers it.
+        assert_eq!(px(&layer, 960 - 73, 50), [0xfc, 0xf5, 0xf3, 255]);
+        // The wallpaper beside the body takes the flat scrim, exact tone
+        // (the pinned ink at 40%), well clear of every shadow ring.
+        assert_eq!(px(&layer, 700 - 73, 50), dim, "scrim west of the body");
+        assert_eq!(px(&layer, 1220 - 73, 50), dim, "scrim east of the body");
+        // The frame band above the drawer never dims.
+        assert_eq!(px(&layer, 960 - 73, 2), [0xfc, 0xf5, 0xf3, 255]);
+        // The stacked shadow rings keep falling onto the scrimmed
+        // wallpaper: more ink near the walls, thinning with distance.
+        let near = px(&layer, 960 - 73, 92);
+        let far = px(&layer, 960 - 73, 96);
+        assert!(near[3] > DIM_ALPHA, "rings stack over the scrim: {near:?}");
+        assert!(near[3] > far[3], "falloff preserved over the scrim");
+        assert!(near[0] < 60 && near[0] >= near[2], "dark ink tone: {near:?}");
+    }
+
+    #[test]
+    fn the_body_keeps_rounded_inner_corners_over_the_dim() {
+        let mut g = ink_geometry(1920, 1080);
+        g.top = drawer(800.0, 1120.0, 90.0);
+        let plan = g.plan();
+        let mut layer = Pixmap::new(plan.top.buffer.width, plan.top.buffer.height).expect("strip");
+        assert!(paint_strip(&mut layer, &g, &plan.top, SURFACE));
+        // Inside the inner-left corner's arc (r 25 around (825, 65)) the
+        // body is lit paper; just outside the arc the scrimmed wallpaper
+        // carries the fillet's shadow — the rounded inner corner reads
+        // against the dim exactly like the reference's panel corners.
+        assert_eq!(px(&layer, 815 - 73, 75), [0xfc, 0xf5, 0xf3, 255], "paper inside the arc");
+        let outside = px(&layer, 803 - 73, 87);
+        assert!(outside[3] > DIM_ALPHA, "scrim and fillet shadow outside the arc: {outside:?}");
+    }
+
+    #[test]
+    fn the_dim_never_leaves_the_planned_strip_buffers() {
+        let mut g = ink_geometry(1920, 1080);
+        g.top = drawer(800.0, 1120.0, 90.0);
+        g.right = drawer(400.0, 560.0, 120.0);
+        let plan = g.plan();
+        let mut composed = Pixmap::new(1920, 1080).expect("canvas");
+        for strip in [&plan.left, &plan.top, &plan.right, &plan.bottom] {
+            let mut layer = Pixmap::new(strip.buffer.width, strip.buffer.height).expect("strip");
+            assert!(paint_strip(&mut layer, &g, strip, SURFACE));
+            blit(&mut composed, &layer, strip.buffer);
+        }
+        // Every pixel outside the four planned buffers stays untouched:
+        // the scrim only ever commits inside planned spans.
+        for (x, y) in [(960u32, 540u32), (300, 700), (1500, 300), (960, 1040)] {
+            assert_eq!(px(&composed, x, y), [0, 0, 0, 0], "unplanned pixel at ({x},{y})");
+        }
+    }
+
+    #[test]
+    fn the_scrim_tracks_the_activation_thresholds_and_the_corner() {
+        let mut g = ink_geometry(1920, 1080);
+        // At the threshold the span is inert — no body, no scrim: the
+        // wallpaper in the (idle-thin) strips stays transparent past the
+        // idle shadow's reach.
+        g.top = drawer(800.0, 1120.0, 6.0);
+        let plan = g.plan();
+        let mut layer = Pixmap::new(plan.top.buffer.width, plan.top.buffer.height).expect("strip");
+        assert!(paint_strip(&mut layer, &g, &plan.top, SURFACE));
+        assert_eq!(px(&layer, 700 - 73, 17), [0, 0, 0, 0], "inert span dims nothing");
+        // Half a pixel past it the notch opens and the scrim shows on
+        // the wallpaper beside the (still shallow) body.
+        g.top.depth = 20.0;
+        let plan = g.plan();
+        let mut layer = Pixmap::new(plan.top.buffer.width, plan.top.buffer.height).expect("strip");
+        assert!(paint_strip(&mut layer, &g, &plan.top, SURFACE));
+        assert_eq!(px(&layer, 700 - 73, 25), dim_bytes(), "an open notch brings the scrim");
+        // The notification corner alone — no edge notch — dims too: the
+        // corner body stays lit while its wallpaper dims.
+        let mut g = ink_geometry(1920, 1080);
+        g.corner = Span { from: 1548.0, to: 1920.0, depth: 200.0, radius: 0.0 };
+        let mut full = Pixmap::new(1920, 1080).expect("pixmap");
+        paint_region(&mut full, &g, PixelRect { x: 0, y: 0, width: 1920, height: 1080 }, SURFACE);
+        assert_eq!(px(&full, 1700, 100), [0xfc, 0xf5, 0xf3, 255], "corner body lit");
+        assert_eq!(px(&full, 300, 540), dim_bytes(), "wallpaper scrimmed");
     }
 
     #[test]
@@ -906,7 +1089,14 @@ mod tests {
         assert!(px(&layer, x, 92)[3] > 10, "shadow under the drawer");
         let (near, far) = (px(&layer, x, 92)[3], px(&layer, x, 98)[3]);
         assert!(far > 0 && far < near, "falloff under the drawer");
-        assert_eq!(px(&layer, x, 99)[3], 0, "transparent past the shadow reach");
+        // Past the shadow's reach the wallpaper no longer goes back to
+        // transparent: the drawer scrim holds (the reference's dimmed
+        // desktop) until the buffer ends.
+        assert!(
+            px(&layer, x, 99)[3] >= DIM_ALPHA,
+            "scrim holds past the shadow reach: {:?}",
+            px(&layer, x, 99)
+        );
         // Concave fillet at the notch corner (800, 6): paper fills the
         // wedge between the arc and the corner, shadow on the wallpaper.
         assert!(surf(&layer, 795 - 73, 13), "paper inside the concave fillet");
@@ -1043,13 +1233,15 @@ mod tests {
     }
 
     #[test]
-    fn the_corner_body_paints_paper_where_wallpaper_stays_transparent() {
+    fn the_corner_body_paints_paper_where_wallpaper_dims() {
         // Independent proof (painted output and input rects, never the
         // outline itself): the carved body is opaque paper — the drawer's
         // backdrop, exactly like every notch's interior — while the
-        // neighboring wallpaper stays transparent, the frame bands stay
-        // paper, the ink shadow falls into the wallpaper, and the input
-        // region covers the body it claims.
+        // neighboring wallpaper takes the drawer scrim (the frame bands
+        // stay paper, the ink shadow stacks over the scrim, and the input
+        // region covers the body it claims). Idle wallpaper stays
+        // transparent — `pixels_show_corners_shadow_and_transparent_margins`
+        // pins that.
         let mut g = ink_geometry(1920, 1080);
         g.corner = Span { from: 1548.0, to: 1920.0, depth: 200.0, radius: 0.0 };
         let plan = g.plan();
@@ -1061,17 +1253,18 @@ mod tests {
             p.data()[i..i + 4].try_into().expect("rgba")
         };
         let paper = [SURFACE.r, SURFACE.g, SURFACE.b, 255];
+        let dim = dim_bytes();
         for (label, x, y, want) in [
             ("body center", 1700u32, 100u32, paper),
             ("body near its left edge", 1560, 50, paper),
             ("band above the body", 1700, 2, paper),
             ("band beside the body", 1917, 100, paper),
-            ("wallpaper west of the body", 1530, 100, [0, 0, 0, 0]),
-            ("wallpaper below the shadow", 1700, 215, [0, 0, 0, 0]),
+            ("wallpaper west of the body", 1530, 100, dim),
+            ("wallpaper below the shadow", 1700, 215, dim),
         ] {
             assert_eq!(px(&full, x, y), want, "{label} at ({x},{y})");
         }
-        // The ink shadow falls into the wallpaper south of the body.
+        // The ink shadow stacks over the scrim south of the body.
         let shadow = px(&full, 1700, 202);
         assert!(shadow[3] > 0 && shadow[3] < 255, "shadow at (1700,202): {shadow:?}");
         assert!(
