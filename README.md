@@ -308,13 +308,18 @@ width = 60                  # the vertical rail, 32–120 px
 logo = "distributor-logo-symbolic"  # theme icon topping the rail; empty = hidden
 dashboard = true            # calendar button above the bottom cluster
 layout_code = ""            # keyboard-layout chip label; empty = hidden
-status = true               # status pill — real indicators only (today: the volume)
+show_date = false           # clock date lines; the reference hides them by default
+status = true               # status pill — speaker over mic, real state only
 power = true                # bottom session button, always kept on tight screens
 min_workspaces = 5          # empty-workspace dots pad the pill to this many slots (0–10)
 
 [[desktop.rail.group]]      # rail sections, top to bottom (max 8, names
 name = "workspaces"         # unique); each id must name a declared module
-modules = ["workspaces", "focused_app"]
+modules = ["workspaces"]
+
+[[desktop.rail.group]]
+name = "window"             # the middle shows only the active window
+modules = ["focused_app"]   # (or "Desktop" when nothing is focused)
 
 [desktop.frame]
 border = 6                  # frame around the screen edges, 0–32 px
@@ -342,13 +347,23 @@ The rail also carries the reference bar's optional slots, each a knob
 above: the **logo** icon tops the first rendered section, and the
 **dashboard** button, **status** pill, **power** button and — when
 configured — the **layout** chip join the last one. Nothing is invented:
-the status pill draws only what the shell actually tracks (today the
-volume; network, bluetooth and battery arrive with that state), and the
-layout chip shows the configured label until real keyboard-layout state
-lands. On short screens the rail compacts in a fixed order — the rotated
-now-playing title shrinks, then tray chips drop one by one, then the
-optional slots yield (power always stays) — so content never leaves the
-screen.
+the status pill is the reference's statusIcons — one pill in the
+surface colour carrying the speaker over the mic, the only indicators
+the shell actually tracks (network, bluetooth and battery arrive with
+that state) — and the layout chip shows the configured label until real
+keyboard-layout state lands. The clock block draws the reference's
+calendar icon over the stacked hour and minutes, with the date lines
+only when `show_date` is on. A configured `focused_app` module draws
+the reference's active-window entry: the app icon above the rotated
+window title, both in the accent colour, showing exactly "Desktop" over
+a desktop glyph when nothing is focused (`hide_empty` stays a
+horizontal-bar knob — the rail's column never hides). The now-playing
+media column only renders where a config declares the `media` module;
+the shipped preset keeps it in the dashboard. On short screens the rail
+compacts in a fixed order — the rotated window title shrinks, then the
+media title and note go with it, then tray chips drop one by one, then
+the optional slots yield (power always stays) — so content never
+leaves the screen.
 
 Status (F15 T4): the desktop now maps. With `desktop.enabled = true`, the
 shell creates the T2 strips as real layer surfaces on every output — a
@@ -381,13 +396,15 @@ The rail is interactive: a left press acts like the bar's chips.
 Workspace slots focus that workspace of the rail's own output — real
 workspaces by their stable niri id (one positional-free command), a
 padded placeholder slot via the output-paired number commands — tray
-icons activate their SNI item, the speaker and mic toggle mute when the
-device is actionable, and the now-playing column pauses the exact
-player it rendered, never a retargeted one (the dashboard's media tab
-resumes). The panel-opening slots route into their desktop drawers now:
+icons activate their SNI item, the speaker and mic toggle mute whether
+they draw as the status pill's icons or as a configured audio module's
+chips (each pill icon is its own hit target, ready for the hover
+popouts), and the now-playing column pauses the exact player it
+rendered, never a retargeted one (the dashboard's media tab resumes).
+The panel-opening slots route into their desktop drawers now:
 the clock and dashboard presses open the dashboard, session and
-notifications open their corners, the status pill opens the controls
-drawer; only the layout slot waits for compositor layout state — and the
+notifications open their corners; only the layout slot waits for
+compositor layout state — and the
 rail's modules count like bar slots for backend startup: an audio or
 media module composed only by an enabled rail still spawns its backend.
 With the table omitted the horizontal
@@ -421,8 +438,9 @@ The controls, notifications and session panels (F15 T7) restate the
 reference's `control.rs` + `side.rs` the same way — pure geometry,
 pixels and press APIs (`render/controls.rs`) — with the wiring live:
 the strips own the spans, pointer routing presses the pages, and the
-rail Status button's reservation is complete (it opens the controls
-drawer). The controls page draws the reference's
+rail Status target's reservation is complete (it maps to the controls
+drawer; since F16 the pill's own icons carry per-icon audio targets,
+with the drawer reachable from the right edge). The controls page draws the reference's
 percentage level rows — speaker and microphone bound to the real audio
 snapshot through the F10 panel's exact seams (an unavailable device
 draws a bare dimmed groove with no invented value and never retries; a

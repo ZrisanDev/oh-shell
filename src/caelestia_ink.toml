@@ -105,28 +105,36 @@ hot_edges = true
 width = 60  # the vertical rail (the reference bar's width)
 # The reference bar's fixed slots (T3, second slice). They decorate the
 # configured groups: the logo tops the first rendered group and the
-# dashboard/status/power chips join the last one. `layout_code` stays
-# unset: the shell does not track keyboard-layout state yet, so there is
-# nothing honest to show.
+# status/power slots join the last one. The dashboard button stays off —
+# the clock block carries the calendar now (F16 S2); the option itself
+# stays supported. `layout_code` stays unset: the shell does not track
+# keyboard-layout state yet, so there is nothing honest to show.
 logo = "distributor-logo-symbolic"  # the reference logo's own fallback name
-dashboard = true
-status = true
+dashboard = false
+status = true  # one pill: speaker over mic (the reference statusIcons)
 power = true
 min_workspaces = 5  # the reference clamps the pill to at least 5 slots
 
-# Rail sections, top to bottom. Every id must name a declared module, so a
-# typo here is a config error, not a silently missing section.
+# Rail sections, top to bottom — the reference entries order: logo,
+# workspaces, spacer, active window, spacer, tray, clock, statusIcons,
+# power. The spacers are the gaps the shell distributes between the
+# groups, the logo tops the first group and status/power join the last.
+# Media stays out of the rail (it lives in the dashboard; the module
+# stays supported for configs that declare it) and so does the bell
+# (notifications remain reachable at the top-right corner). Every id
+# must name a declared module, so a typo here is a config error, not a
+# silently missing section.
 [[desktop.rail.group]]
 name = "workspaces"
-modules = ["workspaces", "focused_app"]
+modules = ["workspaces"]
 
 [[desktop.rail.group]]
-name = "clock"
-modules = ["clock", "media"]
+name = "window"
+modules = ["focused_app"]
 
 [[desktop.rail.group]]
 name = "system"
-modules = ["notifications", "audio", "tray"]
+modules = ["tray", "clock"]
 
 [desktop.frame]
 border = 6          # the paper frame around the screen edges

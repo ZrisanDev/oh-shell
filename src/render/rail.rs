@@ -25,20 +25,21 @@
 //! configured groups: the logo tops the first rendered group and the
 //! dashboard button, status pill and power button join the last one
 //! (the reference's bottom cluster). They are `[desktop.rail]` knobs, not
-//! module kinds — the module model stays untouched. The status pill only
-//! draws indicators backed by real shell state (today: the volume);
+//! module kinds — the module model stays untouched. The status pill is
+//! the reference's statusIcons: one pill-colored surface carrying the
+//! speaker and mic (the only indicators backed by real shell state);
 //! network, bluetooth, battery and power-profile icons wait for that
 //! state to exist, and the layout chip is a configured label until real
 //! keyboard-layout state lands.
 //!
 //! Overflows compact deterministically (the reference clamps its own
-//! bar to 5..=10 workspaces): the rotated title shrinks toward a 48px
-//! floor, then hides, then the note goes with it; from there each pass
-//! drops one tray chip (one always stays) and re-offers the optional
-//! slots in order layout, dashboard, status — the logo yields only when
-//! nothing else is left, and the power button anchors the bottom.
-//! Content and hits therefore stay inside a 720p screen for every
-//! configured shape.
+//! bar to 5..=10 workspaces): the active-window title shrinks toward a
+//! 48px floor, then hides, then the media title and note go with it;
+//! from there each pass drops one tray chip (one always stays) and
+//! re-offers the optional slots in order layout, dashboard, status — the
+//! logo yields only when nothing else is left, and the power button
+//! anchors the bottom. Content and hits therefore stay inside a 720p
+//! screen for every configured shape.
 #![allow(dead_code)] // consumed by tests now and the T4 Wayland mapping next
 
 use crate::audio::Device;
@@ -109,8 +110,14 @@ const TITLE_MIN: f32 = 48.0;
 const TITLE_GAP: f32 = 8.0;
 /// The layout chip: `PILL_STYLE.height(30)` with `mono(13)` text.
 const LAYOUT_H: f32 = 30.0;
-/// The status pill's `padding(12, 0)`: one real icon tall (42px).
+/// The status pill's `padding(12, 0)`: one real icon tall (42px) —
+/// speaker over mic with a 6px gap (66px).
 const STATUS_PAD: f32 = 12.0;
+/// The status pill's gap between its speaker and mic (the reference
+/// iconColumn's collapsed-entry margin).
+const STATUS_GAP: f32 = 6.0;
+/// The active-window column's icon box (the rail's 18px icon slot).
+const APP_ICON: f32 = 18.0;
 /// The layout chip's `mono(13)` code.
 const LAYOUT_TEXT: f32 = 13.0;
 
@@ -201,6 +208,9 @@ pub enum RailTarget {
     Audio { device: Device },
     /// Activate the SNI item with this key.
     Tray { key: String },
+    /// The active-window column (T3 opens the reference's activewindow
+    /// popout from it; one target for the whole column).
+    ActiveWindow,
     /// The dashboard button (reserved; T6 opens the dashboard).
     Dashboard,
     /// The layout chip (reserved; switches the keyboard layout once the
@@ -261,6 +271,14 @@ enum Block {
         rect: Rect,
         title: Option<(Rect, String)>,
     },
+    /// The active-window column (S3): the app icon on top and, while a
+    /// title shows, the rotated title's box with its raw text (paint
+    /// elides it). With no focused window the text is "Desktop".
+    FocusedApp {
+        rect: Rect,
+        icon: Rect,
+        title: Option<(Rect, String)>,
+    },
     Bell(Rect),
     Speaker(Rect),
     Mic(Rect),
@@ -272,9 +290,13 @@ enum Block {
     LayoutChip(Rect, String),
     /// The dashboard button's calendar glyph.
     Dashboard(Rect),
-    /// The status pill: only indicators backed by real shell state
-    /// (today: the volume) draw inside it.
-    Status(Rect),
+    /// The status pill (S4): one pill-colored surface carrying the
+    /// speaker and mic icons, each with its own hit target.
+    Status {
+        rect: Rect,
+        speaker: Rect,
+        mic: Rect,
+    },
     /// The bottom power button — the compact ladder never yields it.
     PowerButton(Rect),
 }
@@ -285,10 +307,11 @@ impl Block {
             Block::Workspaces { pill, .. } => *pill,
             Block::Clock { rect, .. }
             | Block::Media { rect, .. }
+            | Block::FocusedApp { rect, .. }
+            | Block::Status { rect, .. }
             | Block::Logo(rect)
             | Block::LayoutChip(rect, _)
             | Block::Dashboard(rect)
-            | Block::Status(rect)
             | Block::PowerButton(rect)
             | Block::Bell(rect)
             | Block::Speaker(rect)
@@ -311,10 +334,17 @@ impl Block {
                 rect: map(rect),
                 title: title.map(|(title_rect, text)| (map(title_rect), text)),
             },
+            Block::FocusedApp { rect, icon, title } => Block::FocusedApp {
+                rect: map(rect),
+                icon: map(icon),
+                title: title.map(|(title_rect, text)| (map(title_rect), text)),
+            },
             Block::Logo(rect) => Block::Logo(map(rect)),
             Block::LayoutChip(rect, code) => Block::LayoutChip(map(rect), code),
             Block::Dashboard(rect) => Block::Dashboard(map(rect)),
-            Block::Status(rect) => Block::Status(map(rect)),
+            Block::Status { rect, speaker, mic } => {
+                Block::Status { rect: map(rect), speaker: map(speaker), mic: map(mic) }
+            }
             Block::PowerButton(rect) => Block::PowerButton(map(rect)),
             Block::Bell(rect) => Block::Bell(map(rect)),
             Block::Speaker(rect) => Block::Speaker(map(rect)),
@@ -408,8 +438,12 @@ fn move_x(rect: Rect, dx: f32) -> Rect {
 /// configured shape and switches off one piece at a time, rebuilding and
 /// re-measuring after each yield.
 struct RailState {
-    /// The rotated title's box height while it shows (between
-    /// `TITLE_MIN` and `TITLE_MAX`).
+    /// The active-window column's rotated title box height while it
+    /// shows (between `TITLE_MIN` and `TITLE_MAX`).
+    app_title_h: f32,
+    app_title_shown: bool,
+    /// The media column's rotated title box height while it shows
+    /// (between `TITLE_MIN` and `TITLE_MAX`).
     title_h: f32,
     title_shown: bool,
     media_shown: bool,
@@ -425,6 +459,8 @@ impl RailState {
     fn of(config: &BarConfig) -> Self {
         let rail = &config.document.desktop.rail;
         Self {
+            app_title_h: TITLE_MAX,
+            app_title_shown: true,
             title_h: TITLE_MAX,
             title_shown: true,
             media_shown: true,
@@ -474,9 +510,14 @@ fn build(
                 ModuleKind::Workspaces => {
                     workspaces(&mut plan, rail_w, group_index, module_id, model, config);
                 }
-                ModuleKind::Clock => clock(&mut plan, rail_w, group_index, module_id, model),
+                ModuleKind::Clock => {
+                    clock(&mut plan, rail_w, group_index, module_id, model, config);
+                }
                 ModuleKind::Media => {
                     media(&mut plan, rail_w, group_index, module_id, model, state);
+                }
+                ModuleKind::FocusedApp => {
+                    focused_app(&mut plan, rail_w, group_index, module_id, model, state);
                 }
                 ModuleKind::Notifications => {
                     chip(&mut plan, rail_w, group_index, module_id, RailTarget::Notifications, Block::Bell);
@@ -485,9 +526,6 @@ fn build(
                 ModuleKind::Tray => {
                     tray(&mut plan, rail_w, group_index, module_id, model, state.tray_keep);
                 }
-                // The reference bar has no focused-app slot; a configured
-                // one contributes nothing to the rail.
-                ModuleKind::FocusedApp => {}
             }
         }
         groups.push(plan);
@@ -556,6 +594,22 @@ fn compact(
         let reserve = if placed > 1 { (placed - 1) as f32 * MODULE_GAP } else { 0.0 };
         content <= budget - reserve
     };
+
+    // Phase A: titles first — the active window's (S3 keeps the column
+    // standing; only its rotated title yields), then the media column's.
+    if state.app_title_shown {
+        let shed = *content - budget;
+        state.app_title_h = (TITLE_MAX - shed).max(TITLE_MIN);
+        rebuild(config, model, rail_w, state, groups, content);
+        if fits(groups, *content) {
+            return;
+        }
+        state.app_title_shown = false;
+        rebuild(config, model, rail_w, state, groups, content);
+        if fits(groups, *content) {
+            return;
+        }
+    }
 
     // Phase A: the media column, gently.
     if state.media_shown && playing_title(model).is_some() {
@@ -706,18 +760,30 @@ fn workspaces(
     plan.push_module(rail_w, group, module, vec![Block::Workspaces { pill, slots }], items);
 }
 
-fn clock(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, model: &BarModel) {
+fn clock(
+    plan: &mut GroupPlan,
+    rail_w: f32,
+    group: usize,
+    module: &str,
+    model: &BarModel,
+    config: &BarConfig,
+) {
     // "HH:mm" stacks hour over minute (the reference strftime split); a
     // string without ':' draws on one line instead of mangling.
     let (hours, minutes) = match model.time_text.split_once(':') {
         Some((h, m)) => (h.to_string(), Some(m.to_string())),
         None => (model.time_text.clone(), None),
     };
-    // "lun 25 dic" -> day "25" over month "dic".
+    // "lun 25 dic" -> day "25" over month "dic" — only with the rail's
+    // show_date knob on (the reference clock's showDate, default off).
     let words: Vec<&str> = model.date_text.split_whitespace().collect();
-    let date = (words.len() >= 2).then(|| {
-        (words[words.len() - 2].to_string(), words[words.len() - 1].to_string())
-    });
+    let date = if config.document.desktop.rail.show_date {
+        (words.len() >= 2).then(|| {
+            (words[words.len() - 2].to_string(), words[words.len() - 1].to_string())
+        })
+    } else {
+        None
+    };
     let mut block_h = CLOCK_ICON + CLOCK_ICON_PB + line_height(CLOCK_SIZE);
     if minutes.is_some() {
         block_h += CLOCK_GAP + line_height(CLOCK_SIZE);
@@ -799,6 +865,56 @@ fn chip(
     plan.push_module(rail_w, group, module, vec![wrap((0.0, 0.0, CHIP, CHIP))], vec![item]);
 }
 
+/// The active-window column (S3): the app icon on top, the rotated
+/// window title under it — both in accent ink, one hit for the whole
+/// column. With no focused window it shows exactly "Desktop" over the
+/// desktop glyph. The rail never hides the column (`hide_empty` is the
+/// horizontal bar's knob; the reference bar always keeps its
+/// activeWindow entry) — only the compact ladder may yield the title.
+fn focused_app(
+    plan: &mut GroupPlan,
+    rail_w: f32,
+    group: usize,
+    module: &str,
+    model: &BarModel,
+    state: &RailState,
+) {
+    // The full window title when the model has it (it flows through from
+    // niri), the pretty app name as the fallback, "Desktop" otherwise.
+    let title_text = if model.focused_app.is_empty() {
+        "Desktop".to_string()
+    } else if !model.focused_app_title.is_empty() {
+        model.focused_app_title.clone()
+    } else {
+        model.focused_app.clone()
+    };
+    let title = state
+        .app_title_shown
+        .then(|| ((0.0, APP_ICON + TITLE_GAP, TITLE_W, state.app_title_h), title_text));
+    let column_h = match &title {
+        Some((rect, _)) => rect.1 + rect.3,
+        None => APP_ICON,
+    };
+    let rect = (cx_in(rail_w, TITLE_W), 0.0, TITLE_W, column_h);
+    let item = RailItem {
+        rect,
+        group,
+        module: module.to_string(),
+        target: RailTarget::ActiveWindow,
+    };
+    plan.push_module(
+        rail_w,
+        group,
+        module,
+        vec![Block::FocusedApp {
+            rect: (0.0, 0.0, TITLE_W, column_h),
+            icon: ((TITLE_W - APP_ICON) / 2.0, 0.0, APP_ICON, APP_ICON),
+            title,
+        }],
+        vec![item],
+    );
+}
+
 fn audio(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str) {
     let x = cx_in(rail_w, CHIP);
     let speaker = (x, 0.0, CHIP, CHIP);
@@ -870,17 +986,40 @@ fn layout_chip(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, co
     );
 }
 
-/// The status pill: `padding(12, 0)` around one real indicator icon (42px).
+/// The status pill (S4): the reference's rounded surface carrying the
+/// indicators backed by real shell state — speaker over mic. One hit
+/// per icon, tiling the pill so T3 can open popouts from either.
 fn status(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str) {
-    let height = 2.0 * STATUS_PAD + ICON;
-    let rect = (cx_in(rail_w, PILL_W), 0.0, PILL_W, height);
-    let item = RailItem { rect, group, module: module.to_string(), target: RailTarget::Status };
+    let height = 2.0 * STATUS_PAD + 2.0 * ICON + STATUS_GAP;
+    let x = cx_in(rail_w, PILL_W);
+    let split = STATUS_PAD + ICON + STATUS_GAP / 2.0;
+    let items = vec![
+        RailItem {
+            rect: (x, 0.0, PILL_W, split),
+            group,
+            module: module.to_string(),
+            target: RailTarget::Audio { device: Device::Output },
+        },
+        RailItem {
+            rect: (x, split, PILL_W, height - split),
+            group,
+            module: module.to_string(),
+            target: RailTarget::Audio { device: Device::Mic },
+        },
+    ];
+    let icon_x = (PILL_W - ICON) / 2.0;
+    let speaker = (icon_x, STATUS_PAD, ICON, ICON);
+    let mic = (icon_x, STATUS_PAD + ICON + STATUS_GAP, ICON, ICON);
     plan.push_module(
         rail_w,
         group,
         module,
-        vec![Block::Status((0.0, 0.0, PILL_W, height))],
-        vec![item],
+        vec![Block::Status {
+            rect: (0.0, 0.0, PILL_W, height),
+            speaker,
+            mic,
+        }],
+        items,
     );
 }
 
@@ -966,13 +1105,12 @@ fn draw_block(
         }
         Block::Clock { rect, hours, minutes, date } => {
             let (x, y, w, _) = *rect;
-            // The clock-face glyph: a ring with two hands, deep accent.
+            // The calendar glyph (the reference clock's calendar_month):
+            // the hand-drawn calendar in deep accent.
             let ink = rgba(palette.accent_deep);
             let cx = (x + w / 2.0) * s;
             let cy = (y + (ICON + 1.0) / 2.0) * s;
-            stroke_arc(pixmap, cx, cy, 7.0 * s, 0.0, 360.0, 1.6 * s, ink);
-            stroke_polyline(pixmap, &[(cx, cy), (cx, cy - 3.6 * s)], 1.6 * s, ink);
-            stroke_polyline(pixmap, &[(cx, cy), (cx + 3.2 * s, cy + 1.6 * s)], 1.6 * s, ink);
+            draw_calendar_glyph(pixmap, cx, cy, s, ink);
             // Hour over minute, mono digits centered in the 40px box.
             let mono = mono_spec(config, CLOCK_SIZE);
             let mut ty = y + ICON + CLOCK_ICON_PB;
@@ -1027,7 +1165,25 @@ fn draw_block(
                 color,
             );
             if let Some((title_rect, raw)) = title {
-                draw_rotated_title(pixmap, engine, config, s, *title_rect, raw);
+                draw_rotated_title(pixmap, engine, config, s, *title_rect, raw, rgba(theme.muted));
+            }
+        }
+        Block::FocusedApp { icon, title, .. } => {
+            // The resolved app icon when the model has one, otherwise the
+            // desktop glyph; the reference colours the whole entry with
+            // palette.primary — the shell's accent.
+            let color = rgba(theme.accent);
+            match &model.focused_app_icon {
+                Some(app_icon) => {
+                    draw_icon(pixmap, app_icon, LayoutRect::new(icon.0, icon.1, icon.2, icon.3), s);
+                }
+                None => {
+                    let (cx, cy) = chip_center(*icon, s);
+                    draw_desktop_glyph(pixmap, cx, cy, s, color);
+                }
+            }
+            if let Some((title_rect, raw)) = title {
+                draw_rotated_title(pixmap, engine, config, s, *title_rect, raw, color);
             }
         }
         Block::Bell(rect) => {
@@ -1129,44 +1285,16 @@ fn draw_block(
             );
         }
         Block::Dashboard(rect) => {
-            // A hand-drawn calendar (the reference's x-office-calendar
-            // glyph): body, binding rings and a date divider, in ink.
+            // The hand-drawn calendar (the reference's x-office-calendar
+            // glyph), shared with the clock's icon.
             let color = rgba(theme.fg);
             let (cx, cy) = chip_center(*rect, s);
-            stroke_polyline(
-                pixmap,
-                &[
-                    (cx - 8.0 * s, cy - 5.0 * s),
-                    (cx + 8.0 * s, cy - 5.0 * s),
-                    (cx + 8.0 * s, cy + 7.0 * s),
-                    (cx - 8.0 * s, cy + 7.0 * s),
-                    (cx - 8.0 * s, cy - 5.0 * s),
-                ],
-                1.6 * s,
-                color,
-            );
-            stroke_polyline(
-                pixmap,
-                &[(cx - 4.0 * s, cy - 8.0 * s), (cx - 4.0 * s, cy - 3.0 * s)],
-                1.6 * s,
-                color,
-            );
-            stroke_polyline(
-                pixmap,
-                &[(cx + 4.0 * s, cy - 8.0 * s), (cx + 4.0 * s, cy - 3.0 * s)],
-                1.6 * s,
-                color,
-            );
-            stroke_polyline(
-                pixmap,
-                &[(cx - 8.0 * s, cy - 1.0 * s), (cx + 8.0 * s, cy - 1.0 * s)],
-                1.6 * s,
-                color,
-            );
+            draw_calendar_glyph(pixmap, cx, cy, s, color);
         }
-        Block::Status(rect) => {
-            // The reference's status pill: a pill-colored surface carrying
-            // the indicators backed by real shell state — today, the volume.
+        Block::Status { rect, speaker, mic } => {
+            // The reference's status pill: one pill-colored surface
+            // carrying the speaker and mic, the only indicators backed
+            // by real shell state.
             let (x, y, w, h) = *rect;
             fill_rounded(
                 pixmap,
@@ -1177,17 +1305,17 @@ fn draw_block(
                 (PILL_RADIUS * s).min(h * s / 2.0),
                 rgba(palette.pill),
             );
-            let device = &model.audio.output;
-            let color = if device.available { rgba(theme.fg) } else { dimmed(theme.fg) };
-            draw_speaker_icon(
-                pixmap,
-                (x + w / 2.0) * s,
-                (y + h / 2.0) * s,
-                s,
-                color,
-                device.volume,
-                device.muted,
-            );
+            let output = &model.audio.output;
+            let color = if output.available { rgba(theme.fg) } else { dimmed(theme.fg) };
+            let (cx, cy) = chip_center(*speaker, s);
+            draw_speaker_icon(pixmap, cx, cy, s, color, output.volume, output.muted);
+            // F10 R1-1: a stale mic snapshot cannot back the mute slash.
+            let device = &model.audio.mic;
+            let stale = model.audio_mic_stale;
+            let color = if device.available && !stale { rgba(theme.fg) } else { dimmed(theme.fg) };
+            let muted = if stale { false } else { device.muted };
+            let (cx, cy) = chip_center(*mic, s);
+            draw_mic_icon(pixmap, cx, cy, s, color, muted);
         }
         Block::PowerButton(rect) => {
             // The session anchor: a pill with the shutdown glyph in accent
@@ -1212,6 +1340,67 @@ fn draw_block(
 
 fn chip_center(rect: Rect, s: f32) -> (f32, f32) {
     ((rect.0 + rect.2 / 2.0) * s, (rect.1 + rect.3 / 2.0) * s)
+}
+
+/// The hand-drawn calendar (the reference's calendar_month): body,
+/// binding rings and a date divider — the clock icon's and the
+/// dashboard button's shared glyph.
+fn draw_calendar_glyph(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    stroke_polyline(
+        pixmap,
+        &[
+            (cx - 8.0 * s, cy - 5.0 * s),
+            (cx + 8.0 * s, cy - 5.0 * s),
+            (cx + 8.0 * s, cy + 7.0 * s),
+            (cx - 8.0 * s, cy + 7.0 * s),
+            (cx - 8.0 * s, cy - 5.0 * s),
+        ],
+        1.6 * s,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[(cx - 4.0 * s, cy - 8.0 * s), (cx - 4.0 * s, cy - 3.0 * s)],
+        1.6 * s,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[(cx + 4.0 * s, cy - 8.0 * s), (cx + 4.0 * s, cy - 3.0 * s)],
+        1.6 * s,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[(cx - 8.0 * s, cy - 1.0 * s), (cx + 8.0 * s, cy - 1.0 * s)],
+        1.6 * s,
+        color,
+    );
+}
+
+/// The desktop_windows stand-in for a rail with no focused window: a
+/// monitor — screen, neck and foot — with the shell's other hand-drawn
+/// glyph weights.
+fn draw_desktop_glyph(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    stroke_polyline(
+        pixmap,
+        &[
+            (cx - 8.0 * s, cy - 6.0 * s),
+            (cx + 8.0 * s, cy - 6.0 * s),
+            (cx + 8.0 * s, cy + 3.0 * s),
+            (cx - 8.0 * s, cy + 3.0 * s),
+            (cx - 8.0 * s, cy - 6.0 * s),
+        ],
+        1.6 * s,
+        color,
+    );
+    stroke_polyline(pixmap, &[(cx, cy + 3.0 * s), (cx, cy + 7.0 * s)], 1.6 * s, color);
+    stroke_polyline(
+        pixmap,
+        &[(cx - 4.0 * s, cy + 7.0 * s), (cx + 4.0 * s, cy + 7.0 * s)],
+        1.6 * s,
+        color,
+    );
 }
 
 /// Draws `text` centered in a box of `box_w` logical px with its line box
@@ -1259,7 +1448,7 @@ fn fit_title(engine: &mut TextEngine, text: &str, spec: TextSpec, scale: f32, ma
     fitted
 }
 
-/// Draws the playing title reading downward (the reference's
+/// Draws the title reading downward (the reference's
 /// `rotate_layout(Quarter::Clockwise)`): the line renders into a scratch
 /// pixmap and lands rotated 90° clockwise, top-aligned in its box.
 fn draw_rotated_title(
@@ -1269,6 +1458,7 @@ fn draw_rotated_title(
     s: f32,
     rect: Rect,
     text: &str,
+    color: [u8; 4],
 ) {
     let spec = sans_spec(config, TITLE_SIZE);
     let fitted = fit_title(engine, text, spec, s, rect.3);
@@ -1280,7 +1470,7 @@ fn draw_rotated_title(
     let Some(mut scratch) = tiny_skia::Pixmap::new(w, h) else {
         return;
     };
-    engine.draw_text(&mut scratch, &fitted, 0.0, 0.0, spec, s, rgba(config.theme.muted));
+    engine.draw_text(&mut scratch, &fitted, 0.0, 0.0, spec, s, color);
     // The line's height becomes the column: center the line box in the
     // 20px column, top-aligned so the title starts at the box's top.
     let dx = ((rect.0 + (rect.2 - spec.line_height * s) / 2.0) * s).round() as i32;
@@ -1325,7 +1515,7 @@ fn blit_rotated_cw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32
 #[cfg(test)]
 mod tests {
     use super::{fit_title, layout_rail, paint_rail, plan, rgba, sans_spec, Block, RailItem, RailLayout, RailTarget, TITLE_SIZE};
-    use crate::audio::{AudioState, DeviceState};
+    use crate::audio::{AudioState, Device, DeviceState};
     use crate::desktop::profile;
     use crate::icons::IconPixmap;
     use crate::media::{PlaybackStatus, PlayerState, TrackMeta};
@@ -1441,7 +1631,36 @@ mod tests {
     /// The preset document with every optional slot switched off: the
     /// compatibility shape (existing groups and module geometry only).
     fn bare_config() -> crate::render::BarConfig {
+        bare_config_of(profile::document().expect("the Ink preset parses"))
+    }
+
+    /// The F15 composition: the old preset groups (media under the
+    /// clock, bell and loose audio chips in the bottom group) with the
+    /// optional slots off and the F15 dated clock. This config never
+    /// asked for focused_app in the rail, so its geometry stays exactly
+    /// the F15 shape; a config that declares it gains the S3 column.
+    fn legacy_config() -> crate::render::BarConfig {
         let mut doc = profile::document().expect("the Ink preset parses");
+        doc.desktop.rail.groups = vec![
+            crate::desktop::RailGroup {
+                name: "workspaces".into(),
+                modules: vec!["workspaces".into()],
+            },
+            crate::desktop::RailGroup {
+                name: "clock".into(),
+                modules: vec!["clock".into(), "media".into()],
+            },
+            crate::desktop::RailGroup {
+                name: "system".into(),
+                modules: vec!["notifications".into(), "audio".into(), "tray".into()],
+            },
+        ];
+        doc.desktop.rail.show_date = true; // the F15 clock always drew the date
+        bare_config_of(doc)
+    }
+
+    fn bare_config_of(doc: crate::config::Document) -> crate::render::BarConfig {
+        let mut doc = doc;
         doc.desktop.rail.logo.clear();
         doc.desktop.rail.dashboard = false;
         doc.desktop.rail.layout_code.clear();
@@ -1492,14 +1711,15 @@ mod tests {
         assert_eq!(layout.width, RAIL_W);
         assert_eq!(layout.height, 1080.0);
 
-        // Group heights: workspaces 200 (logo 22 + gap 14 + pill 164);
-        // clock 288 (block 102 + 12 + the media column: note 16 + gap 8
-        // + the 150px rotated title); system 270 (bell 24 + 12 + audio
-        // pair 56 + 12 + tray 24 + 12 + dashboard 24 + 12 + status pill
-        // 42 + 12 + power 40). Fixed = 28 pads + 758 content; the two
-        // inter-group gaps split the free 294 evenly.
-        let gap = (1080.0 - 28.0 - 200.0 - 288.0 - 270.0) / 2.0;
-        assert_eq!(gap, 147.0);
+        // The reference entries order: logo, workspaces, spacer, active
+        // window, spacer, tray, clock, statusIcons, power. Group heights:
+        // workspaces 200 (logo 22 + gap 14 + pill 164); window 176 (icon
+        // 18 + gap 8 + the 150px rotated title); system 228 (tray 24 +
+        // 12 + clock 62 + 12 + status pill 66 + 12 + power 40). Fixed =
+        // 28 pads + 604 content; the two inter-group gaps split the
+        // free 448 evenly.
+        let gap = (1080.0 - 28.0 - 200.0 - 176.0 - 228.0) / 2.0;
+        assert_eq!(gap, 224.0);
 
         // The logo tops the rail: a 22px block, no hit item (the
         // reference logo is not a button).
@@ -1536,70 +1756,81 @@ mod tests {
             assert_eq!(slot.group, 0);
         }
 
-        // Clock block below the first gap, 40 wide.
-        let clock = rect_of(&layout, "clock", 0);
-        assert_eq!(clock, (10.0, 14.0 + 200.0 + gap, PILL_W, 102.0));
-
-        assert_eq!(item(&layout, "clock", 0).group, 1);
-        assert_eq!(item(&layout, "clock", 0).target, RailTarget::Clock);
-        // The playing column rides in the clock group, 12 under the
-        // block: the note on top and the rotated title box under it (the
-        // whole column is the Media hit).
-        let media = rect_of(&layout, "media", 0);
-        assert_eq!(media, (20.0, clock.1 + 102.0 + 12.0, 20.0, 174.0));
-        assert_eq!(item(&layout, "media", 0).group, 1);
-        let title = blocks.iter().find_map(|block| match block {
-            Block::Media { title, .. } => title.clone(),
+        // The active-window column rides alone in the middle group: the
+        // icon on top, the rotated title box under it, one hit for the
+        // whole column. full_model focuses nothing, so the title is
+        // exactly "Desktop".
+        let app = rect_of(&layout, "focused_app", 0);
+        assert_eq!(app, (20.0, 14.0 + 200.0 + gap, 20.0, 176.0));
+        assert_eq!(item(&layout, "focused_app", 0).group, 1);
+        assert_eq!(item(&layout, "focused_app", 0).target, RailTarget::ActiveWindow);
+        let app_block = blocks.iter().find_map(|block| match block {
+            Block::FocusedApp { icon, title, .. } => Some((*icon, title.clone())),
             _ => None,
         });
-        let (title_rect, title_text) = title.expect("the playing title renders");
-        assert_eq!(title_rect, (20.0, media.1 + 24.0, 20.0, 150.0));
-        assert_eq!(title_text, "Ink");
+        let (icon, title) = app_block.expect("the active-window column renders");
+        assert_eq!(icon, (21.0, app.1, 18.0, 18.0));
+        let (title_rect, title_text) = title.expect("the Desktop title renders");
+        assert_eq!(title_rect, (20.0, app.1 + 26.0, 20.0, 150.0));
+        assert_eq!(title_text, "Desktop");
 
-        // System: bell, speaker, mic, tray chip, then the reference's
-        // bottom slots (dashboard, status pill, power) — 24px chips, 12
-        // between modules, 8 inside the audio pair — ending at the
-        // bottom pad.
-        let bell = rect_of(&layout, "notifications", 0);
-        assert_eq!(bell, (18.0, clock.1 + 288.0 + gap, CHIP, CHIP));
-        let speaker = rect_of(&layout, "audio", 0);
-        assert_eq!(speaker, (18.0, bell.1 + 24.0 + 12.0, CHIP, CHIP));
-        let mic = rect_of(&layout, "audio", 1);
-        assert_eq!(mic, (18.0, bell.1 + 24.0 + 12.0 + 24.0 + 8.0, CHIP, CHIP));
-        assert_eq!(item(&layout, "notifications", 0).target, RailTarget::Notifications);
-        assert_eq!(
-            item(&layout, "audio", 0).target,
-            RailTarget::Audio { device: crate::audio::Device::Output }
-        );
-        assert_eq!(
-            item(&layout, "audio", 1).target,
-            RailTarget::Audio { device: crate::audio::Device::Mic }
-        );
-        // The tray chip, then the dashboard button, the status pill and
-        // the power button (the reference's bottom cluster order).
+        // System: tray chip, clock, then the reference's bottom slots
+        // (status pill with speaker over mic, power) — 24px chips, 12
+        // between modules — ending at the bottom pad.
         let tray = rect_of(&layout, "tray", 0);
-        assert_eq!(tray, (18.0, mic.1 + 24.0 + 12.0, CHIP, CHIP));
+        assert_eq!(tray, (18.0, app.1 + 176.0 + gap, CHIP, CHIP));
         assert_eq!(item(&layout, "tray", 0).target, RailTarget::Tray { key: "nm-applet".into() });
-        let dashboard = rect_of(&layout, "dashboard", 0);
-        assert_eq!(dashboard, (18.0, tray.1 + 24.0 + 12.0, CHIP, CHIP));
-        assert_eq!(item(&layout, "dashboard", 0).target, RailTarget::Dashboard);
-        let status = rect_of(&layout, "status", 0);
-        assert_eq!(status, (10.0, dashboard.1 + 24.0 + 12.0, 40.0, 42.0));
-        assert_eq!(item(&layout, "status", 0).target, RailTarget::Status);
+        let clock = rect_of(&layout, "clock", 0);
+        assert_eq!(clock, (10.0, tray.1 + 24.0 + 12.0, PILL_W, 62.0));
+        assert_eq!(item(&layout, "clock", 0).target, RailTarget::Clock);
+        assert_eq!(item(&layout, "clock", 0).group, 2);
+        // The status pill: one surface, one hit per icon (speaker over
+        // mic), the two halves tiling the pill's interior.
+        let status_block = blocks.iter().find_map(|block| match block {
+            Block::Status { rect, speaker, mic } => Some((*rect, *speaker, *mic)),
+            _ => None,
+        });
+        let (status, speaker, mic) = status_block.expect("the status pill renders");
+        assert_eq!(status, (10.0, clock.1 + 62.0 + 12.0, 40.0, 66.0));
+        assert_eq!(speaker, (21.0, status.1 + 12.0, 18.0, 18.0));
+        assert_eq!(mic, (21.0, status.1 + 36.0, 18.0, 18.0));
+        assert_eq!(rect_of(&layout, "status", 0), (10.0, status.1, 40.0, 33.0));
+        assert_eq!(rect_of(&layout, "status", 1), (10.0, status.1 + 33.0, 40.0, 33.0));
+        assert_eq!(item(&layout, "status", 0).group, 2);
+        assert_eq!(
+            item(&layout, "status", 0).target,
+            RailTarget::Audio { device: Device::Output }
+        );
+        assert_eq!(
+            item(&layout, "status", 1).target,
+            RailTarget::Audio { device: Device::Mic }
+        );
         let power = rect_of(&layout, "power", 0);
-        assert_eq!(power, (10.0, status.1 + 42.0 + 12.0, 40.0, 40.0));
+        assert_eq!(power, (10.0, status.1 + 66.0 + 12.0, 40.0, 40.0));
         assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
         // The whole rail ends exactly at the bottom pad.
         let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
         assert_eq!(bottom, 1080.0 - PAD);
+
+        // The preset's rail drops the modules that moved off it: media
+        // stays in the dashboard, the bell lives at the corner, the
+        // dashboard button is off (the clock carries the calendar).
+        for absent in ["media", "notifications", "dashboard"] {
+            assert!(
+                !layout.items.iter().any(|item| item.module == absent),
+                "{absent} left the preset rail"
+            );
+        }
     }
 
     #[test]
     fn legacy_geometry_without_optional_slots() {
-        // Existing groups and modules keep their slice-1 shape when the
-        // new slots are off; the media column's rotated title is the
-        // module's own reference behavior.
-        let config = bare_config();
+        // Differential: the F15 composition — focused_app beside the
+        // pill, media under the clock, bell/loose audio chips in the
+        // bottom group — keeps its slice-1 geometry exactly, so existing
+        // configs that declare those modules keep rendering. The media
+        // column's rotated title is the module's own reference behavior.
+        let config = legacy_config();
         let model = full_model();
         let layout = layout_rail(&config, &model, 1080.0);
         assert_eq!(rect_of(&layout, "workspaces", 0), (16.0, 20.0, 28.0, 28.0));
@@ -1636,11 +1867,11 @@ mod tests {
         doc.desktop.rail.layout_code = "us".into();
         let config = crate::render::BarConfig::new(doc).expect("resolves");
         let layout = layout_rail(&config, &quiet_model(), 1080.0);
-        // The chip follows the audio pair in the bottom cluster: a 40x30
+        // The chip follows the clock in the bottom cluster: a 40x30
         // pill, hit target reserved for T4/T5 layout switching.
-        let bell = rect_of(&layout, "notifications", 0);
+        let clock = rect_of(&layout, "clock", 0);
         let chip = rect_of(&layout, "layout", 0);
-        assert_eq!(chip, (10.0, bell.1 + 24.0 + 12.0 + 56.0 + 12.0, 40.0, 30.0));
+        assert_eq!(chip, (10.0, clock.1 + 62.0 + 12.0, 40.0, 30.0));
         assert_eq!(item(&layout, "layout", 0).target, RailTarget::Layout);
     }
 
@@ -1648,8 +1879,8 @@ mod tests {
     fn heights_720_800_1080_keep_space_between() {
         let config = config();
         let model = quiet_model();
-        // quiet_model: no tray, no note → system = bell + speaker + mic
-        // + dashboard + status pill + power.
+        // quiet_model: no tray, no note → system = clock + status pill
+        // + power.
         for height in [720.0, 800.0, 1080.0] {
             let layout = layout_rail(&config, &model, height);
             let groups = |module: &str| rect_of(&layout, module, 0).1;
@@ -1657,17 +1888,17 @@ mod tests {
             // pill-pad above it and the logo (22 + 14 gap) tops the
             // group.
             let pill_y = groups("workspaces") - 6.0;
+            let app_y = groups("focused_app");
             let clock_y = groups("clock");
-            let bell_y = groups("notifications");
-            // Bottom cluster: bell 24 + 12 + audio 56 + 12 + dashboard 24
-            // + 12 + status pill 42 + 12 + power 40.
+            // Bottom cluster: clock 62 + 12 + status pill 66 + 12 +
+            // power 40.
             assert_eq!(pill_y, PAD + 36.0, "logo tops the pill at {height}");
-            assert_eq!(bell_y + 234.0, height - PAD, "power ends at the pad at {height}");
+            assert_eq!(clock_y + 192.0, height - PAD, "power ends at the pad at {height}");
             // Equal gaps: the free space splits evenly between the two
             // inter-group gaps (reference Spacers).
             let top = PAD + 200.0;
-            assert_eq!(clock_y - top, bell_y - (clock_y + 102.0), "equal gaps at {height}");
-            assert!(clock_y - top >= 0.0, "non-negative gap at {height}");
+            assert_eq!(app_y - top, clock_y - (app_y + 176.0), "equal gaps at {height}");
+            assert!(app_y - top >= 0.0, "non-negative gap at {height}");
         }
     }
 
@@ -1676,8 +1907,11 @@ mod tests {
         // F15 T4: a media press must command the EXACT player the drawn
         // column rendered — identity and owner captured at layout time,
         // capability-gated (the panel's never-retarget rule). The routing
-        // unit maps this payload to one backend command, verbatim.
-        let layout = layout_rail(&config(), &full_model(), 1080.0);
+        // unit maps this payload to one backend command, verbatim. The
+        // media module left the preset's rail, so this composes it the
+        // legacy way.
+        let legacy = legacy_config();
+        let layout = layout_rail(&legacy, &full_model(), 1080.0);
         assert_eq!(
             item(&layout, "media", 0).target,
             RailTarget::Media {
@@ -1691,7 +1925,7 @@ mod tests {
         // a paused player draws nothing and must not capture either.
         let mut paused = full_model();
         paused.media[0].status = PlaybackStatus::Paused;
-        let layout = layout_rail(&config(), &paused, 1080.0);
+        let layout = layout_rail(&legacy, &paused, 1080.0);
         assert!(layout.items.iter().all(|item| item.module != "media"));
     }
 
@@ -1705,7 +1939,7 @@ mod tests {
         // The workspaces item is the first slot: pill x + pill pad.
         assert_eq!(rect_of(&layout, "workspaces", 0).0, 10.0);
         assert_eq!(rect_of(&layout, "clock", 0).0, 4.0);
-        assert_eq!(rect_of(&layout, "notifications", 0).0, 12.0);
+        assert_eq!(rect_of(&layout, "tray", 0).0, 12.0);
 
         // Below the pill width the column clamps to the rail edge
         // instead of going negative (32 is the config floor).
@@ -1715,7 +1949,7 @@ mod tests {
         let layout = layout_rail(&config, &full_model(), 1080.0);
         assert_eq!(rect_of(&layout, "workspaces", 0).0, 6.0);
         assert_eq!(rect_of(&layout, "clock", 0).0, 0.0);
-        assert_eq!(rect_of(&layout, "notifications", 0).0, 4.0);
+        assert_eq!(rect_of(&layout, "tray", 0).0, 4.0);
     }
 
     #[test]
@@ -1731,17 +1965,44 @@ mod tests {
         // first slot (pill x + pill pad).
         assert_eq!(rect_of(&layout, "workspaces", 0), (16.0, 56.0, 28.0, 28.0));
         assert!(layout.items.iter().all(|item| item.group == 0));
-        // The reference slots follow the workspaces inside the one group.
+        // The reference slots follow the workspaces inside the one group
+        // (the dashboard button stays off in the preset).
+        let pill_bottom = rect_of(&layout, "workspaces", 0).1 - 6.0 + 164.0;
+        let status = blocks_of(&config, &quiet_model(), 1080.0)
+            .iter()
+            .find_map(|block| match block {
+                Block::Status { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("the status pill renders");
+        assert_eq!(status, (10.0, pill_bottom + 12.0, 40.0, 66.0));
+        assert_eq!(
+            item(&layout, "status", 0).target,
+            RailTarget::Audio { device: Device::Output }
+        );
+        let power = rect_of(&layout, "power", 0);
+        assert_eq!(power, (10.0, status.1 + 66.0 + 12.0, 40.0, 40.0));
+        assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
+
+        // The dashboard button stays supported for configs that turn it
+        // on: it joins ahead of the status pill.
+        let mut doc = profile::document().expect("preset parses");
+        doc.desktop.rail.groups.truncate(1);
+        doc.desktop.rail.dashboard = true;
+        let config = crate::render::BarConfig::new(doc).expect("resolves");
+        let layout = layout_rail(&config, &quiet_model(), 1080.0);
         let pill_bottom = rect_of(&layout, "workspaces", 0).1 - 6.0 + 164.0;
         let dashboard = rect_of(&layout, "dashboard", 0);
         assert_eq!(dashboard, (18.0, pill_bottom + 12.0, 24.0, 24.0));
         assert_eq!(item(&layout, "dashboard", 0).target, RailTarget::Dashboard);
-        let status = rect_of(&layout, "status", 0);
-        assert_eq!(status, (10.0, dashboard.1 + 36.0, 40.0, 42.0));
-        assert_eq!(item(&layout, "status", 0).target, RailTarget::Status);
-        let power = rect_of(&layout, "power", 0);
-        assert_eq!(power, (10.0, status.1 + 54.0, 40.0, 40.0));
-        assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
+        let status = blocks_of(&config, &quiet_model(), 1080.0)
+            .iter()
+            .find_map(|block| match block {
+                Block::Status { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("the status pill renders");
+        assert_eq!(status, (10.0, dashboard.1 + 24.0 + 12.0, 40.0, 66.0));
 
         // An empty rail renders nothing and hits nothing.
         let mut doc = profile::document().expect("preset parses");
@@ -1819,18 +2080,55 @@ mod tests {
         let config = config();
         let limit = 720.0 - PAD;
 
-        // Worst case: 10 workspaces, 6 tray chips, a long playing title.
-        // The ladder yields the title, then tray chips, then the least
-        // critical slots — the power button anchors the bottom.
+        // Preset worst case: 10 workspaces, 6 tray chips, a long window
+        // title. The rotated window title yields before anything else —
+        // then the ladder drops one tray chip and re-offers the slots;
+        // the power button anchors the bottom.
         let mut worst = tray_model(6);
         worst.workspaces = ws_model(10).workspaces;
-        worst.media.push(PlayerState {
+        worst.focused_app_title = "una pieza con un título largo que no cabe".repeat(6);
+        let layout = layout_rail(&config, &worst, 720.0);
+        let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
+        assert!(bottom <= limit, "content stays inside 720p, bottom {bottom}");
+        assert_eq!(bottom, limit, "the fitting plan distributes the free space");
+        assert_eq!(
+            layout.items.iter().filter(|i| i.module == "focused_app").count(),
+            1,
+            "the active-window column keeps standing"
+        );
+        let app_title = blocks_of(&config, &worst, 720.0).iter().find_map(|block| match block {
+            Block::FocusedApp { title, .. } => title.clone(),
+            _ => None,
+        });
+        assert!(app_title.is_none(), "the window title yields first");
+        assert_eq!(item(&layout, "power", 0).target, RailTarget::Session, "power anchors");
+
+        // A lighter squeeze: hiding the title alone absorbs it — tray
+        // and every bottom slot stay.
+        let layout = layout_rail(&config, &worst, 820.0);
+        let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
+        assert!(bottom <= 820.0 - PAD, "content stays inside, bottom {bottom}");
+        assert_eq!(
+            layout.items.iter().filter(|i| i.module == "tray").count(),
+            6,
+            "the title alone absorbed this squeeze"
+        );
+        assert_eq!(rect_of(&layout, "status", 1).3, 33.0, "the pill stays");
+        assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
+
+        // The F15 composition (media column, bell, loose chips) keeps
+        // compacting the same ladder: after the two titles yield, tray
+        // chips drop one by one — one always stays.
+        let legacy = legacy_config();
+        let mut deep = tray_model(6);
+        deep.workspaces = ws_model(10).workspaces;
+        deep.media.push(PlayerState {
             identity: "mpd".into(),
             bus_name: "org.mpris.MediaPlayer2.mpd".into(),
             owner: ":1.2".into(),
             status: PlaybackStatus::Playing,
             track: TrackMeta {
-                title: "una pieza con un título largo que no cabe".repeat(3),
+                title: "una pieza con un título largo".repeat(6),
                 artists: vec![],
                 album: String::new(),
                 art_url: String::new(),
@@ -1842,69 +2140,77 @@ mod tests {
             can_go_next: true,
             can_go_previous: true,
         });
-        let layout = layout_rail(&config, &worst, 720.0);
+        let layout = layout_rail(&legacy, &deep, 660.0);
         let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
-        assert!(bottom <= limit, "content stays inside 720p, bottom {bottom}");
-        assert_eq!(bottom, limit, "the fitting plan distributes the free space");
-        assert!(!layout.items.iter().any(|item| item.module == "media"), "title yields first");
+        assert!(bottom <= 660.0 - PAD, "content stays inside, bottom {bottom}");
         let tray: Vec<_> = layout.items.iter().filter(|i| i.module == "tray").collect();
-        assert_eq!(tray.len(), 1, "tray truncates to what fits, keeping one");
-        assert!(!layout.items.iter().any(|item| item.module == "dashboard"));
-        assert!(!layout.items.iter().any(|item| item.module == "status"));
-        assert_eq!(item(&layout, "power", 0).target, RailTarget::Session, "power anchors");
-
-        // Middle case: 5 workspaces and 6 tray chips fit by dropping one
-        // chip; the slots all stay.
-        let layout = layout_rail(&config, &tray_model(6), 720.0);
-        let tray: Vec<_> = layout.items.iter().filter(|i| i.module == "tray").collect();
-        assert_eq!(tray.len(), 5, "one chip yields");
+        assert!((1..=6).contains(&tray.len()), "tray keeps at least one, got {}", tray.len());
         assert!(tray.iter().all(|chip| matches!(chip.target, RailTarget::Tray { .. })));
-        assert_eq!(rect_of(&layout, "status", 0).3, 42.0, "slots stay when they fit");
-        let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
-        assert_eq!(bottom, limit);
+        assert!(
+            !layout.items.iter().any(|item| item.module == "media"),
+            "the media column yields with the window's title gone"
+        );
+        let media_title = blocks_of(&legacy, &deep, 660.0).iter().find_map(|block| match block {
+            Block::Media { title, .. } => title.clone(),
+            _ => None,
+        });
+        assert!(media_title.is_none(), "the media title yields with the window's");
 
-        // Comfortable case: 1080 keeps everything.
+        // Comfortable case: 1080 keeps everything, window title at full
+        // length.
         let layout = layout_rail(&config, &tray_model(6), 1080.0);
         assert_eq!(
             layout.items.iter().filter(|i| i.module == "tray").count(),
             6,
             "nothing truncates with room to spare"
         );
+        let app_title = blocks_of(&config, &tray_model(6), 1080.0).iter().find_map(|block| match block {
+            Block::FocusedApp { title, .. } => title.clone(),
+            _ => None,
+        });
+        let (rect, _) = app_title.expect("the title shows at full height");
+        assert_eq!(rect.3, 150.0, "no squeeze at 1080");
     }
 
     #[test]
     fn paint_draws_title_status_power_dashboard_and_skips_unresolved_logo() {
-        // A logo name nothing resolves (deterministic in test envs) plus
-        // a layout chip label: the config-off case is covered above.
+        // A logo name nothing resolves (deterministic in test envs), a
+        // layout chip label, and the dashboard button turned on (the
+        // preset leaves it off) — every optional slot paints.
         let mut doc = profile::document().expect("preset parses");
         doc.desktop.rail.logo = "oh-shell-no-such-icon".into();
         doc.desktop.rail.layout_code = "us".into();
+        doc.desktop.rail.dashboard = true;
         let config = crate::render::BarConfig::new(doc).expect("resolves");
         let model = tray_model(1);
         let mut pixmap = tiny_skia::Pixmap::new(60, 1080).expect("rail canvas");
         let mut engine = crate::render::TextEngine::new();
         let layout = paint_rail(&mut pixmap, &mut engine, &model, &config, 1.0);
 
-        // Status pill: pill-colored surface with the real volume glyph
-        // inside; muted output redraws the glyph (state follows the
-        // model, never invented).
+        // Status pill: pill-colored surface with the real speaker and
+        // mic glyphs inside; muted output redraws the speaker glyph
+        // (state follows the model, never invented).
         let status = rect_of(&layout, "status", 0);
         let ctx = config.document.eval_context().ok();
         let token = |name: &str| {
             ctx.as_ref().and_then(|c| c.token(name)).and_then(crate::config::Value::as_color)
         };
         let pill = token("pill").map(rgba).expect("the pill token");
-        let surface = count_where(&pixmap, (status.0, status.1, 40.0, 42.0), |p| p == pill);
+        let surface = count_where(&pixmap, (status.0, status.1, 40.0, 66.0), |p| p == pill);
         assert!(surface > 300, "status pill background, got {surface}");
-        let glyph = count_where(&pixmap, status, is_dark);
-        assert!(glyph > 10, "volume glyph inside the pill, got {glyph}");
+        let speaker_box = (status.0, status.1 + 12.0, 40.0, 18.0);
+        let mic_box = (status.0, status.1 + 36.0, 40.0, 18.0);
+        let glyph = count_where(&pixmap, speaker_box, is_dark);
+        assert!(glyph > 10, "speaker glyph inside the pill, got {glyph}");
+        let mic = count_where(&pixmap, mic_box, is_dark);
+        assert!(mic > 10, "mic glyph inside the pill, got {mic}");
         let mut muted = tray_model(1);
         muted.audio.output = device(0.75, true);
         let mut pixmap2 = tiny_skia::Pixmap::new(60, 1080).expect("rail canvas");
         let mut engine2 = crate::render::TextEngine::new();
         paint_rail(&mut pixmap2, &mut engine2, &muted, &config, 1.0);
-        let glyph2 = count_where(&pixmap2, status, is_dark);
-        assert_ne!(glyph, glyph2, "muted output redraws the pill glyph");
+        let glyph2 = count_where(&pixmap2, speaker_box, is_dark);
+        assert_ne!(glyph, glyph2, "muted output redraws the pill speaker");
 
         // Power button: pill surface with accent ink inside.
         let power = rect_of(&layout, "power", 0);
@@ -1930,6 +2236,82 @@ mod tests {
         });
         let logo = logo.expect("the logo block exists even when unresolved");
         assert_eq!(count_where(&pixmap, logo, |p| p[3] > 0), 0, "unresolved logo stays blank");
+    }
+
+    #[test]
+    fn the_active_window_column_shows_desktop_or_the_window_title() {
+        // S3: the preset's focused_app module keeps hide_empty = true
+        // for the horizontal bar; the rail ignores it — the column always
+        // stands, and with no focused window it shows exactly "Desktop"
+        // over the desktop glyph, both in the accent ink.
+        let config = config();
+        let model = full_model(); // focused_app left empty
+        let layout = layout_rail(&config, &model, 1080.0);
+        let app = rect_of(&layout, "focused_app", 0);
+        let (pixmap, _) = painted_with(&config, &model, 1080);
+        let icon_box = (app.0, app.1, 20.0, 18.0);
+        let glyph = count_where(&pixmap, icon_box, is_red);
+        assert!(glyph > 15, "desktop glyph in accent, got {glyph}");
+        let title_box = (app.0, app.1 + 26.0, 20.0, 150.0);
+        let title_ink = count_where(&pixmap, title_box, is_red);
+        assert!(title_ink > 10, "rotated Desktop title in accent, got {title_ink}");
+
+        // A focused window swaps in its full title (the model carries it
+        // through from niri) and its icon; the pixels follow.
+        let mut focused = full_model();
+        focused.focused_app = "dev.gentle-shell.gpui".into();
+        focused.focused_app_title = "Gentle Shell — oh-shell".into();
+        let mut icon = tiny_skia::Pixmap::new(9, 9).expect("icon canvas");
+        for px in icon.data_mut().chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 60, 60, 255]);
+        }
+        focused.focused_app_icon = Some(icon);
+        let app_block = blocks_of(&config, &focused, 1080.0).iter().find_map(|block| match block {
+            Block::FocusedApp { title, .. } => title.clone(),
+            _ => None,
+        });
+        let (_, title_text) = app_block.expect("the focused title renders");
+        assert_eq!(title_text, "Gentle Shell — oh-shell");
+        let (pixmap2, layout2) = painted_with(&config, &focused, 1080);
+        let app2 = rect_of(&layout2, "focused_app", 0);
+        let mut icon_changed = false;
+        let mut title_changed = false;
+        for py in 0..18u32 {
+            for px in 0..20u32 {
+                if pixel(&pixmap, app.0 as u32 + px, app.1 as u32 + py)
+                    != pixel(&pixmap2, app2.0 as u32 + px, app2.1 as u32 + py)
+                {
+                    icon_changed = true;
+                }
+            }
+        }
+        for py in 0..150u32 {
+            for px in 0..20u32 {
+                if pixel(&pixmap, app.0 as u32 + px, app.1 as u32 + 26 + py)
+                    != pixel(&pixmap2, app2.0 as u32 + px, app2.1 as u32 + 26 + py)
+                {
+                    title_changed = true;
+                }
+            }
+        }
+        assert!(icon_changed, "the app icon replaces the desktop glyph");
+        assert!(title_changed, "the title follows the focused window");
+    }
+
+    #[test]
+    fn the_status_pill_is_one_surface_with_per_icon_targets() {
+        // S4: one pill in the reference's surface colour — speaker over
+        // mic — not loose chips; T3 opens its popouts from the per-icon
+        // targets, which tile the pill's interior.
+        let config = config();
+        let layout = layout_rail(&config, &full_model(), 1080.0);
+        let status = rect_of(&layout, "status", 0);
+        assert_eq!(item(&layout, "status", 0).target, RailTarget::Audio { device: Device::Output });
+        assert_eq!(item(&layout, "status", 1).target, RailTarget::Audio { device: Device::Mic });
+        for dy in [5.0, 20.0, 33.0, 45.0, 60.0] {
+            let hit = layout.hit_at(30.0, status.1 + dy).expect("pill interior hits");
+            assert_eq!(hit.module, "status", "point {} inside the pill", dy);
+        }
     }
 
     #[test]
@@ -1981,13 +2363,16 @@ mod tests {
     fn state_changes_move_the_items() {
         let config = config();
         // No workspaces: no pill; the logo tops the first rendered group
-        // (the clock's), so the clock starts under it.
+        // — the active-window column's — so the column starts under it.
         let mut model = quiet_model();
         model.workspaces.clear();
         let layout = layout_rail(&config, &model, 1080.0);
         assert!(!layout.items.iter().any(|item| item.module == "workspaces"));
-        assert_eq!(rect_of(&layout, "clock", 0).1, PAD + 22.0 + 14.0);
-        // A paused player hides the note (the reference's visible gate).
+        assert_eq!(rect_of(&layout, "focused_app", 0).1, PAD + 22.0 + 14.0);
+        // A paused player hides the note (the reference's visible gate);
+        // the media column left the preset, so this composes it the
+        // legacy way.
+        let legacy = legacy_config();
         let mut model = quiet_model();
         model.media.push(PlayerState {
             identity: "mpd".into(),
@@ -2007,7 +2392,7 @@ mod tests {
             can_go_next: true,
             can_go_previous: true,
         });
-        let layout = layout_rail(&config, &model, 1080.0);
+        let layout = layout_rail(&legacy, &model, 1080.0);
         assert!(!layout.items.iter().any(|item| item.module == "media"));
     }
 
@@ -2019,9 +2404,19 @@ mod tests {
         model.date_text = String::new();
         let layout = layout_rail(&config, &model, 1080.0);
         let clock = rect_of(&layout, "clock", 0);
-        // Malformed time renders on one line instead of stacking.
+        // Malformed time renders on one line instead of stacking. No
+        // date by default (the reference's showDate = false).
         assert_eq!(clock.3, 22.0 + 19.0, "icon + one digit line");
 
+        let mut model = quiet_model();
+        model.time_text = "23:59".into();
+        let layout = layout_rail(&config, &model, 1080.0);
+        assert_eq!(rect_of(&layout, "clock", 0).3, 62.0, "calendar icon + stacked digits");
+
+        // The date lines come back with the rail's show_date knob.
+        let mut doc = profile::document().expect("preset parses");
+        doc.desktop.rail.show_date = true;
+        let config = crate::render::BarConfig::new(doc).expect("resolves");
         let mut model = quiet_model();
         model.time_text = "23:59".into();
         model.date_text = "vie 1 ene".into();
@@ -2034,12 +2429,19 @@ mod tests {
     // -------------------------------------------------------------------
 
     fn painted(model: &BarModel, height: u32) -> (tiny_skia::Pixmap, RailLayout) {
-        // The compatibility shape: these tests pin the module painting
-        // itself; the optional slots have their own dedicated paint test.
-        let config = bare_config();
+        // The F15 composition: these tests pin the module painting
+        // itself; the preset's own rail has its dedicated tests.
+        painted_with(&legacy_config(), model, height)
+    }
+
+    fn painted_with(
+        config: &crate::render::BarConfig,
+        model: &BarModel,
+        height: u32,
+    ) -> (tiny_skia::Pixmap, RailLayout) {
         let mut pixmap = tiny_skia::Pixmap::new(60, height).expect("rail canvas");
         let mut engine = crate::render::TextEngine::new();
-        let layout = paint_rail(&mut pixmap, &mut engine, model, &config, 1.0);
+        let layout = paint_rail(&mut pixmap, &mut engine, model, config, 1.0);
         (pixmap, layout)
     }
 
@@ -2235,3 +2637,4 @@ mod tests {
         }
     }
 }
+

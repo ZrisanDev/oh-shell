@@ -4870,12 +4870,13 @@ impl Shell {
             | render::rail::RailTarget::Layout
             | render::rail::RailTarget::Status
             | render::rail::RailTarget::Session
+            | render::rail::RailTarget::ActiveWindow
             | render::rail::RailTarget::Notifications => {
                 // F15 T5: the drawer-bound targets open (or dismiss)
                 // their drawer now — no panel content yet, the drawer
                 // frames and transitions are the T5 deliverable; the
                 // rest stay reserved (Layout for T6's compositor state,
-                // Status for T7's control center).
+                // ActiveWindow's popout for T3's hover routing).
                 if let Some(drawer) = rail_drawer_target(&target) {
                     self.desktop_drawer_press(index, drawer);
                 }
@@ -7109,8 +7110,11 @@ mod tests {
             Some(Drawer::Controls),
             "the status pill opens the controls drawer"
         );
-        // Still reserved until its desktop surface lands.
+        // Still reserved until its desktop surface lands: the layout
+        // chip (no compositor state yet) and the active-window column
+        // (T3 opens its hover popout from that target instead).
         assert_eq!(rail_drawer_target(&render::rail::RailTarget::Layout), None);
+        assert_eq!(rail_drawer_target(&render::rail::RailTarget::ActiveWindow), None);
         assert_eq!(
             rail_drawer_target(&render::rail::RailTarget::Workspace { index: 0 }),
             None

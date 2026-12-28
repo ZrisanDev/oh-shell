@@ -35,15 +35,22 @@ mod tests {
         assert!(desktop.enabled, "the preset enables the desktop profile");
         assert!(desktop.hot_edges);
         assert_eq!(desktop.rail.width, 60);
-        // T3 second slice: the preset enables the reference's fixed slots
-        // (logo, dashboard, status, power, empty-workspace dots) and leaves
-        // the layout chip off — the shell has no layout state to show.
+        // F16: the reference's fixed slots (logo, status, power, empty
+        // workspace dots) stay on; the dashboard button is off — the
+        // clock block carries the calendar now — and the layout chip
+        // stays off (the shell has no layout state to show). No date by
+        // default (the reference clock's showDate = false).
         assert_eq!(desktop.rail.logo, "distributor-logo-symbolic");
-        assert!(desktop.rail.dashboard);
+        assert!(!desktop.rail.dashboard);
         assert_eq!(desktop.rail.layout_code, "");
+        assert!(!desktop.rail.show_date);
         assert!(desktop.rail.status);
         assert!(desktop.rail.power);
         assert_eq!(desktop.rail.min_workspaces, 5);
+        // The rail's groups restate the reference entries order: logo,
+        // workspaces, spacer, active window, spacer, tray, clock,
+        // statusIcons, power — the spacers are the gaps between groups,
+        // the logo tops the first group and status/power join the last.
         assert_eq!(
             desktop
                 .rail
@@ -51,8 +58,26 @@ mod tests {
                 .iter()
                 .map(|group| group.name.as_str())
                 .collect::<Vec<_>>(),
-            ["workspaces", "clock", "system"]
+            ["workspaces", "window", "system"]
         );
+        assert_eq!(desktop.rail.groups[0].modules, vec!["workspaces".to_string()]);
+        assert_eq!(desktop.rail.groups[1].modules, vec!["focused_app".to_string()]);
+        assert_eq!(
+            desktop.rail.groups[2].modules,
+            vec!["tray".to_string(), "clock".to_string()]
+        );
+        // Media stays out of the rail (it lives in the dashboard) and so
+        // does the bell (the corner is the notification center); the
+        // modules themselves stay declared and slotted horizontally.
+        let rail_modules: Vec<&String> =
+            desktop.rail.groups.iter().flat_map(|group| group.modules.iter()).collect();
+        assert!(!rail_modules.contains(&&"media".to_string()));
+        assert!(!rail_modules.contains(&&"notifications".to_string()));
+        assert!(doc.modules.contains_key("media"));
+        assert!(doc.modules.contains_key("notifications"));
+        // The focused_app module keeps hide_empty = true: the horizontal
+        // bar's behavior is unchanged (the rail always shows "Desktop").
+        assert!(doc.modules.contains_key("focused_app"));
         assert_eq!(
             desktop.frame,
             crate::desktop::FrameConfig { border: 6, screen_radius: 12, drawer_radius: 25 }

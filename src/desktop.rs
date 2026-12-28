@@ -126,6 +126,9 @@ pub struct RailConfig {
     pub status: bool,
     /// The bottom session/power button (opens the T7 session panel).
     pub power: bool,
+    /// The clock block's date lines under the stacked digits (the
+    /// reference clock's `showDate`, default off).
+    pub show_date: bool,
     /// Empty-workspace placeholder dots: the pill renders at least this
     /// many slots, extra ones as faint dots (reference clamps to 5,
     /// at most 10).
@@ -142,6 +145,7 @@ impl Default for RailConfig {
             layout_code: String::new(),
             status: false,
             power: false,
+            show_date: false,
             min_workspaces: 0,
         }
     }
@@ -254,6 +258,7 @@ fn parse_rail(value: &toml::Value) -> Result<RailConfig, ConfigError> {
             "layout_code" => rail.layout_code = optional_text(value, &path, "layout_code")?,
             "status" => rail.status = flag(value, &path, "status")?,
             "power" => rail.power = flag(value, &path, "power")?,
+            "show_date" => rail.show_date = flag(value, &path, "show_date")?,
             "min_workspaces" => {
                 rail.min_workspaces =
                     bounded(value, &path, "min_workspaces", WORKSPACE_SLOTS_RANGE)?;
@@ -261,7 +266,7 @@ fn parse_rail(value: &toml::Value) -> Result<RailConfig, ConfigError> {
             other => {
                 return Err(ConfigError::new(format!(
                     "unknown desktop.rail key `{other}` \
-                     (valid: width, group, logo, dashboard, layout_code, status, power, min_workspaces)"
+                     (valid: width, group, logo, dashboard, layout_code, status, power, show_date, min_workspaces)"
                 ))
                 .at_path(path));
             }
@@ -558,6 +563,7 @@ mod tests {
         assert_eq!(config.rail.logo, "");
         assert!(!config.rail.dashboard);
         assert_eq!(config.rail.layout_code, "");
+        assert!(!config.rail.show_date, "the reference clock hides the date by default");
         assert!(!config.rail.status);
         assert!(!config.rail.power);
         assert_eq!(config.rail.min_workspaces, 0);
@@ -590,6 +596,7 @@ width = 48
 logo = \"distributor-logo-symbolic\"
 dashboard = true
 layout_code = \"us\"
+show_date = true
 status = true
 power = true
 min_workspaces = 5
@@ -619,6 +626,7 @@ fallback = \"DejaVu Sans\"
         assert_eq!(config.rail.logo, "distributor-logo-symbolic");
         assert!(config.rail.dashboard);
         assert_eq!(config.rail.layout_code, "us");
+        assert!(config.rail.show_date);
         assert!(config.rail.status);
         assert!(config.rail.power);
         assert_eq!(config.rail.min_workspaces, 5);
