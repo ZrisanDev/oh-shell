@@ -64,6 +64,7 @@
 //! The horizontal bar path is untouched: the shell creates
 //! [`DesktopFrame`]s instead of bars only when `desktop.enabled` is true.
 
+use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState};
 use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
 use crate::desktop::DesktopConfig;
 use crate::render::rail::{self, RailLayout};
@@ -196,6 +197,48 @@ pub fn scale_rect(rect: PixelRect, scale: u32) -> PixelRect {
         width: rect.width.saturating_mul(scale),
         height: rect.height.saturating_mul(scale),
     }
+}
+
+/// One drawer span lifted into device pixels (edge geometry for the
+/// painting-space [`FrameGeometry`]).
+pub fn scale_span(span: frame::Span, scale: u32) -> frame::Span {
+    let scale = scale.max(1) as f32;
+    frame::Span {
+        from: span.from * scale,
+        to: span.to * scale,
+        depth: span.depth * scale,
+        radius: span.radius * scale,
+    }
+}
+
+/// The notification corner as an edge span pinned to the screen's
+/// top-right (radius 0: the profile's drawer-radius fallback); a closed
+/// box snaps to [`frame::Span::CLOSED`].
+fn corner_span(width: f32, corner: (f32, f32)) -> frame::Span {
+    if corner.0 > 0.0 && corner.1 > 0.0 {
+        frame::Span { from: width - corner.0, to: width, depth: corner.1, radius: 0.0 }
+    } else {
+        frame::Span::CLOSED
+    }
+}
+
+/// Applies measured drawer spans (T5) to both painting geometries: the
+/// logical spans verbatim, the device spans lifted once by `scale` —
+/// never scaled twice. Pure, so the idle and reload paths stay testable.
+pub fn apply_drawer_spans(
+    logical: &mut FrameGeometry,
+    device: &mut FrameGeometry,
+    spans: &DrawerSpans,
+    scale: u32,
+) {
+    logical.top = spans.top;
+    logical.right = spans.right;
+    logical.bottom = spans.bottom;
+    logical.corner = corner_span(logical.width, spans.corner);
+    device.top = scale_span(spans.top, scale);
+    device.right = scale_span(spans.right, scale);
+    device.bottom = scale_span(spans.bottom, scale);
+    device.corner = corner_span(device.width, (spans.corner.0 * scale.max(1) as f32, spans.corner.1 * scale.max(1) as f32));
 }
 
 /// The whole plan lifted into device pixels: buffers for
@@ -605,6 +648,13 @@ pub struct DesktopFrame {
     /// logical px, the surface origin being the screen's top-left) —
     /// exposed for the routing unit via [`DesktopFrame::rail_layout`].
     rail_layout: Option<RailLayout>,
+    /// This output's drawer state (T5): the model the next main.rs slice
+    /// drives with edge/hover/IPC events and animation ticks, applied to
+    /// the geometry by [`DesktopFrame::apply_drawers`].
+    drawers: DrawerState,
+    /// The measured drawer boxes the spans are computed from (the pinned
+    /// reference values until the shell measures the real panels).
+    drawer_sizes: DrawerSizes,
     /// Cloned handle so surfaces and input regions can be (re)built on
     /// demand, like the shell keeps one for the tray menu popup.
     compositor: CompositorState,
@@ -653,6 +703,8 @@ impl DesktopFrame {
                     strips: Default::default(),
                     lifecycle: Default::default(),
                     rail_layout: None,
+                    drawers: DrawerState::new(desktop.motion.clone()),
+                    drawer_sizes: DrawerSizes::reference(),
                     compositor: compositor.clone(),
                 };
             }
@@ -673,6 +725,8 @@ impl DesktopFrame {
             strips: Default::default(),
             lifecycle: Default::default(),
             rail_layout: None,
+            drawers: DrawerState::new(desktop.motion.clone()),
+            drawer_sizes: DrawerSizes::reference(),
             compositor: compositor.clone(),
         };
         for index in 0..EDGES.len() {
@@ -787,6 +841,85 @@ impl DesktopFrame {
         self.rail_layout.as_ref()
     }
 
+    /// This output's drawer state: queries (progress, `is_modal`,
+    /// `next_wakeup`, `any_active`) for the shell's animation scheduling.
+    pub fn drawers(&self) -> &DrawerState {
+        &self.drawers
+    }
+
+    /// Drives this output's drawer state — edge/hover/IPC events and
+    /// [`DrawerState::tick`] — then follow with
+    /// [`DesktopFrame::apply_drawers`] to re-plan the strips.
+    pub fn drawers_mut(&mut self) -> &mut DrawerState {
+        &mut self.drawers
+    }
+
+    /// Replaces the measured drawer boxes (the shell measures the real
+    /// panels later; the pinned reference values rule until then).
+    pub fn set_drawer_sizes(&mut self, sizes: DrawerSizes) {
+        self.drawer_sizes = sizes;
+    }
+
+    /// Bridges the drawers' current depths into the frame (T5): measured
+    /// spans become actual geometry — corner included — and the strips
+    /// re-plan. An idle state, or a depth change under the whole-pixel
+    /// canonicalization, reproduces the exact current plan and touches
+    /// nothing: no churn, no redraw, no pool reallocation. Returns
+    /// whether the frame re-planned (the caller redraws).
+    pub fn apply_drawers<D>(
+        &mut self,
+        config: &BarConfig,
+        layer_shell: Option<&LayerShell>,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+    ) -> bool
+    where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let desktop = &config.document.desktop;
+        let Some(spans) =
+            drawer::frame_spans(desktop, self.screen, &self.drawer_sizes, &self.drawers)
+        else {
+            return false; // an off desktop never grows spans
+        };
+        let scale = self.scale.max(1);
+        let mut logical = self.logical.clone();
+        let mut device = self.device.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, scale);
+        let plan = logical.plan();
+        if plan == self.plan {
+            return false; // idle or sub-pixel: the exact current plan, no churn
+        }
+        let zones = exclusive_zones(logical.reservations());
+        let device_plan = scale_plan(&plan, scale);
+        let left_inputs_before = self.swap_plan(logical, device, plan, device_plan);
+        self.sync_strips(zones, &left_inputs_before, layer_shell, shm, qh);
+        true
+    }
+
+    /// A pointer position on one of this frame's live strips, mapped
+    /// from surface-local logical px to the edge it rode in on and the
+    /// output's logical coordinates — the local-to-output half of the
+    /// drawer routing API. Hit-test the returned point against
+    /// [`drawer::edge_drawer_at`] (hot edges) and [`drawer::drawer_at`]
+    /// (containment). `None` when the surface is not ours.
+    pub fn surface_point(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<(Edge, (f32, f32))> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        let buffer = plan_edge(&self.plan, strip.edge).buffer;
+        Some((strip.edge, (buffer.x as f32 + x as f32, buffer.y as f32 + y as f32)))
+    }
+
     /// Whether any strip owes a redraw.
     pub fn any_dirty(&self) -> bool {
         self.lifecycle.iter().any(|life| life.dirty)
@@ -861,26 +994,80 @@ impl DesktopFrame {
         let scale = scale.max(1);
         self.screen = screen;
         self.scale = scale;
-        // The published rail hits describe the PREVIOUS pixels and input
-        // region: they are valid only while the left edge keeps its
-        // surface AND its input rects AND its ability to redraw
-        // (checked after the strip loop) — a retired, moved or parked
-        // rail invalidates them (fail-closed).
-        let left_strip_before = self.strips[0].is_some();
-        let left_inputs_before = surface_local_inputs(&self.plan.left);
-        let mut left_parked = false;
-        let Some((logical, device, plan, device_plan, zones)) =
-            replan(&config.document.desktop, screen, scale)
-        else {
+        let desktop = &config.document.desktop;
+        // T5: a live reload also adopts new motion timings; the drawer
+        // state itself (open targets, legs, peek, hover) is preserved.
+        self.drawers.reload_motion(desktop.motion.clone());
+        let Some((mut logical, mut device, _, _, zones)) = replan(desktop, screen, scale) else {
             // The profile turned off (or degenerate): unmap rather than
             // draw nonsense. A later reload remaps.
             self.hide();
             return;
         };
+        // T5: live drawers survive the reload — their measured spans
+        // re-apply to the fresh geometry (scale, screen and config may
+        // all have moved under an open drawer), so no reload can snap an
+        // animation shut.
+        if let Some(spans) =
+            drawer::frame_spans(desktop, screen, &self.drawer_sizes, &self.drawers)
+        {
+            apply_drawer_spans(&mut logical, &mut device, &spans, scale);
+        }
+        let plan = logical.plan();
+        let device_plan = scale_plan(&plan, scale);
+        let left_inputs_before = self.swap_plan(logical, device, plan, device_plan);
+        self.sync_strips(zones, &left_inputs_before, layer_shell, shm, qh);
+    }
+
+    /// Replaces the frame's geometries and plans: returns the rail
+    /// evidence of the REPLACED plan — its left strip's surface-local
+    /// input rects — captured here, BEFORE the assignment, because the
+    /// post-loop verdict must compare the actual previous input rects
+    /// (a capture after the swap would read the new plan and could never
+    /// see a rail move: the published hits would route stale pixels).
+    fn swap_plan(
+        &mut self,
+        logical: FrameGeometry,
+        device: FrameGeometry,
+        plan: FramePlan,
+        device_plan: FramePlan,
+    ) -> Vec<(i32, i32, i32, i32)> {
+        let left_inputs_before = surface_local_inputs(&self.plan.left);
         self.logical = logical;
         self.device = device;
         self.plan = plan;
         self.device_plan = device_plan;
+        left_inputs_before
+    }
+
+    /// Syncs the live strips to the CURRENT plan and zones — the one
+    /// strip loop shared by reload and the per-frame drawer replans:
+    /// unmaps edges whose buffer vanished, re-asserts moved placements,
+    /// rebuilds input regions, grows pools transactionally (capacity
+    /// persists across drawer closes — no per-frame reallocation, never
+    /// shrunk), recreates regained edges — and settles the published
+    /// rail hits fail-closed (only an unchanged, live, unparked left
+    /// strip keeps routing its layout).
+    fn sync_strips<D>(
+        &mut self,
+        zones: [i32; 4],
+        left_inputs_before: &[(i32, i32, i32, i32)],
+        layer_shell: Option<&LayerShell>,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+    ) where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        // The published rail hits describe the PREVIOUS pixels and input
+        // region: they are valid only while the left edge keeps its
+        // surface AND its input rects AND its ability to redraw
+        // (checked after the strip loop) — a retired, moved or parked
+        // rail invalidates them (fail-closed). The previous input rects
+        // arrive captured from the replaced plan (see [`Self::swap_plan`]).
+        let left_strip_before = self.strips[0].is_some();
+        let mut left_parked = false;
         let wanted = wanted_strips(&self.plan);
         for index in 0..EDGES.len() {
             let edge = EDGES[index];
@@ -960,7 +1147,7 @@ impl DesktopFrame {
         // Retired left edge, moved rail input rects, or a rail parked by
         // a failed pool growth: the old published layout no longer
         // describes what a click hits. An unchanged, live, unparked
-        // left edge holds — no churn on a no-op reload.
+        // left edge holds — no churn on a no-op sync.
         let left_holds = rail_hits_hold_after_reload(
             left_strip_before,
             self.strips[0].is_some(),
@@ -1672,6 +1859,29 @@ mod policy_tests {
     }
 
     #[test]
+    fn a_moved_rail_invalidates_published_hits_across_a_replan() {
+        // The evidence sequence both replan paths must run — capture the
+        // left strip's input rects from the OLD plan (swap_plan does it
+        // before the assignment), swap, run the strip loop, then verdict
+        // against the NEW plan: a rail whose input rects moved must blind
+        // the published layout, while an unchanged rail holds (no churn).
+        let old = preset_geometry().plan();
+        let before = surface_local_inputs(&old.left);
+        let mut moved = preset_geometry();
+        moved.left = frame::Span { from: 380.0, to: 620.0, depth: 200.0, radius: 0.0 };
+        let inputs_after = surface_local_inputs(&moved.plan().left);
+        assert_ne!(before, inputs_after, "the replan moved the rail's input rects");
+        assert!(
+            !rail_hits_hold_after_reload(true, true, &before, &inputs_after, false),
+            "moved rail inputs must blind the published hits across the replan"
+        );
+        assert!(
+            rail_hits_hold_after_reload(true, true, &before, &before, false),
+            "an unchanged rail keeps routing"
+        );
+    }
+
+    #[test]
     fn a_configure_without_a_request_still_opens_the_gate() {
         let mut life = StripLifecycle::new();
         // The compositor re-configured a mapped surface we did not
@@ -1679,5 +1889,103 @@ mod policy_tests {
         life.on_configure();
         life.mark_dirty();
         assert!(life.ready());
+    }
+
+    // -- T5: the drawer bridge (spans -> actual geometry -> replans) ------
+
+    fn session_spans() -> DrawerSpans {
+        DrawerSpans {
+            top: frame::Span::CLOSED,
+            corner: (0.0, 0.0),
+            right: frame::Span { from: 296.0, to: 784.0, depth: 88.0, radius: 0.0 },
+            bottom: frame::Span::CLOSED,
+            bottom_radius: 0.0,
+        }
+    }
+
+    fn pool_bytes(plan: &FramePlan) -> usize {
+        EDGES
+            .iter()
+            .map(|edge| strip_pool_bytes(scale_rect(plan_edge(plan, *edge).buffer, 1)))
+            .sum()
+    }
+
+    #[test]
+    fn scale_span_lifts_every_component_once() {
+        let span = frame::Span { from: 587.0, to: 1387.0, depth: 446.0, radius: 12.5 };
+        assert_eq!(scale_span(span, 1), span);
+        assert_eq!(
+            scale_span(span, 2),
+            frame::Span { from: 1174.0, to: 2774.0, depth: 892.0, radius: 25.0 }
+        );
+    }
+
+    #[test]
+    fn drawer_spans_land_in_both_geometries_with_the_corner_pinned_right() {
+        let doc = scale_one_config();
+        let mut logical = FrameGeometry::from_config(&doc, 1920, 1080).expect("logical");
+        let mut device = device_geometry(&doc, (1920, 1080), 2).expect("device");
+        let spans = DrawerSpans {
+            corner: (60.0, 30.0),
+            ..session_spans()
+        };
+        apply_drawer_spans(&mut logical, &mut device, &spans, 2);
+        // Logical spans land verbatim; the corner pins to the top-right.
+        assert_eq!(logical.right, spans.right);
+        assert_eq!(
+            logical.corner,
+            frame::Span { from: 1860.0, to: 1920.0, depth: 30.0, radius: 0.0 }
+        );
+        // Device spans are lifted exactly once.
+        assert_eq!(device.right, scale_span(spans.right, 2));
+        assert_eq!(
+            device.corner,
+            frame::Span { from: 3720.0, to: 3840.0, depth: 60.0, radius: 0.0 }
+        );
+        // A closed corner snaps shut in both spaces.
+        let mut shut = spans;
+        shut.corner = (0.0, 0.0);
+        apply_drawer_spans(&mut logical, &mut device, &shut, 2);
+        assert_eq!(logical.corner, frame::Span::CLOSED);
+        assert_eq!(device.corner, frame::Span::CLOSED);
+    }
+
+    #[test]
+    fn an_open_then_closed_bridge_round_trips_to_the_exact_idle_plan() {
+        // PRESERVE + bounded memory: the idle bridge reproduces the
+        // untouched plan byte for byte, and closing a drawer returns to
+        // it — so the pools' required capacity returns to what it was,
+        // and the grow-only pool never reallocates across a cycle.
+        let idle_geometry = preset_geometry();
+        let idle = idle_geometry.plan();
+        let idle_bytes = pool_bytes(&idle);
+        let mut open_geometry = idle_geometry.clone();
+        let mut open_device = idle_geometry.clone();
+        apply_drawer_spans(&mut open_geometry, &mut open_device, &session_spans(), 1);
+        let open = open_geometry.plan();
+        assert!(open.right.buffer.width > idle.right.buffer.width, "the session deepens the plan");
+        assert!(pool_bytes(&open) > idle_bytes, "an open drawer grows its edge's pool need");
+        let mut back_geometry = idle_geometry.clone();
+        let mut back_device = idle_geometry.clone();
+        let shut = DrawerSpans { right: frame::Span::CLOSED, ..session_spans() };
+        apply_drawer_spans(&mut back_geometry, &mut back_device, &shut, 1);
+        assert_eq!(back_geometry.plan(), idle, "closing returns the exact idle plan");
+        assert_eq!(pool_bytes(&back_geometry.plan()), idle_bytes, "no shrink, no drift");
+    }
+
+    #[test]
+    fn a_reload_reapplies_live_drawer_spans_to_the_fresh_geometry() {
+        // The policy the reload relies on: spans applied to a fresh
+        // from-config geometry reproduce the same plan, so a scale or
+        // mode change under an open drawer cannot snap it shut.
+        let mut before = preset_geometry();
+        let mut before_device = preset_geometry();
+        apply_drawer_spans(&mut before, &mut before_device, &session_spans(), 1);
+        let fresh = preset_geometry();
+        assert_ne!(fresh.plan(), before.plan(), "the raw replan loses the drawer");
+        let mut after = fresh.clone();
+        let mut after_device = fresh.clone();
+        apply_drawer_spans(&mut after, &mut after_device, &session_spans(), 1);
+        assert_eq!(after.plan(), before.plan(), "the re-apply restores the drawer");
     }
 }

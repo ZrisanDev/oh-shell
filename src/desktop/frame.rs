@@ -109,6 +109,7 @@ pub struct FramePlan {
 }
 
 /// Pure frame geometry: screen size, thicknesses, radii and drawer spans.
+#[derive(Clone)]
 pub struct FrameGeometry {
     pub width: f32,
     pub height: f32,
@@ -124,6 +125,11 @@ pub struct FrameGeometry {
     pub top: Span,
     pub right: Span,
     pub bottom: Span,
+    /// The notification corner pinned to the top-right (T5): `from..to`
+    /// along the top edge, `depth` down its right edge. When it shows it
+    /// replaces the screen's top-right corner in the hole and widens the
+    /// right strip.
+    pub corner: Span,
 }
 
 impl FrameGeometry {
@@ -146,6 +152,7 @@ impl FrameGeometry {
             top: Span::CLOSED,
             right: Span::CLOSED,
             bottom: Span::CLOSED,
+            corner: Span::CLOSED,
         })
     }
 
@@ -195,7 +202,23 @@ impl FrameGeometry {
         if let Some(s) = self.drawn(self.top, (l, r), b, self.border) {
             push_notch(&mut p, s.from, t, s.from, s.depth, s.to, s.depth, s.to, t, radius_of(s, r_dr));
         }
-        push_corner(&mut p, r, t, r_scr);
+        // The notification corner (reference `Frame::corner`): when it
+        // shows it carves the wallpaper's top-right bite out of the hole
+        // — off the top edge at the box's left edge, down to its depth,
+        // east to the wallpaper edge — so the box interior paints as the
+        // drawer's paper backdrop exactly like every notch, while the
+        // thin bands above and beside it stay frame. The trace never runs
+        // along the screen edges: an edge collinear with the fill region's
+        // own boundary corrupts the EvenOdd winding. The screen corner is
+        // replaced: the bite consumes it.
+        if let Some(c) = self.drawn(self.corner, (l, r), h - self.border, self.border) {
+            let cr = radius_of(c, r_dr);
+            push_corner(&mut p, c.from, t, cr);
+            push_corner(&mut p, c.from, c.depth, cr);
+            push_corner(&mut p, r, c.depth, cr);
+        } else {
+            push_corner(&mut p, r, t, r_scr);
+        }
         if let Some(s) = self.drawn(self.right, (t, b), w - self.rail, self.border) {
             push_notch(&mut p, r, s.from, w - s.depth, s.from, w - s.depth, s.to, r, s.to, radius_of(s, r_dr));
         }
@@ -221,13 +244,18 @@ impl FrameGeometry {
     pub fn plan(&self) -> FramePlan {
         let (w, h) = (self.width, self.height);
         let s = SHADOW_REACH;
-        let (left, top, right, bottom) = (
+        let (left, top, right, bottom, corner) = (
             self.drawn(self.left, (self.border, h - self.border), w - self.border, self.rail),
             self.drawn(self.top, (self.rail, w - self.border), h - self.border, self.border),
             self.drawn(self.right, (self.border, h - self.border), w - self.rail, self.border),
             self.drawn(self.bottom, (self.rail, w - self.border), h - self.border, self.border),
+            self.drawn(self.corner, (self.rail, w - self.border), h - self.border, self.border),
         );
         let band_h = self.border + self.screen_radius.max(s) + 1.0;
+        // The corner grows out of the TOP edge: its carved body paints in
+        // the top strip, so that strip deepens over the body (+ shadow
+        // reach; the seam dodge adds headroom for the fillet arcs). The
+        // thin band beside the body stays on the idle right strip.
         let right_w = (self.border + s + 1.0)
             .max(right.map_or(0.0, |d| d.depth + s + 1.0))
             .min(w);
@@ -237,6 +265,7 @@ impl FrameGeometry {
         let bottom_h = band_h.max(bottom.map_or(0.0, |d| d.depth + s + 1.0)).min(h);
         let top_h = band_h
             .max(top.map_or(0.0, |d| d.depth + s + 1.0))
+            .max(corner.map_or(0.0, |c| c.depth + s + 1.0))
             .min((h - bottom_h).max(0.0));
 
         // Quantize shared boundaries toward the hugging paint. Every fillet
@@ -285,7 +314,15 @@ impl FrameGeometry {
         push_rect(&mut candidates, 0.0, 0.0, w, self.border);
         push_rect(&mut candidates, w - self.border, 0.0, self.border, h);
         push_rect(&mut candidates, 0.0, h - self.border, w, self.border);
-        for (edge, d) in [(Edge::Left, left), (Edge::Top, top), (Edge::Right, right), (Edge::Bottom, bottom)] {
+        for (edge, d) in [
+            (Edge::Left, left),
+            (Edge::Top, top),
+            (Edge::Right, right),
+            (Edge::Bottom, bottom),
+            // The corner box interacts like a top drawer hugging the
+            // right edge: rounded inward corners, band sliver included.
+            (Edge::Top, corner),
+        ] {
             if let Some(d) = d {
                 self.push_drawer_rects(&mut candidates, edge, d);
             }
@@ -952,6 +989,128 @@ mod tests {
             );
         }
         assert_composite_matches(&g, 1920, 1080);
+    }
+
+    #[test]
+    fn a_notification_corner_carves_its_body_and_deepens_the_top_strip() {
+        let mut g = ink_geometry(1920, 1080);
+        let idle = g.plan();
+        g.corner = Span { from: 1548.0, to: 1920.0, depth: 200.0, radius: 0.0 };
+        // The plain top-right screen corner is gone from the hole…
+        let hole = g.hole();
+        assert!(
+            !hole.iter().any(|c| (c.0 - 1914.0).abs() < 0.01 && (c.1 - 6.0).abs() < 0.01),
+            "the screen corner must be replaced: {hole:?}"
+        );
+        // …by the bite carved out of the wallpaper: off the top edge at
+        // the box's left edge, down to its depth, east to the wallpaper
+        // edge. Every traced corner takes the drawer radius.
+        for want in [(1548.0, 6.0), (1548.0, 200.0), (1914.0, 200.0)] {
+            assert!(
+                hole.iter().any(|c| (c.0 - want.0).abs() < 0.01 && (c.1 - want.1).abs() < 0.01),
+                "the corner trace misses {want:?}: {hole:?}"
+            );
+        }
+        // The corner grows out of the TOP edge, so the top strip deepens
+        // over the body (+ shadow reach + dodge headroom for the fillet
+        // arcs); the right strip keeps its idle buffer, as do left/bottom.
+        let plan = g.plan();
+        assert_eq!(plan.left.buffer, idle.left.buffer);
+        assert_eq!(plan.bottom.buffer, idle.bottom.buffer);
+        assert_eq!(plan.right.buffer.width, idle.right.buffer.width, "the band stays idle-wide");
+        assert_eq!(plan.right.buffer.x, idle.right.buffer.x);
+        assert_eq!(plan.top.buffer.x, idle.top.buffer.x);
+        assert_eq!(plan.top.buffer.width, idle.top.buffer.width);
+        assert!(
+            plan.top.buffer.height >= 210,
+            "top strip must cover the 200 px body + shadow: {:?}",
+            plan.top.buffer
+        );
+        // The interactive rects cover the carved body in the strip that
+        // owns its pixels, minus the rounded bottom corners.
+        let covers = |s: &StripPlan, x: i32, y: i32| {
+            s.input
+                .iter()
+                .any(|r| x >= r.x && y >= r.y && x < r.x + r.width as i32 && y < r.y + r.height as i32)
+        };
+        assert!(covers(&plan.top, 1700, 3), "band sliver in the top strip");
+        assert!(covers(&plan.top, 1700, 100), "body in the top strip");
+        assert!(covers(&plan.top, 1850, 190), "caps in the top strip");
+        assert!(!covers(&plan.top, 1560, 196), "rounded bottom-left corner excluded");
+        assert!(!covers(&plan.top, 1910, 196), "rounded bottom-right corner excluded");
+        // The pixel contract holds with a corner in the hole.
+        assert_composite_matches(&g, 1920, 1080);
+    }
+
+    #[test]
+    fn the_corner_body_paints_paper_where_wallpaper_stays_transparent() {
+        // Independent proof (painted output and input rects, never the
+        // outline itself): the carved body is opaque paper — the drawer's
+        // backdrop, exactly like every notch's interior — while the
+        // neighboring wallpaper stays transparent, the frame bands stay
+        // paper, the ink shadow falls into the wallpaper, and the input
+        // region covers the body it claims.
+        let mut g = ink_geometry(1920, 1080);
+        g.corner = Span { from: 1548.0, to: 1920.0, depth: 200.0, radius: 0.0 };
+        let plan = g.plan();
+        // Monolithic painting of the whole frame.
+        let mut full = Pixmap::new(1920, 1080).expect("pixmap");
+        paint_region(&mut full, &g, PixelRect { x: 0, y: 0, width: 1920, height: 1080 }, SURFACE);
+        let px = |p: &Pixmap, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * p.width() + x) * 4) as usize;
+            p.data()[i..i + 4].try_into().expect("rgba")
+        };
+        let paper = [SURFACE.r, SURFACE.g, SURFACE.b, 255];
+        for (label, x, y, want) in [
+            ("body center", 1700u32, 100u32, paper),
+            ("body near its left edge", 1560, 50, paper),
+            ("band above the body", 1700, 2, paper),
+            ("band beside the body", 1917, 100, paper),
+            ("wallpaper west of the body", 1530, 100, [0, 0, 0, 0]),
+            ("wallpaper below the shadow", 1700, 215, [0, 0, 0, 0]),
+        ] {
+            assert_eq!(px(&full, x, y), want, "{label} at ({x},{y})");
+        }
+        // The ink shadow falls into the wallpaper south of the body.
+        let shadow = px(&full, 1700, 202);
+        assert!(shadow[3] > 0 && shadow[3] < 255, "shadow at (1700,202): {shadow:?}");
+        assert!(
+            shadow[0] < 60 && shadow[0] >= shadow[2],
+            "dark ink tone, not paper: {shadow:?}"
+        );
+        // The same points from the SHIPPED top strip (the surface that
+        // owns the body): strip pixels agree with the monolithic painting.
+        let top = &plan.top;
+        let mut layer = Pixmap::new(top.buffer.width, top.buffer.height).expect("strip");
+        assert!(paint_strip(&mut layer, &g, top, SURFACE));
+        for (x, y) in [(1700u32, 100u32), (1700, 2), (1540, 100), (1700, 205)] {
+            let (lx, ly) = (x - top.buffer.x as u32, y - top.buffer.y as u32);
+            assert_eq!(px(&layer, lx, ly), px(&full, x, y), "strip vs full at ({x},{y})");
+        }
+        // And the input region independently covers the body it claims.
+        let covers = |x: i32, y: i32| {
+            top.input.iter().any(|r| {
+                x >= r.x && y >= r.y && x < r.x + r.width as i32 && y < r.y + r.height as i32
+            })
+        };
+        assert!(covers(1700, 100) && covers(1560, 50), "input covers the painted body");
+        assert!(!covers(1530, 100), "input stops at the wallpaper");
+    }
+
+    #[test]
+    fn a_closed_corner_leaves_the_whole_plan_untouched() {
+        let mut g = ink_geometry(1920, 1080);
+        let idle = g.plan();
+        // Below the activation threshold the corner does not exist.
+        g.corner = Span { from: 1548.0, to: 1920.0, depth: 6.0, radius: 0.0 };
+        assert_eq!(g.plan(), idle);
+        assert_eq!(g.hole().len(), 4);
+        // Open, it moves the plan; closed again, the idle plan returns
+        // exactly — the round trip a drawer animation replans every frame.
+        g.corner = Span { from: 1548.0, to: 1920.0, depth: 200.0, radius: 0.0 };
+        assert!(g.plan() != idle);
+        g.corner = Span::CLOSED;
+        assert_eq!(g.plan(), idle);
     }
 
     #[test]
