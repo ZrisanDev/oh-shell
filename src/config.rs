@@ -41,6 +41,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use crate::desktop::{self, DesktopConfig};
+
 /// Hard cap on expression nesting (parse and eval) and on token reference
 /// chains. A config can nest deeper only by exceeding this limit, which is an
 /// error instead of a stack overflow.
@@ -425,6 +427,9 @@ pub struct Document {
     pub behavior: BehaviorConfig,
     /// Per-output bar settings, keyed by output name.
     pub outputs: BTreeMap<String, OutputConfig>,
+    /// Optional framed-desktop profile (F15); absent table = disabled, so
+    /// the unchanged horizontal bar. Types live in [`crate::desktop`].
+    pub desktop: DesktopConfig,
 }
 
 // ---------------------------------------------------------------------------
@@ -538,16 +543,18 @@ impl Document {
                 "notifications" => doc.notifications = parse_notifications(value)?,
                 "behavior" => doc.behavior = parse_behavior(value)?,
                 "output" => doc.outputs = parse_output_tables(value)?,
+                "desktop" => doc.desktop = desktop::parse_desktop_table(value)?,
                 other => {
                     return Err(ConfigError::new(format!(
                         "unknown top-level key `{other}` \
-                         (valid: tokens, module, slot, bar, notifications, behavior, output)"
+                         (valid: tokens, module, slot, bar, notifications, behavior, output, desktop)"
                     ))
                     .at_path(other));
                 }
             }
         }
         validate_slot_refs(&doc)?;
+        desktop::validate_module_refs(&doc.desktop, &doc.modules)?;
         Ok(doc)
     }
 
@@ -556,16 +563,35 @@ impl Document {
         EvalContext::from_document(self)
     }
 
-    /// Whether any slot actually composes a module of `kind`.
+    /// Whether any slot actually composes a module of `kind` — or, while
+    /// the desktop profile is enabled, any rail group.
     ///
     /// Usage is the contract, not declarations (F10 S5): a declared but
-    /// never-slotted module must not spawn backend work, so the audio
-    /// backend exists exactly while some slot shows the indicators.
+    /// never-composed module must not spawn backend work, so the audio
+    /// backend exists exactly while some slot shows the indicators. F15
+    /// T4: the rail composes modules too (`desktop.rail.group` entries
+    /// reference declared ids), so an enabled profile's rail counts like
+    /// a slot — a rail-only speaker still speaks for a live backend. A
+    /// disabled profile ignores its rail entirely: nothing renders from
+    /// it, and the horizontal path stays byte-identical.
     pub fn uses_kind(&self, kind: ModuleKind) -> bool {
         self.slots
             .iter()
             .flat_map(|slot| slot.modules.iter())
             .any(|id| self.modules.get(id).is_some_and(|decl| decl.kind == kind))
+            || self.rail_uses_kind(kind)
+    }
+
+    /// Whether the enabled desktop rail composes a module of `kind`.
+    fn rail_uses_kind(&self, kind: ModuleKind) -> bool {
+        self.desktop.enabled
+            && self
+                .desktop
+                .rail
+                .groups
+                .iter()
+                .flat_map(|group| group.modules.iter())
+                .any(|id| self.modules.get(id).is_some_and(|decl| decl.kind == kind))
     }
 }
 
@@ -874,7 +900,8 @@ fn parse_output_tables(
     Ok(map)
 }
 
-fn dimension(value: &toml::Value, path: &str, name: &str) -> Result<u32, ConfigError> {
+/// An integer knob in px; shared with the desktop table's bounded knobs.
+pub(crate) fn dimension(value: &toml::Value, path: &str, name: &str) -> Result<u32, ConfigError> {
     let number = value.as_integer().ok_or_else(|| {
         ConfigError::new(format!("`{name}` must be an integer, found {}", value.type_str()))
             .at_path(path)
@@ -1860,6 +1887,32 @@ enabled = true
     }
 
     #[test]
+    fn uses_kind_counts_enabled_rail_modules() {
+        // F15 T4: a rail-only composition needs its backends exactly like
+        // a slotted one — the rail's speaker/mic/note draw real state.
+        let doc = parse_ok(
+            "[module.audio]\ntype = \"audio\"\n\n[desktop]\nenabled = true\n\n\
+             [[desktop.rail.group]]\nname = \"system\"\nmodules = [\"audio\"]\n",
+        );
+        assert!(doc.uses_kind(ModuleKind::Audio), "an enabled rail group counts");
+        assert!(!doc.uses_kind(ModuleKind::Tray), "uncomposed kinds stay false");
+    }
+
+    #[test]
+    fn uses_kind_ignores_rail_groups_while_the_desktop_is_disabled() {
+        // The horizontal path is preserved: a disabled profile's rail
+        // renders nothing, so it spawns nothing — even when the same
+        // composition would count under `enabled = true`.
+        let doc = parse_ok(
+            "[module.clock]\ntype = \"clock\"\n[module.audio]\ntype = \"audio\"\n\n\
+             [[slot]]\nmodules = [\"clock\"]\n\n[desktop]\n\n\
+             [[desktop.rail.group]]\nname = \"system\"\nmodules = [\"audio\"]\n",
+        );
+        assert!(!doc.uses_kind(ModuleKind::Audio), "disabled rail spawns nothing");
+        assert!(doc.uses_kind(ModuleKind::Clock), "slots keep deciding alone");
+    }
+
+    #[test]
     fn module_without_type_is_rejected() {
         let err = parse_err("[module.clock]\nformat = \"%H:%M\"\n");
         assert!(err.problem.contains("missing `type`"), "{err}");
@@ -2249,5 +2302,70 @@ enabled = true
             Value::Str("x}y".into())
         );
         assert_eq!(eval("pre ${1 + 1} post").unwrap(), Value::Str("pre 2 post".into()));
+    }
+
+    // ---------------------------------------------------------------
+    // F15 T1: the optional `[desktop]` table (framed desktop profile)
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn desktop_table_parses_as_a_valid_top_level_table() {
+        // The table is optional and generic: the same knobs under any
+        // palette; the absent-table default is covered in the desktop
+        // module tests.
+        Document::parse("[desktop]\nenabled = true\n")
+            .expect("[desktop] is a valid table");
+    }
+
+    #[test]
+    fn desktop_rejects_unknown_keys_by_path() {
+        let err = Document::parse("[desktop]\nnope = true\n")
+            .expect_err("unknown desktop keys are errors, not silently ignored");
+        assert_eq!(err.path.as_deref(), Some("desktop.nope"), "{err:?}");
+    }
+
+    #[test]
+    fn desktop_knob_bounds_are_reported_with_paths() {
+        for (src, path) in [
+            ("[desktop.rail]\nwidth = 999\n", "desktop.rail.width"),
+            ("[desktop.rail]\nwidth = 10\n", "desktop.rail.width"),
+            ("[desktop.frame]\nborder = 99\n", "desktop.frame.border"),
+            ("[desktop.frame]\nscreen_radius = 999\n", "desktop.frame.screen_radius"),
+            ("[desktop.frame]\ndrawer_radius = 999\n", "desktop.frame.drawer_radius"),
+            ("[desktop.motion]\nopen_ms = 5000\n", "desktop.motion.open_ms"),
+            ("[desktop.motion]\nclose_ms = 5000\n", "desktop.motion.close_ms"),
+            ("[desktop.motion]\nleave_ms = 5000\n", "desktop.motion.leave_ms"),
+        ] {
+            let err = Document::parse(src)
+                .expect_err("out-of-range desktop knobs must be rejected");
+            assert_eq!(err.path.as_deref(), Some(path), "for {src:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn desktop_rail_groups_must_reference_declared_modules() {
+        let err = Document::parse(
+            "[desktop]\nenabled = true\n[[desktop.rail.group]]\nname = \"top\"\nmodules = [\"ghost\"]\n",
+        )
+        .expect_err("rail groups may only compose declared modules");
+        assert!(err.problem.contains("ghost"), "{err:?}");
+    }
+
+    #[test]
+    fn caelestia_ink_preset_parses_as_a_whole_document() {
+        let doc = Document::parse(include_str!("caelestia_ink.toml"))
+            .expect("the Caelestia Ink preset parses as one document");
+        assert!(doc.desktop.enabled, "the preset enables the desktop profile");
+    }
+
+    #[test]
+    fn absent_desktop_table_defaults_to_the_disabled_horizontal_profile() {
+        // The F15 contract: no [desktop] table means the unchanged
+        // horizontal bar — the default profile is disabled and carries no
+        // groups.
+        let doc = Document::parse("[bar]\nheight = 40\n").expect("valid");
+        assert_eq!(doc.desktop, DesktopConfig::default());
+        assert!(!doc.desktop.enabled);
+        assert!(doc.desktop.rail.groups.is_empty());
     }
 }

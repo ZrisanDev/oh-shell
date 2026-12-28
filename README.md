@@ -43,7 +43,8 @@ oh-shell reads a TOML document: the embedded Tokyo Night default, or
 **live-reloads**: save it and the bar redraws instantly — a broken file
 keeps the running bar and logs the parse error, no restart ever.
 Don't want to hand-edit? Click the clock to open the popout, then the
-**gear button**: a settings panel (themes, sliders, toggles) that edits
+**gear button**: a settings panel (themes, sliders, toggles — shape,
+spacing and typography included) that edits
 this same file in place — your comments survive.
 
 ```toml
@@ -65,6 +66,61 @@ Modules: `workspaces`, `focused_app`, `clock`, `notifications`, `audio`,
 `media`, `tray`. Notifications are opt-in — `[notifications] enabled =
 true`, also the **Notificaciones** toggle in the settings panel — and
 skipped politely if another daemon already owns the bus name.
+
+### Themes
+
+The settings panel's **Tema** grid carries six built-in presets: Tokyo
+Night (the default), Catppuccin Mocha, Gruvbox Dark, Nord, Rosé Pine and
+the light paper-and-ink **Caelestia Ink** (its palette comes verbatim
+from Caelestia's ink theme). Clicking a swatch rewrites only the theme
+tokens in your config — comments, fonts and geometry survive — and the
+live reload repaints the bar, popout, panels and OSD in the new palette.
+Presets swap palette colors only: your geometry and typography tokens
+stay exactly as you set them.
+
+### Shape, spacing and typography
+
+The panel's **Apariencia** sliders write the same tokens the bar reads,
+and the live reload repaints on every write:
+
+- **Redondeo de islas** (`[tokens] pill_radius`, 0–15) — corner rounding
+  of the bar islands: 0 gives square blocks, 15 the full-height pill.
+- **Espacio entre chips** (`[tokens] chip_gap`, 0–12) — the spacing
+  between workspace chips; the island widens as the gap grows.
+- **Altura de línea** (`[tokens] line_height`, 10–24) — the text line
+  box: it retypesets wrapped notification banners (line pitch and
+  banner height). Lists with fixed row layouts — the notification
+  center rows, the OSD detail line — keep their geometry; the bar's
+  single-line labels stay vertically centered regardless.
+- **Tamaño de fuente** (`[tokens] font_size`, 10–16) — the label size
+  shared by the bar, popout and panels.
+
+Bar and tray geometry (`[bar] height`/`gap`, `[module.tray] icon_size`)
+keep their existing sliders in the same section.
+
+Beyond the four core colors, a theme may declare a contrast trio; each
+absent member derives from that theme's own resolved colors, so even a
+four-token custom theme gets its own chip, dim-ink and on-accent colors
+— never another theme's defaults:
+
+- `card` — raised chip surfaces (popup power buttons, media transport
+  chips). Default: `hover`.
+- `muted` — secondary ink: calendar weekday initials, notification
+  timestamps and detail lines, the OSD's dim meter/label. Default: a
+  readable 2/3 `fg` + 1/3 `bg` blend — never the hover fill, which would
+  vanish on light surfaces.
+- `on_accent` — content drawn on an accent fill (switch knobs in the on
+  position). Default: `fg`.
+
+The popout's reboot and power glyphs keep their Tokyo palette colors on
+dark surfaces (legible there) and mix toward the theme's ink on light
+ones. Each ladder rung is verified against the 3:1 graphics floor, and
+the glyph falls back to opaque black/white if the theme's ink itself
+cannot read on its own surface.
+
+The panel draws real pointer feedback too: the hovered swatch gets a
+thin ring, the selected preset an accent one — pending edits show
+immediately and roll back to the running theme if the write fails.
 
 ### Audio indicators
 
@@ -233,6 +289,183 @@ live in the settings panel: auto-hide is not there (edit the file),
 the click switch is the **Cambio por click** toggle under
 **Comportamiento**.
 
+### Desktop profile (`[desktop]`)
+
+An optional table that configures the framed desktop: a vertical rail on
+one edge, a paper frame around the screen edges, drawers that grow out
+of the edges, hot edges that peek them open, and the motion timings.
+The table is generic and palette-independent — colors keep coming from
+`[tokens]`, so the same profile serves any theme. Omitting the table
+changes nothing: the horizontal bar behaves exactly as before.
+
+```toml
+[desktop]
+enabled = true
+hot_edges = true            # drawers peek while the pointer rests at an edge
+
+[desktop.rail]
+width = 60                  # the vertical rail, 32–120 px
+logo = "distributor-logo-symbolic"  # theme icon topping the rail; empty = hidden
+dashboard = true            # calendar button above the bottom cluster
+layout_code = ""            # keyboard-layout chip label; empty = hidden
+status = true               # status pill — real indicators only (today: the volume)
+power = true                # bottom session button, always kept on tight screens
+min_workspaces = 5          # empty-workspace dots pad the pill to this many slots (0–10)
+
+[[desktop.rail.group]]      # rail sections, top to bottom (max 8, names
+name = "workspaces"         # unique); each id must name a declared module
+modules = ["workspaces", "focused_app"]
+
+[desktop.frame]
+border = 6                  # frame around the screen edges, 0–32 px
+screen_radius = 12          # wallpaper window corners, 0–64 px
+drawer_radius = 25          # drawer corners + concave fillets, 0–64 px
+
+[desktop.motion]
+open_ms = 420               # drawer open transition, 0–2000 ms
+close_ms = 240              # drawer close transition, 0–2000 ms
+leave_ms = 220              # hover-off grace before a peek closes, 0–2000 ms
+
+[desktop.fonts]
+sans = "Rubik"              # UI faces (max 64 chars each)
+mono = "Cascadia Code"      # monospaced faces, e.g. the rail clock
+fallback = "Noto Sans"      # used when a configured family is missing
+```
+
+Every knob is validated on parse and on live reload: out-of-range values,
+unknown keys and rail groups naming undeclared modules are config errors,
+and a rejected candidate keeps the running config (the same atomicity as
+every other table). A ready-to-load preset with the Caelestia Ink palette
+is shipped at `src/caelestia_ink.toml` — point `OH_SHELL_CONFIG` at it.
+
+The rail also carries the reference bar's optional slots, each a knob
+above: the **logo** icon tops the first rendered section, and the
+**dashboard** button, **status** pill, **power** button and — when
+configured — the **layout** chip join the last one. Nothing is invented:
+the status pill draws only what the shell actually tracks (today the
+volume; network, bluetooth and battery arrive with that state), and the
+layout chip shows the configured label until real keyboard-layout state
+lands. On short screens the rail compacts in a fixed order — the rotated
+now-playing title shrinks, then tray chips drop one by one, then the
+optional slots yield (power always stays) — so content never leaves the
+screen.
+
+Status (F15 T4): the desktop now maps. With `desktop.enabled = true`, the
+shell creates the T2 strips as real layer surfaces on every output — a
+full-height rail on the left (reserving its width from tiled windows) and
+the three paper strips pinned by margins, never double-offset by other
+surfaces' exclusive zones — and retires the horizontal bar while the
+profile is on. The rail paints the same real shell state the bar painted
+clock, workspaces, focused app, tray — from the shared per-output model,
+redrawn by the ordinary dirty sweep; config reloads, output hotplug and
+removal, and resolution changes (reported by the first configure) re-plan
+and repaint live. Each strip exposes its planned input area as a
+surface-local Wayland input region, so the transparent shadow and corner
+margins never intercept the pointer. The strips stay cheap by design
+(F15 T10 rework): pools are sized to the planned strips — never a
+full-screen canvas — and a clock tick damages only the clock strip
+instead of repainting everything. Measured live on one session: idle
+PSS **43022→17973 kB (-58%)**, stable across restarts; idle CPU **2
+ticks/20 s** (was ~64); swap 0. F15 T11 holds that line while cutting
+churn: scratch pixmaps and text buffers are pooled across draws, and
+font loading is curated to the theme's own glyph pages — Sans CJK
+faces never map (~1 MiB of resident maps gone plus 3.5 MiB of
+transient startup regions; only the seal's own two Serif CJK regions,
+~1.4 MB, stay). Measured: PSS stable across restarts (heap 7.18 MiB
+unchanged) and idle CPU down to **1 tick/15 s**. One trade-off: user
+CJK content outside the seal renders as tofu; if the seal font is
+missing, the curation degrades to full CJK fallback so nothing
+breaks.
+
+The rail is interactive: a left press acts like the bar's chips.
+Workspace slots focus that workspace of the rail's own output — real
+workspaces by their stable niri id (one positional-free command), a
+padded placeholder slot via the output-paired number commands — tray
+icons activate their SNI item, the speaker and mic toggle mute when the
+device is actionable, and the now-playing column pauses the exact
+player it rendered, never a retargeted one (the dashboard's media tab
+resumes). The panel-opening slots route into their desktop drawers now:
+the clock and dashboard presses open the dashboard, session and
+notifications open their corners, the status pill opens the controls
+drawer; only the layout slot waits for compositor layout state — and the
+rail's modules count like bar slots for backend startup: an audio or
+media module composed only by an enabled rail still spawns its backend.
+With the table omitted the horizontal
+bar behaves exactly as before.
+
+The dashboard drawer (F15 T6) draws the reference's tabbed page inside
+its top-edge hole: a three-tab header — Dashboard · Media · Performance,
+with the active tab's accent underline — and the pinned card grid under
+it. Real shell state drives what exists: the stacked clock and
+Monday-first month calendar (today on its accent disc) come from the
+bar's own clock module strings, and the media card and media tab bind to
+the exact player the bar's media panel would show — title, album,
+artists, a progress ring and slider from the track's position/length,
+the player chip, and a transport that **completes the rail's
+pause-only rule**: a rail press only pauses, while a dashboard press
+resumes a paused player (CanPlay) and pauses a playing one (CanPause),
+never retargeting. What the shell doesn't track yet degrades the way the
+reference itself does: the weather card shows the UNSET look, the user
+card and performance gauges show the no-data dash, resource tracks draw
+without fills, and artwork uses the reference's folder-music fallback
+until the art hand-off lands. Pages paint strictly inside the planned
+drawer spans — a mid-animation reveal clips at the shown box — and the
+click APIs (`DashLayout::hit_at`, `transport_press`) are the routed
+press surface: the wiring is live (tab presses and media presses
+repaint the strips), the desktop keeps the `current_tab` tab memory,
+the rail's clock/dashboard button opens the drawer, and the drawer
+hole stays the pinned Dashboard-tab box — per-tab drawer heights
+remain the documented divergence above.
+
+The controls, notifications and session panels (F15 T7) restate the
+reference's `control.rs` + `side.rs` the same way — pure geometry,
+pixels and press APIs (`render/controls.rs`) — with the wiring live:
+the strips own the spans, pointer routing presses the pages, and the
+rail Status button's reservation is complete (it opens the controls
+drawer). The controls page draws the reference's
+percentage level rows — speaker and microphone bound to the real audio
+snapshot through the F10 panel's exact seams (an unavailable device
+draws a bare dimmed groove with no invented value and never retries; a
+stale mic keeps its slider but makes no mute claim), brightness mapped
+onto the gamma rig's 20..=100 range — and the notification corner
+draws the center model's cards (summary · relative time · detail) under
+a header with the do-not-disturb switch and Clear all, or the
+reference's own "No notifications" empty card. The session menu draws
+the reference's six buttons around the name seal. Every press routes
+through an existing command path: level presses send `SetVolume` only
+for available devices, icon presses send `ToggleMute` through the F10
+gating, the switch sends the daemon `SetDnd`, note presses dismiss by
+index (the F9 center's path), and session actions map onto the popout's
+power paths (niri quit, systemctl suspend/reboot/poweroff) — Lock and
+Hibernate have no existing path, so they stay inert instead of inventing
+one. Measured heights (`controls_panel_height`, `notes_panel_height`)
+feed the drawer size re-measure the strips run on every draw: an open
+drawer resizes at its next driven instant, and an audio snapshot that
+moves the controls height (the mic row appearing or hiding) needs no
+new event — the snapshot's own draw re-measures it.
+
+The bottom launcher (F15 T8) completes the drawers: the reference's row
+list rises from the bottom hot edge — one row per installed application
+(name over its generic line, theme icon leading) up to the four rows the
+measured depth shows, the fully-rounded search field pinned below, and
+the reference's own "No matches" row when nothing lists. The entries
+come from the same XDG discovery the `oh-launcher` overlay uses (the F12
+catalog, loaded once per process — the overlay re-discovers fresh on
+every open). Presses route through existing paths only: an entry row
+launches its desktop entry through oh-launcher's `gio launch` seam and
+dismisses the drawer, and the search field opens the `oh-launcher`
+overlay, which owns typing, `>` commands, math and the keyboard — the
+drawer page draws the field but accepts no input, and the desktop strips
+keep their no-keyboard reservation. The drawer's depth follows its
+content (the reference's own depth-at-rows rule; four rows land exactly
+on the pinned 325px box), presses fail closed (a row the catalog no
+longer lists stays inert), and unresolved icons stay blank instead of
+inventing a glyph. The launcher opens from the bottom hot edge — the
+reference's own opener (its logo is not a button). The reference's `>`
+commands, calculator and clipboard rows stay overlay-only: the shell has
+no clipboard history or math evaluator to back them, so the drawer lists
+applications and one field press hands all of that to the overlay.
+
 ### What the chips show
 
 - **workspaces** — one chip per workspace; the focused one accented, a
@@ -248,7 +481,10 @@ the click switch is the **Cambio por click** toggle under
 
 A standalone overlay binary: one keybind opens a centered 480×480 search
 field over your apps, relevance-ranked (name, id, generic name, keywords —
-a blank query lists everything alphabetically). The process **exists only
+a blank query lists everything alphabetically). Inside the F15 framed
+desktop, the bottom launcher drawer's search field opens this same
+overlay (its entry rows launch through the same seam below), so the
+keybind and the drawer share one typed surface. The process **exists only
 while open** — Escape, a successful launch, keyboard-focus loss or the
 compositor closing the layer all end it; there is no daemon. The bar
 (`oh-shell`) is untouched; `default-run` keeps bare `cargo run` on the bar.
@@ -288,3 +524,29 @@ layer and the process is gone again on Escape or launch.
 
 Resource evidence (open-memory RSS/PSS measured on a virtual KWin session,
 isolated end-to-end runs, suite time) lives in `docs/f12-benchmark.md`.
+
+## OSD indicators
+
+One floating pill (168×44, bottom center) that flashes what just changed:
+speaker, microphone or a sun for the shell's software brightness, each with
+a meter and the exact percent. It is **passive** — no keyboard focus, an
+empty pointer input region (clicks pass through) — and hides itself ~1.5 s
+after the last change (the deadline is checked on a shared 500 ms timer, so
+it lands within 2 s); there is no config to set up.
+
+Volume and mic react to **any** source — media keys, external apps or the
+shell's own sliders all move the same audio state the backend watches, so
+the pill follows without new shortcuts; brightness follows only the clock
+popout's "Brillo" slider, which applies through `gammastep` as before.
+Startup is silent (the first reading of each device is a baseline, never a
+pop), duplicate snapshots don't extend the window, and audio devices going
+away or coming back re-baseline silently instead of flashing a bogus 0%
+pill. Volume and mic need the `audio` module (the embedded default
+includes it). The pill paints with the active theme; a live reload applies
+new colors on the next paint — while hidden, nothing appears until the
+next change. One caveat: the pill rides the first bar's output, and if
+that display disappears the overlay is dropped — shows become no-ops
+until the shell restarts.
+
+Isolated end-to-end verification (virtual KWin, private session, protocol-
+level lifecycle evidence and timings) lives in `docs/f13-benchmark.md`.

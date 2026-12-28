@@ -28,6 +28,13 @@ tiny-skia = "0.12.0"
 toml = "1.2.3"
 toml_edit = "0.25"
 wayland-client = "0.31.15"
+# F13 T1 S4: native gamma control (zwlr_gamma_control_manager_v1) replaces
+# the kill-and-restart gammastep pattern. Already locked via sctk's layer
+# shell; the client feature just turns the bindings on.
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+# F13 T1 S4: memfd_create for the gamma LUT descriptors. Already locked via
+# wayland-client; features are additive with wayland-backend's own set.
+rustix = { version = "1.1.7", default-features = false, features = ["std", "fs"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 # F11 T3: on-demand HTTPS cover-art fetch. default-features off: no gzip,
 # cookies, charset or SOCKS machinery; the `rustls` feature bundles the
@@ -48,3 +55,9 @@ strip = true
 # Reduce idle RSS while keeping dependencies at their default release optimization.
 [profile.release.package.oh-shell]
 opt-level = "s"
+
+[dev-dependencies]
+# The mock Wayland server (brightness/mock_wayland.rs) reads the set_gamma
+# descriptors off the raw wire: recvmsg + SCM_RIGHTS. Production code never
+# touches the network, so the net feature is test-only.
+rustix = { version = "1.1.7", default-features = false, features = ["net"] }

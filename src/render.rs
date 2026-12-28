@@ -25,21 +25,26 @@ use crate::settings::SettingsState;
 use crate::theme::{self, Rgba, Theme, ThemeError};
 use crate::themes;
 
-/// Tokyo Night palette used by the quickshell config (RGBA, opaque).
-#[derive(Clone, Copy)]
-pub struct Colors {
-    pub bg: [u8; 4],
-    pub fg: [u8; 4],
-    pub accent: [u8; 4],
-    pub hover: [u8; 4],
-}
+/// F15 T3: the configurable vertical rail (the reference bar) — sections,
+/// hits and the stacked clock, drawn with this module's text/icon machinery.
+pub mod rail;
 
-pub const TOKYO_NIGHT: Colors = Colors {
-    bg: [26, 27, 38, 255],        // #1a1b26
-    fg: [192, 202, 245, 255],     // #c0caf5
-    accent: [122, 162, 247, 255], // #7aa2f7
-    hover: [47, 51, 77, 255],     // #2f334d
-};
+/// F15 T6: the tabbed dashboard drawer (the reference dashboard) — header
+/// tabs, the Dashboard/Media/Performance pages and the press APIs, drawn
+/// with this module's text/icon machinery inside the T5 drawer hole.
+pub mod dashboard;
+
+/// F15 T7: the controls, notifications and session panels — the pinned
+/// reference `control.rs` + `side.rs` level rows, note cards and session
+/// menu, with press APIs routed through the shell's existing command
+/// paths, drawn with this module's text/icon machinery.
+pub mod controls;
+
+/// F15 T8: the bottom launcher page — the pinned reference `launcher.rs`
+/// row list, empty state and search field, fed by the F12 catalog and
+/// pressed through the existing launch/overlay paths, drawn with this
+/// module's text/icon machinery inside the T5 bottom drawer box.
+pub mod launcher;
 
 /// Geometry copied from the quickshell shell.qml (logical pixels).
 pub const BAR_HEIGHT: u32 = 40;
@@ -129,7 +134,9 @@ const MESES_FULL: [&str; 12] = [
     "septiembre", "octubre", "noviembre", "diciembre",
 ];
 
-/// Reboot/power icon colors from the quickshell action model.
+/// Reboot/power icon colors from the quickshell action model. VERBATIM on
+/// dark cards, where both are legible; on light cards the draw path mixes
+/// them toward the theme's ink (see [`glyph_color`]).
 const REBOOT_COLOR: [u8; 4] = [224, 175, 104, 255]; // #e0af68
 const POWER_COLOR: [u8; 4] = [247, 118, 142, 255]; // #f7768e
 
@@ -263,12 +270,13 @@ pub struct CalendarLayout {
 }
 
 impl PopupLayout {
-    /// Slider value (20..=100, snapped to 5) for a pointer x position.
+    /// Slider value (20..=100, continuous) for a pointer x position. The
+    /// drag follows the pointer outside the track too (clamped), with no
+    /// coarse step snapping (F13 T1 S1).
     pub fn slider_value_at(&self, px: f32) -> f32 {
         let frac =
             ((px - self.groove.0) / self.groove.2).clamp(0.0, 1.0);
-        let raw = SLIDER_MIN + frac * (SLIDER_MAX - SLIDER_MIN);
-        (raw / 5.0).round() * 5.0
+        SLIDER_MIN + frac * (SLIDER_MAX - SLIDER_MIN)
     }
 
     pub fn button_at(&self, px: f32, py: f32) -> Option<usize> {
@@ -289,23 +297,99 @@ pub struct TextEngine {
     swash: SwashCache,
     db: cosmic_text::fontdb::Database,
     raster: Option<HintedRaster>,
+    /// F15 T10 S4: what the CJK curation decided at construction.
+    cjk_curation: CjkCuration,
+    /// F15 T10 S5: the pooled text buffer `measure`/`draw_text` reset
+    /// per call instead of rebuilding a Buffer every time.
+    scratch: Option<Buffer>,
+}
+
+/// The only CJK family the shell's own text references: the name seal's
+/// 音 (U+97F3) that the dashboard and controls pages stamp (see
+/// `draw_seal` in `render/dashboard.rs` and `render/controls.rs`). Every
+/// other CJK family only ever enters through shaping *fallback* for
+/// arbitrary user content, and a fallback match pins the whole 16–26 MB
+/// TTC mapping resident (~1.47 MiB of touched pages at idle).
+const SEAL_CJK_FAMILY: &str = "Noto Serif CJK JP";
+
+/// F15 T10 S4: what the CJK curation decided, in face counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CjkCuration {
+    /// CJK-family faces present before curation.
+    pub cjk_faces: usize,
+    /// Faces of [`SEAL_CJK_FAMILY`] found (the subset the theme uses).
+    pub seal_faces: usize,
+    /// CJK-family faces still loadable after curation.
+    pub kept_faces: usize,
+}
+
+/// F15 T10 S4: limits the font database's CJK faces to the glyph pages
+/// the theme's own text actually uses — the seal subset
+/// ([`SEAL_CJK_FAMILY`], the U+97F3 page). Any other CJK face leaves the
+/// database, so its font bytes are never mapped: the pages stay out of
+/// PSS and the fallback query can no longer pin a Sans CJK TTC for user
+/// content that happens to carry a Han character. If the seal subset is
+/// unavailable on this system, the curation degrades to fallback: every
+/// CJK face stays, so the page remains renderable through whichever CJK
+/// family exists instead of going tofu.
+fn limit_cjk_to_theme_pages(db: &mut cosmic_text::fontdb::Database) -> CjkCuration {
+    let mut cjk: Vec<cosmic_text::fontdb::ID> = Vec::new();
+    let mut seal: Vec<cosmic_text::fontdb::ID> = Vec::new();
+    for face in db.faces() {
+        let is_cjk = face.families.iter().any(|(name, _)| name.contains("CJK"));
+        if !is_cjk {
+            continue;
+        }
+        cjk.push(face.id);
+        if face.families.iter().any(|(name, _)| name == SEAL_CJK_FAMILY) {
+            seal.push(face.id);
+        }
+    }
+    if seal.is_empty() {
+        // The seal subset is unavailable: degrade to fallback. Every CJK
+        // face stays so the seal's glyph page (U+97F3) remains renderable
+        // through whichever CJK family exists.
+        return CjkCuration { cjk_faces: cjk.len(), seal_faces: 0, kept_faces: cjk.len() };
+    }
+    for id in &cjk {
+        if !seal.contains(id) {
+            db.remove_face(*id);
+        }
+    }
+    CjkCuration { cjk_faces: cjk.len(), seal_faces: seal.len(), kept_faces: seal.len() }
 }
 
 impl TextEngine {
     pub fn new() -> Self {
-        let font_system = FontSystem::new();
+        let mut font_system = FontSystem::new();
+        let cjk_curation = limit_cjk_to_theme_pages(font_system.db_mut());
         let db = font_system.db().clone();
         let raster = HintedRaster::new().ok();
-        Self { font_system, swash: SwashCache::new(), db, raster }
+        Self { font_system, swash: SwashCache::new(), db, raster, cjk_curation, scratch: None }
+    }
+
+    /// F15 T10 S4: the CJK curation report (tests pin the policy).
+    #[cfg(test)]
+    pub(crate) fn cjk_curation(&self) -> CjkCuration {
+        self.cjk_curation
+    }
+
+    /// The curated database (tests inspect which faces stay loadable).
+    #[cfg(test)]
+    pub(crate) fn db(&self) -> &cosmic_text::fontdb::Database {
+        &self.db
     }
 
     /// Width of `text` laid out with `spec` at `scale` in buffer pixels.
     fn measure(&mut self, text: &str, spec: TextSpec, scale: f32) -> f32 {
         let attrs = Attrs::new().family(cosmic_text::Family::Name(spec.family));
-        let mut buffer = Buffer::new(
-            &mut self.font_system,
-            Metrics::new(spec.size * scale, spec.line_height * scale),
-        );
+        let metrics = Metrics::new(spec.size * scale, spec.line_height * scale);
+        // F15 T10 S5: one pooled scratch buffer across calls — each
+        // Buffer::new cost ~3.4 KB and ~20 allocations on the hot path.
+        let buffer = self
+            .scratch
+            .get_or_insert_with(|| Buffer::new(&mut self.font_system, metrics));
+        buffer.set_metrics(metrics);
         buffer.set_text(text, &attrs, Shaping::Basic, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer.layout_runs().next().map_or(0.0, |run| run.line_w)
@@ -324,10 +408,13 @@ impl TextEngine {
         color: [u8; 4],
     ) {
         let attrs = Attrs::new().family(cosmic_text::Family::Name(spec.family));
-        let mut buffer = Buffer::new(
-            &mut self.font_system,
-            Metrics::new(spec.size * scale, spec.line_height * scale),
-        );
+        let metrics = Metrics::new(spec.size * scale, spec.line_height * scale);
+        // F15 T10 S5: the same pooled scratch buffer as `measure` — the
+        // reset below fully replaces the previous text's shaped runs.
+        let buffer = self
+            .scratch
+            .get_or_insert_with(|| Buffer::new(&mut self.font_system, metrics));
+        buffer.set_metrics(metrics);
         buffer.set_text(text, &attrs, Shaping::Basic, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -591,18 +678,23 @@ fn clock_text(model: &BarModel) -> String {
 }
 
 /// Module kinds that contributed to an island, resolved through the document
-/// (module ids are user-chosen, kinds are semantic).
-fn island_kinds(document: &Document, island: &IslandLayout) -> Vec<ModuleKind> {
-    document
-        .slots
-        .get(island.slot)
-        .map(|slot| {
+/// (module ids are user-chosen, kinds are semantic). Fills the caller's
+/// scratch vector (F15 T10 S5: the draw path used to build a fresh Vec per
+/// island per call) and returns it borrowed.
+fn island_kinds_into<'a>(
+    document: &Document,
+    island: &IslandLayout,
+    scratch: &'a mut Vec<ModuleKind>,
+) -> &'a [ModuleKind] {
+    scratch.clear();
+    if let Some(slot) = document.slots.get(island.slot) {
+        scratch.extend(
             slot.modules
                 .iter()
-                .filter_map(|id| document.modules.get(id).map(|decl| decl.kind))
-                .collect()
-        })
-        .unwrap_or_default()
+                .filter_map(|id| document.modules.get(id).map(|decl| decl.kind)),
+        );
+    }
+    scratch
 }
 
 /// Runs the config-driven layout for this frame and maps its islands back to
@@ -660,8 +752,10 @@ fn layout_frame(
     let mut bell = None;
     let mut audio = Vec::new();
     let mut media_islands = Vec::new();
+    // F15 T10 S5: one kinds scratch reused across the loop.
+    let mut kinds_scratch = Vec::new();
     for island in &islands {
-        let kinds = island_kinds(&config.document, island);
+        let kinds = island_kinds_into(&config.document, island, &mut kinds_scratch);
         let rect = rect_tuple(island.rect);
         if kinds.contains(&ModuleKind::Workspaces) && ws_pill.2 == 0.0 {
             ws_pill = rect;
@@ -943,10 +1037,13 @@ pub fn draw_bar(
     let spec = TextSpec::from_theme(theme);
     let (islands, layout) =
         layout_frame(pixmap.width() as f32 / s, engine, model, config);
+    // F15 T10 S5: one kinds scratch reused across the island loop.
+    let mut kinds_scratch = Vec::new();
 
     for island in &islands {
         let hovered =
-            island_kinds(&config.document, island).contains(&ModuleKind::Clock)
+            island_kinds_into(&config.document, island, &mut kinds_scratch)
+                .contains(&ModuleKind::Clock)
                 && model.hover_hora;
         let border = if hovered { rgba(theme.accent) } else { rgba(island.border) };
         draw_pill(
@@ -959,7 +1056,9 @@ pub fn draw_bar(
             border,
             island.radius * s,
         );
-        if island_kinds(&config.document, island).contains(&ModuleKind::FocusedApp) {
+        if island_kinds_into(&config.document, island, &mut kinds_scratch)
+            .contains(&ModuleKind::FocusedApp)
+        {
             if let Some(icon) = &model.focused_app_icon {
                 // F7: with text the icon sits in the reserved slot before
                 // it; icon-only pills CENTER the icon. F10: both anchors
@@ -1116,8 +1215,10 @@ pub fn draw_bar(
     }
 
     // --- popout: still the F0 control center, now with the calendar (S4) ---
+    // F14 T1: styled from the ACTIVE theme — the old fixed Tokyo Night
+    // palette painted a dark popout on a light paper bar.
     if let Some(popup) = layout.popup.clone() {
-        draw_popup(pixmap, engine, model, popup, TOKYO_NIGHT, s);
+        draw_popup(pixmap, engine, model, popup, theme, s);
     }
     if let (Some(panel), Some(settings)) = (layout.settings.as_ref(), model.settings.as_ref()) {
         draw_settings_panel(pixmap, engine, panel, settings, theme, s);
@@ -1355,11 +1456,11 @@ fn draw_popup(
     engine: &mut TextEngine,
     model: &BarModel,
     popup: PopupLayout,
-    colors: Colors,
+    theme: &Theme,
     s: f32,
 ) {
     let (px, py, pw, ph) = popup.rect;
-    fill_rounded(pixmap, px * s, py * s, pw * s, ph * s, POPUP_RADIUS * s, colors.hover);
+    fill_rounded(pixmap, px * s, py * s, pw * s, ph * s, POPUP_RADIUS * s, rgba(theme.hover));
     fill_rounded(
         pixmap,
         (px + 1.0) * s,
@@ -1367,40 +1468,47 @@ fn draw_popup(
         (pw - 2.0) * s,
         (ph - 2.0) * s,
         (POPUP_RADIUS - 1.0) * s,
-        colors.bg,
+        rgba(theme.bg),
     );
 
     // Row 1: Brillo | slider | NN%
     let text_y = (py + POPUP_MARGIN + 2.0) * s;
-    engine.draw_text(pixmap, "Brillo", (px + POPUP_MARGIN) * s, text_y, SPIKE_TEXT, s, colors.fg);
+    engine.draw_text(pixmap, "Brillo", (px + POPUP_MARGIN) * s, text_y, SPIKE_TEXT, s, rgba(theme.fg));
 
     let (gx, gy, gw, gh) = popup.groove;
-    fill_rounded(pixmap, gx * s, gy * s, gw * s, gh * s, 2.0 * s, colors.hover);
+    fill_rounded(pixmap, gx * s, gy * s, gw * s, gh * s, 2.0 * s, rgba(theme.hover));
     let frac = ((model.brightness - SLIDER_MIN) / (SLIDER_MAX - SLIDER_MIN)).clamp(0.0, 1.0);
     if frac > 0.0 {
-        fill_rounded(pixmap, gx * s, gy * s, gw * frac * s, gh * s, 2.0 * s, colors.accent);
+        fill_rounded(pixmap, gx * s, gy * s, gw * frac * s, gh * s, 2.0 * s, rgba(theme.accent));
     }
-    fill_circle(pixmap, popup.handle_cx * s, popup.handle_cy * s, popup.handle_r * s, colors.fg);
+    fill_circle(pixmap, popup.handle_cx * s, popup.handle_cy * s, popup.handle_r * s, rgba(theme.fg));
 
     let pct = format!("{:.0}%", model.brightness);
     let pct_x = px + pw - POPUP_MARGIN - PCT_COLUMN;
-    engine.draw_text(pixmap, &pct, pct_x * s, text_y, SPIKE_TEXT, s, colors.fg);
+    engine.draw_text(pixmap, &pct, pct_x * s, text_y, SPIKE_TEXT, s, rgba(theme.fg));
 
-    // Row 2: power buttons + the settings gear.
-    let icons: [[u8; 4]; POPUP_BUTTONS] =
-        [colors.fg, colors.fg, REBOOT_COLOR, POWER_COLOR, colors.fg];
+    // Row 2: power buttons + the settings gear. The chips are the theme's
+    // raised card surface (hover stays reserved for pointer feedback); the
+    // reboot/power glyphs mix toward the ink when the card is light.
+    let icons: [[u8; 4]; POPUP_BUTTONS] = [
+        rgba(theme.fg),
+        rgba(theme.fg),
+        glyph_color(REBOOT_COLOR, theme),
+        glyph_color(POWER_COLOR, theme),
+        rgba(theme.fg),
+    ];
     for (i, (bx, by, bw, bh)) in popup.buttons.into_iter().enumerate() {
         let cx = (bx + bw / 2.0) * s;
         let cy = (by + bh / 2.0) * s;
         let r = (bw / 2.0 - 1.0) * s;
-        fill_circle(pixmap, cx, cy, r, colors.hover);
+        fill_circle(pixmap, cx, cy, r, rgba(theme.card));
         if model.hover_button == Some(i) {
-            stroke_circle_outline(pixmap, cx, cy, r - 0.5 * s, 1.0 * s, colors.accent);
+            stroke_circle_outline(pixmap, cx, cy, r - 0.5 * s, 1.0 * s, rgba(theme.accent));
         }
         if i == GEAR_BUTTON {
             draw_gear_icon(pixmap, cx, cy, s, icons[i]);
         } else {
-            draw_power_icon(pixmap, i, cx, cy, s, icons[i], colors.hover);
+            draw_power_icon(pixmap, i, cx, cy, s, icons[i], rgba(theme.card));
         }
     }
 
@@ -1414,7 +1522,7 @@ fn draw_popup(
             cal.header.1 * s,
             SPIKE_TEXT,
             s,
-            colors.fg,
+            rgba(theme.fg),
         );
         for (i, r) in cal.weekdays.iter().enumerate() {
             let w = engine.measure(DIAS_INICIALES[i], SPIKE_TEXT, 1.0);
@@ -1425,7 +1533,9 @@ fn draw_popup(
                 r.1 * s,
                 SPIKE_TEXT,
                 s,
-                colors.hover,
+                // Secondary ink: the hover fill would vanish on light
+                // surfaces (F14 contrast).
+                rgba(theme.muted),
             );
         }
         for (row, week) in cal.cells.iter().enumerate() {
@@ -1433,7 +1543,7 @@ fn draw_popup(
                 let Some(d) = d else { continue };
                 let text = d.to_string();
                 let tw = engine.measure(&text, SPIKE_TEXT, 1.0);
-                let color = if cal.today == Some((row, col)) { colors.accent } else { colors.fg };
+                let color = if cal.today == Some((row, col)) { rgba(theme.accent) } else { rgba(theme.fg) };
                 engine.draw_text(
                     pixmap,
                     &text,
@@ -1564,11 +1674,19 @@ fn draw_notification_center(
     let lx = layout.dnd_switch.0 - 8.0 - lw;
     let ly = layout.dnd_switch.1 + (PANEL_SWITCH_H - spec.line_height) / 2.0;
     engine.draw_text(pixmap, label, lx * s, ly * s, spec, s, rgba(theme.fg));
-    // Switch: rounded track + knob (on = accent, knob right).
+    // Switch: rounded track + knob (on = accent, knob right). The knob
+    // rides the accent fill, so it draws in on_accent (F14: ink-on-ink
+    // would vanish on light accents).
     let (sx, sy, sw, sh) = layout.dnd_switch;
     fill_rounded(pixmap, sx * s, sy * s, sw * s, sh * s, sh * s / 2.0, rgba(if model.dnd { theme.accent } else { theme.hover }));
     let knob_x = if model.dnd { sx + sw - sh / 2.0 } else { sx + sh / 2.0 };
-    fill_circle(pixmap, knob_x * s, (sy + sh / 2.0) * s, (sh / 2.0 - 2.0) * s, rgba(theme.fg));
+    fill_circle(
+        pixmap,
+        knob_x * s,
+        (sy + sh / 2.0) * s,
+        (sh / 2.0 - 2.0) * s,
+        rgba(if model.dnd { theme.on_accent } else { theme.fg }),
+    );
 
     // Rows (or the empty state).
     if model.rows.is_empty() {
@@ -1582,7 +1700,7 @@ fn draw_notification_center(
             (row.1 + (row.3 - spec.line_height) / 2.0) * s,
             spec,
             s,
-            rgba(theme.hover),
+            rgba(theme.muted),
         );
     }
     for (row_rect, row) in layout.rows.iter().zip(&model.rows) {
@@ -1596,7 +1714,7 @@ fn draw_notification_center(
             row_rect.1 * s,
             spec,
             s,
-            rgba(theme.hover),
+            rgba(theme.muted),
         );
         // Line 2: app · body snippet (dim).
         engine.draw_text(
@@ -1606,7 +1724,7 @@ fn draw_notification_center(
             (row_rect.1 + 17.0) * s,
             spec,
             s,
-            rgba(theme.hover),
+            rgba(theme.muted),
         );
         // Separator.
         stroke_polyline(
@@ -2031,11 +2149,18 @@ const PANEL_SWATCH_COLUMNS: usize = 2;
 const PANEL_SWATCH_GAP: f32 = 8.0;
 const PANEL_SWATCH_HEIGHT: f32 = 36.0;
 const PANEL_SWATCH_RADIUS: f32 = 8.0;
-const PANEL_SLIDER_HEIGHT: f32 = 32.0;
-const PANEL_SLIDER_GAP: f32 = 4.0;
-const PANEL_SLIDER_TRACK_Y: f32 = 22.0;
+const PANEL_SLIDER_HEIGHT: f32 = 24.0;
+const PANEL_SLIDER_GAP: f32 = 0.0;
+const PANEL_SLIDER_TRACK_Y: f32 = 16.0;
 const PANEL_SLIDER_TRACK_H: f32 = 4.0;
 const PANEL_SLIDER_THUMB_R: f32 = 7.0;
+
+/// Dedicated compact panel text metrics (T2 verifier fix): panel rows are
+/// tighter than the bar's, so the theme's line_height — user-scalable to
+/// 24 for banner typography — must not resize panel labels. With a 14px
+/// line box the 12px label/value ink ends above the track groove at
+/// y+16 in every slider row, at every theme setting.
+const SETTINGS_TEXT_LINE: f32 = 14.0;
 const PANEL_TOGGLE_HEIGHT: f32 = 30.0;
 const PANEL_TOGGLE_GAP: f32 = 6.0;
 const PANEL_SWITCH_W: f32 = 40.0;
@@ -2048,20 +2173,31 @@ pub const SLIDER_COUNT: usize = SliderControl::ALL.len();
 pub const TOGGLE_COUNT: usize = ToggleControl::ALL.len();
 
 /// One slider of the "Apariencia" section: where it writes and its range.
+///
+/// F14 T2 adds the shape (pill radius), spacing (chip gap) and typography
+/// (line height) controls alongside the v1 four: they write the same
+/// `[tokens]` keys the theme reads, so a drag repaints the real bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderControl {
     BarHeight,
     TrayIconSize,
     FontSize,
+    PillRadius,
+    ChipGap,
+    LineHeight,
     BarGap,
 }
 
 impl SliderControl {
-    /// Display order (S6: bar height, tray icon, font size, gap).
-    pub const ALL: [SliderControl; 4] = [
+    /// Display order: bar height, tray icon, typography (size + line
+    /// height), shape (pill radius) and spacing (chip gap, bar gap).
+    pub const ALL: [SliderControl; 7] = [
         SliderControl::BarHeight,
         SliderControl::TrayIconSize,
         SliderControl::FontSize,
+        SliderControl::LineHeight,
+        SliderControl::PillRadius,
+        SliderControl::ChipGap,
         SliderControl::BarGap,
     ];
 
@@ -2070,6 +2206,9 @@ impl SliderControl {
             SliderControl::BarHeight => "Altura de la barra",
             SliderControl::TrayIconSize => "Ícono del tray",
             SliderControl::FontSize => "Tamaño de fuente",
+            SliderControl::LineHeight => "Altura de línea",
+            SliderControl::PillRadius => "Redondeo de islas",
+            SliderControl::ChipGap => "Espacio entre chips",
             SliderControl::BarGap => "Separación",
         }
     }
@@ -2079,7 +2218,10 @@ impl SliderControl {
         match self {
             SliderControl::BarHeight | SliderControl::BarGap => "bar",
             SliderControl::TrayIconSize => "module.tray",
-            SliderControl::FontSize => "tokens",
+            SliderControl::FontSize
+            | SliderControl::PillRadius
+            | SliderControl::ChipGap
+            | SliderControl::LineHeight => "tokens",
         }
     }
 
@@ -2089,16 +2231,24 @@ impl SliderControl {
             SliderControl::BarHeight => "height",
             SliderControl::TrayIconSize => "icon_size",
             SliderControl::FontSize => "font_size",
+            SliderControl::PillRadius => "pill_radius",
+            SliderControl::ChipGap => "chip_gap",
+            SliderControl::LineHeight => "line_height",
             SliderControl::BarGap => "gap",
         }
     }
 
-    /// Inclusive range of the slider (S6).
+    /// Inclusive range of the slider (S6 + F14 T2).
     pub fn range(self) -> (f32, f32) {
         match self {
             SliderControl::BarHeight => (32.0, 64.0),
             SliderControl::TrayIconSize => (12.0, 28.0),
             SliderControl::FontSize => (10.0, 16.0),
+            // Line box ≥ the 10px minimum font: readable at both ends.
+            SliderControl::LineHeight => (10.0, 24.0),
+            // 0 = square islands; 15 = the full-height pill default.
+            SliderControl::PillRadius => (0.0, 15.0),
+            SliderControl::ChipGap => (0.0, 12.0),
             SliderControl::BarGap => (4.0, 20.0),
         }
     }
@@ -2109,6 +2259,9 @@ impl SliderControl {
             SliderControl::BarHeight => state.bar_height as f32,
             SliderControl::TrayIconSize => state.tray_icon_size as f32,
             SliderControl::FontSize => state.font_size as f32,
+            SliderControl::PillRadius => state.pill_radius as f32,
+            SliderControl::ChipGap => state.chip_gap as f32,
+            SliderControl::LineHeight => state.line_height as f32,
             SliderControl::BarGap => state.bar_gap as f32,
         }
     }
@@ -2121,6 +2274,9 @@ impl SliderControl {
             SliderControl::BarHeight => state.bar_height = value,
             SliderControl::TrayIconSize => state.tray_icon_size = value,
             SliderControl::FontSize => state.font_size = value,
+            SliderControl::PillRadius => state.pill_radius = value,
+            SliderControl::ChipGap => state.chip_gap = value,
+            SliderControl::LineHeight => state.line_height = value,
             SliderControl::BarGap => state.bar_gap = value,
         }
     }
@@ -2199,6 +2355,10 @@ impl ToggleControl {
 pub struct SettingsModel {
     pub state: SettingsState,
     pub selected_theme: Option<usize>,
+    /// Preset the pointer hovers over (F14): the chip draws a hover ring
+    /// so the grid has real pointer feedback, distinct from the selected
+    /// preset's accent ring.
+    pub hover_swatch: Option<usize>,
     /// Per-output bar toggles: (output name, enabled).
     pub output_bars: Vec<(String, bool)>,
 }
@@ -2698,6 +2858,7 @@ enum MediaGlyph {
 
 /// One media button: a rounded chip with the glyph centered. Disabled
 /// buttons draw dimmed (the same no-claim convention as the mute rows).
+/// The chip is the theme's raised card surface (F14), not the hover fill.
 fn draw_media_button(
     pixmap: &mut Pixmap,
     rect: Rect,
@@ -2707,7 +2868,7 @@ fn draw_media_button(
     s: f32,
 ) {
     let (x, y, w, h) = rect;
-    let bg = if enabled { rgba(theme.hover) } else { dimmed(theme.hover) };
+    let bg = if enabled { rgba(theme.card) } else { dimmed(theme.card) };
     fill_rounded(pixmap, x * s, y * s, w * s, h * s, (h / 2.0) * s, bg);
     let color = if enabled { rgba(theme.fg) } else { dimmed(theme.fg) };
     let cx = (x + w / 2.0) * s;
@@ -2821,9 +2982,10 @@ fn draw_mute_row(
             dimmed(theme.fg),
         );
     }
-    // Switch: on = muted (accent, knob right), off = live (knob left),
-    // unknown = dimmed neutral. On means silencing active — the same
-    // convention as the center's "No molestar" switch.
+    // Switch: on = muted (accent track, on_accent knob), off = live (knob
+    // left, fg knob), unknown = dimmed neutral. On means silencing active —
+    // the same convention as the center's "No molestar" switch. The on
+    // knob rides the accent fill, so it draws in on_accent (F14).
     let (sx, sy, sw, sh) = switch;
     let track = match display.muted {
         Some(true) => rgba(theme.accent),
@@ -2836,7 +2998,11 @@ fn draw_mute_row(
         Some(false) => sx + sh / 2.0,
         None => sx + sw / 2.0,
     };
-    let knob = if display.muted.is_some() { rgba(theme.fg) } else { dimmed(theme.fg) };
+    let knob = match display.muted {
+        Some(true) => rgba(theme.on_accent),
+        Some(false) => rgba(theme.fg),
+        None => dimmed(theme.fg),
+    };
     fill_circle(pixmap, knob_x * s, (sy + sh / 2.0) * s, (sh / 2.0 - 2.0) * s, knob);
 }
 
@@ -3031,7 +3197,8 @@ pub fn layout_settings_panel(bounds: (f32, f32), output_bars: &[(String, bool)])
         + swatch_rows.saturating_sub(1) as f32 * PANEL_SWATCH_GAP
         + PANEL_SECTION_GAP;
 
-    // "Apariencia": four labeled sliders.
+    // "Apariencia": labeled sliders (bar/tray geometry, typography and
+    // the F14 T2 shape/spacing controls).
     headers.push(((left, y), "Apariencia"));
     y += PANEL_HEADER_HEIGHT + PANEL_HEADER_GAP;
     for (index, control) in SliderControl::ALL.into_iter().enumerate() {
@@ -3043,12 +3210,10 @@ pub fn layout_settings_panel(bounds: (f32, f32), output_bars: &[(String, bool)])
         );
         sliders.push(SliderRow {
             rect: (left, y, content_w, PANEL_SLIDER_HEIGHT),
-            hit: (
-                left,
-                track.1 - PANEL_SLIDER_THUMB_R - 3.0,
-                content_w,
-                PANEL_SLIDER_TRACK_H + (PANEL_SLIDER_THUMB_R + 3.0) * 2.0,
-            ),
+            // Row-bound grab: the band is exactly the row, so a click in
+            // any row (label included) starts only THAT row's slider —
+            // never the preceding row's.
+            hit: (left, y, content_w, PANEL_SLIDER_HEIGHT),
             track,
             control,
         });
@@ -3179,7 +3344,10 @@ pub fn draw_settings_panel(
         rgba(theme.bg),
     );
 
-    let spec = TextSpec::from_theme(theme);
+    // Dedicated compact metrics (see SETTINGS_TEXT_LINE): panel label
+    // and value ink stays clear of the slider tracks at any theme
+    // line_height.
+    let spec = TextSpec { line_height: SETTINGS_TEXT_LINE, ..TextSpec::from_theme(theme) };
     // Close affordance: a hover circle with an X.
     let (close_x, close_y, close_w, close_h) = layout.close;
     fill_circle(
@@ -3205,7 +3373,10 @@ pub fn draw_settings_panel(
         engine.draw_text(pixmap, title, x * s, y * s, spec, s, rgba(theme.accent));
     }
 
-    // Theme swatches: preset bg, accent + hover dots, name in the preset fg.
+    // Theme swatches: preset bg, accent + hover dots, name in the preset
+    // fg. The SELECTED preset gets the accent ring; the HOVERED one a 1px
+    // fg ring (F14): real pointer feedback, never confounded with the
+    // pending selection.
     for chip in &layout.swatches {
         let Some(preset) = themes::PRESETS.get(chip.preset) else {
             continue;
@@ -3213,6 +3384,7 @@ pub fn draw_settings_panel(
         let (x, y, cw, ch) = chip.rect;
         let bg = preset_color(preset.bg);
         let selected = model.selected_theme == Some(chip.preset);
+        let hovered = !selected && model.hover_swatch == Some(chip.preset);
         if selected {
             fill_rounded(pixmap, x * s, y * s, cw * s, ch * s, PANEL_SWATCH_RADIUS * s, rgba(theme.accent));
             fill_rounded(
@@ -3222,6 +3394,17 @@ pub fn draw_settings_panel(
                 (cw - 4.0) * s,
                 (ch - 4.0) * s,
                 (PANEL_SWATCH_RADIUS - 2.0) * s,
+                bg,
+            );
+        } else if hovered {
+            fill_rounded(pixmap, x * s, y * s, cw * s, ch * s, PANEL_SWATCH_RADIUS * s, rgba(theme.fg));
+            fill_rounded(
+                pixmap,
+                (x + 1.0) * s,
+                (y + 1.0) * s,
+                (cw - 2.0) * s,
+                (ch - 2.0) * s,
+                (PANEL_SWATCH_RADIUS - 1.0) * s,
                 bg,
             );
         } else {
@@ -3311,7 +3494,8 @@ pub fn draw_settings_panel(
             knob_x * s,
             (y + sh / 2.0) * s,
             (sh / 2.0 - 2.0) * s,
-            rgba(theme.fg),
+            // On-accent knob (F14): the on knob rides the accent fill.
+            if on { rgba(theme.on_accent) } else { rgba(theme.fg) },
         );
     }
 
@@ -3342,7 +3526,8 @@ pub fn draw_settings_panel(
             knob_x * s,
             (y + sh / 2.0) * s,
             (sh / 2.0 - 2.0) * s,
-            rgba(theme.fg),
+            // On-accent knob (F14), same as the main toggles.
+            if on { rgba(theme.on_accent) } else { rgba(theme.fg) },
         );
     }
 }
@@ -3357,6 +3542,54 @@ fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
         channel(a[2], b[2]),
         255,
     ]
+}
+
+/// Relative luminance (WCAG): sRGB channels linearized and weighted.
+fn luminance(color: [u8; 4]) -> f32 {
+    let channel = |value: u8| {
+        let c = f32::from(value) / 255.0;
+        if c <= 0.039_28 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+}
+
+/// WCAG contrast ratio between two opaque colors (always >= 1.0).
+fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
+    let (light, dark) = if luminance(a) >= luminance(b) { (a, b) } else { (b, a) };
+    (luminance(light) + 0.05) / (luminance(dark) + 0.05)
+}
+
+/// A fixed Tokyo palette glyph color on the theme's card: raw when it
+/// clears 3:1, else a VERIFIED ink-mix ladder (50% → 75% → full fg);
+/// opaque black/white when even fg fails on its own surface.
+fn glyph_color(fixed: [u8; 4], theme: &Theme) -> [u8; 4] {
+    let card = rgba(theme.card);
+    if contrast_ratio(fixed, card) >= 3.0 {
+        return fixed;
+    }
+    let fg = rgba(theme.fg);
+    for t in [0.5, 0.75] {
+        let mixed = mix(fixed, fg, t);
+        if contrast_ratio(mixed, card) >= 3.0 {
+            return mixed;
+        }
+    }
+    if contrast_ratio(fg, card) >= 3.0 {
+        return fg;
+    }
+    // Even fg fails on its own card: opaque black/white, whichever reads
+    // better — that choice is always >= ~4.6:1, so the floor still holds.
+    let black = contrast_ratio([0, 0, 0, 255], card);
+    let white = contrast_ratio([255, 255, 255, 255], card);
+    if black >= white {
+        [0, 0, 0, 255]
+    } else {
+        [255, 255, 255, 255]
+    }
 }
 
 /// Converts a premultiplied RGBA8 tiny-skia canvas into little-endian
@@ -3380,6 +3613,25 @@ pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tokyo Night palette the bar styles with by default (RGBA, opaque):
+    /// test probes for the pre-F14 pixel look, identical to
+    /// `Theme::tokyo_night()`.
+    const TOKYO_NIGHT: Colors = Colors {
+        bg: [26, 27, 38, 255],        // #1a1b26
+        fg: [192, 202, 245, 255],     // #c0caf5
+        accent: [122, 162, 247, 255], // #7aa2f7
+        hover: [47, 51, 77, 255],     // #2f334d
+    };
+
+    /// Pre-F14 probe shape kept so the pinned pixel tests stay readable.
+    #[derive(Clone, Copy)]
+    struct Colors {
+        bg: [u8; 4],
+        fg: [u8; 4],
+        accent: [u8; 4],
+        hover: [u8; 4],
+    }
 
     pub(crate) fn test_model() -> BarModel {
         BarModel {
@@ -4137,6 +4389,75 @@ mod tests {
     }
 
     #[test]
+    fn text_buffer_reuse_survives_repeated_measures_and_draws() {
+        // F15 T10 S5: the hot path (every chip label, the clock, panel
+        // text) used to build a fresh cosmic-text Buffer per call — about
+        // 3.4-3.6 KB and ~20 allocations each. The engine must reuse one
+        // scratch buffer across calls.
+        let mut engine = TextEngine::new();
+        let spec = TextSpec { family: "Noto Sans", size: 12.0, line_height: 16.0 };
+        let mut pixmap = Pixmap::new(64, 24).expect("pixmap");
+
+        let before = crate::perf_alloc::snapshot();
+        for _ in 0..200 {
+            engine.measure("12", spec, 1.0);
+            engine.draw_text(&mut pixmap, "12", 2.0, 2.0, spec, 1.0, [0, 0, 0, 255]);
+        }
+        let churn = crate::perf_alloc::delta(before, crate::perf_alloc::snapshot());
+
+        // One pooled buffer: the engine's own Buffer churn is gone. The
+        // floor is cosmic-text's internal per-call allocations (the
+        // String copy + spans Vec in set_text, the line layout Vecs on
+        // every reshape) plus the glyph coverage Vec in raster.rs — both
+        // outside this unit's edit surfaces. Bounds: RED measured 9,813
+        // chunks / ~1,413,000 bytes (fresh Buffer per call); GREEN
+        // measures 6,224 / 443,435.
+        assert!(churn.count <= 7_000, "200 text calls allocated {} chunks", churn.count);
+        assert!(churn.bytes <= 1_000_000, "200 text calls allocated {} bytes", churn.bytes);
+    }
+
+    #[test]
+    fn warm_bar_frames_stop_churning_per_draw_buffers() {
+        // F15 T10 S5: a warm frame (same inputs, engine already shaped
+        // this bar) must not rebuild per-draw scratch: no fresh text
+        // Buffers, no fresh island-kind vectors.
+        let mut engine = TextEngine::new();
+        let model = test_model();
+        let config = config();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+
+        let mut pixmap2 = Pixmap::new(400, 40).expect("pixmap");
+        let warm = {
+            let before = crate::perf_alloc::snapshot();
+            draw_bar(&mut pixmap2, &mut engine, &model, &config, 1.0);
+            crate::perf_alloc::delta(before, crate::perf_alloc::snapshot())
+        };
+
+        // Bounds: RED measured 531 chunks / 214,202 bytes (fresh text
+        // Buffers and kinds vectors every frame); GREEN measures 448 /
+        // 177,960. The remainder is the draw's owned output (the fresh
+        // BarLayout main stores for hit-testing) plus layout.rs and
+        // raster.rs internals, both outside this unit's surfaces.
+        assert!(warm.count <= 480, "warm frame allocated {} chunks", warm.count);
+        assert!(warm.bytes <= 205_000, "warm frame allocated {} bytes", warm.bytes);
+    }
+
+    #[test]
+    fn warm_frames_render_identical_pixels() {
+        // No behavior change: a warm frame's pixels equal the cold
+        // frame's exactly (the pooled scratch never leaks state).
+        let mut engine = TextEngine::new();
+        let model = test_model();
+        let config = config();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+        let mut pixmap2 = Pixmap::new(400, 40).expect("pixmap");
+        draw_bar(&mut pixmap2, &mut engine, &model, &config, 1.0);
+        assert_eq!(pixmap.data(), pixmap2.data(), "warm frame must render identical pixels");
+    }
+
+    #[test]
     fn draw_bar_keeps_empty_areas_transparent() {
         let mut engine = TextEngine::new();
         let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
@@ -4408,13 +4729,21 @@ mod tests {
         // Slider at 100%: handle sits at the right end of the groove.
         assert!(popup.handle_cx > popup.groove.0 + popup.groove.2 * 0.9);
 
-        // Slider value mapping: groove start -> 20, end -> 100, snapped to 5.
+        // Slider value mapping: groove start -> 20, end -> 100, continuous
+        // (F13 T1 S1: the old coarse 5% steps are gone). Compare with an
+        // epsilon: pure f32 arithmetic near the groove ends carries ~1e-5
+        // division noise, which the old snapping used to mask.
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
         let gx = popup.groove.0;
         let gw = popup.groove.2;
-        assert_eq!(popup.slider_value_at(gx), 20.0);
-        assert_eq!(popup.slider_value_at(gx + gw), 100.0);
-        assert_eq!(popup.slider_value_at(gx + gw * 0.5), 60.0);
-        assert_eq!(popup.slider_value_at(gx + gw * 0.13), 30.0, "snaps to step 5");
+        assert!(near(popup.slider_value_at(gx), 20.0));
+        assert!(near(popup.slider_value_at(gx + gw), 100.0));
+        assert!(near(popup.slider_value_at(gx + gw * 0.5), 60.0));
+        assert!(near(popup.slider_value_at(gx + gw * 0.13), 30.4), "continuous, no 5% steps");
+        // The drag survives pointer movement outside the track: clamped,
+        // never a wrong value from stale coordinates.
+        assert!(near(popup.slider_value_at(gx - 50.0), 20.0));
+        assert!(near(popup.slider_value_at(gx + gw + 50.0), 100.0));
 
         // Buttons: five in one row (four power actions + gear), centered;
         // hit test inside first, last and the gear.
@@ -4459,6 +4788,173 @@ mod tests {
             [px.red(), px.green(), px.blue()],
             [TOKYO_NIGHT.bg[0], TOKYO_NIGHT.bg[1], TOKYO_NIGHT.bg[2]]
         );
+    }
+
+    #[test]
+    fn popup_paints_with_the_active_theme_not_a_fixed_palette() {
+        // Caelestia Ink: a LIGHT surface. A popup still painted from the
+        // Tokyo Night const would put a dark panel on the paper bar — the
+        // F4-era bypass this test pins shut.
+        let default = config();
+        let mut theme = default.theme.clone();
+        theme.bg = Rgba::rgb(0xfc, 0xf5, 0xf3);
+        theme.fg = Rgba::rgb(0x25, 0x1b, 0x1a);
+        theme.accent = Rgba::rgb(0x8a, 0x41, 0x36);
+        theme.hover = Rgba::rgb(0xf1, 0xdc, 0xd8);
+        theme.card = Rgba::rgb(0xf8, 0xe7, 0xe4);
+        theme.muted = Rgba::rgb(0x76, 0x62, 0x5f);
+        theme.on_accent = Rgba::rgb(0xff, 0xf8, 0xf6);
+        let config = BarConfig { document: default.document, theme };
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.popup_open = true;
+        model.today = Some((2026, 12, 25));
+        let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_POPUP as u32).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+        let popup = layout.popup.expect("popup");
+
+        // The panel surface itself: the ACTIVE bg (ink paper).
+        let px = pixmap
+            .pixel(
+                (popup.rect.0 + popup.rect.2 / 2.0) as u32,
+                (popup.rect.1 + popup.rect.3 - 6.0) as u32,
+            )
+            .expect("pixel");
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [0xfc, 0xf5, 0xf3],
+            "popup surface follows the active theme"
+        );
+
+        // Calendar weekday initials: secondary ink (muted), never the hover
+        // fill — #f1dcd8 on #fcf5f3 paper would be invisible.
+        let cal = popup.calendar.expect("calendar");
+        let mut muted_px = 0;
+        for (rx, ry, rw, rh) in cal.weekdays {
+            for y in (ry as u32)..((ry + rh) as u32) {
+                for x in (rx as u32)..((rx + rw) as u32) {
+                    if let Some(p) = pixmap.pixel(x, y) {
+                        if [p.red(), p.green(), p.blue()] == [0x76, 0x62, 0x5f] && p.alpha() > 0 {
+                            muted_px += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(muted_px >= 2, "weekday initials draw in muted ink, got {muted_px}");
+    }
+
+    #[test]
+    fn glyph_fallback_verifies_every_rung_and_climbs_to_black_or_white() {
+        // R3-001: the halfway mix is VERIFIED, not assumed. Mid rung:
+        // white card, fg #808080 — raw and 50% stay under 3:1, the stronger
+        // mix holds. End rung: fg #cccccc reads ~1.6:1 on its own card, so
+        // the glyph ends on opaque black/white.
+        let theme = theme::Theme::from_toml(
+            "[tokens]\nbg = \"#ffffff\"\nfg = \"#808080\"\nhover = \"#ffffff\"\n",
+        )
+        .expect("gray theme resolves");
+        let glyph = glyph_color(REBOOT_COLOR, &theme);
+        assert!(contrast_ratio(glyph, rgba(theme.card)) >= 3.0, "mid rung under the floor");
+        assert_ne!(glyph, mix(REBOOT_COLOR, rgba(theme.fg), 0.5), "50% was under too");
+        let theme = theme::Theme::from_toml(
+            "[tokens]\nbg = \"#ffffff\"\nfg = \"#cccccc\"\nhover = \"#ffffff\"\n",
+        )
+        .expect("white theme resolves");
+        for fixed in [REBOOT_COLOR, POWER_COLOR] {
+            let ratio = contrast_ratio(glyph_color(fixed, &theme), rgba(theme.card));
+            assert!(ratio >= 3.0, "glyph ratio {ratio:.2}:1 below the floor");
+            let glyph = glyph_color(fixed, &theme);
+            assert!(
+                glyph == [0, 0, 0, 255] || glyph == [255, 255, 255, 255],
+                "fg fails on its own card: expected black/white, got {glyph:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn popup_reboot_and_power_glyphs_mix_toward_ink_on_light_cards() {
+        // Verifier finding: the fixed Tokyo palette glyphs (#e0af68,
+        // #f7768e) land at 1.67:1 and 2.21:1 on Caelestia Ink's card
+        // #f8e7e4 — illegible. On a light card they must mix toward the
+        // theme's ink; the raw palette colors never land there.
+        let default = config();
+        let mut theme = default.theme.clone();
+        theme.bg = Rgba::rgb(0xfc, 0xf5, 0xf3);
+        theme.fg = Rgba::rgb(0x25, 0x1b, 0x1a);
+        theme.accent = Rgba::rgb(0x8a, 0x41, 0x36);
+        theme.hover = Rgba::rgb(0xf1, 0xdc, 0xd8);
+        theme.card = Rgba::rgb(0xf8, 0xe7, 0xe4);
+        theme.muted = Rgba::rgb(0x76, 0x62, 0x5f);
+        theme.on_accent = Rgba::rgb(0xff, 0xf8, 0xf6);
+        let config = BarConfig { document: default.document, theme: theme.clone() };
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.popup_open = true;
+        let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_POPUP as u32).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+        let popup = layout.popup.expect("popup");
+        let scan = |pixmap: &Pixmap, rect: (f32, f32, f32, f32), target: [u8; 4]| -> usize {
+            let mut hits = 0;
+            for y in (rect.1 as u32)..((rect.1 + rect.3) as u32) {
+                for x in (rect.0 as u32)..((rect.0 + rect.2) as u32) {
+                    if let Some(p) = pixmap.pixel(x, y) {
+                        if [p.red(), p.green(), p.blue(), p.alpha()] == target {
+                            hits += 1;
+                        }
+                    }
+                }
+            }
+            hits
+        };
+        // The ink-mixed glyphs land (solid opaque fills, core stroke pixels).
+        let mixed_reboot = mix(REBOOT_COLOR, rgba(theme.fg), 0.5);
+        let mixed_power = mix(POWER_COLOR, rgba(theme.fg), 0.5);
+        assert!(
+            scan(&pixmap, popup.buttons[2], mixed_reboot) > 10,
+            "reboot glyph draws ink-mixed on a light card"
+        );
+        assert!(
+            scan(&pixmap, popup.buttons[3], mixed_power) > 10,
+            "power glyph draws ink-mixed on a light card"
+        );
+        // And the raw Tokyo palette colors never appear there.
+        assert_eq!(
+            scan(&pixmap, popup.buttons[2], REBOOT_COLOR),
+            0,
+            "raw Tokyo reboot color on a light card"
+        );
+        assert_eq!(
+            scan(&pixmap, popup.buttons[3], POWER_COLOR),
+            0,
+            "raw Tokyo power color on a light card"
+        );
+    }
+
+    #[test]
+    fn popup_reboot_and_power_glyphs_keep_the_dark_palette() {
+        // PRESERVE: dark cards keep the fixed Tokyo palette glyphs verbatim.
+        let mut engine = TextEngine::new();
+        let mut model = test_model();
+        model.popup_open = true;
+        let mut pixmap = Pixmap::new(1440, BAR_HEIGHT_POPUP as u32).expect("pixmap");
+        let layout = draw_bar(&mut pixmap, &mut engine, &model, &config(), 1.0);
+        let popup = layout.popup.expect("popup");
+        let scan = |pixmap: &Pixmap, rect: (f32, f32, f32, f32), target: [u8; 4]| -> usize {
+            let mut hits = 0;
+            for y in (rect.1 as u32)..((rect.1 + rect.3) as u32) {
+                for x in (rect.0 as u32)..((rect.0 + rect.2) as u32) {
+                    if let Some(p) = pixmap.pixel(x, y) {
+                        if [p.red(), p.green(), p.blue(), p.alpha()] == target {
+                            hits += 1;
+                        }
+                    }
+                }
+            }
+            hits
+        };
+        assert!(scan(&pixmap, popup.buttons[2], REBOOT_COLOR) > 10, "reboot keeps #e0af68");
+        assert!(scan(&pixmap, popup.buttons[3], POWER_COLOR) > 10, "power keeps #f7768e");
     }
 
     #[test]
@@ -5068,6 +5564,103 @@ mod tests {
     }
 
     #[test]
+    fn settings_panel_draws_a_hover_ring_on_the_hovered_swatch() {
+        let mut engine = TextEngine::new();
+        let theme = config().theme;
+        let layout = panel_layout();
+        let model = SettingsModel {
+            state: SettingsState::default(),
+            selected_theme: Some(0),
+            hover_swatch: Some(1),
+            output_bars: Vec::new(),
+        };
+        let mut pixmap = Pixmap::new(1440, settings_surface_height(0)).expect("pixmap");
+        draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
+
+        // The hovered (unselected) chip carries a 1px fg outline on its top
+        // edge; the unhovered unselected chip does not.
+        let hovered = layout.swatches[1].rect;
+        let px = pixmap
+            .pixel((hovered.0 + hovered.2 / 2.0) as u32, hovered.1 as u32)
+            .expect("pixel");
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [theme.fg.r, theme.fg.g, theme.fg.b],
+            "hovered swatch shows a fg ring"
+        );
+        let plain = layout.swatches[3].rect;
+        let px = pixmap
+            .pixel((plain.0 + plain.2 / 2.0) as u32, plain.1 as u32)
+            .expect("pixel");
+        let own = preset_color(themes::PRESETS[3].bg);
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [own[0], own[1], own[2]],
+            "unhovered unselected swatch keeps its own surface"
+        );
+    }
+
+    #[test]
+    fn switch_knobs_over_an_accent_track_use_on_accent() {
+        // Ink accent: an fg knob (ink-on-ink #251b1a over #8a4136) would
+        // vanish; the knob over an accent track draws in on_accent.
+        let mut theme = config().theme;
+        theme.accent = Rgba::rgb(0x8a, 0x41, 0x36);
+        theme.fg = Rgba::rgb(0x25, 0x1b, 0x1a);
+        theme.on_accent = Rgba::rgb(0xff, 0xf8, 0xf6);
+        let mut engine = TextEngine::new();
+        let layout = panel_layout();
+        let model = SettingsModel {
+            state: SettingsState::default(),
+            selected_theme: None,
+            hover_swatch: None,
+            output_bars: Vec::new(),
+        };
+        let mut pixmap = Pixmap::new(1440, settings_surface_height(0)).expect("pixmap");
+        draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
+
+        // "Menú del tray" defaults on: accent track, knob right.
+        let (sx, sy, sw, sh) = layout.toggles[1].switch;
+        let px = pixmap
+            .pixel((sx + sw - sh / 2.0) as u32, (sy + sh / 2.0) as u32)
+            .expect("pixel");
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [0xff, 0xf8, 0xf6],
+            "on-accent knob uses on_accent, never fg"
+        );
+        // The off knob (over the hover track) stays fg.
+        let (sx, sy, sw, sh) = layout.toggles[0].switch;
+        let px = pixmap
+            .pixel((sx + sh / 2.0) as u32, (sy + sh / 2.0) as u32)
+            .expect("pixel");
+        assert_eq!(
+            [px.red(), px.green(), px.blue()],
+            [theme.fg.r, theme.fg.g, theme.fg.b],
+            "off knob over the hover track keeps fg"
+        );
+    }
+
+    #[test]
+    fn swatch_grid_fits_six_presets_in_three_rows() {
+        let layout = panel_layout();
+        assert_eq!(layout.swatches.len(), 6, "the gallery carries six presets");
+        let ys: Vec<f32> = layout.swatches.iter().map(|chip| chip.rect.1).collect();
+        let mut distinct = ys.clone();
+        distinct.sort_by(|a, b| a.partial_cmp(b).expect("finite y"));
+        distinct.dedup();
+        assert_eq!(distinct.len(), 3, "two columns wrap into three rows: {ys:?}");
+        // Every chip stays inside the panel: no sixth-swatch overflow.
+        for chip in &layout.swatches {
+            let (x, y, w, h) = chip.rect;
+            assert!(x >= layout.origin.0);
+            assert!(x + w <= layout.origin.0 + layout.size.0);
+            assert!(y >= layout.origin.1);
+            assert!(y + h <= layout.origin.1 + layout.size.1, "chip overflows the panel");
+        }
+    }
+
+    #[test]
     fn slider_mapping_hits_edges_and_clamps() {
         let layout = panel_layout();
         assert_eq!(layout.sliders.len(), SliderControl::ALL.len());
@@ -5081,11 +5674,321 @@ mod tests {
             let mid = ((min + max) / 2.0).round();
             assert_eq!(layout.slider_value_at(index, tx + tw / 2.0), Some(mid));
 
-            // The thumb band starts a drag; well above it does not.
+            // Row-bound grab: the row's own area (label included)
+            // starts its drag; the row ABOVE's band never does. Exact
+            // edge ownership is asserted in the T2 layout test.
             assert_eq!(layout.slider_at(tx + tw / 2.0, ty + 2.0), Some(index));
-            assert_eq!(layout.slider_at(tx + tw / 2.0, ty - 13.0), None);
+            assert_eq!(layout.slider_at(tx + tw / 2.0, row.rect.1 + 1.0), Some(index));
         }
         assert_eq!(layout.slider_value_at(layout.sliders.len(), 10.0), None);
+    }
+
+    // -- F14 T2: shape, spacing and typography sliders ---------------------
+
+    #[test]
+    fn t2_slider_controls_carry_shape_spacing_and_typography() {
+        assert_eq!(SliderControl::ALL.len(), 7, "four v1 sliders + the T2 trio");
+        let trio = [
+            (SliderControl::PillRadius, "pill_radius", "Redondeo de islas", 15.0),
+            (SliderControl::ChipGap, "chip_gap", "Espacio entre chips", 4.0),
+            (SliderControl::LineHeight, "line_height", "Altura de línea", 16.0),
+        ];
+        for (control, key, label, default) in trio {
+            assert_eq!(control.table(), "tokens", "{key} lives in [tokens]");
+            assert_eq!(control.key(), key);
+            // Spanish labels, same convention as the v1 controls.
+            assert_eq!(control.label(), label);
+            let (min, max) = control.range();
+            assert!(
+                min <= default && default <= max,
+                "{key} default {default} outside the slider range ({min}, {max})",
+            );
+            // value/set round trip through the read view.
+            let mut state = SettingsState::default();
+            assert_eq!(control.value(&state), default, "{key} default reads through");
+            control.set(&mut state, min);
+            assert_eq!(control.value(&state), min);
+            control.set(&mut state, max + 99.0);
+            assert_eq!(control.value(&state), max, "{key} clamps to the range");
+        }
+    }
+
+    #[test]
+    fn t2_panel_layouts_seven_sliders_without_overlap() {
+        let layout = panel_layout();
+        assert_eq!(layout.sliders.len(), 7);
+        let panel = layout.rect();
+        // Every slider (row, hit band, track) stays inside the panel: no
+        // clipped rows from the grown content.
+        let inside = |r: Rect| {
+            r.0 >= panel.0
+                && r.1 >= panel.1
+                && r.0 + r.2 <= panel.0 + panel.2
+                && r.1 + r.3 <= panel.1 + panel.3
+        };
+        for row in &layout.sliders {
+            assert!(inside(row.rect), "row outside panel: {:?}", row.rect);
+            assert!(inside(row.hit), "hit band outside panel: {:?}", row.hit);
+            assert!(inside(row.track), "track outside panel: {:?}", row.track);
+        }
+        // Hit bands never overlap each other.
+        for (i, a) in layout.sliders.iter().enumerate() {
+            for b in &layout.sliders[i + 1..] {
+                let disjoint = a.hit.1 + a.hit.3 <= b.hit.1 || b.hit.1 + b.hit.3 <= a.hit.1;
+                assert!(disjoint, "overlapping hit bands: {:?} vs {:?}", a.hit, b.hit);
+            }
+        }
+        // Row-bound hit geometry: each band is EXACTLY its own row, so a
+        // click in a row's label area can never activate the preceding
+        // slider's drag.
+        for row in &layout.sliders {
+            assert_eq!(row.hit, row.rect, "band must be row-bound: {:?}", row.control);
+        }
+        // Exact row boundaries: the top edge is inclusive, the bottom
+        // edge is exclusive and owned by the NEXT row; rows are packed
+        // with no gaps.
+        for (index, row) in layout.sliders.iter().enumerate() {
+            let cx = row.rect.0 + row.rect.2 / 2.0;
+            assert_eq!(layout.slider_at(cx, row.rect.1), Some(index), "top edge");
+            assert_eq!(
+                layout.slider_at(cx, row.rect.1 + row.rect.3 - 0.5),
+                Some(index),
+                "own bottom pixel",
+            );
+            if index + 1 < layout.sliders.len() {
+                let next = &layout.sliders[index + 1];
+                assert_eq!(row.rect.1 + row.rect.3, next.rect.1, "rows packed without gaps");
+                // Three pixels below the shared edge: only the NEXT row.
+                assert_eq!(layout.slider_at(cx, next.rect.1 + 3.0), Some(index + 1));
+            }
+        }
+        // Outside the packed section no slider starts: above row 0 (the
+        // section header area) and below the last row.
+        let first = layout.sliders.first().expect("sliders");
+        assert_eq!(
+            layout.slider_at(first.rect.0 + 1.0, first.rect.1 - 1.0),
+            None,
+            "above the section no drag starts",
+        );
+        let last = layout.sliders.last().expect("sliders");
+        assert_eq!(
+            layout.slider_at(last.rect.0 + 1.0, last.rect.1 + last.rect.3),
+            None,
+            "below the section no drag starts",
+        );
+        // Sliders never reach the toggles section.
+        for slider in &layout.sliders {
+            for toggle in &layout.toggles {
+                let disjoint =
+                    slider.hit.1 + slider.hit.3 <= toggle.rect.1 || toggle.rect.1 + toggle.rect.3 <= slider.hit.1;
+                assert!(disjoint, "slider band {:?} overlaps toggle {:?}", slider.hit, toggle.rect);
+            }
+        }
+        // The compact 7-row section fits the PREVIOUS height budget: the
+        // panel stays at its pre-T2 552px, so no screen regresses.
+        assert_eq!(SETTINGS_PANEL_HEIGHT, 552.0);
+        assert_eq!(layout.size.1, settings_panel_height(0));
+        assert_eq!(settings_surface_height(0), BAR_HEIGHT + 552);
+    }
+
+    #[test]
+    fn t2_settings_labels_stay_clear_of_tracks_even_at_max_line() {
+        // Dedicated compact panel metrics: the theme's line_height (user
+        // scalable to 24 for banners) must not push slider label ink into
+        // the 4px track groove at y+16. The value text shares the same
+        // spec and top (digits have no descenders), so label clearance
+        // proves value clearance.
+        let mut engine = TextEngine::new();
+        let tall = themed("line_height", "24");
+        let layout = panel_layout();
+        let model = SettingsModel {
+            state: SettingsState::default(),
+            selected_theme: Some(0),
+            hover_swatch: None,
+            output_bars: vec![],
+        };
+        let mut pixmap = Pixmap::new(1440, settings_surface_height(0)).expect("pixmap");
+        draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &tall.theme, 1.0);
+        let fg = rgba(tall.theme.fg);
+
+        // Decoupling proof: theme line_height must not move PANEL label
+        // ink at all. Render three panels with line_height 8/16/24 and
+        // require pixel-identical label zones (left 60px of every slider
+        // row; the track/thumb pixels there are theme-independent).
+        let mut panels = Vec::new();
+        for line in ["8", "16", "24"] {
+            let theme = themed("line_height", line).theme;
+            let mut pixmap = Pixmap::new(1440, settings_surface_height(0)).expect("pixmap");
+            draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
+            panels.push(pixmap);
+        }
+        for row in &layout.sliders {
+            let (rx, ry, _rw, _rh) = row.rect;
+            for y in (ry as u32)..((ry + PANEL_SLIDER_HEIGHT) as u32) {
+                for x in (rx as u32)..((rx + 60.0) as u32) {
+                    let a = panels[0].pixel(x, y).expect("pixel");
+                    for panel in &panels[1..] {
+                        let b = panel.pixel(x, y).expect("pixel");
+                        assert_eq!(
+                            [a.red(), a.green(), a.blue(), a.alpha()],
+                            [b.red(), b.green(), b.blue(), b.alpha()],
+                            "panel label ink of {:?} moves with theme line_height at {},{}",
+                            row.control,
+                            x,
+                            y,
+                        );
+                    }
+                }
+            }
+        }
+
+        for row in &layout.sliders {
+            let (ty, _tw, _th) = (row.track.1, row.track.2, row.track.3);
+            let rx = row.rect.0;
+            // The groove band itself: no label ink may enter it (thumbs
+            // sit at ≥ 82px for the default values, clear of the 60px
+            // label zone).
+            for y in (ty as u32)..((ty + PANEL_SLIDER_TRACK_H) as u32) {
+                for x in (rx as u32)..((rx + 60.0) as u32) {
+                    let px = pixmap.pixel(x, y).expect("pixel");
+                    assert_ne!(
+                        [px.red(), px.green(), px.blue()],
+                        [fg[0], fg[1], fg[2]],
+                        "label ink in the track groove of {:?} at {},{}",
+                        row.control,
+                        x,
+                        y,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t2_panel_fits_a_720px_screen_with_outputs() {
+        // Headless regression (verifier advisory): strip + panel + the
+        // "Monitores" section must stay inside a 720px screen for 0, 1
+        // and 2 outputs — checking the ACTUAL last hit bands, not the
+        // height constants.
+        for outputs in 0..=2usize {
+            let bars: Vec<(String, bool)> =
+                (0..outputs).map(|i| (format!("OUT-{i}"), true)).collect();
+            let layout = layout_settings_panel((1280.0, 720.0), &bars);
+            let panel_bottom = layout.origin.1 + layout.size.1;
+            assert!(
+                panel_bottom <= 720.0,
+                "{outputs} outputs: panel bottom {panel_bottom} exceeds 720",
+            );
+            assert_eq!(panel_bottom, settings_surface_height(outputs) as f32);
+            // The actual last interactive hit region of each section.
+            let last_slider = layout.sliders.last().expect("sliders");
+            assert!(
+                last_slider.hit.1 + last_slider.hit.3 <= 720.0,
+                "{outputs} outputs: last slider band {:?} exceeds 720",
+                last_slider.hit,
+            );
+            for row in &layout.toggles {
+                assert!(row.rect.1 + row.rect.3 <= 720.0, "{outputs} toggles exceed 720");
+            }
+            if let Some(row) = layout.output_rows.last() {
+                assert!(
+                    row.rect.1 + row.rect.3 <= 720.0,
+                    "{outputs} outputs: last monitor toggle exceeds 720",
+                );
+            }
+        }
+    }
+
+    /// The embedded default config with one `[tokens]` line overridden:
+    /// a full document (slots and modules included) so islands actually
+    /// lay out and draw.
+    fn themed(token: &str, value: &str) -> BarConfig {
+        let source = crate::theme::DEFAULT_CONFIG
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with(&format!("{token} =")) {
+                    format!("{token} = {value}")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let document = crate::config::Document::parse(&source).expect("token config parses");
+        BarConfig::new(document).expect("token config resolves")
+    }
+
+    #[test]
+    fn t2_pill_radius_changes_drawn_corners() {
+        let mut engine = TextEngine::new();
+        let round = themed("pill_radius", "15");
+        let square = themed("pill_radius", "0");
+        let mut a = Pixmap::new(400, 40).expect("pixmap");
+        let mut b = Pixmap::new(400, 40).expect("pixmap");
+        let la = draw_bar(&mut a, &mut engine, &test_model(), &round, 1.0);
+        draw_bar(&mut b, &mut engine, &test_model(), &square, 1.0);
+        // The first island's top-left corner: fully rounded leaves it
+        // transparent, radius 0 fills it.
+        let corner = (la.ws_pill.0 as u32 + 1, la.ws_pill.1 as u32 + 1);
+        let pa = a.pixel(corner.0, corner.1).expect("pixel");
+        let pb = b.pixel(corner.0, corner.1).expect("pixel");
+        assert_eq!(pa.alpha(), 0, "radius 15 leaves the corner transparent");
+        assert!(pb.alpha() > 0, "radius 0 fills the corner");
+    }
+
+    #[test]
+    fn t2_chip_gap_spreads_the_workspace_chips() {
+        let mut engine = TextEngine::new();
+        let tight = themed("chip_gap", "4");
+        let wide = themed("chip_gap", "12");
+        let mut a = Pixmap::new(400, 40).expect("pixmap");
+        let mut b = Pixmap::new(400, 40).expect("pixmap");
+        let la = draw_bar(&mut a, &mut engine, &test_model(), &tight, 1.0);
+        let lb = draw_bar(&mut b, &mut engine, &test_model(), &wide, 1.0);
+        // Two chips + one extra 8px of gap widen the island and shift the
+        // second chip: real layout, not just a stored number.
+        assert!(lb.ws_pill.2 > la.ws_pill.2, "wider gap widens the pill");
+        let theme = &tight.theme;
+        let chip1 = (la.ws_pill.0 + theme.island.ws_padding) as u32 + 2;
+        let chip_y = (la.ws_pill.1 + (theme.island.height - theme.chip.height) / 2.0) as u32 + 6;
+        let accent = rgba(tight.theme.accent);
+        let focused = |pixmap: &Pixmap| {
+            pixmap.pixel(chip1, chip_y).map(|p| [p.red(), p.green(), p.blue()]) == Some([accent[0], accent[1], accent[2]])
+        };
+        assert!(focused(&a), "chip 1 accent on the tight layout");
+        // With a 12px gap the sampled point still belongs to chip 1 (the
+        // chip itself never moves), proving the GAP moved chip 2 only.
+        assert!(focused(&b), "chip 1 stays put when the gap grows");
+    }
+
+    #[test]
+    fn t2_line_height_retypesets_wrapped_text() {
+        let mut engine = TextEngine::new();
+        let normal = themed("line_height", "16");
+        let tall = themed("line_height", "24");
+        assert_eq!(
+            TextSpec::from_theme(&normal.theme).size,
+            TextSpec::from_theme(&tall.theme).size,
+            "font_size held constant",
+        );
+        // Multi-line text is where the line box is user-visible: the
+        // notification banner's wrapped summary/body use line_height as
+        // the line pitch (banner height grows with it).
+        let note = notification("cron scheduled", "dialog-information");
+        let mut a = Pixmap::new(400, 160).expect("pixmap");
+        let mut b = Pixmap::new(400, 160).expect("pixmap");
+        let la = draw_banner(&mut a, &mut engine, &note, &normal.theme, 1.0);
+        let lb = draw_banner(&mut b, &mut engine, &note, &tall.theme, 1.0);
+        assert!(lb.height > la.height, "taller line pitch grows the banner");
+        let mut differing = 0;
+        for y in 0..160 {
+            for x in 0..400 {
+                if a.pixel(x, y) != b.pixel(x, y) {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 0, "line_height must change the drawn text block");
     }
 
     #[test]
@@ -5113,6 +6016,7 @@ mod tests {
         let model = SettingsModel {
             state: SettingsState::default(),
             selected_theme: Some(0),
+            hover_swatch: None,
             output_bars: vec![("DP-2".into(), true), ("HDMI-A-2".into(), false)],
         };
         let mut pixmap =
@@ -5144,6 +6048,135 @@ mod tests {
         let on = layout.toggles[1].switch;
         let px = pixmap.pixel((on.0 + 4.0) as u32, (on.1 + on.3 / 2.0) as u32).expect("pixel");
         assert_eq!([px.red(), px.green(), px.blue()], [theme.accent.r, theme.accent.g, theme.accent.b]);
+    }
+
+    // --- F15 T10 S4: the font database limits CJK loading to the glyph
+    // pages the theme's own text uses (the name seal's 音 U+97F3, drawn
+    // with "Noto Serif CJK JP"), degrading to the remaining CJK faces as
+    // fallback when the seal subset is unavailable.
+
+    use cosmic_text::fontdb::{Database, FaceInfo, Language, Stretch, Style, Weight};
+
+    /// One synthetic database face: real enough for the family policy,
+    /// with no font bytes behind it.
+    fn face_info(families: &[&str]) -> FaceInfo {
+        FaceInfo {
+            id: cosmic_text::fontdb::ID::dummy(),
+            source: cosmic_text::fontdb::Source::File(std::path::PathBuf::from("/synthetic")),
+            index: 0,
+            families: families
+                .iter()
+                .map(|f| (f.to_string(), Language::English_UnitedStates))
+                .collect(),
+            post_script_name: families[0].to_string(),
+            style: Style::Normal,
+            weight: Weight::NORMAL,
+            stretch: Stretch::Normal,
+            monospaced: false,
+        }
+    }
+
+    fn db_families(db: &Database) -> Vec<String> {
+        let mut names: Vec<String> = db
+            .faces()
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn cjk_curation_keeps_only_the_seal_subset_and_drops_other_cjk_faces() {
+        let mut db = Database::new();
+        db.push_face_info(face_info(&["Noto Sans"]));
+        db.push_face_info(face_info(&["Noto Sans Mono"]));
+        db.push_face_info(face_info(&["Noto Sans CJK SC"]));
+        db.push_face_info(face_info(&["Noto Sans CJK JP"]));
+        let seal_regular = db.push_face_info(face_info(&["Noto Serif CJK JP"]));
+        let seal_light = db.push_face_info(face_info(&["Noto Serif CJK JP", "Noto Serif CJK JP Light"]));
+        db.push_face_info(face_info(&["Noto Serif CJK TC"]));
+
+        let report = limit_cjk_to_theme_pages(&mut db);
+
+        assert_eq!(report.cjk_faces, 5, "every CJK face counts before curation");
+        assert_eq!(report.seal_faces, 2, "both seal-family faces are the used subset");
+        assert_eq!(report.kept_faces, 2, "only the seal subset stays loadable");
+
+        let families = db_families(&db);
+        assert!(
+            families.iter().all(|f| !f.contains("Sans CJK")),
+            "sans CJK bytes never load again: {families:?}"
+        );
+        assert!(
+            families.iter().all(|f| !f.contains("Serif CJK TC")),
+            "other serif variants dropped: {families:?}"
+        );
+        assert_eq!(
+            families.iter().filter(|f| f.contains("Serif CJK")).count(),
+            2,
+            "the seal subset remains (JP + JP Light names, deduped): {families:?}"
+        );
+        // The theme's non-CJK faces are untouched.
+        assert!(families.contains(&"Noto Sans".to_string()));
+        assert!(families.contains(&"Noto Sans Mono".to_string()));
+        // The kept seal faces stay addressable by id.
+        assert_eq!(
+            db.face(seal_regular).map(|f| f.families[0].0.clone()).as_deref(),
+            Some("Noto Serif CJK JP")
+        );
+        assert_eq!(
+            db.face(seal_light).map(|f| f.families[0].0.clone()).as_deref(),
+            Some("Noto Serif CJK JP")
+        );
+    }
+
+    #[test]
+    fn cjk_curation_degrades_to_fallback_when_the_seal_subset_is_unavailable() {
+        // No "Noto Serif CJK JP" on this system: curation keeps every CJK
+        // face so the seal's glyph page stays renderable through the
+        // fallback query instead of losing the page entirely.
+        let mut db = Database::new();
+        db.push_face_info(face_info(&["Noto Sans"]));
+        db.push_face_info(face_info(&["Noto Sans CJK SC"]));
+        db.push_face_info(face_info(&["Noto Serif CJK TC"]));
+
+        let report = limit_cjk_to_theme_pages(&mut db);
+
+        assert_eq!(report.cjk_faces, 2);
+        assert_eq!(report.seal_faces, 0, "the preferred subset is absent");
+        assert_eq!(report.kept_faces, 2, "degrade: keep the CJK faces as fallback");
+        let families = db_families(&db);
+        assert!(families.contains(&"Noto Sans CJK SC".to_string()));
+        assert!(families.contains(&"Noto Serif CJK TC".to_string()));
+    }
+
+    #[test]
+    fn engine_curates_its_database_and_the_seal_page_still_renders() {
+        // The integration pin on the real system database. This desktop
+        // ships the Noto CJK set (the same machines the pixel suite needs
+        // Noto Sans on), so the seal subset must be found and everything
+        // else dropped; the seal glyph must still render through the real
+        // font bytes.
+        let mut engine = TextEngine::new();
+        let report = engine.cjk_curation();
+        assert!(report.seal_faces > 0, "the system's Noto CJK set provides the seal subset: {report:?}");
+        assert!(report.cjk_faces > report.seal_faces, "the system also ships non-seal CJK faces: {report:?}");
+        assert_eq!(report.kept_faces, report.seal_faces, "only the seal subset stays loadable: {report:?}");
+
+        let families = db_families(engine.db());
+        assert!(
+            families.iter().all(|f| !f.contains("Sans CJK")),
+            "sans CJK bytes never load again: {families:?}"
+        );
+
+        // The theme's page still renders: the seal glyph shapes and lands
+        // ink on the canvas.
+        let mut pixmap = Pixmap::new(64, 64).expect("pixmap");
+        let spec = TextSpec { family: SEAL_CJK_FAMILY, size: 40.0, line_height: 48.0 };
+        engine.draw_text(&mut pixmap, "\u{97f3}", 4.0, 4.0, spec, 1.0, [10, 10, 10, 255]);
+        let ink = pixmap.data().iter().filter(|&&a| a > 0).count();
+        assert!(ink > 50, "the seal glyph page renders after curation (ink px {ink})");
     }
 }
 

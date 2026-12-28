@@ -9,9 +9,11 @@
 
 #[allow(dead_code)] // API consumed starting T2 (control center panel)
 mod audio;
+mod brightness;
 #[allow(dead_code)] // consumed starting T4 (panel artwork on open)
 mod artwork;
 mod config;
+mod desktop;
 mod icons;
 mod layout;
 #[allow(dead_code)] // commands + panel API still consumed in T3/T4; the
@@ -24,7 +26,17 @@ mod menu;
 #[allow(dead_code)] // events consumed starting T2 (typed IPC wiring)
 mod niri;
 mod notifications;
+mod osd;
 mod render;
+
+// F15 T8: the launcher page's app source and launch seam — the F12
+// catalog (XDG desktop-entry discovery) and its `gio launch` hand-off,
+// included verbatim like `osd/view.rs` includes the launcher's text
+// engine. Both are std-only and carry their own pinned tests.
+#[path = "bin/oh-launcher/catalog.rs"]
+mod launcher_catalog;
+#[path = "bin/oh-launcher/launch.rs"]
+mod launcher_launch;
 
 mod raster;
 mod settings;
@@ -33,11 +45,14 @@ mod themes;
 mod tray;
 mod watch;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::num::NonZeroU32;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -46,11 +61,12 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use chrono::{Datelike, Local};
+use desktop::window::{frame_event_plan, resolved_screen, FrameEvent};
 use serde::Deserialize;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
     delegate_dispatch2, delegate_registry,
-    output::{OutputHandler, OutputState},
+    output::{OutputHandler, OutputInfo, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
@@ -254,6 +270,8 @@ struct SettingsPanel {
     output_bars: Vec<(String, bool)>,
     /// Theme preset clicked but not yet seen in the running config.
     pending_theme: Option<usize>,
+    /// Preset the pointer hovers over (F14): panel hover feedback.
+    hover_swatch: Option<usize>,
     /// Slider currently being dragged, if any.
     drag: Option<usize>,
     /// Quiet-window debounce for slider writes.
@@ -309,6 +327,7 @@ fn main() -> Result<()> {
         output_state: OutputState::new(&globals, &qh),
         shm,
         bars: Vec::new(),
+        desktop_frames: Vec::new(),
         active_bar: 0,
         popup_bar: 0,
         auto_hide_enabled: auto_hide,
@@ -336,7 +355,6 @@ fn main() -> Result<()> {
         pointer_pos: (0.0, 0.0),
         popup_open: false,
         brightness: 100.0,
-        brightness_pending: false,
         slider_drag: false,
         pressed_button: None,
         hover_hora: false,
@@ -359,6 +377,7 @@ fn main() -> Result<()> {
         menu_configured: None,
         banner_layer: None,
         banner_pool: None,
+        banner_scratch: None,
         banner: None,
         banner_configure: BannerConfigure::default(),
         notification_commands: None,
@@ -382,6 +401,15 @@ fn main() -> Result<()> {
         notif_dnd: false,
         center_open: false,
         center_bar: 0,
+        osd: osd::Osd::new(),
+        osd_overlay: None,
+        // F13 T1 S4: the live gamma rig — persistent per-output controls,
+        // acquired lazily on the first user change.
+        gamma: brightness::GammaRig::new(),
+        gamma_pace: None,
+        drawer_pace: None,
+        drawer_clock: Instant::now(),
+        loop_handle: None,
     };
 
     // Discover outputs first: one bar per connected output (F5 S2).
@@ -405,42 +433,76 @@ fn main() -> Result<()> {
             outputs = state.output_state.outputs().take(1).collect();
         }
     }
-    if outputs.is_empty() {
-        // No outputs reported at all: one unanchored bar; its output arrives
-        // via surface_enter.
-        eprintln!("bar output: (compositor choice)");
-        create_bar(
-            &mut state.bars,
-            &state.shm,
-            state.bar_height,
-            state.scale,
-            &state.output_state,
-            &qh,
-            &compositor,
-            &layer_shell,
-            None,
-        )?;
-    }
-    for output in &outputs {
-        let name = state.output_state.info(output).and_then(|i| i.name);
-        eprintln!("bar output: {}", name.unwrap_or_default());
-        create_bar(
-            &mut state.bars,
-            &state.shm,
-            state.bar_height,
-            state.scale,
-            &state.output_state,
-            &qh,
-            &compositor,
-            &layer_shell,
-            Some(output),
-        )?;
+    if state.desktop_enabled() {
+        // F15 T4: the framed desktop replaces the horizontal bars — one
+        // strip set per output, created through the same discovery rules.
+        if outputs.is_empty() {
+            eprintln!("desktop output: (compositor choice)");
+            create_desktop_frame(
+                &mut state.desktop_frames,
+                &state.output_state,
+                &state.shm,
+                state.scale,
+                &state.bar_config,
+                &state.qh,
+                &compositor,
+                &layer_shell,
+                None,
+            )?;
+        }
+        for output in &outputs {
+            let name = state.output_state.info(output).and_then(|i| i.name);
+            eprintln!("desktop output: {}", name.unwrap_or_default());
+            create_desktop_frame(
+                &mut state.desktop_frames,
+                &state.output_state,
+                &state.shm,
+                state.scale,
+                &state.bar_config,
+                &state.qh,
+                &compositor,
+                &layer_shell,
+                Some(output),
+            )?;
+        }
+    } else {
+        if outputs.is_empty() {
+            // No outputs reported at all: one unanchored bar; its output arrives
+            // via surface_enter.
+            eprintln!("bar output: (compositor choice)");
+            create_bar(
+                &mut state.bars,
+                &state.shm,
+                state.bar_height,
+                state.scale,
+                &state.output_state,
+                &qh,
+                &compositor,
+                &layer_shell,
+                None,
+            )?;
+        }
+        for output in &outputs {
+            let name = state.output_state.info(output).and_then(|i| i.name);
+            eprintln!("bar output: {}", name.unwrap_or_default());
+            create_bar(
+                &mut state.bars,
+                &state.shm,
+                state.bar_height,
+                state.scale,
+                &state.output_state,
+                &qh,
+                &compositor,
+                &layer_shell,
+                Some(output),
+            )?;
+        }
     }
 
     // Notification banner: a second, simpler layer surface, created only when
     // the opt-in gate is on. It stays uncommitted until a notification arrives.
     if state.bar_config.theme.notifications.enabled {
-        let banner_output = state.bars.first().and_then(|bar| bar.output.clone());
+        let banner_output = primary_surface_output(&state);
         let banner_surface = compositor.create_surface(&qh);
         let banner_layer = layer_shell.create_layer_surface(
             &qh,
@@ -466,6 +528,33 @@ fn main() -> Result<()> {
         }
     }
 
+    // F13 T3: the OSD's passive overlay — one pill, bottom center, painted
+    // with the active theme. Created once, uncommitted: it stays unmapped
+    // until the first indicator fires. Like the banner, it rides the first
+    // surface's output (desktop frame in F15 desktop mode, else the bar).
+    {
+        let osd_output = primary_surface_output(&state);
+        let osd_surface = compositor.create_surface(&qh);
+        let osd_layer = layer_shell.create_layer_surface(
+            &qh,
+            osd_surface,
+            Layer::Overlay,
+            Some("oh-shell-osd"),
+            osd_output.as_ref(),
+        );
+        state.osd_overlay = Some(osd::window::OsdOverlay::new(
+            &compositor,
+            osd_layer,
+            &state.shm,
+            osd_style(&state.bar_config.theme),
+            scale,
+        ));
+    }
+    // F13 S3: seed the OSD's brightness baseline with the shell's startup
+    // value so the first real change (a slider drag) pops the indicator
+    // instead of being eaten as the silent first observation.
+    state.osd.observe_brightness(state.brightness, Instant::now());
+
     // Initial data load, like quickshell's triggeredOnStart handlers.
     if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
         state.popup_open = true;
@@ -474,14 +563,17 @@ fn main() -> Result<()> {
     update_clock(&mut state);
 
     // Kept for surfaces created after startup: the tray menu popup.
-    state.target_output = state.bars.first().and_then(|bar| bar.output.clone());
+    state.target_output = primary_surface_output(&state);
     state.compositor = Some(compositor);
     state.layer_shell = Some(layer_shell);
 
-    let mut event_loop = EventLoop::try_new().context("failed to create calloop event loop")?;
+    let mut event_loop: EventLoop<'static, Shell> =
+        EventLoop::try_new().context("failed to create calloop event loop")?;
     WaylandSource::new(conn, event_queue)
         .insert(event_loop.handle())
         .map_err(|e| anyhow::anyhow!("failed to register wayland source: {e}"))?;
+    // Kept for surfaces/timers created after startup: the gamma pace timer.
+    state.loop_handle = Some(event_loop.handle());
 
     // Push feed: typed niri events update state in place — no subprocess.
     let (feed_tx, feed_rx) = channel::<FeedMsg>();
@@ -579,14 +671,15 @@ fn main() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("failed to register clock timer: {e}"))?;
 
-    // Brightness debounce: 500ms after the last change, apply via gammastep.
+    // F13 T3: a 500ms tick that only CHECKS the OSD's expiry — the pill is
+    // hidden by the OSD's own window (osd::OSD_VISIBLE, 1.5s), exactly once,
+    // at its deadline. One shared timer, no extra polling and no extra
+    // wakeups. (F13 T1 S4 moved brightness itself to the live gamma rig;
+    // there is no trailing spawn anymore.)
     event_loop
         .handle()
         .insert_source(Timer::from_duration(Duration::from_millis(500)), |_, (), state| {
-            if state.brightness_pending {
-                state.brightness_pending = false;
-                spawn_brightness(state.brightness);
-            }
+            state.osd_tick();
             TimeoutAction::ToDuration(Duration::from_millis(500))
         })
         .map_err(|e| anyhow::anyhow!("failed to register brightness timer: {e}"))?;
@@ -1233,6 +1326,132 @@ fn mic_stale_transition(stale: &mut bool, event: &audio::AudioEvent) -> bool {
     changed
 }
 
+/// F13 T3: the OSD's view of one audio device — exactly the fields the
+/// state machine compares, straight from the real `DeviceState` (S2: any
+/// source's change rides this snapshot path, no new shortcuts).
+fn osd_snapshots(state: &audio::AudioState) -> (osd::DeviceSnapshot, osd::DeviceSnapshot) {
+    // An unavailable device's leftover fields collapse canonically right
+    // here, via the state machine's own constructor; `observe_device`
+    // normalizes again regardless (defense in depth, pinned by its tests).
+    let snap = |d: &audio::DeviceState| {
+        if d.available {
+            osd::DeviceSnapshot::available(d.volume, d.muted)
+        } else {
+            osd::DeviceSnapshot::default()
+        }
+    };
+    (snap(&state.output), snap(&state.mic))
+}
+
+/// F13 T3: feeds one full snapshot to the OSD (output, then mic). Returns
+/// whether any indicator (re)triggered — the caller shows `osd.active()`.
+fn osd_observe_audio(osd: &mut osd::Osd, state: &audio::AudioState, now: Instant) -> bool {
+    let (output, mic) = osd_snapshots(state);
+    let out_changed = osd.observe_device(osd::OsdDevice::Output, output, now);
+    let mic_changed = osd.observe_device(osd::OsdDevice::Mic, mic, now);
+    out_changed || mic_changed
+}
+
+/// F13 T3: `StreamLost` means the mic now reads unknown (R1-1) — re-baseline
+/// it silently so the revival snapshot never pops the OSD, even with a moved
+/// level. Availability transitions are not level changes (T1's rule).
+fn osd_observe_stream_lost(osd: &mut osd::Osd, now: Instant) {
+    osd_observe_unavailable(osd, osd::OsdDevice::Mic, now);
+}
+
+/// F13 T3: records one device as unavailable (silent re-baseline). Shared
+/// by `StreamLost` (mic) and the audio backend's stop arm (both devices).
+fn osd_observe_unavailable(osd: &mut osd::Osd, device: osd::OsdDevice, now: Instant) {
+    osd.observe_device(device, osd::DeviceSnapshot::default(), now);
+}
+
+/// F13 T3: the single dispatch seam from the OSD state machine to a show
+/// sink. A producer observes a change; if the machine accepted it, the kind
+/// it holds goes to `show` exactly once. Generic over the sink so the
+/// pipeline test drives the REAL seam with a fake while the Shell passes
+/// its actual overlay — the observe→dispatch chain itself is what's pinned.
+fn osd_dispatch<S>(osd: &mut osd::Osd, changed: bool, show: &mut S)
+where
+    S: FnMut(osd::OsdKind),
+{
+    if changed {
+        if let Some(kind) = osd.active() {
+            show(kind);
+        }
+    }
+}
+
+/// T1 S2: which pointer outcomes touch an active brightness drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragEndEvent {
+    Release,
+    Leave,
+    Motion,
+}
+
+/// T1 S2: which pointer outcome finalizes an active brightness drag.
+/// Release and Leave both do — a pointer that leaves the surface never
+/// sees its release (the verifier blocker) — while motion steers the live
+/// value and never finishes the drag.
+fn drag_ends_brightness(kind: DragEndEvent) -> bool {
+    matches!(kind, DragEndEvent::Release | DragEndEvent::Leave)
+}
+
+/// Consumes an active drag latch exactly once: `true` → the caller commits
+/// the final value; `false` → the drag was already finished (no double
+/// commit, and stale later motion cannot steer a consumed drag).
+fn brightness_drag_end(slider_drag: &mut bool) -> bool {
+    std::mem::take(slider_drag)
+}
+
+/// F13 S3/T1: the single write path for a shell brightness change — free so
+/// the pipeline test drives the exact function the Shell method wraps:
+/// stores the value and feeds the OSD (the dispatch decision rides
+/// [`osd_dispatch`]). Returns whether the value actually moved (the caller
+/// redraws when it did). The live gamma push is the Shell wrapper's job.
+fn store_brightness<S>(
+    brightness: &mut f32,
+    osd: &mut osd::Osd,
+    v: f32,
+    now: Instant,
+    show: &mut S,
+) -> bool
+where
+    S: FnMut(osd::OsdKind),
+{
+    if v == *brightness {
+        return false;
+    }
+    *brightness = v;
+    let changed = osd.observe_brightness(v, now);
+    // The dispatch is the point: without it the state machine flips while
+    // the pill never appears (the verified blocker this seam pins).
+    osd_dispatch(osd, changed, show);
+    true
+}
+
+/// F13 S3: the OSD pill painted with the shell's ACTIVE theme — every
+/// token it shows comes from the resolved `Theme` behind the bar. `dim`
+/// is the theme's `muted` token (F14): pre-blended opaque secondary ink
+/// (the launcher's `ViewStyle` convention), so the pill stays opaque per
+/// theme.
+fn osd_style(t: &theme::Theme) -> osd::view::OsdStyle {
+    let rgba = |c: &theme::Rgba| [c.r, c.g, c.b, c.a];
+    osd::view::OsdStyle {
+        bg: rgba(&t.bg),
+        fg: rgba(&t.fg),
+        accent: rgba(&t.accent),
+        hover: rgba(&t.hover),
+        // F14: dim is the theme's muted ink. The Tokyo Night default IS
+        // the historic 2/3 fg + 1/3 bg blend, so the pill is byte-identical
+        // unless the theme (or preset) declares its own muted color.
+        dim: rgba(&t.muted),
+        family: t.text.family.clone(),
+        // The label size stays the view's own default; only colors are themed.
+        ..osd::view::OsdStyle::default()
+    }
+}
+
 /// F10: the panel's transient status line for one failed volume/mute
 /// write. The backend forces a resync snapshot after the failure, and
 /// that snapshot clears the line — as brief as the failure itself.
@@ -1337,6 +1556,7 @@ fn spawn_media_feed_thread(
 }
 
 /// One left-click on a tray icon, routed to the activation worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ActivateRequest {
     service: String,
     path: String,
@@ -1539,6 +1759,7 @@ fn create_bar(
         revealed: false,
         revealed_at: None,
         layout: None,
+        scratch: None,
     });
     Ok(())
 }
@@ -1547,10 +1768,27 @@ fn create_bar(
 /// outputs. The settings-panel test hooks may still pin a single bar via
 /// the same variable.
 fn output_wanted(name: Option<&str>) -> bool {
-    match std::env::var("OH_SHELL_OUTPUT") {
-        Ok(wanted) => name == Some(wanted.as_str()),
-        Err(_) => true,
+    output_wanted_pinned(name, std::env::var("OH_SHELL_OUTPUT").ok().as_deref())
+}
+
+/// The pin check as a pure function (`wanted` is the resolved
+/// `OH_SHELL_OUTPUT`, if any) so tests pin it without touching the env.
+fn output_wanted_pinned(name: Option<&str>, wanted: Option<&str>) -> bool {
+    match wanted {
+        Some(wanted) => name == Some(wanted),
+        None => true,
     }
+}
+
+/// The reload/hotplug reconciliation filter: a surface set exists for an
+/// output only when the `OH_SHELL_OUTPUT` pin names it AND the config
+/// enables it (the startup discovery rules, restated for reload).
+fn output_in_reload(
+    name: Option<&str>,
+    wanted: Option<&str>,
+    outputs: &std::collections::BTreeMap<String, config::OutputConfig>,
+) -> bool {
+    output_wanted_pinned(name, wanted) && output_enabled_in_config(outputs, name)
 }
 
 /// `[output."NAME"] enabled`: an output absent from the config gets a bar
@@ -1563,6 +1801,222 @@ fn output_enabled_in_config(
         None => true,
         Some(name) => outputs.get(name).map_or(true, |o| o.enabled),
     }
+}
+
+/// F15 T4: whether the framed desktop replaced the horizontal bars.
+impl Shell {
+    fn desktop_enabled(&self) -> bool {
+        self.bar_config.document.desktop.enabled
+    }
+}
+
+/// The output every secondary surface (banner, OSD, future menu) rides:
+/// the first desktop frame in desktop mode, else the first bar's.
+fn primary_surface_output(state: &Shell) -> Option<wl_output::WlOutput> {
+    state
+        .desktop_frames
+        .first()
+        .and_then(|frame| frame.output().cloned())
+        .or_else(|| state.bars.first().and_then(|bar| bar.output.clone()))
+}
+
+/// F15 T4: creates the framed desktop's strip set for one output. Takes
+/// the shell's parts like [`create_bar`] does — disjoint borrows, so the
+/// reload/hotplug paths can call it while holding compositor/layer_shell.
+/// The output's logical size may not be known before its first mode event;
+/// the guess is corrected by the first configure (the fill placement
+/// reveals the true extents). Like [`create_bar`], runs before the event
+/// loop at startup and from hotplug/reload paths afterwards.
+#[allow(clippy::too_many_arguments)]
+/// R3-1: the most reliable logical screen size for one output — the
+/// reported logical size (zxdg_output, often absent), else the current
+/// wl_output mode adjusted for transform and scale.
+fn output_screen_size(info: &OutputInfo) -> Option<(u32, u32)> {
+    let mode = info
+        .modes
+        .iter()
+        .find(|mode| mode.current)
+        .map(|mode| mode.dimensions);
+    resolved_screen(info.logical_size, mode, info.scale_factor, info.transform)
+}
+
+fn create_desktop_frame(
+    frames: &mut Vec<desktop::window::DesktopFrame>,
+    output_state: &OutputState,
+    shm: &Shm,
+    scale: u32,
+    config: &render::BarConfig,
+    qh: &QueueHandle<Shell>,
+    compositor: &CompositorState,
+    layer_shell: &LayerShell,
+    output: Option<&wl_output::WlOutput>,
+) -> Result<()> {
+    let output_name = output.and_then(|o| output_state.info(o).and_then(|i| i.name));
+    // The output's size may not be known before its first mode event; the
+    // guess is only a starting point — the reliable size reconciles it
+    // later (update_output / surface_enter / reload) and configure
+    // adoption stays clamped to it.
+    let screen = output
+        .and_then(|o| output_state.info(o))
+        .and_then(|info| output_screen_size(&info))
+        .unwrap_or((1920, 1080));
+    let mut frame = desktop::window::DesktopFrame::new(
+        compositor,
+        layer_shell,
+        shm,
+        qh,
+        output.cloned(),
+        output_name,
+        screen,
+        scale,
+        config,
+    );
+    // F15 T8: the launcher page's entries — the F12 catalog, loaded once
+    // per process and fed to every frame the shell creates.
+    frame.set_launcher_entries(launcher_page_entries(launcher_catalog_apps()));
+    frames.push(frame);
+    Ok(())
+}
+
+/// F15 T5: drawer render cadence while a leg animates — the reference's
+/// per-frame `cx.animate` rendered as a bounded event-loop deadline.
+/// Idle frames arm nothing.
+const DRAWER_PACE: Duration = Duration::from_millis(16);
+
+/// F15 T5: the delay until the next drawer drive for one frame's state,
+/// pure so tests pin the cadence: an in-flight leg paces at
+/// [`DRAWER_PACE`]; a lone armed grace waits for its exact deadline;
+/// an idle state delays nothing. `None` = do not wake.
+fn drawer_frame_delay(now: Duration, drawers: &desktop::drawer::DrawerState) -> Option<Duration> {
+    let wakeup = drawers.next_wakeup()?;
+    let remaining = wakeup.saturating_sub(now);
+    Some(if drawers.is_animating() { remaining.min(DRAWER_PACE) } else { remaining })
+}
+
+/// F15 T5: the drawer one rail target's press opens — the reference
+/// bindings (the clock and the dashboard button open the dashboard, the
+/// power button opens the session, the bell opens the notifications).
+/// `None` = still reserved until its desktop surface lands (Layout's
+/// compositor state). F15 T7: the status pill's reservation is complete
+/// — it opens the controls drawer (T7's control center).
+fn rail_drawer_target(target: &render::rail::RailTarget) -> Option<desktop::drawer::Drawer> {
+    match target {
+        render::rail::RailTarget::Clock | render::rail::RailTarget::Dashboard => {
+            Some(desktop::drawer::Drawer::Dashboard)
+        }
+        render::rail::RailTarget::Session => Some(desktop::drawer::Drawer::Session),
+        render::rail::RailTarget::Notifications => Some(desktop::drawer::Drawer::Notifications),
+        render::rail::RailTarget::Status => Some(desktop::drawer::Drawer::Controls),
+        _ => None,
+    }
+}
+
+// --- F15 T8: the bottom launcher's live wiring ---------------------------
+
+/// F15 T8: the launcher page's app source, loaded once per process — the
+/// F12 catalog's own discovery (`XDG_DATA_*` walk, OnlyShowIn filters,
+/// deterministic name order). The oh-launcher overlay re-runs a fresh
+/// catalog on every open — typing, ranking and this page's full list
+/// live there; this startup snapshot is the documented divergence.
+static LAUNCHER_CATALOG: OnceLock<Vec<launcher_catalog::AppEntry>> = OnceLock::new();
+
+/// F15 T8: the catalog behind the launcher page, loaded on first use.
+/// A HOME-less or app-less machine degrades to an empty list — the page
+/// draws the reference's own "No matches" row and the field still opens
+/// the overlay, whose own fresh discovery may still find apps.
+fn launcher_catalog_apps() -> &'static [launcher_catalog::AppEntry] {
+    LAUNCHER_CATALOG.get_or_init(|| launcher_catalog::Catalog::from_env().entries)
+}
+
+/// F15 T8: the page entries the catalog feeds — the row's name over its
+/// `GenericName=` (absent draws a name-only row, never an invented
+/// detail) and the raw `Icon=` value (the theme resolves at paint).
+/// Capped at the reference's own search take (40): the viewport shows
+/// four rows and the overlay owns the rest.
+fn launcher_page_entries(
+    apps: &[launcher_catalog::AppEntry],
+) -> Vec<render::launcher::LauncherEntry> {
+    apps.iter()
+        .take(40)
+        .map(|app| render::launcher::LauncherEntry {
+            key: app.id.clone(),
+            name: app.name.clone(),
+            detail: app.generic.clone().filter(|generic| !generic.is_empty()),
+            icon: app.icon.clone(),
+        })
+        .collect()
+}
+
+/// F15 T8: one launcher page press's decision, pure so tests pin it —
+/// the page routes through EXISTING paths only. An entry row resolves
+/// against the catalog the page was drawn from and launches that
+/// entry's desktop path through the oh-launcher launch seam (`gio
+/// launch`, the F12 rule: never `Exec=` here); a key the catalog does
+/// not list stays inert (fail-closed, the drawn-row rule). The search
+/// field opens the oh-launcher overlay — the typed surface the keyboard
+/// stays reserved for; the page invents no input of its own.
+#[derive(Clone, Debug, PartialEq)]
+enum LauncherPress {
+    Launch { key: String, desktop_path: PathBuf },
+    OpenOverlay,
+    Inert,
+}
+
+fn launcher_press_decision(
+    slot: Option<desktop::window::LauncherSlot>,
+    apps: &[launcher_catalog::AppEntry],
+) -> LauncherPress {
+    match slot {
+        Some(desktop::window::LauncherSlot::App(key)) => apps
+            .iter()
+            .find(|app| app.id == key)
+            .map_or(LauncherPress::Inert, |app| LauncherPress::Launch {
+                key: app.id.clone(),
+                desktop_path: app.desktop_path.clone(),
+            }),
+        Some(desktop::window::LauncherSlot::SearchField) => LauncherPress::OpenOverlay,
+        None => LauncherPress::Inert,
+    }
+}
+
+/// F15 T5: the model events the drawer bridge rides. The drawers'
+/// measured boxes re-measure from the bar model on every strip draw
+/// (since T7 the real panels measure — the controls page's level rows
+/// and the notification corner's center model) and the motion timings
+/// ride the config, so those model
+/// changes must re-drive the bridge even with the pointer idle and the
+/// animation timer dropped. Audio is deliberately absent: a snapshot
+/// that moves the controls height re-measures in the ordinary draw it
+/// already drives — the height re-plans at that next driven instant,
+/// and no drawer event exists for audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawerModelEvent {
+    /// A notification landed with a moved unseen count: the bell badge
+    /// repaints and an open notifications drawer re-measures. An entry
+    /// the open center saw (count unchanged) routes nothing.
+    Notifications { count_changed: bool },
+    /// A config reload: `DesktopFrame::reload` re-adopted the motion
+    /// timings and the fresh knobs may have moved the boxes under a
+    /// live drawer. A live profile switch (on or off) rides this too.
+    Reload,
+    /// A Niri model event (workspace/focus tail): the fresh model
+    /// re-measures at the drive; an idle bridge costs nothing.
+    Focus,
+}
+
+/// F15 T5: whether a model event owes the drawer bridge — the routing
+/// rule, decided here so tests pin it: a live desktop frame set is
+/// required (the horizontal bar path routes nothing and stays
+/// untouched), and the event must be one the drawers ride. The drive
+/// itself is idle-safe: an identical plan re-plans nothing, strips that
+/// did not re-plan draw nothing, and the pace timer arms only while
+/// some frame owes a wakeup — model events never idle-wake.
+fn model_event_drawer_drive(frames: usize, event: DrawerModelEvent) -> bool {
+    frames > 0
+        && match event {
+            DrawerModelEvent::Notifications { count_changed } => count_changed,
+            DrawerModelEvent::Reload | DrawerModelEvent::Focus => true,
+        }
 }
 
 #[derive(Clone, Deserialize)]
@@ -1652,33 +2106,454 @@ fn ws_chip_index_at(
     Some(index)
 }
 
-/// F7 S2 args: take the keyboard to the chip's output first (focus-output
-/// is a no-op when already there), then the workspace index — niri's
-/// focus-workspace Index resolves against the focused output, so the
-/// pairing must arrive in this order.
-fn workspace_switch_args(output: &str, idx: u32) -> (Vec<String>, Vec<String>) {
-    (
-        vec!["msg".into(), "action".into(), "focus-output".into(), output.into()],
-        vec![
-            "msg".into(),
-            "action".into(),
-            "focus-workspace".into(),
-            idx.to_string(),
-        ],
-    )
+/// The JSON-IPC request focusing a workspace by its stable niri id —
+/// positional-free: the id addresses the workspace on its own output
+/// wherever focus currently sits. Wire shape confirmed on the running
+/// niri (26.04): `FocusWorkspace` by reference `Id` — the parent's live
+/// round trip was answered `{"Ok":"Handled"}` and workspace 2 took
+/// focus.
+fn niri_focus_workspace_by_id_request(id: u64) -> serde_json::Value {
+    serde_json::json!({ "Action": { "FocusWorkspace": { "reference": { "Id": id } } } })
 }
 
-/// Spawns the two `niri msg` invocations sequentially — niri processes
-/// IPC connections in order, so the pairing is deterministic. Fire and
-/// forget: a missing niri binary must never take the bar down.
-fn spawn_workspace_switch(output: &str, idx: u32) {
-    let (focus_output, focus_workspace) = workspace_switch_args(output, idx);
-    for args in [focus_output, focus_workspace] {
-        if let Err(err) = Command::new("niri").args(&args).spawn() {
-            eprintln!("oh-shell: workspace switch spawn failed: {err}");
-            break;
+/// The JSON-IPC request focusing a workspace by its 1-based index on
+/// the focused output (the placeholder's second command). The CLI's
+/// `focus-workspace <REFERENCE>` takes an index — its `--by-id` flag is
+/// rejected by the installed niri — and the IPC expresses that as the
+/// `Index` reference of the same `FocusWorkspace` action.
+fn niri_focus_workspace_by_index_request(number: u32) -> serde_json::Value {
+    serde_json::json!({ "Action": { "FocusWorkspace": { "reference": { "Index": number } } } })
+}
+
+/// The JSON-IPC request moving the keyboard to one output by name (the
+/// placeholder's first command). niri 26.04 has NO focus-output action
+/// (the CLI names it unrecognized); the supported action is
+/// `FocusMonitor`, taking the output's name.
+fn niri_focus_output_request(output: &str) -> serde_json::Value {
+    serde_json::json!({ "Action": { "FocusMonitor": { "output": output } } })
+}
+
+/// One niri JSON-IPC round trip on the socket at `path`: connect, send
+/// the request line, half-close the write side (the confirmed protocol
+/// — the server answers once the request is complete), then read one
+/// reply line. `true` only when the reply reports `Ok` (niri answers
+/// `{"Ok":"Handled"}` for actions); an `Err` reply, an empty stream or
+/// any transport failure is `false`.
+fn niri_send(path: &str, request: &serde_json::Value) -> bool {
+    let Some(mut stream) = niri_connect_bounded(path) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
+    {
+        return false;
+    }
+    // One JSON line — exactly the bytes the `niri msg` client sends.
+    let mut line = request.to_string();
+    line.push('\n');
+    if stream.write_all(line.as_bytes()).is_err() {
+        return false;
+    }
+    // Half-close the write side (the confirmed protocol): the server
+    // answers once the request is complete; the reply direction stays.
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut reply = String::new();
+    if BufReader::new(&mut stream).read_line(&mut reply).is_err() {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(&reply) {
+        Ok(value) => value.get("Ok").is_some(),
+        Err(_) => false,
+    }
+}
+
+/// Bound on every niri-IPC op: the connect wait, the write and the
+/// read each get at most this long, and every `niri_send` call runs on
+/// an off-loop thread — a wedged compositor can never stall the UI.
+const NIRI_IPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// R3-2: bounded nonblocking connect inside the single worker's dispatch — no helper threads.
+fn niri_connect_bounded(path: &str) -> Option<UnixStream> {
+    let addr = rustix::net::SocketAddrUnix::new(path).ok()?;
+    let fd = rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
+        None,
+    ).ok()?;
+    if let Err(error) = rustix::net::connect(&fd, &addr) {
+        if error != rustix::io::Errno::INPROGRESS {
+            return None;
+        }
+        let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::OUT)];
+        let wait = rustix::event::Timespec { tv_sec: NIRI_IPC_TIMEOUT.as_secs() as _, tv_nsec: 0 };
+        if rustix::event::poll(&mut fds, Some(&wait)) != Ok(1)
+            || rustix::net::sockopt::socket_error(&fd) != Ok(Ok(()))
+        {
+            return None;
         }
     }
+    let stream = UnixStream::from(fd);
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
+    {
+        return None;
+    }
+    Some(stream)
+}
+
+/// The placeholder pairing over one socket path: focus the output
+/// first, then — only after that round trip reported `Ok` — focus the
+/// workspace number. The second command can never race (or follow a
+/// failed) first. Returns whether both landed.
+fn niri_placeholder_pairing(path: &str, output: &str, number: u32) -> bool {
+    if !niri_send(path, &niri_focus_output_request(output)) {
+        return false;
+    }
+    niri_send(path, &niri_focus_workspace_by_index_request(number))
+}
+
+/// The niri socket path this shell talks to (`NIRI_SOCKET`, exactly the
+/// variable the `niri` tools themselves honor). `None` when unset.
+fn niri_socket_path() -> Option<String> {
+    std::env::var("NIRI_SOCKET").ok().filter(|path| !path.is_empty())
+}
+
+/// R3-2: ONE FIFO worker serializes all focus actions (never a thread
+/// per click): a later click's command runs only after the earlier
+/// click's finished; try_send never blocks and drops on full/closed queues.
+fn enqueue_workspace_focus(focus: RailWorkspaceFocus) {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<RailWorkspaceFocus>> = std::sync::OnceLock::new();
+    let sender = QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8); // bounded FIFO
+        let _ = std::thread::Builder::new().name("niri-focus".into()).spawn(move || {
+            for focus in receiver {
+                let Some(path) = niri_socket_path() else { continue };
+                let ok = match &focus {
+                    RailWorkspaceFocus::ById { id } => niri_send(&path, &niri_focus_workspace_by_id_request(*id)),
+                    RailWorkspaceFocus::Placeholder { output, number } => {
+                        niri_placeholder_pairing(&path, output, *number)
+                    }
+                };
+                if !ok { eprintln!("oh-shell: workspace focus failed: {focus:?}"); }
+            }
+        });
+        sender
+    });
+    if sender.try_send(focus).is_err() {
+        eprintln!("oh-shell: focus queue full or worker gone; click dropped");
+    }
+}
+
+/// The workspace one rail slot click focuses. Real workspaces carry
+/// their stable niri id (a positional-free command — no focus-output
+/// pairing, no inter-process race); a padded placeholder slot has no id,
+/// so it falls back to the output-paired index commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RailWorkspaceFocus {
+    ById { id: u64 },
+    Placeholder { output: String, number: u32 },
+}
+
+/// F15 T4: the workspace a rail slot click focuses. The slot resolves
+/// against the frame's output's CURRENT workspace list — re-filtered at
+/// press time, never a draw-time snapshot (the model may have changed
+/// under the pointer; a stale index must not switch a stale workspace).
+/// Past the list's end the slot is one of the configured placeholder
+/// pads: its own workspace number. `None` on a nameless frame — with no
+/// output to target there is nothing to switch.
+fn rail_workspace_focus(
+    output: Option<&str>,
+    workspaces: &[NiriWorkspace],
+    index: usize,
+) -> Option<RailWorkspaceFocus> {
+    let output = output?;
+    let local: Vec<&NiriWorkspace> =
+        workspaces.iter().filter(|ws| ws.output == output).collect();
+    Some(match local.get(index) {
+        Some(ws) => RailWorkspaceFocus::ById { id: ws.id },
+        None => RailWorkspaceFocus::Placeholder {
+            output: output.to_string(),
+            number: (index + 1) as u32,
+        },
+    })
+}
+
+/// R3-1: the workspace one horizontal chip click focuses — its
+/// output's nth real stable id; NOTHING on a nameless bar (restored
+/// unknown-output guard), never a placeholder.
+fn horizontal_workspace_focus(
+    output: Option<&str>,
+    workspaces: &[NiriWorkspace],
+    index: usize,
+) -> Option<u64> {
+    match rail_workspace_focus(output, workspaces, index) {
+        Some(RailWorkspaceFocus::ById { id }) => Some(id),
+        _ => None,
+    }
+}
+
+/// F15 T4: the media command one rail media press means. The payload is
+/// the exact player the drawn column rendered — identity and owner travel
+/// verbatim (the audio panel's never-retarget rule). PAUSE-ONLY: a rail
+/// press stops playback (CanPause); resume belongs to T6's dashboard
+/// media tab, so a paused player's press is inert.
+fn rail_media_command(
+    identity: &str,
+    owner: &str,
+    status: media::PlaybackStatus,
+    can_pause: bool,
+) -> Option<media::MediaCommand> {
+    // Pause-only: a playing player with CanPause stops. Resuming is T6's
+    // dashboard media tab, so a paused player's press is inert — as are
+    // unknown statuses and missing capabilities (a dimmed button).
+    if status != media::PlaybackStatus::Playing || !can_pause {
+        return None;
+    }
+    Some(media::MediaCommand::Pause {
+        identity: identity.to_string(),
+        owner: owner.to_string(),
+    })
+}
+
+/// F15 T6: what one dashboard page press means. `slot` is the resolved
+/// press site (`None` = page pixels outside every routable region),
+/// `model` the per-output model the published page was painted from,
+/// `current_tab` the frame's shown tab. Pure so tests pin the routing:
+/// a tab switch only when the tab really changes (a same-tab press
+/// repaints nothing), a transport press binds the EXACT player the card
+/// rendered — identity + owner verbatim, capability-gated by that
+/// player's own state, never retargeted to another player — and the
+/// slider press is consumed with no command yet
+/// (`media::MediaCommand` has no SetPosition; the seek slice wires the
+/// value). This is where the rail's pause-only contract completes: the
+/// rail press only ever pauses; a PAUSED player resumes here (CanPlay).
+fn dash_press_decision(
+    slot: Option<desktop::window::DashSlot>,
+    model: &render::BarModel,
+    current_tab: render::dashboard::DashTab,
+) -> DashPress {
+    let Some(slot) = slot else {
+        return DashPress::Outside;
+    };
+    match slot {
+        desktop::window::DashSlot::Slider => DashPress::Inert,
+        desktop::window::DashSlot::Target(render::dashboard::DashTarget::Tab(tab)) => {
+            if tab == current_tab {
+                DashPress::Inert
+            } else {
+                DashPress::SwitchTab(tab)
+            }
+        }
+        desktop::window::DashSlot::Target(target) => {
+            let (button, identity, owner) = match &target {
+                render::dashboard::DashTarget::Previous { identity, owner } => {
+                    (render::dashboard::DashButton::Previous, identity, owner)
+                }
+                render::dashboard::DashTarget::PlayPause { identity, owner } => {
+                    (render::dashboard::DashButton::PlayPause, identity, owner)
+                }
+                render::dashboard::DashTarget::Next { identity, owner } => {
+                    (render::dashboard::DashButton::Next, identity, owner)
+                }
+                render::dashboard::DashTarget::Tab(_) => unreachable!("tabs decided above"),
+            };
+            // The exact player the card rendered, by identity + owner;
+            // gone between draw and press = inert, never a retarget.
+            let Some(player) = model
+                .media
+                .iter()
+                .find(|player| player.identity == *identity && player.owner == *owner)
+            else {
+                return DashPress::Inert;
+            };
+            match render::dashboard::transport_press(player, button) {
+                Some(command) => DashPress::Command(command),
+                None => DashPress::Inert,
+            }
+        }
+    }
+}
+
+/// F15 T6: the action one dashboard press resolves to (see
+/// [`dash_press_decision`]).
+#[derive(Clone, Debug, PartialEq)]
+enum DashPress {
+    /// Switch the drawer's page: that output's frame repaints once.
+    SwitchTab(render::dashboard::DashTab),
+    /// Send this transport command to the exact drawn player.
+    Command(media::MediaCommand),
+    /// Consumed inside the page but nothing to do: a same-tab press, a
+    /// missing capability, a dead player, or the seek slider.
+    Inert,
+    /// Page pixels outside every routable region.
+    Outside,
+}
+
+/// F15 T7: the action one controls-page press resolves to (see
+/// [`panel_press_decision`]).
+#[derive(Clone, Debug, PartialEq)]
+enum PanelPress {
+    /// Send this audio command through the audio backend — a level's
+    /// SetVolume or an icon's ToggleMute.
+    Audio(audio::AudioCommand),
+    /// Mirror do-not-disturb to this state through the daemon path.
+    Dnd(bool),
+    /// Clear the center's history (the F9 footer's path).
+    Clear,
+    /// Dismiss the center row at this index (the F9 center's exact
+    /// dismiss-by-index path).
+    DismissNote(usize),
+    /// Store this brightness percent through the gamma rig's path.
+    Brightness(f32),
+    /// Run this session action through `run_power_action`'s arm.
+    Session(render::controls::SessionCommand),
+    /// Consumed inside the page but nothing to route: a stale mic's
+    /// mute, an unavailable device's level, a lock/hibernate press (no
+    /// existing command path), a center that closed between draw and
+    /// press.
+    Inert,
+    /// Page pixels outside every routable region.
+    Outside,
+}
+
+/// F15 T7: what one controls-page press means. `slot` is the resolved
+/// press site (`None` = page pixels outside every routable region),
+/// `model` the per-output model read fresh at press time (the
+/// dashboard's rule: no snapshot binding, the current truth gates).
+/// The press contract is `render::controls`' own, verbatim: a level
+/// press means SetVolume only for an available device (the F10 panel's
+/// drag-commit rule — an unavailable device never retries), an icon
+/// press means ToggleMute through the F10 mute rows' exact gating (an
+/// unavailable device and a stale mic never retry — R1-1), the switch
+/// flips the daemon's DND, a note press dismisses by index, Clear
+/// empties the history, and session actions map onto
+/// `run_power_action`'s existing arms — Lock and Hibernate have no
+/// existing path, so they stay inert, never a new command path. Pure so
+/// tests pin the routing.
+fn panel_press_decision(
+    slot: Option<desktop::window::PanelSlot>,
+    model: &render::BarModel,
+) -> PanelPress {
+    let Some(slot) = slot else {
+        return PanelPress::Outside;
+    };
+    let center = model.notif_center.as_ref();
+    match slot {
+        desktop::window::PanelSlot::Slider(kind, fraction) => match kind {
+            render::controls::SliderKind::Volume => {
+                match render::controls::volume_press(
+                    model.audio.output.available,
+                    fraction,
+                    audio::Device::Output,
+                ) {
+                    Some(command) => PanelPress::Audio(command),
+                    None => PanelPress::Inert,
+                }
+            }
+            render::controls::SliderKind::Mic => {
+                match render::controls::volume_press(
+                    model.audio.mic.available,
+                    fraction,
+                    audio::Device::Mic,
+                ) {
+                    Some(command) => PanelPress::Audio(command),
+                    None => PanelPress::Inert,
+                }
+            }
+            render::controls::SliderKind::Brightness => {
+                PanelPress::Brightness(render::controls::brightness_press(fraction))
+            }
+        },
+        desktop::window::PanelSlot::Item(target) => match target {
+            render::controls::ControlTarget::Mute { device } => {
+                let (state, stale) = match device {
+                    // The output is never marked stale (R1-1 is about
+                    // the mic's privacy; a stale volume is harmless).
+                    audio::Device::Output => (&model.audio.output, false),
+                    audio::Device::Mic => (&model.audio.mic, model.audio_mic_stale),
+                };
+                match render::controls::mute_press(state, stale, device) {
+                    Some(command) => PanelPress::Audio(command),
+                    None => PanelPress::Inert,
+                }
+            }
+            render::controls::ControlTarget::Dnd => match center {
+                // The drawn switch means its flipped state, through the
+                // render module's own press API; a center that closed
+                // between draw and press routes nothing.
+                Some(center) => match render::controls::dnd_press(center.dnd) {
+                    notifications::Command::SetDnd(on) => PanelPress::Dnd(on),
+                    _ => PanelPress::Inert,
+                },
+                None => PanelPress::Inert,
+            },
+            render::controls::ControlTarget::Clear => {
+                // The F9 footer exists only while there is something to
+                // clear; a center without rows routes nothing.
+                if center.is_some_and(|center| !center.rows.is_empty()) {
+                    PanelPress::Clear
+                } else {
+                    PanelPress::Inert
+                }
+            }
+            render::controls::ControlTarget::Note { index } => {
+                // The F9 center's dismiss-by-index path, over the rows
+                // the drawn page rendered.
+                if center.is_some() {
+                    PanelPress::DismissNote(index)
+                } else {
+                    PanelPress::Inert
+                }
+            }
+            render::controls::ControlTarget::Session(action) => {
+                match render::controls::session_command(action) {
+                    Some(command) => PanelPress::Session(command),
+                    // Lock and Hibernate: no existing command path, the
+                    // press stays inert (the module docs).
+                    None => PanelPress::Inert,
+                }
+            }
+        },
+    }
+}
+
+/// F15 T4: the mute command one rail speaker/mic press sends, if any —
+/// the panel's mute-row gating, verbatim: an unavailable device and a
+/// stale mic never retry (R1-1: a stale mic state must not be backed
+/// blindly). Returns `None` on a non-actionable device.
+fn rail_mute_request(
+    state: &audio::AudioState,
+    mic_stale: bool,
+    device: audio::Device,
+) -> Option<audio::AudioCommand> {
+    let row = match device {
+        audio::Device::Output => render::mute_row_display(
+            state.output.available,
+            state.output.muted,
+            false,
+        ),
+        audio::Device::Mic => render::mute_row_display(
+            state.mic.available,
+            state.mic.muted,
+            mic_stale,
+        ),
+    };
+    row.enabled.then_some(audio::AudioCommand::ToggleMute(device))
+}
+
+/// F15 T4: the activation one rail tray-chip press sends — the SNI item
+/// matching the drawn chip's key, verbatim; `None` (inert) when the item
+/// is gone.
+fn rail_tray_request(items: &[tray::TrayItem], key: &str) -> Option<ActivateRequest> {
+    items
+        .iter()
+        .find(|item| item.key == key)
+        .map(|item| ActivateRequest {
+            service: item.service.clone(),
+            path: item.path.clone(),
+        })
 }
 
 /// F7 bugfix: a workspace became its output's active one. Marks the
@@ -1935,6 +2810,12 @@ fn apply_niri_event(state: &mut Shell, event: niri::NiriEvent) {
     if !state.any_frame_pending() {
         state.draw();
     }
+    // F15 T5: the Niri model tail re-drives the drawer bridge (focus and
+    // workspace changes ride it) — the fresh model re-measures the boxes
+    // and idle drawers make the drive a no-op that arms no timer.
+    if model_event_drawer_drive(state.desktop_frames.len(), DrawerModelEvent::Focus) {
+        state.drive_desktop_drawers();
+    }
 }
 
 /// WindowFocusChanged: derives the focused-app island from the windows map.
@@ -1973,6 +2854,11 @@ fn apply_focus_change(state: &mut Shell, id: Option<u64>) {
     if !state.any_frame_pending() {
         state.draw();
     }
+    // F15 T5: the focus tail re-drives the drawer bridge like every
+    // Niri model event — idle drawers cost nothing, arm nothing.
+    if model_event_drawer_drive(state.desktop_frames.len(), DrawerModelEvent::Focus) {
+        state.drive_desktop_drawers();
+    }
 }
 
 /// "HH:mm" + "lun 25 dic" in local time, matching the quickshell formats.
@@ -1986,7 +2872,9 @@ fn update_clock(state: &mut Shell) {
     );
     state.time_text = now.format("%H:%M").to_string();
     state.date_text = date_text;
-    state.dirty_all();
+    // T10: the tick dirties the clock strip only — no full-frame sweep
+    // for a time string.
+    state.dirty_clock();
     if !state.any_frame_pending() {
         state.draw();
     }
@@ -2012,18 +2900,6 @@ fn run_power_action(i: usize) {
     if let Err(e) = spawned {
         eprintln!("power action failed: {e}");
     }
-}
-
-/// Brightness via the user's exact gammastep pattern (shell.qml
-/// brightDebounce): kill the previous resident daemon, start a new one.
-fn spawn_brightness(value: f32) {
-    let v = format!("{:.2}", value / 100.0);
-    let _ = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "pkill gammastep 2>/dev/null; setsid gammastep -b {v}:{v} -t 6500:6500 -l -34.61:-58.38 >/dev/null 2>&1 < /dev/null &"
-        ))
-        .spawn();
 }
 
 /// Reads the config file for a settings edit, materializing the embedded
@@ -2090,6 +2966,8 @@ struct BarState {
     revealed_at: Option<Instant>,
     /// Hit-test layout of the frame currently on screen.
     layout: Option<render::BarLayout>,
+    /// F15 T10 S5: this bar's pooled scratch canvas for draw_bar_surface.
+    scratch: Option<tiny_skia::Pixmap>,
 }
 
 /// One notification center history entry (F9): the notification plus
@@ -2106,6 +2984,10 @@ struct Shell {
     shm: Shm,
     /// One bar surface per connected output (F5 S2).
     bars: Vec<BarState>,
+    /// F15 T4: one framed-desktop strip set per output — replaces the
+    /// horizontal bars whenever `desktop.enabled` (the default horizontal
+    /// path is untouched otherwise).
+    desktop_frames: Vec<desktop::window::DesktopFrame>,
     /// Bar the pointer/gesture currently acts on (gestures are serial).
     active_bar: usize,
     /// Bar a popout or the settings panel was opened on.
@@ -2157,8 +3039,6 @@ struct Shell {
     pointer_pos: (f32, f32),
     popup_open: bool,
     brightness: f32,
-    /// Set when brightness changed; the 500ms debounce timer spawns gammastep.
-    brightness_pending: bool,
     slider_drag: bool,
     pressed_button: Option<usize>,
     hover_hora: bool,
@@ -2193,6 +3073,8 @@ struct Shell {
     // Notification banner (only when `[notifications] enabled = true`).
     banner_layer: Option<LayerSurface>,
     banner_pool: Option<SlotPool>,
+    /// F15 T10 S5: the banner draw's pooled scratch canvas.
+    banner_scratch: Option<tiny_skia::Pixmap>,
     banner: Option<BannerState>,
     /// Configure lifecycle of the banner surface.
     banner_configure: BannerConfigure,
@@ -2257,6 +3139,25 @@ struct Shell {
     /// F9: the notification center (open + hosting bar).
     center_open: bool,
     center_bar: usize,
+    /// F13 T3: the OSD state machine — what shows and when it expires.
+    osd: osd::Osd,
+    /// F13 T3: the passive overlay surface the OSD paints through.
+    /// `None` after the compositor destroyed it (shows then no-op, like
+    /// the banner's surface lifecycle).
+    osd_overlay: Option<osd::window::OsdOverlay>,
+    /// F13 T1 S4: the live gamma rig — persistent per-output
+    /// zwlr_gamma_control_v1 objects, acquired lazily on the first user
+    /// change, driven by the drag timer while a value is pending.
+    gamma: brightness::GammaRig,
+    /// Registration of the 16ms pace timer; `None` when idle (dropped).
+    gamma_pace: Option<calloop::RegistrationToken>,
+    /// F15 T5: registration of the drawer pace timer; `None` when every
+    /// frame is settled and no grace is armed (dropped — no idle wakes).
+    drawer_pace: Option<calloop::RegistrationToken>,
+    /// F15 T5: the monotonic base the drawer states' Durations run on.
+    drawer_clock: Instant,
+    /// Set once after the event loop exists: dynamic timer registration.
+    loop_handle: Option<calloop::LoopHandle<'static, Shell>>,
 }
 
 /// The notification currently displayed by the banner surface.
@@ -2326,6 +3227,19 @@ impl BannerConfigure {
 }
 
 impl Shell {
+    /// F15 T7: whether this output's desktop notifications drawer is
+    /// showing — any progress means the corner is (still) on screen, so
+    /// the per-output model carries the center model (the reference's
+    /// corner IS the notification center). A closing drawer keeps
+    /// showing until it settles: the page keeps its header and the
+    /// corner animates shut instead of snapping.
+    fn desktop_center_showing(&self, output_name: Option<&str>) -> bool {
+        self.desktop_frames.iter().any(|frame| {
+            frame.output_name() == output_name
+                && frame.drawers().progress(desktop::drawer::Drawer::Notifications) > 0.0
+        })
+    }
+
     /// Per-bar model: workspace chips filtered to this bar's output; the
     /// clock, focused app and tray stay global across bars (T4 finishes the
     /// per-output focused app).
@@ -2373,7 +3287,14 @@ impl Shell {
                 Some((now.year(), now.month(), now.day()))
             },
             notif_unseen: self.notif_unseen,
-            notif_center: self.center_open.then(|| render::NotifCenterModel {
+            // F15 T7: the center model rides the horizontal center's
+            // openness, or — under the desktop — this output's showing
+            // notifications drawer (the corner is the center; the
+            // horizontal path never runs under the desktop and the
+            // desktop drawers never run without it, so exactly one of
+            // the two can ever hold).
+            notif_center: (self.center_open || self.desktop_center_showing(output_name))
+                .then(|| render::NotifCenterModel {
                 dnd: self.notif_dnd,
                 rows: self
                     .notif_history
@@ -2427,6 +3348,7 @@ impl Shell {
             settings: self.settings.open.then(|| render::SettingsModel {
                 state: self.settings.view,
                 selected_theme: self.settings.selected_theme,
+                hover_swatch: self.settings.hover_swatch,
                 output_bars: self.settings.output_bars.clone(),
             }),
         };
@@ -2606,6 +3528,7 @@ impl Shell {
                 let at = Instant::now();
                 self.notif_history.push_front(NotifEntry { notification, at });
                 self.notif_history.truncate(NOTIF_HISTORY_CAP);
+                let unseen_before = self.notif_unseen;
                 if self.center_open {
                     let rows = self.notif_history.len().min(render::CENTER_MAX_ROWS);
                     self.set_center_surface_height(rows);
@@ -2613,6 +3536,23 @@ impl Shell {
                     self.notif_unseen = self.notif_unseen.saturating_add(1);
                 }
                 self.mark_active_dirty();
+                // F15 T5: the desktop route — the count is the drawer
+                // boxes' measurement input, so the strips repaint the
+                // fresh badge and an open notifications drawer re-plans
+                // at this drive. An unchanged count (the open center saw
+                // the entry) routes nothing, and without desktop frames
+                // the horizontal path above stays the only one taken.
+                if model_event_drawer_drive(
+                    self.desktop_frames.len(),
+                    DrawerModelEvent::Notifications {
+                        count_changed: self.notif_unseen != unseen_before,
+                    },
+                ) {
+                    for frame in &mut self.desktop_frames {
+                        frame.mark_dirty();
+                    }
+                    self.drive_desktop_drawers();
+                }
             }
         }
     }
@@ -2627,10 +3567,12 @@ impl Shell {
     }
 
     /// Applies one audio backend event (push-driven, F10 S4). Snapshots
-    /// feed the two indicators and resolve the panel's transient marks;
-    /// a lost stream marks the mic unknown (R1-1) but never triggers a
-    /// resync loop — revival stays on-demand (the panel's Refresh), and
-    /// the last snapshot keeps showing until then.
+    /// feed the two indicators, resolve the panel's transient marks and
+    /// re-measure the desktop's controls height on the draw they already
+    /// drive (no drawer event — the height re-plans at that driven
+    /// instant); a lost stream marks the mic unknown (R1-1) but never
+    /// triggers a resync loop — revival stays on-demand (the panel's
+    /// Refresh), and the last snapshot keeps showing until then.
     fn handle_audio_event(&mut self, (generation, event): (u64, audio::AudioEvent)) {
         // A snapshot from any other generation is a straggler of a
         // disabled or superseded backend — drop it unapplied, deterministically,
@@ -2652,6 +3594,10 @@ impl Shell {
                 // must have nothing stale to commit (S2: never retry).
                 self.audio_slider_drag =
                     audio_drag_commit(self.audio_slider_drag, &self.audio_state.output);
+                // F13 S2: the same snapshot feeds the OSD — any source's
+                // change (media keys, external apps, the panel's writes)
+                // pops the indicator; identical forced snapshots don't.
+                self.osd_sync_audio();
                 self.dirty_all();
                 if !self.any_frame_pending() {
                     self.draw();
@@ -2662,6 +3608,9 @@ impl Shell {
                     "oh-shell audio: event stream lost: {reason}; \
                      the microphone reads unknown until the next refresh"
                 );
+                // F13: the mic reads unknown now — re-baseline the OSD's
+                // mic memory silently so the revival refresh never pops it.
+                self.osd_observe_stream_lost();
                 if mic_went_stale {
                     self.dirty_all();
                     if !self.any_frame_pending() {
@@ -2709,6 +3658,11 @@ impl Shell {
                         // and the next live reload retries the spawn once.
                         self.audio_state = audio_feed_spawn_failure_state();
                         self.audio_mic_stale = false;
+                        // F13: same availability semantics as the stop arm —
+                        // both devices are unknown, re-baseline silently.
+                        let now = Instant::now();
+                        osd_observe_unavailable(&mut self.osd, osd::OsdDevice::Output, now);
+                        osd_observe_unavailable(&mut self.osd, osd::OsdDevice::Mic, now);
                         eprintln!(
                             "oh-shell audio: cannot spawn the feed thread; \
                              audio shows unavailable"
@@ -2729,10 +3683,138 @@ impl Shell {
                     self.audio_mic_stale = false;
                     self.audio_status = None;
                     self.audio_slider_drag = None;
+                    // F13: both devices are unknown now — re-baseline the
+                    // OSD silently, so the next backend's first snapshot is
+                    // a fresh startup baseline, never an indicator pop.
+                    let now = Instant::now();
+                    osd_observe_unavailable(&mut self.osd, osd::OsdDevice::Output, now);
+                    osd_observe_unavailable(&mut self.osd, osd::OsdDevice::Mic, now);
                     handle.shutdown();
                 }
             }
             (true, true) | (false, false) => {}
+        }
+    }
+
+    /// F13 T3: feeds the shell's current audio state to the OSD and shows
+    /// the indicator when a real change was accepted. The shown kind is
+    /// whatever the state machine decided ("the last accepted change wins").
+    fn osd_sync_audio(&mut self) {
+        let changed = osd_observe_audio(&mut self.osd, &self.audio_state, Instant::now());
+        self.osd_dispatch_changed(changed);
+    }
+
+    /// F13 T3: `StreamLost` — the mic reads unknown, re-baseline silently.
+    fn osd_observe_stream_lost(&mut self) {
+        osd_observe_stream_lost(&mut self.osd, Instant::now());
+    }
+
+    /// F13 T3: the real dispatch — the only place that reaches the
+    /// overlay's show, wrapped around the shared [`osd_dispatch`] seam the
+    /// pipeline test drives with a fake sink.
+    fn osd_dispatch_changed(&mut self, changed: bool) {
+        let mut overlay = self.osd_overlay.as_mut();
+        osd_dispatch(&mut self.osd, changed, &mut move |kind| {
+            if let Some(overlay) = overlay.as_mut() {
+                overlay.show(kind);
+            }
+        });
+    }
+
+    /// F13 T3: consumes the shared 500ms tick — hides the overlay exactly
+    /// once, at the expiry deadline. The shell's existing brightness-debounce
+    /// timer is the cadence; the OSD adds no polling of its own.
+    fn osd_tick(&mut self) {
+        if self.osd.tick(Instant::now()) {
+            if let Some(overlay) = &mut self.osd_overlay {
+                overlay.hide();
+            }
+        }
+    }
+
+    /// F13 S3/T1: the single write path for a shell brightness change — the
+    /// real fields and the real overlay show sink wrapped around the free
+    /// [`store_brightness`] seam the pipeline test drives, plus the live
+    /// gamma push (lazy acquisition on the first change, latest-only writes
+    /// paced by the drag timer). Returns whether the value moved.
+    fn store_brightness(&mut self, v: f32) -> bool {
+        let mut overlay = self.osd_overlay.as_mut();
+        let changed = store_brightness(
+            &mut self.brightness,
+            &mut self.osd,
+            v,
+            Instant::now(),
+            &mut move |kind| {
+                if let Some(overlay) = overlay.as_mut() {
+                    overlay.show(kind);
+                }
+            },
+        );
+        let (registry, outputs) = (&self.registry_state, &self.output_state);
+        self.gamma.target(v, registry, outputs, &self.qh);
+        self.arm_gamma_pace();
+        changed
+    }
+
+    /// F13 T1 S4: a new drag starts — clear the failure latch so the rig
+    /// retries acquisition this gesture.
+    fn gamma_begin(&mut self) {
+        let (registry, outputs) = (&self.registry_state, &self.output_state);
+        self.gamma.begin(registry, outputs, &self.qh);
+    }
+
+    /// T1 S2: the shared end-of-drag seam — pointer release and pointer
+    /// leave both finalize the active brightness drag exactly once. The
+    /// value was applied live during the drag, so finalizing means the
+    /// immediate final commit; a drag that was already finished is a no-op
+    /// (no double commit) and stale later motion finds no drag.
+    fn finish_brightness_drag(&mut self) {
+        if brightness_drag_end(&mut self.slider_drag) {
+            self.gamma_commit();
+        }
+    }
+
+    /// F13 T1 S2/S4: release — the final value applies immediately.
+    fn gamma_commit(&mut self) {
+        let v = self.brightness;
+        let (registry, outputs) = (&self.registry_state, &self.output_state);
+        self.gamma.commit(v, registry, outputs, &self.qh);
+        self.arm_gamma_pace();
+    }
+
+    /// F13 T1 S4: the 16ms pace timer exists only while a value is pending
+    /// on a READY control (a live drag) — no idle wakeups; a value retained
+    /// solely for async sizing is served by the sized event, and the timer
+    /// drops itself at the first idle tick.
+    fn arm_gamma_pace(&mut self) {
+        if self.gamma_pace.is_some() || !self.gamma.pace_relevant() {
+            return;
+        }
+        let Some(handle) = &self.loop_handle else {
+            return;
+        };
+        let pace = handle.insert_source(
+            Timer::from_duration(brightness::PACE),
+            |_, (), state: &mut Shell| {
+                let (registry, outputs) = (&state.registry_state, &state.output_state);
+                state.gamma.pace_tick(registry, outputs, &state.qh);
+                if state.gamma.pace_relevant() {
+                    TimeoutAction::ToDuration(brightness::PACE)
+                } else {
+                    state.gamma_pace = None;
+                    TimeoutAction::Drop
+                }
+            },
+        );
+        self.gamma_pace = pace.ok();
+    }
+
+    /// F13 T3: live reload may swap the theme — rebuild the pill's colors
+    /// from the now-active one. The next frame paints with it.
+    fn sync_osd_theme(&mut self) {
+        let style = osd_style(&self.bar_config.theme);
+        if let Some(overlay) = &mut self.osd_overlay {
+            overlay.restyle(style);
         }
     }
 
@@ -2915,6 +3997,29 @@ impl Shell {
         self.hide_banner();
     }
 
+    /// F15 T10 S5: the per-frame scratch canvas for one surface owner.
+    /// Draw paths paint into a tiny_skia pixmap, copy it into the shm
+    /// pool and drop it — pure alloc/free churn every frame. The scratch
+    /// pixmap is kept on the owner and reused instead: same size → the
+    /// same canvas comes back, cleared to transparent exactly like a
+    /// fresh allocation; a changed size reallocates.
+    fn take_scratch_pixmap(
+        scratch: &mut Option<tiny_skia::Pixmap>,
+        width: u32,
+        height: u32,
+    ) -> tiny_skia::Pixmap {
+        let reused = scratch.take().filter(|p| p.width() == width && p.height() == height);
+        match reused {
+            // Same size: clear to transparent (a fresh canvas is zeroed)
+            // and hand back the exact allocation the last frame used.
+            Some(mut p) => {
+                p.data_mut().fill(0);
+                p
+            }
+            None => tiny_skia::Pixmap::new(width, height).expect("failed to allocate pixmap"),
+        }
+    }
+
     /// Renders the current banner into its own shm pool and commits it.
     fn draw_banner(&mut self) {
         let Some(banner) = self.banner.clone() else { return };
@@ -2937,10 +4042,7 @@ impl Shell {
                 return;
             }
         };
-        let mut pixmap = match tiny_skia::Pixmap::new(width, height) {
-            Some(pixmap) => pixmap,
-            None => return,
-        };
+        let mut pixmap = Self::take_scratch_pixmap(&mut self.banner_scratch, width, height);
         render::draw_banner(
             &mut pixmap,
             &mut self.engine,
@@ -2949,6 +4051,9 @@ impl Shell {
             scale as f32,
         );
         render::rgba_to_bgra(pixmap.data(), canvas);
+        // F15 T10 S5: hand the scratch canvas back before the fallible
+        // surface ops (the painted bytes are already copied out).
+        self.banner_scratch = Some(pixmap);
 
         layer.wl_surface().set_buffer_scale(scale as i32);
         layer
@@ -2973,6 +4078,30 @@ impl Shell {
                 self.draw_bar_surface(idx);
             }
         }
+        // F15 T4: the desktop strips consume the same dirty sweep with the
+        // real per-output BarModel (clock, workspaces, focus...).
+        self.draw_desktop();
+    }
+
+    /// F15 T4: redraws every dirty desktop strip set, one BarModel per
+    /// output. Strips whose configure has not landed yet stay parked (the
+    /// lifecycle gate) and draw on their configure instead.
+    fn draw_desktop(&mut self) {
+        for idx in 0..self.desktop_frames.len() {
+            if !self.desktop_frames[idx].any_dirty() {
+                continue;
+            }
+            let name = self.desktop_frames[idx].output_name().map(str::to_string);
+            let model = self.model_for_output(name.as_deref());
+            self.desktop_frames[idx].draw(&mut self.engine, &model, &self.bar_config);
+        }
+    }
+
+    /// F15 T4 (R3-1): the most reliable output size a frame must honor —
+    /// reported logical size, else current mode adjusted for transform
+    /// and scale; also the adoption clamp. `None` while neither is known.
+    fn desktop_max_screen(&self, output: Option<&wl_output::WlOutput>) -> Option<(u32, u32)> {
+        self.output_state.info(output?).and_then(|info| output_screen_size(&info))
     }
 
     /// Draws one bar surface: its own pool, canvas and hit-test layout.
@@ -3011,7 +4140,7 @@ impl Shell {
             .expect("failed to create shm buffer");
 
         let mut pixmap =
-            tiny_skia::Pixmap::new(width, height).expect("failed to allocate pixmap");
+            Self::take_scratch_pixmap(&mut bar.scratch, width, height);
         let frame_drawn;
         if bar.auto_hidden {
             // Reveal strip: a fully transparent canvas — the bar hides by
@@ -3040,6 +4169,8 @@ impl Shell {
                 std::process::exit(0);
             }
         }
+        // F15 T10 S5: hand the scratch canvas back for the next frame.
+        bar.scratch = Some(pixmap);
 
         bar.layer
             .wl_surface()
@@ -3070,10 +4201,32 @@ impl Shell {
         }
     }
 
-    /// Marks every bar dirty (a global data change: clock, tray, niri event).
+    /// Marks every bar dirty (a global data change: tray, niri event —
+    /// the clock rides the narrower [`Self::dirty_clock`]).
     fn dirty_all(&mut self) {
         for bar in &mut self.bars {
             bar.dirty = true;
+        }
+        // F15 T4: the desktop strips ride the same sweep.
+        for frame in &mut self.desktop_frames {
+            frame.mark_dirty();
+        }
+    }
+
+    /// T10: marks the clock surfaces dirty only — the 10s tick changes
+    /// the time string, and no other pixels depend on it. On the
+    /// desktop that is the LEFT strip's rail clock
+    /// ([`DesktopFrame::mark_clock_strip_dirty`]); on the horizontal-bar
+    /// path the clock rides the bars as always. Workspaces, tray and
+    /// the drawer pages keep their `dirty_all` sweeps, and the drawer
+    /// dashboard's own clock updates at the drawer's next driven
+    /// redraw.
+    fn dirty_clock(&mut self) {
+        for bar in &mut self.bars {
+            bar.dirty = true;
+        }
+        for frame in &mut self.desktop_frames {
+            frame.mark_clock_strip_dirty();
         }
     }
 
@@ -3164,6 +4317,7 @@ impl Shell {
             if self.settings.open {
                 self.settings.open = false;
                 self.settings.drag = None;
+                self.settings.hover_swatch = None;
             }
         }
         self.target_output = self.bars.first().and_then(|bar| bar.output.clone());
@@ -3193,6 +4347,7 @@ impl Shell {
             // popout height below is the final one.
             self.settings.open = false;
             self.settings.drag = None;
+            self.settings.hover_swatch = None;
             // F10 (verifier advisory): the audio panel joins the same
             // exclusivity, same no-commit rule — the popout height below
             // is the final one. Verification: the artwork/card teardown
@@ -3358,11 +4513,496 @@ impl Shell {
         self.refresh_auto_hidden(idx);
     }
 
+    /// F15 T4: the rail target under a pointer press on a desktop strip,
+    /// with the owning frame's index (T5 drawer presses drive that
+    /// frame's state) and the frame's output name. The frame is resolved
+    /// BY SURFACE IDENTITY per event — frames vanish (closed, output
+    /// death) and are re-created between events, so a cached index could
+    /// route a stale click into a retired surface or charge the wrong
+    /// output. Only the rail strip routes here (the dashboard page's top
+    /// strip resolves through [`Self::desktop_dashboard_hit`]); a failed
+    /// strip still routes what its last drawn frame
+    /// shows. `None` when no live frame owns the surface, the rail has
+    /// not drawn yet, or the point misses every item (frame-border
+    /// pixels stay inert).
+    fn desktop_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, Option<String>, render::rail::RailTarget)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        if frame.surface_edge(surface) != Some(desktop::frame::Edge::Left) {
+            return None;
+        }
+        // The rail surface's origin is the screen's top-left corner, so
+        // the surface-local pointer position IS the rail-local hit point
+        // (both logical px; the layout is rail-local logical too).
+        let target = frame
+            .rail_layout()?
+            .hit_at(position.0 as f32, position.1 as f32)?
+            .target
+            .clone();
+        Some((index, frame.output_name().map(str::to_string), target))
+    }
+
+    /// F15 T4: one rail press's real actions — the same ones the
+    /// horizontal bar routes: workspace focus, SNI activate, mute
+    /// toggles and the drawn player's play/pause. The drawer-bound
+    /// targets open their desktop surfaces (Clock/Dashboard since T6;
+    /// Status's controls drawer, Session and the notifications corner
+    /// since T7); Layout stays reserved until compositor layout state
+    /// exists.
+    fn desktop_press(
+        &mut self,
+        index: usize,
+        output_name: Option<String>,
+        target: render::rail::RailTarget,
+    ) {
+        match target {
+            render::rail::RailTarget::Workspace { index } => {
+                // F7 S2's gate: the knob exists to disable click-switch.
+                if !self.bar_config.theme.behavior.workspace_click_switch {
+                    return;
+                }
+                match rail_workspace_focus(output_name.as_deref(), &self.workspaces, index) {
+                    Some(focus) => enqueue_workspace_focus(focus),
+                    None => {}
+                }
+            }
+            render::rail::RailTarget::Tray { key } => {
+                if let Some(request) = rail_tray_request(&self.tray_items, &key) {
+                    let _ = self.tray_activator.send(request);
+                }
+            }
+            render::rail::RailTarget::Audio { device } => {
+                if let Some(command) = rail_mute_request(&self.audio_state, self.audio_mic_stale, device) {
+                    if let Some(commands) = &self.audio_commands {
+                        let _ = commands.send(command);
+                    }
+                    // The rail paints device state: one redraw now, the
+                    // backend echo confirming (or correcting) later.
+                    self.dirty_all();
+                    self.draw_desktop();
+                }
+            }
+            render::rail::RailTarget::Media { identity, owner, status, can_pause } => {
+                if let Some(command) = rail_media_command(&identity, &owner, status, can_pause) {
+                    if let Some(backend) = &self.media.backend {
+                        // Explicit trait call: the seam IS the contract
+                        // (inherent method resolution would bypass it).
+                        MediaBackendHandle::send(backend, command);
+                    }
+                }
+            }
+            render::rail::RailTarget::Clock
+            | render::rail::RailTarget::Dashboard
+            | render::rail::RailTarget::Layout
+            | render::rail::RailTarget::Status
+            | render::rail::RailTarget::Session
+            | render::rail::RailTarget::Notifications => {
+                // F15 T5: the drawer-bound targets open (or dismiss)
+                // their drawer now — no panel content yet, the drawer
+                // frames and transitions are the T5 deliverable; the
+                // rest stay reserved (Layout for T6's compositor state,
+                // Status for T7's control center).
+                if let Some(drawer) = rail_drawer_target(&target) {
+                    self.desktop_drawer_press(index, drawer);
+                }
+            }
+        }
+    }
+
+    /// F15 T5: one rail press on a drawer-opening target: an open drawer
+    /// toggles closed (the dismissal), a closed one opens directly —
+    /// modal, so hot edges stand down until it closes (the reference's
+    /// `only()` through `open_direct`). F15 T7: opening the
+    /// notifications drawer IS opening the notification center (the
+    /// corner is the center) — the unseen badge resets, exactly the
+    /// horizontal center's open rule.
+    fn desktop_drawer_press(&mut self, index: usize, drawer: desktop::drawer::Drawer) {
+        let now = self.desktop_now();
+        {
+            let Some(frame) = self.desktop_frames.get_mut(index) else {
+                return;
+            };
+            let drawers = frame.drawers_mut();
+            if drawers.is_open(drawer) {
+                drawers.toggle(drawer, now);
+            } else {
+                drawers.open_direct(drawer, now);
+                if drawer == desktop::drawer::Drawer::Notifications {
+                    self.notif_unseen = 0;
+                }
+            }
+        }
+        self.apply_desktop_drawers();
+    }
+
+    /// F15 T6: the dashboard slot under a pointer press on a desktop
+    /// strip — the top strip's PUBLISHED page layout (fail-closed: only
+    /// a committed page draw routes). The frame is resolved BY SURFACE
+    /// IDENTITY per event, the rail route's rule — frames vanish and are
+    /// re-created between events. `None` off the top strip, before the
+    /// first committed page draw, or outside every routable region.
+    fn desktop_dashboard_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, desktop::window::DashSlot)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        let slot = frame.dashboard_slot_at(surface, position.0, position.1)?;
+        Some((index, slot))
+    }
+
+    /// F15 T6: one dashboard page press: a changed tab repaints that
+    /// output's frame only (a same-tab press repaints nothing), a
+    /// transport press sends the capability-gated command to the exact
+    /// drawn player (the backend echo repaints through the model
+    /// sweep), and slider presses stay consumed-but-inert until the
+    /// seek slice. The rail's pause-only press is untouched: resume
+    /// lives here, on the dashboard.
+    fn desktop_dashboard_press(&mut self, index: usize, slot: desktop::window::DashSlot) {
+        let Some(frame) = self.desktop_frames.get(index) else {
+            return;
+        };
+        let current_tab = frame.dash_tab();
+        let output_name = frame.output_name().map(str::to_string);
+        let model = self.model_for_output(output_name.as_deref());
+        match dash_press_decision(Some(slot), &model, current_tab) {
+            DashPress::SwitchTab(tab) => {
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.set_dash_tab(tab);
+                }
+                self.draw_desktop();
+            }
+            DashPress::Command(command) => {
+                if let Some(backend) = &self.media.backend {
+                    // Explicit trait call: the seam IS the contract
+                    // (inherent method resolution would bypass it).
+                    MediaBackendHandle::send(backend, command);
+                }
+            }
+            DashPress::Inert | DashPress::Outside => {}
+        }
+    }
+
+    /// F15 T7: the controls-page slot under a pointer press on a desktop
+    /// strip — the PUBLISHED page layout (fail-closed: only a committed
+    /// page draw routes). The frame is resolved BY SURFACE IDENTITY per
+    /// event, the rail route's rule — frames vanish and are re-created
+    /// between events. `None` off a panel's strip, before the first
+    /// committed page draw, or outside every routable region. The rail
+    /// and dashboard routes run first; this resolves only what they
+    /// missed.
+    fn desktop_panel_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, desktop::window::PanelSlot)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        let slot = frame.panel_slot_at(surface, position.0, position.1)?;
+        Some((index, slot))
+    }
+
+    /// F15 T7: one controls-page press. Every routed action goes through
+    /// an EXISTING command path — the level presses and mute icons
+    /// through the audio backend (the echo repaints through the model
+    /// sweep, the rail mute press's rule), the switch through the
+    /// daemon's SetDnd mirror, Clear and note dismisses through the F9
+    /// center's history paths (the drawer bridge re-drives so the
+    /// corner re-measures and re-plans over the changed center),
+    /// brightness through the gamma rig's single write path, and
+    /// session actions through `run_power_action`'s arms. Inert and
+    /// outside presses do nothing.
+    fn desktop_panel_press(&mut self, index: usize, slot: desktop::window::PanelSlot) {
+        let output_name = self
+            .desktop_frames
+            .get(index)
+            .and_then(|frame| frame.output_name().map(str::to_string));
+        let model = self.model_for_output(output_name.as_deref());
+        match panel_press_decision(Some(slot), &model) {
+            PanelPress::Audio(command) => {
+                if let Some(commands) = &self.audio_commands {
+                    let _ = commands.send(command);
+                }
+                // The rail's mute press repaints now and trusts the echo;
+                // the panel's presses do the same.
+                self.dirty_all();
+                self.draw_desktop();
+            }
+            PanelPress::Dnd(on) => {
+                // The F9 S2 path: the shell's flag and the daemon mirror
+                // move together; the corner repaints over the flip.
+                self.set_notification_dnd(on);
+                self.dirty_all();
+                self.draw_desktop();
+            }
+            PanelPress::Clear => {
+                // The F9 footer's path, verbatim: the history empties,
+                // the unseen badge resets, and the drawer bridge re-drives
+                // so the corner re-measures over the emptied center.
+                self.notif_history.clear();
+                self.notif_unseen = 0;
+                self.drive_desktop_drawers();
+            }
+            PanelPress::DismissNote(row) => {
+                // The F9 center's dismiss-by-index path, over the rows
+                // the drawn page rendered; a row that already left the
+                // history between draw and press consumes silently.
+                if row < self.notif_history.len() {
+                    self.notif_history.remove(row);
+                }
+                self.drive_desktop_drawers();
+            }
+            PanelPress::Brightness(value) => {
+                // F13's single write path: the OSD, the live gamma push
+                // and the shell's brightness field move together; the
+                // redraw shows the groove's new fill.
+                if self.store_brightness(value) {
+                    self.dirty_all();
+                    self.draw();
+                }
+            }
+            PanelPress::Session(command) => {
+                // `run_power_action`'s own arm — the popout's exact
+                // power paths, never a new command surface.
+                run_power_action(command.power_action());
+            }
+            PanelPress::Inert | PanelPress::Outside => {}
+        }
+    }
+
+    /// F15 T8: the launcher slot under a pointer press on a desktop
+    /// strip — the bottom strip's PUBLISHED page layout (fail-closed,
+    /// the dashboard route's rule: only a committed page draw routes).
+    /// The frame is resolved BY SURFACE IDENTITY per event; resolves only
+    /// what the rail, dashboard and panel routes missed.
+    fn desktop_launcher_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, desktop::window::LauncherSlot)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        let slot = frame.launcher_slot_at(surface, position.0, position.1)?;
+        Some((index, slot))
+    }
+
+    /// F15 T8: one launcher page press. An entry launch hands the
+    /// catalog's desktop path to the oh-launcher launch seam (`gio
+    /// launch`, the F12 contract's bounded wait) and closes the drawer
+    /// on success — the reference's run() dismisses its launcher. The
+    /// field opens the oh-launcher overlay and closes the drawer: the
+    /// overlay owns typing and the keyboard from there, and the strips'
+    /// surfaces keep their `KeyboardInteractivity::None` reservation.
+    /// A missing binary or a failed launch degrades to a logged, inert
+    /// press — never a new command path. Inert and outside presses do
+    /// nothing.
+    fn desktop_launcher_press(&mut self, index: usize, slot: desktop::window::LauncherSlot) {
+        let decision = launcher_press_decision(Some(slot), launcher_catalog_apps());
+        match decision {
+            LauncherPress::Launch { desktop_path, .. } => {
+                match launcher_launch::launch(&desktop_path) {
+                    Ok(()) => self.desktop_drawer_press(index, desktop::drawer::Drawer::Launcher),
+                    Err(err) => eprintln!("oh-shell launcher: gio launch failed: {err}"),
+                }
+            }
+            LauncherPress::OpenOverlay => match Command::new("oh-launcher").spawn() {
+                Ok(_) => self.desktop_drawer_press(index, desktop::drawer::Drawer::Launcher),
+                Err(err) => eprintln!("oh-shell launcher: cannot open oh-launcher: {err}"),
+            },
+            LauncherPress::Inert => {}
+        }
+    }
+
+    /// F15 T5: pointer enter/motion on a desktop strip. The surface
+    /// maps to its frame and the output-space point to a drawer hit
+    /// (shown contents first, then the hot-edge band); the frame's
+    /// routed memory decides the transitions — an identical re-hit
+    /// decides nothing, so repeated motion never resets a grace — and
+    /// the state re-plans the strips.
+    fn desktop_drawer_motion(&mut self, surface: &wl_surface::WlSurface, position: (f64, f64)) {
+        let index = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(surface));
+        let Some(index) = index else {
+            return;
+        };
+        let hit = self.desktop_frames[index]
+            .surface_point(surface, position.0, position.1)
+            .and_then(|(_, point)| {
+                self.desktop_frames[index].drawer_hit_at(&self.bar_config.document.desktop, point)
+            });
+        let events = self.desktop_frames[index].route_drawer_hit(hit);
+        self.apply_desktop_drawer_events(index, events);
+    }
+
+    /// F15 T5: the pointer left a desktop strip. Only the frame's routed
+    /// memory decides (a leave carries no coordinates): the grace arms
+    /// once and a redundant Leave — one that followed the pointer out of
+    /// every zone already — never resets it.
+    fn desktop_drawer_leave(&mut self, surface: &wl_surface::WlSurface) {
+        let index = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(surface));
+        let Some(index) = index else {
+            return;
+        };
+        let events = self.desktop_frames[index].route_drawer_leave();
+        self.apply_desktop_drawer_events(index, events);
+    }
+
+    /// F15 T5: applies the routed drawer events at the routing instant,
+    /// then bridges and redraws. An empty decision draws nothing.
+    fn apply_desktop_drawer_events(
+        &mut self,
+        index: usize,
+        events: Vec<desktop::window::DrawerPointerEvent>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let now = self.desktop_now();
+        {
+            let Some(frame) = self.desktop_frames.get_mut(index) else {
+                return;
+            };
+            for event in events {
+                match event {
+                    desktop::window::DrawerPointerEvent::EdgeEnter(drawer) => {
+                        frame.drawers_mut().edge_enter(drawer, now);
+                    }
+                    desktop::window::DrawerPointerEvent::KeepPeek(drawer) => {
+                        frame.drawers_mut().keep_peek(drawer);
+                    }
+                    desktop::window::DrawerPointerEvent::EdgeLeave(drawer) => {
+                        frame.drawers_mut().edge_leave(drawer, now);
+                    }
+                    desktop::window::DrawerPointerEvent::Hover(drawer, hovering) => {
+                        frame.drawers_mut().set_hover(drawer, hovering, now);
+                    }
+                }
+            }
+        }
+        self.apply_desktop_drawers();
+    }
+
+    /// F15 T5: the model-event drawer drive — repaints the dirty strips
+    /// with the fresh model (the draw re-measures the drawers' boxes),
+    /// then bridges the drawer state into the geometry and re-arms the
+    /// pace timer. Idle-safe by construction: a strip set that did not
+    /// re-plan draws nothing, an identical plan re-plans nothing, and
+    /// the timer arms only while some frame owes a wakeup.
+    fn drive_desktop_drawers(&mut self) {
+        self.draw_desktop();
+        self.apply_desktop_drawers();
+    }
+
+    /// F15 T5: bridges every frame's drawer state into its geometry and
+    /// redraws the strips that re-planned, then arms the pace timer
+    /// while any frame still owes a wakeup. An idle bridge re-plans
+    /// nothing and the timer stays dropped — no idle wakes.
+    fn apply_desktop_drawers(&mut self) {
+        let layer_shell = self.layer_shell.as_ref();
+        for index in 0..self.desktop_frames.len() {
+            self.desktop_frames[index]
+                .apply_drawers(&self.bar_config, layer_shell, &self.shm, &self.qh);
+        }
+        self.draw_desktop();
+        self.arm_drawer_pace();
+    }
+
+    /// F15 T5: the soonest any frame must be driven again, as a delay
+    /// from now. `None` = every frame settled and no grace armed.
+    fn next_drawer_delay(&self) -> Option<Duration> {
+        let now = self.desktop_now();
+        self.desktop_frames
+            .iter()
+            .filter_map(|frame| drawer_frame_delay(now, frame.drawers()))
+            .min()
+    }
+
+    /// F15 T5: one bounded-deadline timer while any frame animates or
+    /// holds an armed grace (the gamma pace's rule). Re-arming replaces
+    /// the registration so a nearer deadline is honored at once; the
+    /// timer drops itself at the first idle tick.
+    fn arm_drawer_pace(&mut self) {
+        let Some(handle) = &self.loop_handle else {
+            return;
+        };
+        if let Some(token) = self.drawer_pace.take() {
+            handle.remove(token);
+        }
+        let Some(delay) = self.next_drawer_delay() else {
+            return; // idle everywhere: stay dropped
+        };
+        let pace = handle.insert_source(
+            Timer::from_duration(delay),
+            |_, (), state: &mut Shell| {
+                state.drawer_pace = None;
+                state.drawer_pace_tick();
+                // One-shot: the tick re-arms a fresh registration while
+                // wakeups remain.
+                TimeoutAction::Drop
+            },
+        );
+        self.drawer_pace = pace.ok();
+    }
+
+    /// F15 T5: the pace tick — advances every due frame's legs, fires
+    /// due graces, re-plans, redraws what moved, and re-arms while some
+    /// frame still owes a wakeup.
+    fn drawer_pace_tick(&mut self) {
+        let now = self.desktop_now();
+        for index in 0..self.desktop_frames.len() {
+            if self.desktop_frames[index].drawers().next_wakeup().is_none() {
+                continue; // settled frames never wake the timer
+            }
+            let drawers = self.desktop_frames[index].drawers_mut();
+            drawers.tick(now);
+            drawers.expire_due_leave(now);
+        }
+        self.apply_desktop_drawers();
+    }
+
+    /// F15 T5: the monotonic instant the drawer states' Durations run on.
+    fn desktop_now(&self) -> Duration {
+        self.drawer_clock.elapsed()
+    }
+
     fn handle_move(&mut self, x: f32, y: f32) {
         self.pointer_pos = (x, y);
         if self.settings.open {
             if self.settings.drag.is_some() {
                 self.settings_move(x);
+            }
+            // F14: the hovered swatch draws its ring; changes repaint.
+            let new_hover = match self.active_layout() {
+                Some(layout) => {
+                    layout.settings.as_ref().and_then(|panel| panel.swatch_at(x, y))
+                }
+                None => None,
+            };
+            if new_hover != self.settings.hover_swatch {
+                self.settings.hover_swatch = new_hover;
+                self.mark_active_dirty();
             }
             return;
         }
@@ -3386,9 +5026,9 @@ impl Shell {
         if self.slider_drag {
             if let Some(popup) = &layout.popup {
                 let v = popup.slider_value_at(x);
-                if v != self.brightness {
-                    self.brightness = v;
-                    self.brightness_pending = true;
+                // F13 S3/T1: the shared brightness path also feeds the OSD
+                // and pushes the live gamma value (latest-only, paced).
+                if self.store_brightness(v) {
                     self.mark_active_dirty();
                 }
             }
@@ -3537,10 +5177,12 @@ impl Shell {
                 let band = popup.handle_r + 4.0;
                 if x >= gx && x <= gx + gw && y >= gy - band && y <= gy + gh + band {
                     self.slider_drag = true;
+                    // F13 T1 S4: a new gesture — the rig may re-acquire.
+                    self.gamma_begin();
                     let v = popup.slider_value_at(x);
-                    if v != self.brightness {
-                        self.brightness = v;
-                        self.brightness_pending = true;
+                    // F13 S3/T1: the shared brightness path also feeds the
+                    // OSD and pushes the live gamma value.
+                    if self.store_brightness(v) {
                         self.mark_active_dirty();
                         self.maybe_draw_active();
                     }
@@ -3616,13 +5258,14 @@ impl Shell {
                     count,
                 );
                 if let Some(index) = index {
-                    let ws = self
-                        .workspaces
-                        .iter()
-                        .filter(|ws| output.as_deref().is_none_or(|o| ws.output == o))
-                        .nth(index);
-                    if let (Some(ws), Some(output)) = (ws, output.as_deref()) {
-                        spawn_workspace_switch(output, ws.idx);
+                    let ws = horizontal_workspace_focus(output.as_deref(), &self.workspaces, index);
+                    if let Some(ws) = ws {
+                        // The stable id is positional-free: ONE command
+                        // targets the right workspace of its own output
+                        // wherever focus sits — no focus-output pairing,
+                        // no inter-process race (the T4 verifier fix,
+                        // shared with the rail's routing).
+                        enqueue_workspace_focus(RailWorkspaceFocus::ById { id: ws });
                     }
                 }
             }
@@ -3661,8 +5304,11 @@ impl Shell {
             return;
         }
         if self.slider_drag {
-            self.slider_drag = false;
-            self.brightness_pending = true; // trailing gammastep spawn
+            // F13 T1 S2: the shared seam — the final value applies
+            // immediately at release (the old code only re-armed the
+            // gammastep debounce flag, so the release value landed up to a
+            // tick late — or duplicated).
+            self.finish_brightness_drag();
             return;
         }
         if let Some(i) = self.pressed_button.take() {
@@ -3711,6 +5357,7 @@ impl Shell {
     /// Swaps a fully evaluated config in and repaints at once.
     fn apply_config(&mut self, config: render::BarConfig) {
         let height_changed = config.theme.bar_height != self.bar_height;
+        let desktop_before = self.desktop_enabled();
         self.bar_config = config;
         self.bar_height = self.bar_config.theme.bar_height;
         // F10: a reload may add or remove the audio module; the backend
@@ -3719,6 +5366,9 @@ impl Shell {
         // F11: a reload may add or remove the media module too; the
         // backend follows the slots the same way (spawn/stop live).
         self.sync_media_backend();
+        // F13: a reload may swap the theme — the OSD pill repaints with the
+        // now-active one on its next frame.
+        self.sync_osd_theme();
         // Live behavior switch (F6 T4): flipping it off must restore every
         // hidden bar now — update_auto_hidden short-circuits when disabled
         // and would otherwise leave bars collapsed forever.
@@ -3732,50 +5382,147 @@ impl Shell {
                 self.sync_bar_geometry(idx);
             }
         }
-        // Reconcile per-output bars with [output."NAME"] enabled, live.
+        // Reconcile per-output surfaces with [output."NAME"] enabled,
+        // live. Desktop mode (F15 T4) reconciles strip sets; the horizontal
+        // bars reconcile only when the desktop profile is off — under the
+        // desktop there are no bars, and creating them here would put a
+        // bar_height exclusive zone back on top of the rail's reservation.
         // The bar hosting the open panel is spared until the panel closes:
         // it is the only canvas the toggles live in, and removing it here
         // would strand the user mid-toggle (and kill the shell at zero
         // bars). close_settings_panel re-checks and removes it then.
         let doc_outputs = self.bar_config.document.outputs.clone();
-        let mut i = self.bars.len();
-        while i > 0 {
-            i -= 1;
-            let name = self.bars.get(i).and_then(|bar| bar.output_name.clone());
-            let disabled = !output_enabled_in_config(&doc_outputs, name.as_deref());
-            if disabled && !(self.settings.open && i == self.popup_bar) {
-                self.remove_bar(i, false);
-            }
-        }
-        let existing: Vec<Option<String>> =
-            self.bars.iter().map(|bar| bar.output_name.clone()).collect();
+        let pin = std::env::var("OH_SHELL_OUTPUT").ok();
         let enabled_outputs: Vec<wl_output::WlOutput> = self
             .output_state
             .outputs()
             .filter(|o| {
                 let name = self.output_state.info(o).and_then(|i| i.name);
-                output_enabled_in_config(&doc_outputs, name.as_deref())
+                output_in_reload(name.as_deref(), pin.as_deref(), &doc_outputs)
             })
             .collect();
-        for output in enabled_outputs {
-            let name = self.output_state.info(&output).and_then(|i| i.name);
-            // An unnamed bar may still be that output pending surface_enter.
-            let taken = existing.contains(&name) || (name.is_some() && existing.contains(&None));
-            if !taken {
-                if let (Some(compositor), Some(layer_shell)) =
-                    (self.compositor.as_ref(), self.layer_shell.as_ref())
-                {
-                    let _ = create_bar(
-                        &mut self.bars,
-                        &self.shm,
-                        self.bar_height,
+        if self.desktop_enabled() {
+            if !desktop_before {
+                // The profile switched on live: retire the horizontal bars
+                // first — their exclusive zone would stack onto the rail's.
+                while !self.bars.is_empty() {
+                    self.remove_bar(self.bars.len() - 1, false);
+                }
+            }
+            if !self.desktop_frames.is_empty() {
+                // Knob reload (rail width, frame, tokens): same surfaces,
+                // re-asserted placement, one redraw each. Screen changes
+                // arrive through the configure adoption instead — or, when
+                // wl_output speaks late, through the reported size here.
+                // Recreate needs the shell's handles.
+                let layer_shell = self.layer_shell.as_ref();
+                for frame in &mut self.desktop_frames {
+                    let reported = frame
+                        .output()
+                        .and_then(|o| self.output_state.info(o))
+                        .and_then(|info| output_screen_size(&info));
+                    // The shared event decision, associated-frame case:
+                    // reconcile to a differing report, else keep the plan.
+                    let screen = frame_event_plan(
+                        FrameEvent::OutputUpdate,
+                        true,
+                        frame.screen(),
+                        reported,
+                    )
+                    .reload
+                    .unwrap_or_else(|| frame.screen());
+                    frame.reload(
+                        &self.bar_config,
+                        screen,
                         self.scale,
-                        &self.output_state,
-                        &self.qh,
-                        compositor,
                         layer_shell,
-                        Some(&output),
+                        &self.shm,
+                        &self.qh,
                     );
+                }
+            }
+            // Reconcile per-output strip sets, like the bars below. The
+            // OH_SHELL_OUTPUT pin applies here too (never create a set for
+            // an output the pin excludes).
+            let existing: Vec<Option<String>> = self
+                .desktop_frames
+                .iter()
+                .map(|frame| frame.output_name().map(str::to_string))
+                .collect();
+            let mut i = self.desktop_frames.len();
+            while i > 0 {
+                i -= 1;
+                let name =
+                    self.desktop_frames.get(i).and_then(|frame| frame.output_name().map(str::to_string));
+                if !output_in_reload(name.as_deref(), pin.as_deref(), &doc_outputs) {
+                    if let Some(frame) = self.desktop_frames.get_mut(i) {
+                        frame.hide();
+                    }
+                    self.desktop_frames.remove(i);
+                }
+            }
+            for output in &enabled_outputs {
+                let name = self.output_state.info(output).and_then(|i| i.name);
+                let taken = existing.contains(&name) || (name.is_some() && existing.contains(&None));
+                if !taken {
+                    if let (Some(compositor), Some(layer_shell)) =
+                        (self.compositor.as_ref(), self.layer_shell.as_ref())
+                    {
+                        let _ = create_desktop_frame(
+                            &mut self.desktop_frames,
+                            &self.output_state,
+                            &self.shm,
+                            self.scale,
+                            &self.bar_config,
+                            &self.qh,
+                            compositor,
+                            layer_shell,
+                            Some(output),
+                        );
+                    }
+                }
+            }
+        } else {
+            if desktop_before && !self.desktop_frames.is_empty() {
+                // The profile switched off live: unmap the strips (their
+                // proxies cannot be destroyed) and hand the screen back to
+                // the bar path — the reconciliation below recreates bars.
+                for frame in &mut self.desktop_frames {
+                    frame.hide();
+                }
+                self.desktop_frames.clear();
+            }
+            let mut i = self.bars.len();
+            while i > 0 {
+                i -= 1;
+                let name = self.bars.get(i).and_then(|bar| bar.output_name.clone());
+                let disabled = !output_enabled_in_config(&doc_outputs, name.as_deref());
+                if disabled && !(self.settings.open && i == self.popup_bar) {
+                    self.remove_bar(i, false);
+                }
+            }
+            let existing: Vec<Option<String>> =
+                self.bars.iter().map(|bar| bar.output_name.clone()).collect();
+            for output in enabled_outputs {
+                let name = self.output_state.info(&output).and_then(|i| i.name);
+                // An unnamed bar may still be that output pending surface_enter.
+                let taken = existing.contains(&name) || (name.is_some() && existing.contains(&None));
+                if !taken {
+                    if let (Some(compositor), Some(layer_shell)) =
+                        (self.compositor.as_ref(), self.layer_shell.as_ref())
+                    {
+                        let _ = create_bar(
+                            &mut self.bars,
+                            &self.shm,
+                            self.bar_height,
+                            self.scale,
+                            &self.output_state,
+                            &self.qh,
+                            compositor,
+                            layer_shell,
+                            Some(&output),
+                        );
+                    }
                 }
             }
         }
@@ -3794,6 +5541,20 @@ impl Shell {
             }
         } else if !self.any_frame_pending() {
             self.draw();
+        }
+        // A knob-only reload under the desktop must repaint even when the
+        // bar-height branch ran (there are no bars to sync); any_frame_pending
+        // only tracks bars, so it is always false under the desktop. F15 T5:
+        // the same tail re-drives the drawer bridge (Reload routes here, a
+        // live profile switch included): `frame.reload` re-adopted the
+        // motion timings and the fresh config re-measures the boxes, so
+        // the strips re-plan over them; idle drawers re-plan nothing and
+        // arm no timer.
+        if model_event_drawer_drive(self.desktop_frames.len(), DrawerModelEvent::Reload)
+            && !self.any_frame_pending()
+        {
+            self.draw_desktop();
+            self.apply_desktop_drawers();
         }
         // A reload can come from the panel's own write: refresh the displayed
         // values so a pending edit clears once the running config caught up.
@@ -4125,6 +5886,7 @@ impl Shell {
         }
         self.settings.open = false;
         self.settings.drag = None;
+        self.settings.hover_swatch = None;
         self.mark_active_dirty();
         // Verifier final block: height AND exclusive zone together, like
         // every other close.
@@ -4253,6 +6015,8 @@ impl Shell {
         self.settings.selected_theme = Some(index);
         self.settings.pending_theme = Some(index);
         self.redraw_bar();
+        // Owned values: derived contrast trio entries are computed, not
+        // preset literals (apply_theme takes any string-ish value).
         let pairs = themes::token_pairs(&preset);
         self.write_settings(|text| settings::apply_theme(text, &pairs));
     }
@@ -4414,21 +6178,34 @@ impl Shell {
         self.settings.pending_theme = None;
     }
 
-    /// Index of the preset whose four colors match the running `[tokens]`.
+    /// Index of the preset whose palette matches the running `[tokens]`.
+    ///
+    /// The four core colors must be declared and equal. The F14 contrast
+    /// trio follows: a preset-DECLARED token (Caelestia Ink's card/muted/
+    /// on_accent) must exist in the config and match, while a DERIVED one
+    /// stays optional — an absent token resolves to the same derived
+    /// default, so the stock config (no trio lines) still matches Tokyo
+    /// Night. A config that declares a DIFFERENT trio matches nothing:
+    /// the panel then shows no selection, truthfully.
     fn matching_theme(&self) -> Option<usize> {
         let context = self.bar_config.document.eval_context().ok()?;
         let token = |name: &str| context.token(name).and_then(|value| value.as_color());
         themes::PRESETS.iter().position(|preset| {
-            let same = |name: &str, hex: &str| {
-                let Some(current) = token(name) else {
-                    return false;
-                };
-                config::Color::parse_hex(hex).is_ok_and(|color| color == current)
+            let required = |key: &str| match key {
+                "card" => preset.card.is_some(),
+                "muted" => preset.muted.is_some(),
+                "on_accent" => preset.on_accent.is_some(),
+                _ => true,
             };
-            same("bg", preset.bg)
-                && same("fg", preset.fg)
-                && same("accent", preset.accent)
-                && same("hover", preset.hover)
+            themes::token_pairs(preset).iter().all(|(key, value)| {
+                match token(key) {
+                    Some(current) => {
+                        config::Color::parse_hex(value).is_ok_and(|color| color == current)
+                    }
+                    // Absent: fine only when the preset derives the value.
+                    None => !required(key),
+                }
+            })
         })
     }
 
@@ -4508,6 +6285,38 @@ impl CompositorHandler for Shell {
     ) {
         let name = self.output_state.info(output).and_then(|info| info.name);
         let output = output.clone();
+        // F15 T4: a compositor-chosen frame resolves its identity on the
+        // first enter — same rule as the bars below. The enter also
+        // reconciles the screen in the same breath: the output's true size
+        // may already be known (update_output ran first — the inverse-order
+        // reproduction), so the creation fallback cannot outlive the
+        // association even if no later output event arrives. The adopt
+        // marks the frame dirty; association and reload both redraw.
+        if let Some(idx) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.surface_edge(_surface).is_some())
+        {
+            let current = self.desktop_frames[idx].screen();
+            let reported = self
+                .output_state
+                .info(&output)
+                .and_then(|info| output_screen_size(&info));
+            let plan = frame_event_plan(FrameEvent::Enter, false, current, reported);
+            self.desktop_frames[idx].adopt_output(output.clone(), name.clone());
+            if let Some(screen) = plan.reload {
+                let layer_shell = self.layer_shell.as_ref();
+                self.desktop_frames[idx].reload(
+                    &self.bar_config,
+                    screen,
+                    self.scale,
+                    layer_shell,
+                    &self.shm,
+                    &self.qh,
+                );
+            }
+            self.draw_desktop();
+        }
         if let Some(bar) = self
             .bars
             .iter_mut()
@@ -4605,6 +6414,58 @@ impl PointerHandler for Shell {
                 }
                 continue;
             }
+            // F15 T4: the framed desktop routes its own hits. Its strips
+            // are not bars — under an enabled profile every remaining
+            // surface here belongs to a frame, and the bar path below is
+            // unreachable (a disabled profile never enters this branch,
+            // so the horizontal paths are untouched). T5: enter/motion
+            // and leave drive the drawers (hot edges, containment,
+            // leave grace); presses keep the rail's real actions and
+            // open the drawer-bound targets.
+            if self.desktop_enabled() {
+                match event.kind {
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        if let Some((index, output_name, target)) =
+                            self.desktop_hit(&event.surface, event.position)
+                        {
+                            self.desktop_press(index, output_name, target);
+                        } else if let Some((index, slot)) =
+                            self.desktop_dashboard_hit(&event.surface, event.position)
+                        {
+                            // F15 T6: the top strip routes the drawn
+                            // dashboard page (tabs, transport, slider);
+                            // the rail route above stays untouched.
+                            self.desktop_dashboard_press(index, slot);
+                        } else if let Some((index, slot)) =
+                            self.desktop_panel_hit(&event.surface, event.position)
+                        {
+                            // F15 T7: the strips route the drawn panels —
+                            // mute icons, level sliders, the DND switch,
+                            // Clear all, note dismisses, session actions
+                            // — through the shell's existing command
+                            // paths; the rail and dashboard routes above
+                            // stay untouched.
+                            self.desktop_panel_press(index, slot);
+                        } else if let Some((index, slot)) =
+                            self.desktop_launcher_hit(&event.surface, event.position)
+                        {
+                            // F15 T8: the bottom strip routes the drawn
+                            // launcher page — entry rows launch through
+                            // the oh-launcher seam, the field opens the
+                            // overlay; the routes above stay untouched.
+                            self.desktop_launcher_press(index, slot);
+                        }
+                    }
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        self.desktop_drawer_motion(&event.surface, event.position);
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        self.desktop_drawer_leave(&event.surface);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let Some(bar_idx) = self.bar_index_by_surface(&event.surface) else {
                 continue;
             };
@@ -4648,6 +6509,11 @@ impl PointerHandler for Shell {
                     if self.audio_slider_drag.take().is_some() {
                         self.redraw_bar();
                     }
+                    // T1 S2: a brightness drag that leaves the surface
+                    // finalizes exactly as on release — the value was applied
+                    // live, so the final commit lands once and the latch
+                    // cannot leak into stale later motion.
+                    self.finish_brightness_drag();
                     if self.hover_hora || self.hover_button.is_some() {
                         self.hover_hora = false;
                         self.hover_button = None;
@@ -4693,6 +6559,22 @@ impl OutputHandler for Shell {
         {
             return;
         }
+        // F15 T4: hotplug under the framed desktop gets a strip set, not a
+        // horizontal bar (F5 T5's bar hotplug is the disabled-profile path).
+        if self.desktop_enabled() {
+            let _ = create_desktop_frame(
+                &mut self.desktop_frames,
+                &self.output_state,
+                &self.shm,
+                self.scale,
+                &self.bar_config,
+                qh,
+                compositor,
+                layer_shell,
+                Some(&output),
+            );
+            return;
+        }
         let _ = create_bar(
             &mut self.bars,
             &self.shm,
@@ -4705,7 +6587,43 @@ impl OutputHandler for Shell {
             Some(&output),
         );
     }
-    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        // F15 T4: a frame created before the output reported its mode kept
+        // the 1920×1080 fallback (configure adoption is disabled without a
+        // known bound); reconcile it now that wl_output speaks. Fires on
+        // every output event batch: unchanged reports must not churn (the
+        // differs-only guard), and the reload's own configure echoes are a
+        // fixpoint (clamped adoption), so this cannot loop. No creation
+        // here — the OH_SHELL_OUTPUT pin stays with the creation paths.
+        if self.desktop_frames.is_empty() {
+            return;
+        }
+        let reported = self
+            .output_state
+            .info(&output)
+            .and_then(|info| output_screen_size(&info));
+        if let Some(idx) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.output_matches(&output))
+        {
+            // output_matches ⇒ the frame is associated with this output.
+            let current = self.desktop_frames[idx].screen();
+            let plan = frame_event_plan(FrameEvent::OutputUpdate, true, current, reported);
+            if let Some(screen) = plan.reload {
+                let layer_shell = self.layer_shell.as_ref();
+                self.desktop_frames[idx].reload(
+                    &self.bar_config,
+                    screen,
+                    self.scale,
+                    layer_shell,
+                    &self.shm,
+                    &self.qh,
+                );
+                self.draw_desktop();
+            }
+        }
+    }
     fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         // The compositor closes the layer surface on the dying output and
         // closed() removes the bar; this is housekeeping if that has not
@@ -4716,6 +6634,17 @@ impl OutputHandler for Shell {
             .position(|bar| bar.output.as_ref() == Some(&output))
         {
             self.remove_bar(idx, true);
+        }
+        // F15 T4: the same housekeeping for the desktop strips.
+        if let Some(pos) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.output_matches(&output))
+        {
+            self.desktop_frames.remove(pos);
+            if self.desktop_frames.is_empty() && self.desktop_enabled() {
+                self.exit_requested = true;
+            }
         }
     }
 }
@@ -4736,6 +6665,23 @@ impl LayerShellHandler for Shell {
             self.banner_layer = None;
             self.banner = None;
             self.banner_configure = BannerConfigure::default();
+            return;
+        }
+        // F13: the OSD's surface died (output removal); shows no-op until a
+        // reload path recreates it. The OSD state machine keeps running.
+        if let Some(overlay) = &mut self.osd_overlay {
+            if overlay.owns(layer) {
+                overlay.closed();
+                return;
+            }
+        }
+        // F15 T4: the desktop strip's output died. Removing the last frame
+        // leaves nothing to render — exit, like the last bar's death.
+        if let Some(pos) = self.desktop_frames.iter().position(|frame| frame.owns(layer)) {
+            self.desktop_frames.remove(pos);
+            if self.desktop_frames.is_empty() && self.desktop_enabled() {
+                self.exit_requested = true;
+            }
             return;
         }
         if let Some(idx) = self.bar_index_by_layer(layer) {
@@ -4781,6 +6727,41 @@ impl LayerShellHandler for Shell {
                 BannerConfigureAction::Reconfigure | BannerConfigureAction::Ignore => {}
             }
             return;
+        }
+        // F13: the OSD paints through its own configure lifecycle.
+        if let Some(overlay) = &mut self.osd_overlay {
+            if overlay.owns(layer) {
+                overlay.configure(configure.new_size);
+                return;
+            }
+        }
+        // F15 T4: the desktop strips paint through their own lifecycle; a
+        // revealing configure folds the true screen extents back in,
+        // clamped to the real output size so a stale echo can never
+        // ratchet the geometry (F15 reproduction: width=17954 on 1280×800).
+        if !self.desktop_frames.is_empty() {
+            let mut ours = false;
+            for idx in 0..self.desktop_frames.len() {
+                if !self.desktop_frames[idx].owns(layer) {
+                    continue;
+                }
+                let output = self.desktop_frames[idx].output().cloned();
+                let max_screen = self.desktop_max_screen(output.as_ref());
+                self.desktop_frames[idx].configure(
+                    layer,
+                    configure.new_size,
+                    &self.bar_config,
+                    max_screen,
+                    self.layer_shell.as_ref(),
+                    &self.shm,
+                    &self.qh,
+                );
+                ours = true;
+            }
+            if ours {
+                self.draw_desktop();
+                return;
+            }
         }
         let Some(idx) = self.bar_index_by_layer(layer) else {
             return;
@@ -4831,6 +6812,1227 @@ fn tray_menu_enabled(document: &config::Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // F15 T4: the reload reconciliation respects the OH_SHELL_OUTPUT pin.
+
+    // The rail routes its hits through the same decision helpers the bar
+    // uses — resolved at PRESS time, never from a stale snapshot.
+
+    // -- F15 T5: drawer routing bindings + pace cadence ------------------
+
+    #[test]
+    fn rail_drawer_targets_bind_the_reference_drawers() {
+        use desktop::drawer::Drawer;
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Clock),
+            Some(Drawer::Dashboard),
+            "the clock opens the dashboard (the reference binding)"
+        );
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Dashboard),
+            Some(Drawer::Dashboard)
+        );
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Session),
+            Some(Drawer::Session)
+        );
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Notifications),
+            Some(Drawer::Notifications)
+        );
+        // F15 T7: the status pill opens its control center — the
+        // reservation is complete.
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Status),
+            Some(Drawer::Controls),
+            "the status pill opens the controls drawer"
+        );
+        // Still reserved until its desktop surface lands.
+        assert_eq!(rail_drawer_target(&render::rail::RailTarget::Layout), None);
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Workspace { index: 0 }),
+            None
+        );
+    }
+
+    #[test]
+    fn scratch_pixmap_is_reused_across_frames_and_cleared() {
+        // F15 T10 S5: the bar surface paints into a scratch canvas every
+        // frame; the same canvas must come back cleared, and only a size
+        // change may allocate a new one.
+        let mut scratch: Option<tiny_skia::Pixmap> = None;
+        let first = Shell::take_scratch_pixmap(&mut scratch, 400, 40);
+        let canvas = first.data().as_ptr();
+        scratch = Some(first);
+
+        // Same size: the very same canvas, no allocation at all.
+        let before = crate::perf_alloc::snapshot();
+        let mut second = Shell::take_scratch_pixmap(&mut scratch, 400, 40);
+        let churn = crate::perf_alloc::delta(before, crate::perf_alloc::snapshot());
+        assert_eq!(churn.count, 0, "same-size reuse allocated {} chunks", churn.count);
+        assert_eq!(second.data().as_ptr(), canvas, "the same canvas must come back");
+        assert_eq!((second.width(), second.height()), (400, 40));
+        assert!(second.data().iter().all(|&b| b == 0), "the reused canvas must be cleared");
+        scratch = Some(second);
+
+        // A changed size reallocates: a correctly-sized fresh canvas.
+        let third = Shell::take_scratch_pixmap(&mut scratch, 800, 40);
+        assert_eq!((third.width(), third.height()), (800, 40));
+        assert_eq!(third.data().len(), (800 * 40 * 4) as usize);
+        assert!(third.data().iter().all(|&b| b == 0), "the fresh canvas must be cleared");
+    }
+
+    #[test]
+    fn drawer_pace_cadence_is_bounded_during_animation_and_exact_at_grace() {
+        let motion = desktop::MotionConfig { open_ms: 420, close_ms: 240, leave_ms: 220 };
+        // Idle: no wake at all.
+        let idle = desktop::drawer::DrawerState::new(motion.clone());
+        assert_eq!(drawer_frame_delay(Duration::from_millis(0), &idle), None);
+        // Animating: bounded at the 16ms cadence even far from the leg end.
+        let mut animating = desktop::drawer::DrawerState::new(motion.clone());
+        animating.open_direct(desktop::drawer::Drawer::Dashboard, Duration::from_millis(0));
+        assert_eq!(
+            drawer_frame_delay(Duration::from_millis(0), &animating),
+            Some(Duration::from_millis(16)),
+            "the animation paces"
+        );
+        // Nearer than the cadence: the exact remainder.
+        assert_eq!(
+            drawer_frame_delay(Duration::from_millis(418), &animating),
+            Some(Duration::from_millis(2)),
+            "the leg end lands exactly"
+        );
+        // Overdue: immediate.
+        assert_eq!(
+            drawer_frame_delay(Duration::from_millis(500), &animating),
+            Some(Duration::from_millis(0))
+        );
+        // Grace-only: no animation, so the exact deadline — never paced.
+        // (The peek comes from the edge: only a peeked drawer arms it.)
+        let mut grace = desktop::drawer::DrawerState::new(motion);
+        grace.edge_enter(desktop::drawer::Drawer::Dashboard, Duration::from_millis(0));
+        grace.tick(Duration::from_millis(420));
+        grace.edge_leave(desktop::drawer::Drawer::Dashboard, Duration::from_millis(420));
+        assert_eq!(
+            drawer_frame_delay(Duration::from_millis(420), &grace),
+            Some(Duration::from_millis(220)),
+            "a lone grace waits for its exact deadline"
+        );
+    }
+
+    // -- F15 T5 close: model events route the drawer bridge ---------------
+
+    #[test]
+    fn notification_count_routes_the_drawer_bridge() {
+        // A moved unseen count with live desktop frames: the drive runs —
+        // the bell badge repaints and an open notifications drawer
+        // re-measures over its new card count.
+        assert!(model_event_drawer_drive(
+            1,
+            DrawerModelEvent::Notifications { count_changed: true }
+        ));
+        // An entry the open center saw: the count did not move, so the
+        // boxes cannot have changed — no drive.
+        assert!(!model_event_drawer_drive(
+            1,
+            DrawerModelEvent::Notifications { count_changed: false }
+        ));
+        // The horizontal bar path (no desktop frames) routes nothing,
+        // whatever the count did — the bar behavior is untouched.
+        assert!(!model_event_drawer_drive(
+            0,
+            DrawerModelEvent::Notifications { count_changed: true }
+        ));
+    }
+
+    #[test]
+    fn reload_focus_and_profile_switch_route_the_drawer_bridge() {
+        // A reload under a live desktop re-drives the bridge (motion was
+        // re-adopted, knobs may have moved the boxes).
+        assert!(model_event_drawer_drive(2, DrawerModelEvent::Reload));
+        // The Niri model tail (workspace/focus) re-drives too — idle
+        // drawers make the drive itself a no-op.
+        assert!(model_event_drawer_drive(2, DrawerModelEvent::Focus));
+        // Profile switched ON live (0 -> N frames): the fresh set routes.
+        assert!(model_event_drawer_drive(1, DrawerModelEvent::Reload));
+        // Profile switched OFF live (N -> 0 frames): nothing is left to
+        // drive — the horizontal path takes over untouched.
+        assert!(!model_event_drawer_drive(0, DrawerModelEvent::Reload));
+        assert!(!model_event_drawer_drive(0, DrawerModelEvent::Focus));
+    }
+
+    fn ws(output: &str, idx: u32, id: u64) -> NiriWorkspace {
+        NiriWorkspace {
+            id,
+            idx,
+            name: None,
+            output: output.into(),
+            focused: false,
+            active: false,
+            active_window_id: None,
+            urgent: false,
+        }
+    }
+
+    #[test]
+    fn rail_workspace_focus_resolves_the_current_output_list() {
+        // ids deliberately differ from idx: the focus must be by STABLE
+        // id (non-positional), never an index into a snapshot.
+        let workspaces = vec![ws("DP-1", 1, 100), ws("DP-1", 2, 101), ws("eDP-1", 1, 200)];
+        // In bounds: THAT workspace of THIS output, by stable id.
+        assert_eq!(
+            rail_workspace_focus(Some("DP-1"), &workspaces, 0),
+            Some(RailWorkspaceFocus::ById { id: 100 })
+        );
+        assert_eq!(
+            rail_workspace_focus(Some("DP-1"), &workspaces, 1),
+            Some(RailWorkspaceFocus::ById { id: 101 })
+        );
+        // The other output's workspaces never leak into the index.
+        assert_eq!(
+            rail_workspace_focus(Some("eDP-1"), &workspaces, 0),
+            Some(RailWorkspaceFocus::ById { id: 200 })
+        );
+        // Past the end: the padded placeholder slot pairs its output with
+        // its own workspace number.
+        assert_eq!(
+            rail_workspace_focus(Some("DP-1"), &workspaces, 2),
+            Some(RailWorkspaceFocus::Placeholder {
+                output: "DP-1".into(),
+                number: 3
+            })
+        );
+        // A nameless frame targets nothing (the horizontal chip's rule).
+        assert_eq!(rail_workspace_focus(None, &workspaces, 0), None);
+    }
+
+    #[test]
+    fn horizontal_chip_focus_guards_the_unknown_output() {
+        // R3-1: known output → nth stable id; nameless/past-end → none.
+        let workspaces = vec![ws("DP-1", 1, 100), ws("DP-1", 2, 101), ws("eDP-1", 1, 200)];
+        assert_eq!(horizontal_workspace_focus(Some("DP-1"), &workspaces, 0), Some(100));
+        assert_eq!(horizontal_workspace_focus(Some("DP-1"), &workspaces, 1), Some(101));
+        assert_eq!(horizontal_workspace_focus(Some("eDP-1"), &workspaces, 0), Some(200));
+        assert_eq!(horizontal_workspace_focus(None, &workspaces, 0), None);
+        assert_eq!(horizontal_workspace_focus(Some("DP-1"), &workspaces, 2), None);
+    }
+
+    #[test]
+    fn a_real_workspace_focus_is_one_positional_free_command() {
+        // The stable id addresses the workspace on its own output wherever
+        // focus sits: ONE command, no focus-output pairing, no race. The
+        // installed niri rejects the CLI's `--by-id`, so the command is
+        // the JSON-IPC `FocusWorkspace` by reference `Id` — the wire shape
+        // confirmed on the running compositor (the parent's live round
+        // trip was answered `{"Ok":"Handled"}` and workspace 2 took
+        // focus).
+        assert_eq!(
+            niri_focus_workspace_by_id_request(7),
+            serde_json::json!({"Action":{"FocusWorkspace":{"reference":{"Id":7}}}})
+        );
+    }
+
+    #[test]
+    fn placeholder_requests_pin_the_v26_wire() {
+        // A placeholder slot has no id: its second command targets the
+        // index on the freshly focused output (CLI terms:
+        // `focus-workspace <INDEX>` — the installed niri rejects
+        // `--by-id`).
+        assert_eq!(
+            niri_focus_workspace_by_index_request(3),
+            serde_json::json!({"Action":{"FocusWorkspace":{"reference":{"Index":3}}}})
+        );
+        // Its first command: niri 26.04 has no focus-output action; the
+        // CLI's `focus-monitor <OUTPUT>` maps to `FocusMonitor` by name.
+        assert_eq!(
+            niri_focus_output_request("DP-1"),
+            serde_json::json!({"Action":{"FocusMonitor":{"output":"DP-1"}}})
+        );
+    }
+
+    /// One real niri-IPC-shaped socket: binds a Unix listener at a
+    /// unique path, accepts one connection per configured `reply`, reads
+    /// the request line off the wire, answers, closes — and hands back
+    /// everything it received for the wire-shape assertions.
+    fn spawn_replies(
+        path: &str,
+        replies: Vec<&'static str>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind test socket");
+        listener.set_nonblocking(true).expect("unblock test listener");
+        std::thread::spawn(move || {
+            let mut received = Vec::new();
+            for reply in replies {
+                // A bounded accept: a command that must NOT fire (the
+                // pairing's gated index) leaves nothing to accept, and
+                // this thread must not wait forever for it.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return received;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("accept test connection: {error}"),
+                    }
+                };
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .expect("read test request");
+                received.push(line);
+                stream.write_all(reply.as_bytes()).expect("write test reply");
+            }
+            received
+        })
+    }
+
+    /// A unique socket path per test run (no cleanup, no collisions).
+    fn ipc_socket_path(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!(
+            "{}/oh-shell-ipc-{tag}-{}-{nanos}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )
+    }
+
+    #[test]
+    fn niri_send_round_trips_one_bounded_line_and_requires_ok() {
+        // An actual socket: success is the reply line reporting `Ok` —
+        // and the wire carried exactly one JSON line, newline-terminated.
+        let path = ipc_socket_path("ok");
+        let server = spawn_replies(&path, vec!["{\"Ok\":\"Handled\"}\n"]);
+        assert!(niri_send(&path, &niri_focus_workspace_by_id_request(7)));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":7}}}}\n"]
+        );
+        // An `Err` reply is not a success.
+        let path = ipc_socket_path("err");
+        let server = spawn_replies(&path, vec!["{\"Err\":\"unknown output\"}\n"]);
+        assert!(!niri_send(&path, &niri_focus_workspace_by_id_request(7)));
+        server.join().unwrap();
+        // An empty stream (the server never replies) is not a success.
+        let path = ipc_socket_path("eof");
+        let server = spawn_replies(&path, vec![]);
+        assert!(!niri_send(&path, &niri_focus_workspace_by_id_request(7)));
+        server.join().unwrap();
+        // Neither is a socket that is not there.
+        assert!(!niri_send(
+            &ipc_socket_path("missing"),
+            &niri_focus_workspace_by_id_request(7)
+        ));
+    }
+
+    #[test]
+    fn placeholder_pairing_gates_the_index_on_the_monitor_round_trip() {
+        // Both round trips land, in order: monitor by name, then the
+        // index. Each command is its own connection and the second opens
+        // only after the first reported `Ok`, so nothing races.
+        let path = ipc_socket_path("pair-ok");
+        let server = spawn_replies(
+            &path,
+            vec!["{\"Ok\":\"Handled\"}\n", "{\"Ok\":\"Handled\"}\n"],
+        );
+        assert!(niri_placeholder_pairing(&path, "DP-1", 3));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "{\"Action\":{\"FocusMonitor\":{\"output\":\"DP-1\"}}}\n",
+                "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Index\":3}}}}\n"
+            ]
+        );
+        // A failed monitor focus stops the pairing: the index command is
+        // never sent — it can never race (or follow) a failed first.
+        let path = ipc_socket_path("pair-gate");
+        let server = spawn_replies(
+            &path,
+            vec!["{\"Err\":\"unknown output\"}\n", "{\"Ok\":\"Handled\"}\n"],
+        );
+        assert!(!niri_placeholder_pairing(&path, "DP-1", 3));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["{\"Action\":{\"FocusMonitor\":{\"output\":\"DP-1\"}}}\n"]
+        );
+    }
+
+    #[test]
+    fn workspace_focus_actions_serialize_fifo_across_clicks() {
+        // One FIFO worker (R3-2): while click 1's monitor ack is held,
+        // click 2 (stable id) queues — the wire sees Monitor → Index → Id.
+        let path = ipc_socket_path("fifo");
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind test socket");
+        listener.set_nonblocking(true).expect("unblock test listener");
+        let server = std::thread::spawn(move || {
+            let accept = |listener: &std::os::unix::net::UnixListener| {
+                for _ in 0..500 {
+                    if let Ok((stream, _)) = listener.accept() {
+                        return Some(stream);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                None
+            };
+            let read_line = |stream: &mut std::os::unix::net::UnixStream| {
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).expect("read test request");
+                line
+            };
+            let mut received = Vec::new();
+            let mut held = accept(&listener).expect("monitor connection");
+            received.push(read_line(&mut held));
+            held_tx.send(()).expect("signal held");
+            release_rx.recv_timeout(Duration::from_secs(5)).expect("release");
+            held.write_all(b"{\"Ok\":\"Handled\"}\n").expect("ack monitor");
+            for _ in 0..2 {
+                let Some(mut stream) = accept(&listener) else { break };
+                received.push(read_line(&mut stream));
+                stream.write_all(b"{\"Ok\":\"Handled\"}\n").expect("reply");
+            }
+            received
+        });
+        unsafe { std::env::set_var("NIRI_SOCKET", &path) };
+        // Click 1: a placeholder pairing whose monitor ack is held.
+        enqueue_workspace_focus(RailWorkspaceFocus::Placeholder { output: "DP-1".into(), number: 3 });
+        held_rx.recv_timeout(Duration::from_secs(5)).expect("monitor line received");
+        // Click 2 enqueues while click 1 is still held open.
+        enqueue_workspace_focus(RailWorkspaceFocus::ById { id: 7 });
+        release_tx.send(()).expect("release the ack");
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "{\"Action\":{\"FocusMonitor\":{\"output\":\"DP-1\"}}}\n",
+                "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Index\":3}}}}\n",
+                "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":7}}}}\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn rail_media_press_is_pause_only_until_t6() {
+        // Playing with CanPause: pause THAT player, identity and owner
+        // verbatim — never the currently-first player (no retargeting).
+        assert_eq!(
+            rail_media_command("mpd", ":1.2", media::PlaybackStatus::Playing, true),
+            Some(media::MediaCommand::Pause {
+                identity: "mpd".into(),
+                owner: ":1.2".into()
+            })
+        );
+        // Resume is T6's dashboard media tab: a paused player's rail
+        // press is inert (documented pause-only).
+        assert_eq!(
+            rail_media_command("mpd", ":1.2", media::PlaybackStatus::Paused, true),
+            None
+        );
+        // Missing capability or unknown status: inert (a dimmed button).
+        assert_eq!(
+            rail_media_command("mpd", ":1.2", media::PlaybackStatus::Playing, false),
+            None
+        );
+        assert_eq!(
+            rail_media_command("mpd", ":1.2", media::PlaybackStatus::Stopped, true),
+            None
+        );
+    }
+
+    // -- F15 T6: dashboard press routing ----------------------------------
+
+    fn dash_player(identity: &str, status: media::PlaybackStatus) -> media::PlayerState {
+        media::PlayerState {
+            identity: identity.into(),
+            bus_name: format!("org.mpris.MediaPlayer2.{identity}"),
+            owner: ":1.2".into(),
+            status,
+            track: media::TrackMeta {
+                title: "Ink".into(),
+                artists: vec!["Kitaro".into()],
+                album: "Silk Road".into(),
+                art_url: String::new(),
+                length_micros: Some(180_000_000),
+            },
+            position_micros: Some(90_000_000),
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+        }
+    }
+
+    fn dash_model(players: Vec<media::PlayerState>) -> render::BarModel {
+        render::BarModel {
+            workspaces: Vec::new(),
+            focused_app: String::new(),
+            focused_app_title: String::new(),
+            focused_app_icon: None,
+            today: Some((2026, 12, 4)),
+            notif_unseen: 0,
+            notif_center: None,
+            time_text: "10:30".into(),
+            date_text: "vie 4 dic".into(),
+            popup_open: false,
+            brightness: 100.0,
+            hover_hora: false,
+            hover_button: None,
+            tray: Vec::new(),
+            audio: audio::AudioState {
+                output: audio::DeviceState {
+                    name: Some("test".into()),
+                    volume: Some(0.75),
+                    muted: false,
+                    available: true,
+                    reason: None,
+                },
+                mic: audio::DeviceState {
+                    name: Some("test".into()),
+                    volume: Some(0.5),
+                    muted: true,
+                    available: true,
+                    reason: None,
+                },
+            },
+            media: players,
+            audio_mic_stale: false,
+            audio_panel: None,
+            output_bars: Vec::new(),
+            settings: None,
+        }
+    }
+
+    fn dash_config() -> render::BarConfig {
+        eval_bar_config(include_str!("caelestia_ink.toml")).expect("the Ink preset resolves")
+    }
+
+    /// The media page's REAL pinned geometry for the model — the slots
+    /// ride the exact identity/owner the drawn cards render.
+    fn dash_media_layout(model: &render::BarModel) -> render::dashboard::DashLayout {
+        let config = dash_config();
+        render::dashboard::layout_dashboard(&config, model, render::dashboard::DashTab::Media)
+    }
+
+    fn transport_target(
+        layout: &render::dashboard::DashLayout,
+        wanted: impl Fn(&render::dashboard::DashTarget) -> bool,
+    ) -> render::dashboard::DashTarget {
+        layout
+            .items
+            .iter()
+            .find(|item| wanted(&item.target))
+            .map(|item| item.target.clone())
+            .expect("the media page draws the transport")
+    }
+
+    #[test]
+    fn dashboard_tab_press_repaints_only_a_real_change() {
+        let config = dash_config();
+        let model = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
+        let layout = render::dashboard::layout_dashboard(
+            &config,
+            &model,
+            render::dashboard::DashTab::Dashboard,
+        );
+        let media_tab = layout
+            .items
+            .iter()
+            .find(|item| {
+                matches!(
+                    item.target,
+                    render::dashboard::DashTarget::Tab(render::dashboard::DashTab::Media)
+                )
+            })
+            .expect("the header draws the Media tab")
+            .target
+            .clone();
+        // A different tab: switch, and the frame repaints once.
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(media_tab.clone())),
+                &model,
+                render::dashboard::DashTab::Dashboard
+            ),
+            DashPress::SwitchTab(render::dashboard::DashTab::Media)
+        );
+        // PRESERVE: the same tab again — consumed, nothing repaints.
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(media_tab)),
+                &model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert,
+            "a same-tab press repaints nothing"
+        );
+    }
+
+    // -- F15 T8: the launcher page's press decisions ---------------------
+
+    /// Two catalog entries shaped like the F12 discovery: one with every
+    /// field, one with no generic name and an empty icon.
+    fn launcher_test_apps() -> Vec<launcher_catalog::AppEntry> {
+        vec![
+            launcher_catalog::AppEntry {
+                id: "firefox".into(),
+                name: "Firefox".into(),
+                icon: "firefox".into(),
+                desktop_path: PathBuf::from("/usr/share/applications/firefox.desktop"),
+                generic: Some("Web browser".into()),
+                keywords: Vec::new(),
+            },
+            launcher_catalog::AppEntry {
+                id: "bare".into(),
+                name: "Bare".into(),
+                icon: String::new(),
+                desktop_path: PathBuf::from("/usr/share/applications/bare.desktop"),
+                generic: None,
+                keywords: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn launcher_presses_route_existing_paths_only() {
+        // An entry row resolves against the catalog the page was drawn
+        // from and carries its desktop path for the launch seam.
+        assert_eq!(
+            launcher_press_decision(
+                Some(desktop::window::LauncherSlot::App("firefox".into())),
+                &launcher_test_apps()
+            ),
+            LauncherPress::Launch {
+                key: "firefox".into(),
+                desktop_path: PathBuf::from("/usr/share/applications/firefox.desktop")
+            }
+        );
+        // TRIANGULATE: a key the catalog does not list stays inert — a
+        // press on a row that already left the drawn set never launches
+        // (fail-closed, the drawn-row rule).
+        assert_eq!(
+            launcher_press_decision(
+                Some(desktop::window::LauncherSlot::App("ghost".into())),
+                &launcher_test_apps()
+            ),
+            LauncherPress::Inert
+        );
+        // The field opens the oh-launcher overlay — the typed surface
+        // the keyboard stays reserved for.
+        assert_eq!(
+            launcher_press_decision(
+                Some(desktop::window::LauncherSlot::SearchField),
+                &launcher_test_apps()
+            ),
+            LauncherPress::OpenOverlay
+        );
+        // Off every routable region: inert.
+        assert_eq!(
+            launcher_press_decision(None, &launcher_test_apps()),
+            LauncherPress::Inert
+        );
+    }
+
+    #[test]
+    fn the_page_entries_map_the_catalog_rows_and_cap_at_the_reference_view() {
+        let entries = launcher_page_entries(&launcher_test_apps());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "firefox");
+        assert_eq!(entries[0].name, "Firefox");
+        assert_eq!(entries[0].detail.as_deref(), Some("Web browser"));
+        assert_eq!(entries[0].icon, "firefox");
+        // A missing generic draws a name-only row — never an invented
+        // detail line.
+        assert_eq!(entries[1].detail, None);
+        // The list caps at the reference's own search take (40): the
+        // viewport shows four rows and the overlay owns the rest.
+        let many: Vec<launcher_catalog::AppEntry> = (0..45)
+            .map(|i| launcher_catalog::AppEntry {
+                id: format!("app{i}"),
+                name: format!("App {i}"),
+                icon: String::new(),
+                desktop_path: PathBuf::from(format!("/tmp/app{i}.desktop")),
+                generic: None,
+                keywords: Vec::new(),
+            })
+            .collect();
+        assert_eq!(launcher_page_entries(&many).len(), 40);
+    }
+
+    #[test]
+    fn dashboard_transport_press_binds_the_drawn_player_and_resumes() {
+        // Playing: play/pause pauses THAT player — identity and owner
+        // verbatim off the drawn card (the never-retarget rule).
+        let playing = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
+        let play_pause = transport_target(
+            &dash_media_layout(&playing),
+            |target| matches!(target, render::dashboard::DashTarget::PlayPause { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(play_pause.clone())),
+                &playing,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Command(media::MediaCommand::Pause {
+                identity: "mpd".into(),
+                owner: ":1.2".into()
+            })
+        );
+        // THE RESUME: a paused player with CanPlay plays — the dashboard
+        // side of the rail's pause-only contract (the rail never
+        // resumes; the dashboard is where resume lands).
+        let paused = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Paused)]);
+        let paused_press = transport_target(
+            &dash_media_layout(&paused),
+            |target| matches!(target, render::dashboard::DashTarget::PlayPause { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(paused_press.clone())),
+                &paused,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Command(media::MediaCommand::Play {
+                identity: "mpd".into(),
+                owner: ":1.2".into()
+            })
+        );
+        // Capability-gated, exactly the drawn card's dimmed glyphs: a
+        // player without CanGoPrevious never sends Previous, one
+        // without CanPlay never sends Play.
+        let mut limited = dash_player("mpd", media::PlaybackStatus::Paused);
+        limited.can_go_previous = false;
+        let limited_model = dash_model(vec![limited]);
+        let previous = transport_target(
+            &dash_media_layout(&limited_model),
+            |target| matches!(target, render::dashboard::DashTarget::Previous { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(previous)),
+                &limited_model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert
+        );
+        let mut mute = dash_player("mpd", media::PlaybackStatus::Paused);
+        mute.can_play = false;
+        let mute_model = dash_model(vec![mute]);
+        let muted_press = transport_target(
+            &dash_media_layout(&mute_model),
+            |target| matches!(target, render::dashboard::DashTarget::PlayPause { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(muted_press)),
+                &mute_model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert
+        );
+        // Triangulate: next/previous travel verbatim when capable.
+        let next = transport_target(
+            &dash_media_layout(&paused),
+            |target| matches!(target, render::dashboard::DashTarget::Next { .. }),
+        );
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(next.clone())),
+                &paused,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Command(media::MediaCommand::Next {
+                identity: "mpd".into(),
+                owner: ":1.2".into()
+            })
+        );
+    }
+
+    #[test]
+    fn dashboard_press_never_retargets_a_dead_player() {
+        // The drawn card named "gone"; the model now only carries a
+        // capable "mpd". The press binds the DRAWN player or nothing —
+        // never the model's remaining player (the rail's rule).
+        let model = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
+        let target = render::dashboard::DashTarget::Next {
+            identity: "gone".into(),
+            owner: ":9.9".into(),
+        };
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Target(target)),
+                &model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert
+        );
+    }
+
+    #[test]
+    fn dashboard_slider_and_outside_presses_stay_inert() {
+        let model = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
+        // The slider carries no command yet (media::MediaCommand has no
+        // SetPosition): consumed, nothing to send — the seek slice
+        // wires the value.
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Slider),
+                &model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert
+        );
+        // Page pixels outside every routable region route nothing.
+        assert_eq!(
+            dash_press_decision(None, &model, render::dashboard::DashTab::Media),
+            DashPress::Outside
+        );
+    }
+
+    // -- F15 T7: controls-page press routing -------------------------------
+
+    /// The panels' full model: a live sink at 75%, a muted available mic,
+    /// 60% brightness, an open center with two rows and DND off.
+    fn panel_model() -> render::BarModel {
+        let mut model = dash_model(Vec::new());
+        model.brightness = 60.0;
+        model.audio.output.volume = Some(0.75);
+        model.audio.output.muted = false;
+        model.audio.mic.volume = Some(0.5);
+        model.audio.mic.muted = true;
+        model.notif_center = Some(render::NotifCenterModel {
+            dnd: false,
+            rows: vec![
+                render::CenterRow {
+                    summary: "Calendar".into(),
+                    detail: "calendar · Ink study".into(),
+                    when: "ahora".into(),
+                },
+                render::CenterRow {
+                    summary: "Music".into(),
+                    detail: "music · Rain".into(),
+                    when: "hace 5 min".into(),
+                },
+            ],
+        });
+        model
+    }
+
+    #[test]
+    fn level_presses_bind_the_real_devices_through_the_gating() {
+        let model = panel_model();
+        // The volume groove press means SetVolume with the groove
+        // fraction, clamped into 0..=1 (the backend clamps again).
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Volume,
+                    0.42
+                )),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::SetVolume(audio::Device::Output, 0.42))
+        );
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Volume,
+                    1.5
+                )),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::SetVolume(audio::Device::Output, 1.0))
+        );
+        // The mic slider rides the default source.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Mic,
+                    0.3
+                )),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::SetVolume(audio::Device::Mic, 0.3))
+        );
+        // R1-1, the F10 drag-commit rule: an unavailable device never
+        // retries — the press consumes silently.
+        let mut dead_sink = panel_model();
+        dead_sink.audio.output.available = false;
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Volume,
+                    0.42
+                )),
+                &dead_sink
+            ),
+            PanelPress::Inert,
+            "an unavailable sink's level press never sends a command"
+        );
+        let mut dead_mic = panel_model();
+        dead_mic.audio.mic.available = false;
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Mic,
+                    0.3
+                )),
+                &dead_mic
+            ),
+            PanelPress::Inert
+        );
+    }
+
+    #[test]
+    fn brightness_press_maps_the_gamma_rig_range() {
+        let model = panel_model();
+        // The groove fraction lands in the rig's 20..=100 percent range —
+        // the value store_brightness writes.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Brightness,
+                    0.5
+                )),
+                &model
+            ),
+            PanelPress::Brightness(60.0)
+        );
+        // Fractions clamp; garbage fractions too.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Brightness,
+                    -0.2
+                )),
+                &model
+            ),
+            PanelPress::Brightness(20.0)
+        );
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Brightness,
+                    f64::NAN
+                )),
+                &model
+            ),
+            PanelPress::Brightness(20.0)
+        );
+    }
+
+    #[test]
+    fn mute_presses_follow_the_f10_gating_verbatim() {
+        let model = panel_model();
+        // A live sink toggles.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Mute {
+                    device: audio::Device::Output
+                })),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::ToggleMute(audio::Device::Output))
+        );
+        // R1-1: a stale mic snapshot never backs a blind mute — even
+        // though the drawn slider keeps its live value.
+        let mut stale = panel_model();
+        stale.audio_mic_stale = true;
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Mute {
+                    device: audio::Device::Mic
+                })),
+                &stale
+            ),
+            PanelPress::Inert,
+            "a stale mic's mute press never retries"
+        );
+        // A fresh mic toggles.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Mute {
+                    device: audio::Device::Mic
+                })),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::ToggleMute(audio::Device::Mic))
+        );
+        // An unavailable device never retries either.
+        let mut dead = panel_model();
+        dead.audio.output.available = false;
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Mute {
+                    device: audio::Device::Output
+                })),
+                &dead
+            ),
+            PanelPress::Inert
+        );
+    }
+
+    #[test]
+    fn corner_presses_route_the_f9_paths() {
+        let model = panel_model();
+        // The switch flips the daemon's DND.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Dnd)),
+                &model
+            ),
+            PanelPress::Dnd(true)
+        );
+        // A note press dismisses by index — the F9 center's exact path.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Note { index: 1 })),
+                &model
+            ),
+            PanelPress::DismissNote(1)
+        );
+        // Clear empties the history while there is something to clear.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Clear)),
+                &model
+            ),
+            PanelPress::Clear
+        );
+        // TRIANGULATE: a center that closed between draw and press
+        // blinds every corner press (fail-closed against the fresh
+        // model, exactly the dashboard's dead-player rule).
+        let mut closed = panel_model();
+        closed.notif_center = None;
+        for target in [
+            render::controls::ControlTarget::Dnd,
+            render::controls::ControlTarget::Clear,
+            render::controls::ControlTarget::Note { index: 0 },
+        ] {
+            assert_eq!(
+                panel_press_decision(Some(desktop::window::PanelSlot::Item(target)), &closed),
+                PanelPress::Inert,
+                "a closed center routes nothing"
+            );
+        }
+        // And a Clear with nothing to clear stays consumed but inert.
+        let mut empty = panel_model();
+        empty.notif_center = Some(render::NotifCenterModel { dnd: false, rows: Vec::new() });
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Clear)),
+                &empty
+            ),
+            PanelPress::Inert
+        );
+    }
+
+    #[test]
+    fn session_presses_map_onto_the_existing_power_arms() {
+        let model = panel_model();
+        let cases = [
+            (render::controls::SessionAction::Logout, render::controls::SessionCommand::Logout),
+            (render::controls::SessionAction::Suspend, render::controls::SessionCommand::Suspend),
+            (render::controls::SessionAction::Reboot, render::controls::SessionCommand::Reboot),
+            (render::controls::SessionAction::PowerOff, render::controls::SessionCommand::PowerOff),
+        ];
+        for (action, command) in cases {
+            assert_eq!(
+                panel_press_decision(
+                    Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Session(action))),
+                    &model
+                ),
+                PanelPress::Session(command)
+            );
+            // Every routed command lands on run_power_action's own arm.
+            assert!(command.power_action() <= 3);
+        }
+        // Lock and Hibernate have no existing command path: the presses
+        // stay inert, never a new command path (the module docs).
+        for action in [
+            render::controls::SessionAction::Lock,
+            render::controls::SessionAction::Hibernate,
+        ] {
+            assert_eq!(
+                panel_press_decision(
+                    Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Session(action))),
+                    &model
+                ),
+                PanelPress::Inert
+            );
+        }
+        // Page pixels outside every routable region route nothing.
+        assert_eq!(panel_press_decision(None, &model), PanelPress::Outside);
+    }
+
+    #[test]
+    fn rail_mute_press_gates_each_device() {
+        let device = |available: bool| audio::DeviceState {
+            name: Some("test".into()),
+            volume: Some(0.5),
+            muted: false,
+            available,
+            reason: None,
+        };
+        let live = audio::AudioState {
+            output: device(true),
+            mic: device(true),
+        };
+        // Healthy devices toggle.
+        assert_eq!(
+            rail_mute_request(&live, false, audio::Device::Output),
+            Some(audio::AudioCommand::ToggleMute(audio::Device::Output))
+        );
+        assert_eq!(
+            rail_mute_request(&live, false, audio::Device::Mic),
+            Some(audio::AudioCommand::ToggleMute(audio::Device::Mic))
+        );
+        // R1-1: a stale mic snapshot never backs a blind mute.
+        assert_eq!(rail_mute_request(&live, true, audio::Device::Mic), None);
+        // An unavailable device never retries (the output is exempt from
+        // staleness, not from availability).
+        let mut dead_output = live.clone();
+        dead_output.output.available = false;
+        assert_eq!(rail_mute_request(&dead_output, false, audio::Device::Output), None);
+        let mut dead_mic = live.clone();
+        dead_mic.mic.available = false;
+        assert_eq!(rail_mute_request(&dead_mic, false, audio::Device::Mic), None);
+    }
+
+    #[test]
+    fn rail_tray_press_targets_the_drawn_item_or_nothing() {
+        let items = vec![tray::TrayItem {
+            key: "nm-applet".into(),
+            service: "org.kde.StatusNotifierItem-100".into(),
+            owner: ":1.5".into(),
+            path: "/StatusNotifierItem".into(),
+            id: "nm-applet".into(),
+            title: "Network".into(),
+            status: tray::TrayStatus::Active,
+            icon_pixmap: Vec::new(),
+            icon_name: "network-wireless-symbolic".into(),
+            menu: None,
+        }];
+        // The drawn chip's key activates that exact item.
+        assert_eq!(
+            rail_tray_request(&items, "nm-applet"),
+            Some(ActivateRequest {
+                service: "org.kde.StatusNotifierItem-100".into(),
+                path: "/StatusNotifierItem".into(),
+            })
+        );
+        // An item retired between draw and press: inert, never a lookup
+        // by stale state.
+        assert_eq!(rail_tray_request(&items, "gone"), None);
+    }
+
+    #[test]
+    fn reload_output_filter_respects_the_output_pin() {
+        let outputs = std::collections::BTreeMap::from([
+            ("DP-1".to_string(), config::OutputConfig::default()),
+            ("eDP-1".to_string(), config::OutputConfig::default()),
+        ]);
+        // Unpinned: every config-enabled output passes.
+        assert!(output_in_reload(Some("DP-1"), None, &outputs));
+        assert!(output_in_reload(Some("eDP-1"), None, &outputs));
+        // Pinned to DP-1: eDP-1 must not get a surface set, however the
+        // config feels about it.
+        assert!(output_in_reload(Some("DP-1"), Some("DP-1"), &outputs));
+        assert!(!output_in_reload(Some("eDP-1"), Some("DP-1"), &outputs));
+        // A pin naming a missing output admits nothing.
+        assert!(!output_in_reload(Some("DP-1"), Some("HDMI-A-1"), &outputs));
+        // The config's disabled outputs stay out either way.
+        let mut off = std::collections::BTreeMap::from([
+            ("DP-1".to_string(), config::OutputConfig { enabled: false }),
+        ]);
+        assert!(!output_in_reload(Some("DP-1"), Some("DP-1"), &off));
+        assert!(!output_in_reload(Some("DP-1"), None, &off));
+    }
+
+    // F15 T1: the Caelestia Ink desktop preset through the shared pipeline.
+
+    #[test]
+    fn caelestia_ink_preset_resolves_through_the_reload_pipeline() {
+        // The exact candidate pipeline that startup and live reload share:
+        // either the whole document resolves or the caller keeps what it
+        // had.
+        let config = eval_bar_config(include_str!("caelestia_ink.toml"))
+            .expect("the Ink preset resolves as a whole document");
+        let desktop = &config.document.desktop;
+        assert!(desktop.enabled, "the preset enables the desktop profile");
+        assert!(desktop.hot_edges);
+        assert_eq!(desktop.rail.width, 60);
+        assert_eq!(desktop.rail.groups.len(), 3);
+        assert_eq!(desktop.frame.border, 6);
+        assert_eq!(desktop.frame.screen_radius, 12);
+        assert_eq!(desktop.frame.drawer_radius, 25);
+        assert_eq!(
+            (desktop.motion.open_ms, desktop.motion.close_ms, desktop.motion.leave_ms),
+            (420, 240, 220)
+        );
+        assert_eq!(desktop.fonts.sans, "Rubik");
+        assert_eq!(desktop.fonts.mono, "Cascadia Code");
+        assert_eq!(desktop.fonts.fallback, "Noto Sans");
+    }
+
+    #[test]
+    fn invalid_desktop_bound_rejected_by_the_reload_candidate() {
+        let err = eval_bar_config("[desktop]\n[desktop.rail]\nwidth = 999\n")
+            .expect_err("an out-of-range knob must fail the reload candidate");
+        assert!(err.contains("desktop.rail.width"), "error names the knob: {err}");
+    }
+
+    #[test]
+    fn broken_desktop_config_keeps_the_running_config_on_reload() {
+        // The running config resolves fine...
+        eval_bar_config("[module.clock]\ntype = \"clock\"\n[[slot]]\nmodules = [\"clock\"]\n")
+            .expect("the running config resolves");
+        // ...and the broken candidate is rejected whole by the reload
+        // gate, so `reload_config` keeps whatever was running.
+        let err = watch::try_reload("[desktop]\n[desktop.rail]\nwidth = 999\n", eval_bar_config)
+            .expect_err("a candidate with an out-of-range knob is rejected");
+        assert!(err.to_string().contains("desktop.rail.width"), "{err}");
+    }
+
+    #[test]
+    fn osd_style_takes_its_dim_from_the_theme_muted_token() {
+        // The OSD's dim (unknown-level/muted emphasis) is the theme's muted
+        // token — the same readable secondary ink the panels draw with.
+        // Default theme: muted IS the historic blend, so the pill is
+        // byte-identical to the F13 look.
+        let default = osd_style(&theme::Theme::tokyo_night());
+        assert_eq!(default.dim, [0x89, 0x90, 0xb0, 0xff]);
+        let mut ink = theme::Theme::tokyo_night();
+        ink.bg = theme::Rgba::rgb(0xfc, 0xf5, 0xf3);
+        ink.fg = theme::Rgba::rgb(0x25, 0x1b, 0x1a);
+        ink.accent = theme::Rgba::rgb(0x8a, 0x41, 0x36);
+        ink.hover = theme::Rgba::rgb(0xf1, 0xdc, 0xd8);
+        ink.card = theme::Rgba::rgb(0xf8, 0xe7, 0xe4);
+        ink.muted = theme::Rgba::rgb(0x76, 0x62, 0x5f);
+        ink.on_accent = theme::Rgba::rgb(0xff, 0xf8, 0xf6);
+        let style = osd_style(&ink);
+        assert_eq!(style.dim, [0x76, 0x62, 0x5f, 0xff], "dim follows muted");
+        assert_eq!(style.bg, [0xfc, 0xf5, 0xf3, 0xff]);
+        assert_eq!(style.hover, [0xf1, 0xdc, 0xd8, 0xff]);
+    }
+
+    #[test]
+    fn osd_dim_stays_readable_on_a_four_token_light_theme() {
+        // Verifier scenario: a config declaring only the ink core colors
+        // must derive ITS OWN muted — the OSD dim follows (#6d6362, ~4.9:1
+        // on paper), never Tokyo Night's fixed #8990b0 (2.92:1 on paper).
+        let ink = theme::Theme::from_toml(
+            "[tokens]\nbg = \"#fcf5f3\"\nfg = \"#251b1a\"\naccent = \"#8a4136\"\nhover = \"#f1dcd8\"\n",
+        )
+        .expect("four-token ink theme resolves");
+        assert_eq!(osd_style(&ink).dim, [0x6d, 0x64, 0x62, 0xff]);
+    }
 
     #[test]
     fn audio_events_from_old_generations_never_apply() {
@@ -5051,7 +8253,7 @@ mod tests {
 
     #[test]
     #[test]
-    fn ws_chip_hit_test_and_switch_args() {
+    fn ws_chip_hit_test() {
         // Chips: padding 10, width 26, gap 4 → columns [10,36), [40,66).
         let at = |x: f32| ws_chip_index_at(x, 0.0, 26.0, 4.0, 10.0, 2);
         assert_eq!(at(10.0), Some(0));
@@ -5062,10 +8264,6 @@ mod tests {
         assert_eq!(at(9.9), None, "left padding is a dead zone");
         assert_eq!(at(66.0), None, "trailing padding is a dead zone");
         assert_eq!(ws_chip_index_at(40.0, 0.0, 26.0, 4.0, 10.0, 1), None, "past the last chip");
-
-        let (out_args, ws_args) = workspace_switch_args("HDMI-A-2", 3);
-        assert_eq!(out_args, vec!["msg", "action", "focus-output", "HDMI-A-2"]);
-        assert_eq!(ws_args, vec!["msg", "action", "focus-workspace", "3"]);
     }
 
     #[test]
@@ -5517,6 +8715,67 @@ mod tests {
 /// rects → panel layout/hit → drawn surface. No backend thread runs, no
 /// real audio is touched, no Wayland objects exist. Shell itself is not
 /// constructible under test, so [`AudioView`] mirrors the Shell's audio
+/// F15 T10 S5 instrumentation: a counting allocator, active only in the
+/// test binary, that lets allocation-reuse tests read how many bytes a
+/// frame actually allocates (cold vs warm). Transparent pass-through to
+/// the system allocator; production builds never compile it.
+#[cfg(test)]
+pub mod perf_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// One reading of the counters.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Reading {
+        pub count: usize,
+        pub bytes: usize,
+    }
+
+    pub fn snapshot() -> Reading {
+        Reading {
+            count: ALLOC_COUNT.load(Ordering::Relaxed),
+            bytes: ALLOC_BYTES.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Allocations between two readings (what a code block allocated).
+    pub fn delta(start: Reading, end: Reading) -> Reading {
+        Reading { count: end.count - start.count, bytes: end.bytes - start.bytes }
+    }
+}
+
 /// fields line-by-line against the exact pure functions its methods call
 /// (`audio_event_is_current`, `mic_stale_transition`, `audio_drag_commit`,
 /// `audio_write_status`); presentation (drawing) stays a separate,
@@ -6747,5 +10006,235 @@ mod media_pipeline {
                 owner: ":1.42".into(),
             }]
         );
+    }
+}
+
+/// F13 T3: integrated validation of the OSD wiring with fakes only —
+/// `audio::AudioEvent` → the exact pure helpers `handle_audio_event` and
+/// `sync_audio_backend` call (`osd_snapshots`, `osd_observe_audio`,
+/// `osd_observe_stream_lost`, `osd_observe_unavailable`) → `osd::Osd`.
+/// No backend thread runs, no real audio is touched, no Wayland surface
+/// exists (the overlay's lifecycle has its own tests in `osd/window.rs`).
+/// S2: an external mute is a plain State snapshot — the same path the
+/// shell's own writes ride — so the OSD sees it without new shortcuts.
+#[cfg(test)]
+mod osd_pipeline {
+    use super::*;
+
+    /// `Instant` anchor with offsets; the wiring never reads the clock.
+    struct Clock(Instant);
+
+    impl Clock {
+        fn at(&self, ms: u64) -> Instant {
+            self.0 + Duration::from_millis(ms)
+        }
+    }
+
+    fn device(volume: f64, muted: bool) -> audio::DeviceState {
+        audio::DeviceState {
+            volume: Some(volume),
+            muted,
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn audio_state(output: audio::DeviceState, mic: audio::DeviceState) -> audio::AudioState {
+        audio::AudioState { output, mic }
+    }
+
+    #[test]
+    fn snapshots_map_volume_mute_and_normalize_unavailable() {
+        let state = audio_state(device(0.75, false), device(0.6, true));
+        let (output, mic) = osd_snapshots(&state);
+        assert_eq!(output, osd::DeviceSnapshot::available(Some(0.75), false));
+        assert_eq!(mic, osd::DeviceSnapshot::available(Some(0.6), true));
+        // An unavailable device's zeroed/bogus fields collapse canonically
+        // at the mapping seam, so `name`/`reason` can never reach the OSD.
+        let bogus = audio::DeviceState {
+            volume: Some(1.0),
+            muted: true,
+            available: false,
+            ..Default::default()
+        };
+        let (output, mic) =
+            osd_snapshots(&audio_state(bogus, audio::DeviceState::default()));
+        assert_eq!(output, osd::DeviceSnapshot::default(), "unavailable output collapses");
+        assert_eq!(mic, osd::DeviceSnapshot::default(), "unavailable mic collapses");
+    }
+
+    #[test]
+    fn external_mute_via_plain_snapshot_triggers_output_osd() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        // Startup: the backend's first snapshot is the silent baseline.
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0)));
+        // An external app (or keyboard) muted the output: the change rides
+        // the same only-on-change snapshot path as any other event (S2).
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(0.75, true), device(0.6, false)), c.at(500)));
+        assert_eq!(
+            osd.active(),
+            Some(osd::OsdKind::Output { volume: Some(0.75), muted: true }),
+            "external mute pops the output indicator"
+        );
+    }
+
+    #[test]
+    fn forced_duplicate_neither_triggers_nor_refreshes_window() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0));
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(0.75, true), device(0.6, false)), c.at(0)));
+        // WriteFailed's forced resync re-sends identical state: forced does
+        // not mean changed — no retrigger, no window refresh.
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(0.75, true), device(0.6, false)), c.at(1000)));
+        assert!(!osd.tick(c.at(1000)), "duplicate must not push the deadline out");
+        assert!(osd.tick(c.at(osd::OSD_VISIBLE.as_millis() as u64)), "expires at 1.5s, not 2.5s");
+    }
+
+    #[test]
+    fn availability_transitions_never_trigger_and_rebaseline() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0));
+        // The output goes away: `DeviceState::unavailable` leaves zeroed
+        // fields behind — surfacing them would show a bogus 0%.
+        assert!(!osd_observe_audio(
+            &mut osd,
+            &audio_state(
+                audio::DeviceState { volume: None, muted: false, available: false, ..Default::default() },
+                device(0.6, false),
+            ),
+            c.at(100),
+        ));
+        assert_eq!(osd.active(), None);
+        // Its return is a silent re-baseline too, whatever it carried.
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(0.5, false), device(0.6, false)), c.at(200)));
+        assert_eq!(osd.active(), None);
+        // The NEXT real change after the re-baseline triggers normally.
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(0.5, true), device(0.6, false)), c.at(300)));
+        assert_eq!(osd.active(), Some(osd::OsdKind::Output { volume: Some(0.5), muted: true }));
+    }
+
+    #[test]
+    fn stream_lost_rebaselines_the_mic_so_revival_is_silent() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0));
+        // StreamLost: the mic now reads unknown (R1-1). Its memory must be
+        // re-baselined silently — the on-demand Refresh that revives the
+        // stream may report a moved level without popping the OSD.
+        osd_observe_stream_lost(&mut osd, c.at(100));
+        assert_eq!(osd.active(), None);
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.9, false)), c.at(200)),
+            "revival snapshot with a moved level is the silent re-baseline");
+        assert_eq!(osd.active(), None);
+        // The next real mic change after revival triggers normally.
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.9, true)), c.at(300)));
+        assert_eq!(osd.active(), Some(osd::OsdKind::Mic { volume: Some(0.9), muted: true }));
+    }
+
+    #[test]
+    fn backend_stop_rebaselines_both_devices_silently() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        osd_observe_audio(&mut osd, &audio_state(device(0.75, false), device(0.6, false)), c.at(0));
+        // Live reload removed the audio module: both devices are unknown.
+        osd_observe_unavailable(&mut osd, osd::OsdDevice::Output, c.at(100));
+        osd_observe_unavailable(&mut osd, osd::OsdDevice::Mic, c.at(100));
+        // A re-enabled backend's first snapshot is a fresh silent baseline.
+        assert!(!osd_observe_audio(&mut osd, &audio_state(device(1.0, false), device(0.3, false)), c.at(200)));
+        assert_eq!(osd.active(), None);
+        assert!(osd_observe_audio(&mut osd, &audio_state(device(1.0, false), device(0.3, true)), c.at(300)));
+    }
+
+    #[test]
+    fn brightness_seed_makes_the_first_real_change_trigger() {
+        let c = Clock(Instant::now());
+        let mut osd = osd::Osd::new();
+        // Startup seed: the shell's initial value is the silent baseline —
+        // seeding it is what makes the FIRST drag pop the indicator.
+        assert!(!osd.observe_brightness(100.0, c.at(0)));
+        assert_eq!(osd.active(), None);
+        assert!(osd.observe_brightness(70.0, c.at(100)));
+        assert_eq!(osd.active(), Some(osd::OsdKind::Brightness { value: 70.0 }));
+        // Duplicates (same value re-stored) never retrigger.
+        assert!(!osd.observe_brightness(70.0, c.at(200)));
+    }
+
+    #[test]
+    fn release_and_leave_both_finish_a_brightness_drag_exactly_once() {
+        // T1 S2 contract: a drag finalizes on release AND on leave — a
+        // pointer that leaves the surface never sees its release, so the
+        // leave must finalize too — while motion only steers the value.
+        assert!(drag_ends_brightness(DragEndEvent::Release));
+        assert!(
+            drag_ends_brightness(DragEndEvent::Leave),
+            "a leave swallows the release: it must finalize the drag"
+        );
+        assert!(!drag_ends_brightness(DragEndEvent::Motion));
+
+        // The latch is consumed exactly once: the first end commits, any
+        // second end (release after leave, leave after release) is a no-op —
+        // no double commit — and a stale later motion finds no drag.
+        let mut latched = true;
+        assert!(brightness_drag_end(&mut latched), "first end commits");
+        assert!(!latched, "the latch is consumed");
+        assert!(!brightness_drag_end(&mut latched), "no double commit");
+        assert!(!brightness_drag_end(&mut false), "no drag: nothing to finish");
+        assert!(!drag_ends_brightness(DragEndEvent::Motion));
+    }
+
+    #[test]
+    fn brightness_write_dispatches_to_the_overlay_show() {
+        // Regression for the verified blocker: store_brightness fed the
+        // state machine but IGNORED its return and never dispatched — the
+        // brightness OSD was absent while the previous indicator stayed up.
+        // This drives the exact free seam the Shell's store_brightness
+        // method wraps, with a fake show sink, so the observe→dispatch
+        // chain is pinned for real, not just the model underneath it. (F13
+        // T1 S4: the gammastep debounce flag is gone; the live gamma push
+        // lives in the Shell wrapper, not in this seam.)
+        let c = Clock(Instant::now());
+        let mut brightness = 100.0_f32;
+        let mut osd = osd::Osd::new();
+        let mut shown: Vec<osd::OsdKind> = Vec::new();
+        // Production seeds the OSD's brightness baseline at startup (main);
+        // mirror it here, then the shell's initial value is already known.
+        assert!(!osd.observe_brightness(brightness, c.at(0)), "the seed is silent");
+        // A same-value write is unchanged: silent, and nothing dispatches.
+        assert!(!store_brightness(
+            &mut brightness,
+            &mut osd,
+            100.0,
+            c.at(0),
+            &mut |kind| shown.push(kind),
+        ));
+        assert!(shown.is_empty(), "an unchanged write must not dispatch");
+        // A real drag: value moves AND the overlay's show receives the
+        // brightness kind.
+        assert!(store_brightness(
+            &mut brightness,
+            &mut osd,
+            70.0,
+            c.at(100),
+            &mut |kind| shown.push(kind),
+        ));
+        assert_eq!(brightness, 70.0);
+        assert_eq!(
+            shown,
+            vec![osd::OsdKind::Brightness { value: 70.0 }],
+            "a real brightness change must dispatch to the overlay's show"
+        );
+        // A duplicate value dispatches nothing.
+        let mut shown_again: Vec<osd::OsdKind> = Vec::new();
+        assert!(!store_brightness(
+            &mut brightness,
+            &mut osd,
+            70.0,
+            c.at(200),
+            &mut |kind| shown_again.push(kind),
+        ));
+        assert!(shown_again.is_empty());
     }
 }

@@ -907,6 +907,7 @@ dependencies = [
  "inotify",
  "libc",
  "resvg",
+ "rustix",
  "serde",
  "serde_json",
  "smithay-client-toolkit",
@@ -915,6 +916,7 @@ dependencies = [
  "toml_edit",
  "ureq",
  "wayland-client",
+ "wayland-protocols-wlr",
  "zbus",
  "zune-jpeg",
 ]

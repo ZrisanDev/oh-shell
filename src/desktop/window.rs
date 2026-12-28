@@ -1,0 +1,4412 @@
+//! F15 T4: the framed desktop's Wayland surfaces — one thin strip set per
+//! output, the redraw lifecycle, and the mapping the routing unit consumes.
+//!
+//! [`DesktopFrame`] adopts the shell's shell/compositor/shm handles (the
+//! same place that creates the bar, banner and OSD surfaces) and owns the
+//! per-output strip surfaces: the left rail, the top/right/bottom frame
+//! strips — each mapped only when its [`StripPlan`] buffer is non-empty
+//! (empty strips never create a surface). Placement, input regions,
+//! buffer sizing and the configure lifecycle are all restatements of the
+//! pure policies below; the painting itself stays in [`frame`](super::frame)
+//! ([`paint_strip`](super::frame::paint_strip)) and
+//! [`rail`](crate::render::rail) ([`paint_rail`](crate::render::rail::paint_rail))
+//! — this module only makes the pixels appear.
+//!
+//! Surface contract (S1-S2):
+//!
+//! - **Placement.** Every strip is one `Layer::Top` surface. The frame
+//!   strips anchor on all four edges with size `(0, 0)` — the layer-shell
+//!   fill idiom — and their [`Placement::margins`] carve out exactly
+//!   their [`StripPlan`] rectangle; the compositor therefore fills the
+//!   true usable area even when our screen assumption is stale, and
+//!   every configure reports the real per-axis size, which
+//!   [`adopt_configure_size`] folds back into the screen size (an
+//!   output that had not reported its mode at creation self-corrects on
+//!   the first configure; so do resolution changes). The rail instead
+//!   anchors LEFT+TOP+BOTTOM with an explicit width: wlroots accumulates
+//!   a zone only for a single-edge axis, so all-four anchoring would
+//!   silently void its reservation. Configure echoes are clamped to the
+//!   real output size (`wl_output`), so a stale or mismatched echo can
+//!   never ratchet the geometry.
+//! - **Exclusive zones without double offsets.** The rail reserves its
+//!   width once (`desktop.rail.width`); the frame strips reserve nothing
+//!   and are themselves immune to every other surface's exclusive zones
+//!   (zone −1). Their geometry is already exact — margins carry the rail
+//!   inset — so a compositor-side displacement would offset them a second
+//!   time (the rail's zone shares their anchored edges); −1 is what keeps
+//!   the frame pinned. The 6 px border strips overlap window edges by at
+//!   most the border thickness; the rail is the reservation that matters.
+//! - **Scale.** `set_buffer_scale` convention, like the bar/banner/OSD:
+//!   `set_size` and margins are LOGICAL surface units, buffers and
+//!   damage are device pixels. [`scaled_config`] and [`device_geometry`]
+//!   build the painting-space geometry (logical × scale), and
+//!   [`scale_plan`] lifts the logical plan into device pixels — one
+//!   scale application each, never two.
+//! - **Input regions.** [`surface_local_inputs`] converts a strip's
+//!   interactive rects from screen coordinates to surface-local logical
+//!   coordinates (buffer origin subtracted), so the transparent shadow
+//!   and corner margins never intercept the pointer. Fail-closed, like
+//!   the OSD's empty region: a strip whose region cannot be created is
+//!   never mapped.
+//! - **No full-screen idle allocation.** Each strip's pool starts at its
+//!   idle buffer bytes ([`strip_pool_bytes`], double-buffered); the
+//!   preset's four strips stay under a tenth of one full-screen canvas.
+//!   Drawers grow their own edge's pool on demand, and a closed drawer
+//!   swaps it back down (T10: the pool rides the CURRENT plan, never
+//!   the historical maximum).
+//! - **Redraw lifecycle.** [`StripLifecycle`] is the per-strip ack gate:
+//!   a strip draws only once its configure has landed (sctk acks before
+//!   delivering, the bar's convention), every configure and every
+//!   [`DesktopFrame::mark_dirty`] schedules one redraw, and the shell's
+//!   ordinary `dirty_all` → `draw` sweep drives it with the real
+//!   [`BarModel`](crate::render::BarModel). Drawers re-plan per draw:
+//!   the sizes ride the measured boxes (T5's bridge, real panels since
+//!   T7), starting from the reference preset until the first draw
+//!   measures.
+//!
+//! The horizontal bar path is untouched: the shell creates
+//! [`DesktopFrame`]s instead of bars only when `desktop.enabled` is true.
+
+use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState};
+use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
+use crate::desktop::DesktopConfig;
+use crate::render::controls::{self, ControlTarget, ControlsLayout, Panel, PanelHole, SliderKind};
+use crate::render::dashboard::{self, DashLayout, DashTab, DashTarget};
+use crate::render::launcher::{self, LauncherEntry, LauncherItem, LauncherLayout, LauncherTarget};
+use crate::render::rail::{self, RailItem, RailLayout};
+use crate::render::{BarConfig, BarModel, Rect, TextEngine};
+use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
+use smithay_client_toolkit::shell::wlr_layer::{
+    KeyboardInteractivity, Layer, LayerShell, LayerSurface, LayerSurfaceData,
+};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::Shm;
+use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
+use wayland_client::protocol::wl_output::Transform;
+use wayland_client::{Dispatch, Proxy, QueueHandle};
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
+
+// ---------------------------------------------------------------------------
+// Pure policies
+// ---------------------------------------------------------------------------
+
+/// Shm slots per strip pool (double-buffered, like the OSD's pool).
+pub const POOL_SLOTS: usize = 2;
+/// Layer-shell namespace of every desktop strip surface.
+pub const NAMESPACE: &str = "oh-shell-desktop";
+/// Screen edges in canonical order ([`FramePlan`] field order).
+pub const EDGES: [Edge; 4] = [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom];
+
+// ---------------------------------------------------------------------------
+// Drawer sizes measured from content (F15 T5 S3, real panels since F15 T7)
+// ---------------------------------------------------------------------------
+
+/// The launcher drawer's measured height: its four in-view rows with the
+/// border band (reference `launcher::height` at the pinned content). T8
+/// feeds live rows; the measured viewport rules until then.
+pub const LAUNCHER_HEIGHT: f32 = 325.0;
+
+/// Measures the drawer boxes from the model they will draw — the
+/// reference measures its panels at runtime. T7's real panels replaced
+/// the proxies: the notification corner's height measures its center
+/// model (the rows that fit the viewport, the open header when a center
+/// shows, nothing at all when no center does — a closed corner has no
+/// drawer), and the controls drawer's height measures its level rows
+/// (the mic row hides without a source). The launcher and dashboard
+/// contents stay the pinned constants (four in-view rows; the pinned
+/// Dashboard tab's 800×446 box for every tab — the reference reshapes
+/// per tab, Media 800×392 and Performance 800×360, a divergence
+/// documented at `render::dashboard` until a `DrawerSizes` change
+/// lands). Pure arithmetic: no clocks, channels or surfaces.
+pub fn measured_sizes(model: &BarModel) -> DrawerSizes {
+    DrawerSizes {
+        dashboard: drawer::DASHBOARD_SIZE,
+        launcher_height: LAUNCHER_HEIGHT,
+        notes_height: controls::notes_panel_height(
+            model.notif_center.as_ref().map_or(0, |center| center.rows.len()),
+            model.notif_center.is_some(),
+        ),
+        controls_height: controls::controls_panel_height(model),
+    }
+}
+
+/// One strip's layer-surface placement request: the anchor/margins/size
+/// triple sent with `set_*` before the first commit. `size` is logical;
+/// `0` marks a fill axis (anchored on both ends). Margins follow SCTK's
+/// `set_margin` order — `(top, right, bottom, left)` — in logical px.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub anchor: smithay_client_toolkit::shell::wlr_layer::Anchor,
+    pub margins: (i32, i32, i32, i32),
+    pub size: (u32, u32),
+    pub exclusive_zone: i32,
+}
+
+/// The placement for a strip whose [`StripPlan::buffer`] is `rect` on a
+/// `screen` (logical px). The rail (`exclusive_zone >= 0`) anchors
+/// LEFT+TOP+BOTTOM with an explicit width — wlroots accumulates a zone
+/// only for a single-edge axis, so all-four anchoring would void the
+/// reservation. Strips (zone −1) anchor all four edges and fill exactly
+/// the rect via margins against the FULL screen area, immune to every
+/// other surface's reservation (no double offsets).
+pub fn placement(rect: PixelRect, screen: (u32, u32), exclusive_zone: i32) -> Placement {
+    let right = (screen.0 as i32 - rect.x - rect.width as i32).max(0);
+    let bottom = (screen.1 as i32 - rect.y - rect.height as i32).max(0);
+    // SCTK/protocol margin order: (top, right, bottom, left).
+    let margins = (rect.y, right, bottom, rect.x);
+    let (anchor, size) = if exclusive_zone >= 0 {
+        // The rail: wlroots accumulates an exclusive zone only for an axis
+        // anchored to a single edge, so anchor LEFT + TOP + BOTTOM with an
+        // explicit width; margins 0 keep the reserve exactly the zone.
+        use smithay_client_toolkit::shell::wlr_layer::Anchor;
+        (Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, (rect.width, 0))
+    } else {
+        // The frame strips: fill between margins against the FULL screen
+        // area (zone −1 ignores other surfaces' reservations — no double
+        // offsets, and immune to displacement).
+        (smithay_client_toolkit::shell::wlr_layer::Anchor::all(), (0, 0))
+    };
+    Placement { anchor, margins, size, exclusive_zone }
+}
+
+/// Exclusive zones per edge (in [`EDGES`] order) from the frame's
+/// reservations: the rail reserves its width; every other strip reserves
+/// nothing (−1) and is never displaced (no double offsets).
+pub fn exclusive_zones(reservations: [(Edge, u32); 4]) -> [i32; 4] {
+    let mut zones = [-1i32; 4];
+    for (index, (edge, width)) in reservations.into_iter().enumerate() {
+        if edge == Edge::Left {
+            zones[index] = width as i32;
+        }
+    }
+    zones
+}
+
+/// A strip's interactive rects in surface-local logical coordinates: the
+/// plan's screen-space input rects with the buffer origin subtracted.
+pub fn surface_local_inputs(strip: &StripPlan) -> Vec<(i32, i32, i32, i32)> {
+    strip
+        .input
+        .iter()
+        .map(|rect| {
+            (
+                rect.x - strip.buffer.x,
+                rect.y - strip.buffer.y,
+                rect.width as i32,
+                rect.height as i32,
+            )
+        })
+        .collect()
+}
+
+/// The desktop knobs that size pixels, scaled for the painting space
+/// (`scale` = buffer scale): rail width and every frame thickness/radius
+/// in device px. Layout knobs (groups, fonts, motion) are untouched.
+pub fn scaled_config(config: &DesktopConfig, scale: u32) -> DesktopConfig {
+    let mut scaled = config.clone();
+    scaled.rail.width = scaled.rail.width.saturating_mul(scale);
+    scaled.frame.border = scaled.frame.border.saturating_mul(scale);
+    scaled.frame.screen_radius = scaled.frame.screen_radius.saturating_mul(scale);
+    scaled.frame.drawer_radius = scaled.frame.drawer_radius.saturating_mul(scale);
+    scaled
+}
+
+/// The painting-space geometry for `screen` (logical) at `scale`:
+/// [`FrameGeometry::from_config`] over [`scaled_config`] and device
+/// screen extents. `None` keeps the desktop off (degenerate screen or
+/// disabled profile), exactly like the logical geometry.
+pub fn device_geometry(
+    config: &DesktopConfig,
+    screen: (u32, u32),
+    scale: u32,
+) -> Option<FrameGeometry> {
+    FrameGeometry::from_config(
+        &scaled_config(config, scale),
+        screen.0.saturating_mul(scale),
+        screen.1.saturating_mul(scale),
+    )
+}
+
+/// One rect lifted into device pixels (painting space).
+pub fn scale_rect(rect: PixelRect, scale: u32) -> PixelRect {
+    PixelRect {
+        x: rect.x.saturating_mul(scale as i32),
+        y: rect.y.saturating_mul(scale as i32),
+        width: rect.width.saturating_mul(scale),
+        height: rect.height.saturating_mul(scale),
+    }
+}
+
+/// One drawer span lifted into device pixels (edge geometry for the
+/// painting-space [`FrameGeometry`]).
+pub fn scale_span(span: frame::Span, scale: u32) -> frame::Span {
+    let scale = scale.max(1) as f32;
+    frame::Span {
+        from: span.from * scale,
+        to: span.to * scale,
+        depth: span.depth * scale,
+        radius: span.radius * scale,
+    }
+}
+
+/// The notification corner as an edge span pinned to the screen's
+/// top-right (radius 0: the profile's drawer-radius fallback); a closed
+/// box snaps to [`frame::Span::CLOSED`].
+fn corner_span(width: f32, corner: (f32, f32)) -> frame::Span {
+    if corner.0 > 0.0 && corner.1 > 0.0 {
+        frame::Span { from: width - corner.0, to: width, depth: corner.1, radius: 0.0 }
+    } else {
+        frame::Span::CLOSED
+    }
+}
+
+/// Applies measured drawer spans (T5) to both painting geometries: the
+/// logical spans verbatim, the device spans lifted once by `scale` —
+/// never scaled twice. Pure, so the idle and reload paths stay testable.
+pub fn apply_drawer_spans(
+    logical: &mut FrameGeometry,
+    device: &mut FrameGeometry,
+    spans: &DrawerSpans,
+    scale: u32,
+) {
+    logical.top = spans.top;
+    logical.right = spans.right;
+    logical.bottom = spans.bottom;
+    logical.left = spans.left;
+    logical.corner = corner_span(logical.width, spans.corner);
+    device.top = scale_span(spans.top, scale);
+    device.right = scale_span(spans.right, scale);
+    device.bottom = scale_span(spans.bottom, scale);
+    device.left = scale_span(spans.left, scale);
+    device.corner = corner_span(device.width, (spans.corner.0 * scale.max(1) as f32, spans.corner.1 * scale.max(1) as f32));
+}
+
+/// The whole plan lifted into device pixels: buffers for
+/// [`super::frame::paint_strip`], inputs scaled along so the device plan
+/// is the logical picture at `scale` — one scale application, never two.
+pub fn scale_plan(plan: &FramePlan, scale: u32) -> FramePlan {
+    let lift = |strip: &StripPlan| StripPlan {
+        edge: strip.edge,
+        buffer: scale_rect(strip.buffer, scale),
+        input: strip.input.iter().map(|rect| scale_rect(*rect, scale)).collect(),
+    };
+    FramePlan {
+        left: lift(&plan.left),
+        top: lift(&plan.top),
+        right: lift(&plan.right),
+        bottom: lift(&plan.bottom),
+    }
+}
+
+/// Double-buffered pool bytes for a strip buffer (device px).
+pub fn strip_pool_bytes(rect: PixelRect) -> usize {
+    rect.width as usize * rect.height as usize * 4 * POOL_SLOTS
+}
+
+/// The edges whose planned buffers are non-empty — the only edges that
+/// get a surface ([`DesktopFrame`] maps nothing else).
+pub fn wanted_strips(plan: &FramePlan) -> Vec<Edge> {
+    EDGES
+        .iter()
+        .copied()
+        .filter(|edge| {
+            let buffer = plan_edge(plan, *edge).buffer;
+            buffer.width > 0 && buffer.height > 0
+        })
+        .collect()
+}
+
+/// The strip plan for `edge`.
+pub fn plan_edge(plan: &FramePlan, edge: Edge) -> &StripPlan {
+    match edge {
+        Edge::Left => &plan.left,
+        Edge::Top => &plan.top,
+        Edge::Right => &plan.right,
+        Edge::Bottom => &plan.bottom,
+    }
+}
+
+/// Folds a strip's configure echo back into the screen size when a FILL
+/// axis reports different extents: echo plus that axis's margins is the
+/// screen extent. Guards that keep a stale or mismatched configure from
+/// ratcheting the geometry (the F15 reproduction committed width=17954
+/// on a 1280×800 output): only fill axes are read (the rail's explicit
+/// width echo is a client-chosen size, never ours to read), the
+/// candidate is clamped to `max` — the real output's logical size, from
+/// `wl_output` — and a `None` bound adopts nothing. Zero echo
+/// dimensions report nothing for their axis. `None` when unchanged.
+pub fn adopt_configure_size(
+    screen: (u32, u32),
+    fill: (bool, bool),
+    margins: (i32, i32, i32, i32),
+    new_size: (u32, u32),
+    max: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    let Some((max_w, max_h)) = max else {
+        return None; // no real output size known: never adopt
+    };
+    // (top, right, bottom, left): width insets are right + left, height
+    // insets are top + bottom; each candidate clamps to the real output.
+    let width = (fill.0 && new_size.0 > 0)
+        .then(|| (new_size.0 + margins.1.max(0) as u32 + margins.3.max(0) as u32).min(max_w));
+    let height = (fill.1 && new_size.1 > 0)
+        .then(|| (new_size.1 + margins.0.max(0) as u32 + margins.2.max(0) as u32).min(max_h));
+    let width = width.unwrap_or(screen.0);
+    let height = height.unwrap_or(screen.1);
+    if (width, height) == screen {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Which output event a desktop frame is handling (both orders occur in
+/// practice: `update_output` can deliver the true size before the frame's
+/// surfaces ever enter the output — the inverse-order reproduction).
+pub enum FrameEvent {
+    /// A strip surface entered the output: identity becomes known now.
+    Enter,
+    /// The output re-reported its state (mode/scale batch).
+    OutputUpdate,
+}
+
+/// What a desktop-frame output event needs from the shell: record the
+/// identity (`adopt`) and/or re-plan to a screen (`reload`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameEventPlan {
+    pub adopt: bool,
+    pub reload: Option<(u32, u32)>,
+}
+
+/// The event-order-agnostic decision shared verbatim by the live
+/// `surface_enter` and `update_output` handlers:
+///
+/// - `Enter` always adopts (identity is what the enter delivers) and
+///   reconciles in the same breath — the mode may already be known
+///   (`update_output` ran first, or the global predates the surfaces),
+///   so the guessed fallback cannot outlive the association even if no
+///   later output event ever arrives. The adopt marks the frame dirty:
+///   its per-output model may differ.
+/// - `OutputUpdate` can only reload an already-associated frame (its
+///   output proxy matches); a nameless frame's surfaces may enter any
+///   output, so its identity — and its size — wait for `Enter`. It never
+///   adopts: identity is `Enter`'s alone.
+///
+/// Unchanged or unknown reports reload nothing, so repeated batches and
+/// the reload's own configure echoes cannot loop.
+pub fn frame_event_plan(
+    event: FrameEvent,
+    associated: bool,
+    current: (u32, u32),
+    reported: Option<(u32, u32)>,
+) -> FrameEventPlan {
+    match event {
+        FrameEvent::Enter => FrameEventPlan { adopt: true, reload: reconciled_screen(current, reported) },
+        FrameEvent::OutputUpdate => FrameEventPlan {
+            adopt: false,
+            reload: if associated { reconciled_screen(current, reported) } else { None },
+        },
+    }
+}
+
+/// The screen a frame should re-plan to after the output reports its
+/// logical size — possibly late: the mode can land after creation, when
+/// the shell had to guess (the 1920×1080 fallback), and configure
+/// adoption is disabled without a known bound. `Some(size)` only when
+/// the report is known AND differs (clamped to ≥1); `None` keeps the
+/// current plan — `update_output` fires on every output event batch, so
+/// an unchanged report must never churn (no reload loop).
+pub fn reconciled_screen(current: (u32, u32), reported: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let size = (reported?.0.max(1), reported?.1.max(1));
+    (size != current).then_some(size)
+}
+
+/// The most reliable logical screen size for an output: the reported
+/// logical size when the compositor provides one (zxdg_output — often
+/// absent), else the current `wl_output` mode (device pixels) divided by
+/// the scale with rotated transforms swapping the axes (R3-1). `None`
+/// when neither is known.
+pub fn resolved_screen(
+    logical_size: Option<(i32, i32)>,
+    current_mode: Option<(i32, i32)>,
+    scale_factor: i32,
+    transform: Transform,
+) -> Option<(u32, u32)> {
+    if let Some((w, h)) = logical_size {
+        return Some((w.max(1) as u32, h.max(1) as u32));
+    }
+    // R3-1: no logical size (zxdg_output absent) — the current mode is
+    // device pixels: divide by the scale, swap for rotated transforms.
+    let (w, h) = current_mode?;
+    let scale = scale_factor.max(1) as u32;
+    let (lw, lh) = ((w.max(0) as u32 / scale).max(1), (h.max(0) as u32 / scale).max(1));
+    let swapped = matches!(
+        transform,
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+    );
+    Some(if swapped { (lh, lw) } else { (lw, lh) })
+}
+
+/// What a transactional pool growth did (R4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowthOutcome {
+    /// The current pool already satisfies the requirement: untouched.
+    NoGrowth,
+    /// A fresh pool was constructed and committed (swapped in).
+    Grew,
+    /// Construction failed: nothing was committed; the old pool stays
+    /// untouched and the caller must park the strip.
+    Failed,
+}
+
+/// What a strip's pool must do to satisfy the CURRENT plan (T10
+/// buffers-under-demand). The pool rides the plan instead of the
+/// historical maximum: a drawer's open plan grows it, the idle plan
+/// shrinks it back, and an already-right-sized pool swaps nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolResize {
+    /// The pool already matches the plan: nothing to swap, no park.
+    SameSize,
+    /// The plan needs more bytes: a transactional growth; a failed
+    /// construction parks the strip as today (R4).
+    Grow { bytes: usize },
+    /// The plan needs fewer bytes (a drawer closed): a transactional
+    /// shrink back to exactly the plan's size; a failed construction
+    /// keeps the oversized pool — it still satisfies the plan, so the
+    /// strip never parks for a shrink.
+    Shrink { bytes: usize },
+}
+
+/// Transactional pool growth (R4): sctk's `resize` records the new
+/// length before its fallible resize (raw.rs), so a failed in-place
+/// growth would leave a poisoned pool trusting unaddressed bytes —
+/// subsequent replans would draw into stale memory. Instead, a fresh
+/// pool is constructed at `required` and handed to `commit` ONLY on
+/// success; on failure the old pool stays untouched and the caller
+/// parks the strip until the next growth attempt succeeds (a no-growth
+/// replan keeps the latch — it cannot guarantee a safe pool).
+pub fn transactional_growth<P, E>(
+    current_len: usize,
+    required: usize,
+    construct: impl FnOnce(usize) -> Result<P, E>,
+    mut commit: impl FnMut(P),
+) -> GrowthOutcome {
+    if current_len >= required {
+        return GrowthOutcome::NoGrowth;
+    }
+    match construct(required) {
+        Ok(pool) => {
+            commit(pool);
+            GrowthOutcome::Grew
+        }
+        Err(_) => GrowthOutcome::Failed,
+    }
+}
+
+/// The pool resize one replan demands for one strip. Pure so tests pin
+/// the byte deltas across a drawer cycle without Wayland.
+pub fn pool_resize(current_len: usize, required: usize) -> PoolResize {
+    if current_len < required {
+        PoolResize::Grow { bytes: required }
+    } else if current_len > required {
+        PoolResize::Shrink { bytes: required }
+    } else {
+        PoolResize::SameSize
+    }
+}
+
+/// The shrink counterpart of [`transactional_growth`] (T10): a fresh
+/// pool at the plan's size is constructed and handed to `commit` ONLY
+/// on success; a failure commits nothing and the caller keeps the
+/// current oversized pool — it still satisfies the plan, so a shrink
+/// never parks (that remains a growth failure's outcome, as today).
+pub fn transactional_shrink<P, E>(
+    required_bytes: usize,
+    construct: impl FnOnce(usize) -> Result<P, E>,
+    mut commit: impl FnMut(P),
+) -> Result<(), E> {
+    construct(required_bytes).map(|pool| {
+        commit(pool);
+    })
+}
+
+/// The pure re-plan core shared by creation and reload: geometries,
+/// plans and zones for (config, screen, scale) — `None` when the profile
+/// is disabled (the caller unmaps everything).
+pub fn replan(
+    config: &DesktopConfig,
+    screen: (u32, u32),
+    scale: u32,
+) -> Option<(FrameGeometry, FrameGeometry, FramePlan, FramePlan, [i32; 4])> {
+    let scale = scale.max(1);
+    let logical = FrameGeometry::from_config(config, screen.0, screen.1)?;
+    let device = device_geometry(config, screen, scale)?;
+    let plan = logical.plan();
+    let device_plan = scale_plan(&plan, scale);
+    let zones = exclusive_zones(logical.reservations());
+    Some((logical, device, plan, device_plan, zones))
+}
+
+/// The rail's PUBLISHED hit-test layout after one rail-hits event. Only
+/// a committed left draw publishes — and exactly what that commit
+/// painted, so the pixels and the input region certainly agree.
+/// Failures and unmaps invalidate (fail-closed); everything else holds
+/// (no new evidence, no churn — and one strip's failure never blinds
+/// the others).
+pub fn rail_hits_after(event: RailHitsEvent, published: Option<RailLayout>) -> Option<RailLayout> {
+    match event {
+        RailHitsEvent::Committed(layout) => Some(layout),
+        RailHitsEvent::DrawFailed | RailHitsEvent::Unmapped => None,
+        RailHitsEvent::Other => published,
+    }
+}
+
+/// A strip failure only concerns the published rail hits on the rail's
+/// own edge; another edge's failure is unrelated evidence.
+fn rail_event_for(edge: Edge, event: RailHitsEvent) -> RailHitsEvent {
+    if edge == Edge::Left {
+        event
+    } else {
+        RailHitsEvent::Other
+    }
+}
+
+/// Whether one reload's pool-growth failure is evidence against the
+/// published rail hits: only a failure that parked the rail's own edge
+/// (the left strip) is; another edge's park is unrelated evidence.
+fn park_blinds_rail(edge: Edge) -> bool {
+    edge == Edge::Left
+}
+
+/// F15 T6: the dashboard slot a top-strip press resolves to. `Target`
+/// is a routable hit off the published page layout; `Slider` is the
+/// media page's seek slider (no command exists for it yet — the seek
+/// slice wires the value).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DashSlot {
+    Target(DashTarget),
+    Slider,
+}
+
+/// F15 T6/T7: one page's PUBLISHED hit-test layout after one strip draw
+/// — the rail's fail-closed rule applied to every page (the dashboard,
+/// the controls and session pages, the notification corner): a committed
+/// draw publishes exactly what it painted (a commit with no page
+/// publishes nothing: a closed drawer has no routable page), a failed
+/// draw invalidates (the input region may already carry the new plan
+/// while the pixels do not), and a skipped draw holds (a strip that did
+/// not attempt a redraw still shows its last committed pixels). The
+/// rule is one rule, so one generic function carries it for every
+/// page's layout type. Pure so tests pin it without Wayland.
+fn page_hits_after<T>(
+    outcome: StripDrawOutcome,
+    painted: Option<T>,
+    published: Option<T>,
+) -> Option<T> {
+    match outcome {
+        StripDrawOutcome::Committed => painted,
+        StripDrawOutcome::Failed => None,
+        StripDrawOutcome::Skipped => published,
+    }
+}
+
+/// F15 T6: translates the output-space drawer hole into the top strip's
+/// pixmap-local coordinates (the pixmap's origin rides the strip
+/// buffer's left edge; its y origin is the screen's top row, so the
+/// depth rides verbatim). Pure so tests pin the coordinate contract the
+/// page and its published hits share.
+fn dashboard_hole_strip_local(hole: dashboard::DashHole, strip_x: f32) -> dashboard::DashHole {
+    dashboard::DashHole { from: hole.from - strip_x, to: hole.to - strip_x, depth: hole.depth }
+}
+
+/// The clock tick's damage rects (T10): the painted clock item boxes,
+/// inflated by a slack margin (text antialiasing), lifted to device px
+/// with outward rounding and clamped to the strip buffer — a too-large
+/// damage is safe, a too-small one risks stale pixels. `None` — no
+/// layout, no clock item, or a clock entirely outside the buffer —
+/// means "no confident box": the caller falls back to full-strip
+/// damage (over-damage, never stale pixels). The rail's items are
+/// rail-local logical px and the left strip's buffer origin is the
+/// screen's top-left, so the lift is a plain multiply. Pure so tests
+/// pin the numbers without Wayland.
+fn clock_damage_rects(
+    layout: Option<&RailLayout>,
+    scale: u32,
+    buffer: PixelRect,
+) -> Option<Vec<(i32, i32, i32, i32)>> {
+    const CLOCK_DAMAGE_MARGIN: f32 = 12.0;
+    let layout = layout?;
+    let scale = scale.max(1) as f32;
+    let mut rects = Vec::new();
+    for item in &layout.items {
+        if !matches!(item.target, rail::RailTarget::Clock) {
+            continue;
+        }
+        let (x, y, w, h) = item.rect;
+        let x0 = (((x - CLOCK_DAMAGE_MARGIN) * scale).floor() as i32).max(buffer.x);
+        let y0 = (((y - CLOCK_DAMAGE_MARGIN) * scale).floor() as i32).max(buffer.y);
+        let x1 = (((x + w + CLOCK_DAMAGE_MARGIN) * scale).ceil() as i32)
+            .min(buffer.x + buffer.width as i32);
+        let y1 = (((y + h + CLOCK_DAMAGE_MARGIN) * scale).ceil() as i32)
+            .min(buffer.y + buffer.height as i32);
+        let (width, height) = (x1 - x0, y1 - y0);
+        if width > 0 && height > 0 {
+            rects.push((x0, y0, width, height));
+        }
+    }
+    (!rects.is_empty()).then_some(rects)
+}
+
+/// F15 T7: the notification corner's strip-local hole for one showing
+/// corner `(width, depth)` on a screen `width` and the top strip's
+/// buffer x — the dashboard hole's exact convention (the strip's y
+/// origin is the screen's top row, so the depth rides verbatim). Pure.
+fn notes_hole_strip_local(corner: (f32, f32), strip_x: f32, screen_width: f32) -> PanelHole {
+    PanelHole {
+        from: screen_width - corner.0 - strip_x,
+        to: screen_width - strip_x,
+        depth: corner.1,
+    }
+}
+
+/// F15 T7: the controls-page slot a strip press resolves to. `Item` is a
+/// routable hit off the published page layout (a mute icon, the DND
+/// switch, Clear all, a note card, a session button); `Slider` is a
+/// level row press with the groove fraction resolved from the published
+/// groove (volume, mic, brightness).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanelSlot {
+    Item(ControlTarget),
+    Slider(SliderKind, f64),
+}
+
+/// F15 T8: the launcher slot a bottom-strip press resolves to. `App` is
+/// an entry row off the published page layout, keyed by the catalog id
+/// the drawn row rendered; `SearchField` is the pill — the wiring opens
+/// the oh-launcher overlay there (the keyboard's owner), never a new
+/// input surface here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherSlot {
+    App(String),
+    SearchField,
+}
+
+/// The slot under a point in one PUBLISHED launcher layout — pure so the
+/// frame method and the offline rehearsals share it. Rows first, then
+/// the field (the empty state draws no rows and answers nothing there,
+/// the reference's own rule).
+fn launcher_slot_in(layout: &LauncherLayout, x: f32, y: f32) -> Option<LauncherSlot> {
+    if let Some(item) = layout.hit_at(x, y) {
+        if let LauncherTarget::App(key) = &item.target {
+            return Some(LauncherSlot::App(key.clone()));
+        }
+    }
+    layout.field_hit_at(x, y).then_some(LauncherSlot::SearchField)
+}
+
+/// The slot under a point in one PUBLISHED page layout — pure so the
+/// frame method and the offline rehearsals share it. Items first (the
+/// mute icon rides inside its row's slider band), then the row slider.
+fn panel_slot_in(layout: &ControlsLayout, x: f32, y: f32) -> Option<PanelSlot> {
+    if let Some(item) = layout.hit_at(x, y) {
+        return Some(PanelSlot::Item(item.target.clone()));
+    }
+    let slider = layout.slider_at(x, y)?;
+    Some(PanelSlot::Slider(
+        slider.kind,
+        layout.slider_value_at(slider.kind, x)?,
+    ))
+}
+
+/// F15 T7: the controls page's strip-local placement for one shown left
+/// span on a `rail`-wide rail: the page origin sits at the box's fixed
+/// edge (the rail), y at the span's start; the shown box is the eased
+/// wall minus the rail band. Pure so tests pin the placement contract
+/// the page's pixels and its published hits share.
+fn controls_page_placement(span: frame::Span, rail: f32) -> ((f32, f32), (f32, f32)) {
+    ((rail, span.from), ((span.depth - rail).max(0.0), span.to - span.from))
+}
+
+/// F15 T7: the session page's strip-local placement for one shown right
+/// span on a screen `width`, the strip's buffer origin already lifted
+/// into device px: the page origin rides the box's moving inner wall
+/// (the page's content rides the edge, the corner page's own
+/// convention), y at the span's start. Pure.
+fn session_page_placement(
+    span: frame::Span,
+    strip_origin: (i32, i32),
+    screen_width: f32,
+    scale: u32,
+) -> ((f32, f32), (f32, f32)) {
+    let s = scale.max(1) as f32;
+    let wall = screen_width - span.depth;
+    (
+        (
+            wall - strip_origin.0 as f32 / s,
+            span.from - strip_origin.1 as f32 / s,
+        ),
+        (span.depth.max(0.0), span.to - span.from),
+    )
+}
+
+/// F15 T8: the launcher page's strip-local placement for one shown bottom
+/// span on a screen `height`, the strip's buffer origin already in device
+/// px: the page origin rides the box's moving top wall (the page's content
+/// rides the rising box — the session page's own convention), x at the
+/// span's start. Pure so tests pin the placement contract the page's
+/// pixels and its published hits share.
+fn launcher_page_placement(
+    span: frame::Span,
+    strip_origin: (i32, i32),
+    screen_height: f32,
+    scale: u32,
+) -> ((f32, f32), (f32, f32)) {
+    let s = scale.max(1) as f32;
+    (
+        (
+            span.from - strip_origin.0 as f32 / s,
+            screen_height - span.depth - strip_origin.1 as f32 / s,
+        ),
+        ((span.to - span.from).max(0.0), span.depth.max(0.0)),
+    )
+}
+
+/// F15 T8: the rounded shown-box path for the BOTTOM drawer's clip mask —
+/// [`shown_box_path`] mirrored: rounded along the box's TOP wall (the
+/// launcher's own radius), square at the screen's bottom edge, local to
+/// this module like every other painting helper.
+fn shown_box_path_top_rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = r.max(0.0).min(w * 0.5).min(h * 0.5);
+    const K: f32 = 0.552_284_75;
+    let mut pb = tiny_skia::PathBuilder::new();
+    if r <= 0.01 {
+        let rect = tiny_skia::Rect::from_xywh(x, y, w, h)?;
+        pb.push_rect(rect);
+        return pb.finish();
+    }
+    let k = r * (1.0 - K);
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - k, y, x + w, y + k, x + w, y + r);
+    pb.line_to(x + w, y + h);
+    pb.line_to(x, y + h);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + k, x + k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+/// F15 T8: translates a page-local painted launcher layout (the scratch's
+/// origin) into strip-local coordinates. Pure.
+fn translate_launcher_layout(layout: &LauncherLayout, origin: (f32, f32)) -> LauncherLayout {
+    let off = |r: Rect| (r.0 + origin.0, r.1 + origin.1, r.2, r.3);
+    LauncherLayout {
+        hole: off(layout.hole),
+        items: layout
+            .items
+            .iter()
+            .map(|item| LauncherItem { rect: off(item.rect), target: item.target.clone() })
+            .collect(),
+        field: off(layout.field),
+    }
+}
+
+fn paint_launcher_page(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    entries: &[LauncherEntry],
+    config: &BarConfig,
+    origin: (f32, f32),
+    shown: (f32, f32),
+    radius: f32,
+    scale: f32,
+) -> Option<LauncherLayout> {
+    if shown.0 <= 0.0 || shown.1 <= 0.0 {
+        return None;
+    }
+    let (page_w, page_h) = (launcher::WIDTH, launcher::measured_height(entries));
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return None;
+    }
+    let mut page = tiny_skia::Pixmap::new(
+        (page_w * scale).ceil() as u32,
+        (page_h * scale).ceil() as u32,
+    )?;
+    let layout = launcher::paint_launcher(&mut page, engine, entries, config, scale);
+    // The shown-box mask: rounded at the box's top wall, square at the
+    // screen edge, at the page's strip-local origin.
+    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+    let path = shown_box_path_top_rounded(
+        origin.0 * scale,
+        origin.1 * scale,
+        shown.0 * scale,
+        shown.1 * scale,
+        radius * scale,
+    )?;
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+    pixmap.draw_pixmap(
+        (origin.0 * scale).round() as i32,
+        (origin.1 * scale).round() as i32,
+        page.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        Some(&mask),
+    );
+    Some(translate_launcher_layout(&layout, origin))
+}
+
+/// F15 T7: paints one edge page (the controls beside the bar, the
+/// session on the right edge) into a strip pixmap. paint_controls clips
+/// pages from their top row, and these boxes ride
+/// mid-edge, so the full page lands on a scratch at its measured box
+/// first; the scratch then composites onto the strip masked to the
+/// eased shown box — the same rounded clip the direct pages (the
+/// dashboard, the corner) draw through. Returns the page's strip-local
+/// hit layout (the scratch's page-local layout translated to the
+/// origin), `None` with nothing shown or any allocation failed —
+/// fail-closed: the caller publishes only what this returns.
+fn paint_edge_page(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    model: &BarModel,
+    config: &BarConfig,
+    panel: Panel,
+    origin: (f32, f32),
+    shown: (f32, f32),
+    page_size: (f32, f32),
+    scale: f32,
+) -> Option<ControlsLayout> {
+    if shown.0 <= 0.0 || shown.1 <= 0.0 || page_size.0 <= 0.0 || page_size.1 <= 0.0 {
+        return None;
+    }
+    let mut page = tiny_skia::Pixmap::new(
+        (page_size.0 * scale).ceil() as u32,
+        (page_size.1 * scale).ceil() as u32,
+    )?;
+    let layout = controls::paint_controls(
+        &mut page,
+        engine,
+        model,
+        config,
+        panel,
+        PanelHole::full(page_size.0, page_size.1),
+        scale,
+    );
+    // The shown-box mask: the same rounded clip paint_controls would
+    // draw through, at the page's strip-local origin.
+    let radius = config.document.desktop.frame.drawer_radius as f32 * scale;
+    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+    let path = shown_box_path(
+        origin.0 * scale,
+        origin.1 * scale,
+        shown.0 * scale,
+        shown.1 * scale,
+        radius,
+    )?;
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+    pixmap.draw_pixmap(
+        (origin.0 * scale).round() as i32,
+        (origin.1 * scale).round() as i32,
+        page.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        Some(&mask),
+    );
+    Some(translate_layout(&layout, origin))
+}
+
+/// F15 T7: the rounded shown-box path for an edge page's clip mask —
+/// the dashboard's `box_path` convention (r clamped into the box,
+/// straight walls at r 0), local to this module like every other
+/// painting helper.
+fn shown_box_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = r.max(0.0).min(w * 0.5).min(h * 0.5);
+    const K: f32 = 0.552_284_75;
+    let mut pb = tiny_skia::PathBuilder::new();
+    if r <= 0.01 {
+        let rect = tiny_skia::Rect::from_xywh(x, y, w, h)?;
+        pb.push_rect(rect);
+        return pb.finish();
+    }
+    let k = r * (1.0 - K);
+    pb.move_to(x, y);
+    pb.line_to(x + w, y);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - k, x + w - k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + k, y + h, x, y + h - k, x, y + h - r);
+    pb.close();
+    pb.finish()
+}
+
+/// F15 T7: translates a page-local painted layout (the scratch's
+/// origin) into strip-local coordinates. Pure.
+fn translate_layout(layout: &ControlsLayout, origin: (f32, f32)) -> ControlsLayout {
+    let off = |r: Rect| (r.0 + origin.0, r.1 + origin.1, r.2, r.3);
+    ControlsLayout {
+        hole: off(layout.hole),
+        items: layout
+            .items
+            .iter()
+            .map(|item| controls::ControlItem { rect: off(item.rect), target: item.target.clone() })
+            .collect(),
+        cards: layout
+            .cards
+            .iter()
+            .map(|card| controls::ControlCard { name: card.name, rect: off(card.rect) })
+            .collect(),
+        sliders: layout
+            .sliders
+            .iter()
+            .map(|slider| controls::ControlSlider {
+                groove: off(slider.groove),
+                band: off(slider.band),
+                kind: slider.kind,
+            })
+            .collect(),
+    }
+}
+
+/// The post-reload verdict for the left edge's PUBLISHED rail hits: do
+/// they still describe what a click hits? The layout came from the
+/// PREVIOUS commit, so it holds only while the left edge kept its
+/// surface, its input rects and its ability to redraw. A retired or
+/// recreated rail, moved rail input rects, or a strip parked by a
+/// failed pool growth blind the old layout (fail-closed): a parked
+/// strip's pixels froze while the shell's scale, the plan and the
+/// pending input region moved on, and identical input rects do not
+/// save them — only an unchanged, live, unparked strip holds.
+fn rail_hits_hold_after_reload(
+    strip_before: bool,
+    strip_after: bool,
+    inputs_before: &[(i32, i32, i32, i32)],
+    inputs_after: &[(i32, i32, i32, i32)],
+    parked: bool,
+) -> bool {
+    strip_before && strip_after && !parked && inputs_before == inputs_after
+}
+
+/// One strip draw's end state — the evidence the rail-hits policy acts
+/// on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripDrawOutcome {
+    /// Buffer attached and committed: pixels and input region agree.
+    Committed,
+    /// A draw step failed: the strip parked, its pixels are stale.
+    Failed,
+    /// Nothing was attempted (strip absent or not ready yet).
+    Skipped,
+}
+
+/// A strip event that can change the rail's published hit-test layout.
+#[derive(Clone, Debug)]
+pub enum RailHitsEvent {
+    /// A left-strip draw committed: publish exactly what was painted.
+    Committed(RailLayout),
+    /// A left-strip draw failed: invalidate. The input region may
+    /// already carry the new plan while the pixels do not, so a stale
+    /// layout must never route.
+    DrawFailed,
+    /// The rail strip unmapped — retired by a re-plan, hidden with the
+    /// profile, or the whole frame dropped: no live surface, no hits.
+    Unmapped,
+    /// Another edge drew, or the left strip skipped: no new evidence.
+    Other,
+}
+
+/// Per-strip redraw lifecycle: the ack gate plus the dirty flag.
+///
+/// Wayland order a strip cares about: the client commits (with or
+/// without a buffer), the compositor configures, sctk acks and delivers
+/// (the bar's convention), and only then may the next buffer attach.
+/// Global data changes (workspaces, tray) arrive between events and
+/// only mark the surface dirty; the shell's draw sweep consumes it. The
+/// clock tick arrives through the narrower [`mark_clock_only`](StripLifecycle::mark_clock_only)
+/// (T10): the rail's time string is the only pending evidence, so its
+/// draw may damage just the clock box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StripLifecycle {
+    configured: bool,
+    dirty: bool,
+    /// A buffer allocation or attach failed: the strip stays parked so
+    /// the dirty sweep cannot retry endlessly; only a re-plan revives it.
+    failed: bool,
+    /// The only pending redraw evidence is a clock refresh (the rail's
+    /// time string): the draw may damage just the clock box. Any
+    /// coarser mark clears it; the drawn commit consumes it.
+    clock_only: bool,
+}
+
+impl StripLifecycle {
+    /// Unmapped strip: nothing configured, nothing owed.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The strip was (re)committed and now awaits its configure.
+    pub fn on_request(&mut self) {
+        self.dirty = true;
+        self.clock_only = false;
+    }
+
+    /// The configure landed (sctk acked before delivering): a draw is
+    /// owed. Also covers a configure for a strip that had no outstanding
+    /// request (the compositor re-configured a mapped surface). A
+    /// configure usually rides a geometry change: the pending redraw
+    /// covers the strip, not just the clock.
+    pub fn on_configure(&mut self) {
+        self.configured = true;
+        self.clock_only = false;
+    }
+
+    /// A mapped strip owes a redraw (model/config change) — no new ack
+    /// is needed to attach the next same-size buffer.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.clock_only = false;
+    }
+
+    /// A clock refresh is the ONLY pending evidence: the rail's time
+    /// string changed, nothing else (T10). Narrower than
+    /// [`mark_dirty`](Self::mark_dirty) — the draw may damage just the
+    /// clock box. While a coarser mark is already pending it claims
+    /// nothing: that redraw stays full (never under-damage).
+    pub fn mark_clock_only(&mut self) {
+        if !self.dirty {
+            self.clock_only = true;
+        }
+        self.dirty = true;
+    }
+
+    /// Whether the pending redraw may damage only the clock box: a
+    /// clock-only mark is pending and nothing coarser since.
+    pub fn clock_only_draw(&self) -> bool {
+        self.dirty && self.clock_only
+    }
+
+    /// The strip's frame was attached and committed.
+    pub fn drawn(&mut self) {
+        self.dirty = false;
+        self.clock_only = false;
+    }
+
+    /// A buffer may attach now: the configure landed and a frame is owed.
+    pub fn ready(&self) -> bool {
+        self.configured && self.dirty && !self.failed
+    }
+
+    /// An allocation/attach failure parks the strip until a re-plan.
+    pub fn on_allocation_failure(&mut self) {
+        self.failed = true;
+        self.dirty = false;
+        self.clock_only = false;
+    }
+
+    /// A re-plan raised this strip's pool capacity (or recreated it):
+    /// clear the failure latch, one redraw.
+    pub fn reset_for_replan(&mut self) {
+        self.failed = false;
+        self.dirty = true;
+        self.clock_only = false;
+    }
+}
+
+/// T10: a clock refresh dirties ONLY the rail strip's lifecycle — the
+/// clock lives on the left edge and no other strip's pixels depend on a
+/// time string. Pure over the lifecycle array so tests pin the exact
+/// scope (the other strips stay byte-untouched) without Wayland.
+fn mark_clock_strip_lifecycles(lifecycle: &mut [StripLifecycle; 4]) {
+    for (index, edge) in EDGES.iter().enumerate() {
+        if *edge == Edge::Left {
+            lifecycle[index].mark_clock_only();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The live surface set (composed from the policies above; its Wayland
+// interactions follow the bar/banner/OSD conventions and are exercised on
+// a real seat, like the rest of the shell's surface code).
+// ---------------------------------------------------------------------------
+
+/// One mapped strip surface: the layer surface, its pool and its input
+/// region (kept alive — `Region` destroys the wl_region on drop, the way
+/// the OSD keeps its empty region settable).
+struct Strip {
+    edge: Edge,
+    layer: LayerSurface,
+    pool: SlotPool,
+    /// The interactive area, surface-local (recreated when the plan
+    /// changes). `None` never routes pointer events.
+    region: Option<Region>,
+    /// The placement request currently asserted on the surface.
+    placement: Placement,
+}
+
+/// The framed desktop of one output: the rail strip plus the three frame
+/// strips, their shared plan and the rail's hit-test layout. Created by
+/// the shell instead of a horizontal bar whenever `desktop.enabled` —
+/// the horizontal path is untouched otherwise.
+pub struct DesktopFrame {
+    output: Option<wl_output::WlOutput>,
+    output_name: Option<String>,
+    /// Logical screen size (last known; configure adoption corrects it).
+    screen: (u32, u32),
+    scale: u32,
+    /// Logical geometry: placement, zones and input rects.
+    logical: FrameGeometry,
+    plan: FramePlan,
+    /// Painting space: [`device_geometry`] + [`scale_plan`], exactly what
+    /// `paint_strip` and the strip pixmaps speak.
+    device: FrameGeometry,
+    device_plan: FramePlan,
+    /// One optional surface per [`EDGES`] slot; `None` = empty strip or
+    /// failed setup (that edge simply never maps).
+    strips: [Option<Strip>; 4],
+    lifecycle: [StripLifecycle; 4],
+    /// The rail's hit-test layout of the last drawn frame (rail-local
+    /// logical px, the surface origin being the screen's top-left) —
+    /// exposed for the routing unit via [`DesktopFrame::rail_layout`].
+    rail_layout: Option<RailLayout>,
+    /// This output's drawer state (T5): the model the next main.rs slice
+    /// drives with edge/hover/IPC events and animation ticks, applied to
+    /// the geometry by [`DesktopFrame::apply_drawers`].
+    drawers: DrawerState,
+    /// The measured drawer boxes the spans are computed from —
+    /// re-measured from the output's content on every
+    /// [`DesktopFrame::draw`] (T5 S3); the pinned boot box rules until
+    /// the first draw.
+    drawer_sizes: DrawerSizes,
+    /// The drawer hit the pointer last routed on this frame (T5) — the
+    /// routing memory the next enter/motion/leave decides against.
+    pointer_hit: Option<DrawerHit>,
+    /// F15 T6: the drawer's chosen tab, per output — the reference's
+    /// drawer component keeps its page alive across open/close.
+    dash_tab: DashTab,
+    /// F15 T6: the dashboard's PUBLISHED hit-test layout of the last
+    /// committed top-strip draw (strip-local logical px) — the rail's
+    /// fail-closed publish rule applied to the page.
+    dash_layout: Option<DashLayout>,
+    /// F15 T7: the three panels' PUBLISHED hit-test layouts of the last
+    /// committed draws of their own strips (strip-local logical px) —
+    /// the same fail-closed publish rule, one layout per strip: the
+    /// controls page on the left, the notification corner on the top,
+    /// the session page on the right.
+    controls_layout: Option<ControlsLayout>,
+    notes_layout: Option<ControlsLayout>,
+    session_layout: Option<ControlsLayout>,
+    /// F15 T8: the launcher page's entries — the F12 catalog's apps, fed
+    /// by the wiring once per process — and the PUBLISHED hit-test layout
+    /// of the last committed bottom-strip draw (strip-local logical px),
+    /// the same fail-closed publish rule as every page.
+    launcher_entries: Vec<LauncherEntry>,
+    launcher_layout: Option<LauncherLayout>,
+    /// Cloned handle so surfaces and input regions can be (re)built on
+    /// demand, like the shell keeps one for the tray menu popup.
+    compositor: CompositorState,
+}
+
+impl DesktopFrame {
+    /// Creates and requests the output's strip surfaces. Every non-empty
+    /// strip commits once without a buffer; the compositor answers with a
+    /// configure and [`DesktopFrame::configure`] draws from there. A
+    /// disabled or degenerate profile maps nothing (an inert frame).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new<D>(
+        compositor: &CompositorState,
+        layer_shell: &LayerShell,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+        output: Option<wl_output::WlOutput>,
+        output_name: Option<String>,
+        screen: (u32, u32),
+        scale: u32,
+        config: &BarConfig,
+    ) -> Self
+    where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let scale = scale.max(1);
+        let desktop = &config.document.desktop;
+        let geometries = match (
+            FrameGeometry::from_config(desktop, screen.0, screen.1),
+            device_geometry(desktop, screen, scale),
+        ) {
+            (Some(logical), Some(device)) => (logical, device),
+            // Disabled profile or degenerate screen: an inert frame.
+            _ => {
+                return Self {
+                    output,
+                    output_name,
+                    screen,
+                    scale,
+                    logical: inert_geometry(),
+                    plan: inert_plan(),
+                    device: inert_geometry(),
+                    device_plan: inert_plan(),
+                    strips: Default::default(),
+                    lifecycle: Default::default(),
+                    rail_layout: None,
+                    drawers: DrawerState::new(desktop.motion.clone()),
+                    // Boot at the pinned reference boxes; every draw
+                    // re-measures from the output's content.
+                    drawer_sizes: DrawerSizes::reference(),
+                    pointer_hit: None,
+                    dash_tab: DashTab::Dashboard,
+                    dash_layout: None,
+                    controls_layout: None,
+                    notes_layout: None,
+                    session_layout: None,
+                    launcher_entries: Vec::new(),
+                    launcher_layout: None,
+                    compositor: compositor.clone(),
+                };
+            }
+        };
+        let (logical, device) = geometries;
+        let plan = logical.plan();
+        let device_plan = scale_plan(&plan, scale);
+        let zones = exclusive_zones(logical.reservations());
+        let mut frame = Self {
+            output,
+            output_name,
+            screen,
+            scale,
+            logical,
+            plan,
+            device,
+            device_plan,
+            strips: Default::default(),
+            lifecycle: Default::default(),
+            rail_layout: None,
+            drawers: DrawerState::new(desktop.motion.clone()),
+            // Boot at the pinned reference boxes; every draw
+            // re-measures from the output's content.
+            drawer_sizes: DrawerSizes::reference(),
+            pointer_hit: None,
+            dash_tab: DashTab::Dashboard,
+            dash_layout: None,
+            controls_layout: None,
+            notes_layout: None,
+            session_layout: None,
+            launcher_entries: Vec::new(),
+            launcher_layout: None,
+            compositor: compositor.clone(),
+        };
+        for index in 0..EDGES.len() {
+            let edge = EDGES[index];
+            let strip_plan = plan_edge(&frame.plan, edge);
+            if strip_plan.buffer.width == 0 || strip_plan.buffer.height == 0 {
+                continue; // empty strip: no surface at all
+            }
+            let strip_placement = placement(strip_plan.buffer, frame.screen, zones[index]);
+            if let Err(reason) =
+                frame.open_strip(index, strip_placement, shm, qh, layer_shell)
+            {
+                eprintln!("oh-shell desktop: {edge:?} strip stays unmapped: {reason}");
+            }
+        }
+        frame
+    }
+
+    /// Creates one strip's surface, pool and input region, applies its
+    /// placement, then commits bufferless to request the first configure.
+    /// Fail-closed: a missing pool or input region leaves the edge
+    /// unmapped (the OSD's rule — never a surface that swallows clicks).
+    fn open_strip<D>(
+        &mut self,
+        index: usize,
+        placement: Placement,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+        layer_shell: &LayerShell,
+    ) -> Result<(), String>
+    where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let edge = EDGES[index];
+        let device_rect = scale_rect(plan_edge(&self.plan, edge).buffer, self.scale);
+        let pool = SlotPool::new(strip_pool_bytes(device_rect), shm)
+            .map_err(|err| format!("cannot create the pool ({err})"))?;
+        let region =
+            build_region(&self.compositor, plan_edge(&self.plan, edge))
+                .ok_or_else(|| "cannot build the input region".to_string())?;
+        let surface = self.compositor.create_surface(qh);
+        let layer = layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Top,
+            Some(NAMESPACE),
+            self.output.as_ref(),
+        );
+        apply_placement(&layer, &placement);
+        // Initial commit without a buffer; the compositor answers with a
+        // configure (the bar's first-commit convention).
+        layer.commit();
+        self.lifecycle[index].on_request();
+        self.strips[index] =
+            Some(Strip { edge, layer, pool, region: Some(region), placement });
+        Ok(())
+    }
+
+    /// Whether this frame owns `layer` (configure/closed routing).
+    pub fn owns(&self, layer: &LayerSurface) -> bool {
+        self.strips
+            .iter()
+            .flatten()
+            .any(|strip| strip.layer == *layer)
+    }
+
+    /// The edge of the strip behind `surface` — the routing unit routes
+    /// the rail (left) strip's items and, since T6, the top strip's
+    /// dashboard page (the other paper strips carry no items).
+    pub fn surface_edge(&self, surface: &wl_surface::WlSurface) -> Option<Edge> {
+        self.strips.iter().flatten().find_map(|strip| {
+            (strip.layer.wl_surface() == surface).then_some(strip.edge)
+        })
+    }
+
+    /// Whether one of this frame's LIVE strip surfaces is `surface` — the
+    /// routing unit's identity check, made fresh per event: frames are
+    /// removed (closed, output death) and re-created between events, so
+    /// a retired surface can never match and route a stale click.
+    pub fn owns_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.strips
+            .iter()
+            .flatten()
+            .any(|strip| strip.layer.wl_surface().id() == surface.id())
+    }
+
+    /// The output proxy this frame rides (menu/banner targeting).
+    pub fn output(&self) -> Option<&wl_output::WlOutput> {
+        self.output.as_ref()
+    }
+
+    /// Whether this frame belongs to `output` (hotplug teardown).
+    pub fn output_matches(&self, output: &wl_output::WlOutput) -> bool {
+        self.output.as_ref() == Some(output)
+    }
+
+    /// The output's config name (`None` = compositor-chosen).
+    pub fn output_name(&self) -> Option<&str> {
+        self.output_name.as_deref()
+    }
+
+    /// The logical screen size this frame is currently planned for.
+    pub fn screen(&self) -> (u32, u32) {
+        self.screen
+    }
+
+    /// The rail's hit-test layout of the last drawn frame (rail-local
+    /// logical px, the surface origin being the screen's top-left) — the
+    /// routing unit hit-tests [`RailLayout::hit_at`] against it.
+    pub fn rail_layout(&self) -> Option<&RailLayout> {
+        self.rail_layout.as_ref()
+    }
+
+    /// This output's drawer state: queries (progress, `is_modal`,
+    /// `next_wakeup`, `any_active`) for the shell's animation scheduling.
+    pub fn drawers(&self) -> &DrawerState {
+        &self.drawers
+    }
+
+    /// Drives this output's drawer state — edge/hover/IPC events and
+    /// [`DrawerState::tick`] — then follow with
+    /// [`DesktopFrame::apply_drawers`] to re-plan the strips.
+    pub fn drawers_mut(&mut self) -> &mut DrawerState {
+        &mut self.drawers
+    }
+
+    /// The drawer's chosen tab (per output — the reference's drawer
+    /// component keeps its page alive across open/close).
+    pub fn dash_tab(&self) -> DashTab {
+        self.dash_tab
+    }
+
+    /// Switches the drawer's chosen tab: marks the frame dirty (one
+    /// redraw; the page paints only in the top strip). Returns whether
+    /// the tab changed — a same-tab press repaints nothing.
+    pub fn set_dash_tab(&mut self, tab: DashTab) -> bool {
+        if tab == self.dash_tab {
+            return false;
+        }
+        self.dash_tab = tab;
+        self.mark_dirty();
+        true
+    }
+
+    /// The dashboard slot a pointer press on this frame's strips
+    /// resolves to: a hit target off the PUBLISHED page layout, the
+    /// seek slider (no command exists yet — the seek slice), or `None`
+    /// (a rail pixel, a strip before its first page draw, or page
+    /// pixels outside every routable region). Fail-closed like the
+    /// rail: only a committed top draw routes. The top strip's surface
+    /// origin is the screen's top row and its buffer's left edge, so a
+    /// surface-local position IS a layout coordinate (logical px).
+    pub fn dashboard_slot_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<DashSlot> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Top {
+            return None;
+        }
+        let (x, y) = (x as f32, y as f32);
+        let layout = self.dash_layout.as_ref()?;
+        if let Some(item) = layout.hit_at(x, y) {
+            return Some(DashSlot::Target(item.target.clone()));
+        }
+        layout
+            .slider
+            .as_ref()
+            .filter(|slider| crate::render::rect_contains(slider.groove, x, y))
+            .map(|_| DashSlot::Slider)
+    }
+
+    /// F15 T7: the panel slot a pointer press on this frame's strips
+    /// resolves to: a routable item or a level slider off the PUBLISHED
+    /// page layout, fail-closed like the dashboard — only a committed
+    /// page draw routes, and a strip whose page never paints (a closed
+    /// drawer) has no published layout to hit. The left strip answers
+    /// the controls page, the right the session page, the top the
+    /// notification corner (the dashboard's own route stays separate);
+    /// the bottom strip's launcher page routes separately since T8
+    /// ([`Self::launcher_slot_at`]). The published layouts are
+    /// strip-local logical px, the surface-local pointer position's own
+    /// space.
+    pub fn panel_slot_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<PanelSlot> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        let layout = match strip.edge {
+            Edge::Left => self.controls_layout.as_ref()?,
+            Edge::Right => self.session_layout.as_ref()?,
+            Edge::Top => self.notes_layout.as_ref()?,
+            Edge::Bottom => return None,
+        };
+        panel_slot_in(layout, x as f32, y as f32)
+    }
+
+    /// F15 T8: the launcher slot a pointer press on this frame's strips
+    /// resolves to: an entry row or the search field off the PUBLISHED
+    /// page layout, fail-closed like every page — only a committed bottom
+    /// draw routes, and a closed launcher has no published layout to hit.
+    /// The bottom strip's surface-local position IS the published
+    /// layout's coordinate space (strip-local logical px).
+    pub fn launcher_slot_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<LauncherSlot> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Bottom {
+            return None;
+        }
+        launcher_slot_in(self.launcher_layout.as_ref()?, x as f32, y as f32)
+    }
+
+    /// F15 T8: replaces the launcher page's entries (the wiring feeds the
+    /// catalog once per process). Marks the frame dirty: the next draw
+    /// re-measures the launcher's depth from the fresh rows (the T7
+    /// re-measure contract — the drawer resizes at its next driven
+    /// instant).
+    pub fn set_launcher_entries(&mut self, entries: Vec<LauncherEntry>) {
+        self.launcher_entries = entries;
+        self.mark_dirty();
+    }
+
+    /// Replaces the measured drawer boxes (an explicit override seam;
+    /// since T7 the draw re-measures the real panels itself, so the
+    /// shell never needs this today — T8's launcher may).
+    pub fn set_drawer_sizes(&mut self, sizes: DrawerSizes) {
+        self.drawer_sizes = sizes;
+    }
+
+    /// Bridges the drawers' current depths into the frame (T5): measured
+    /// spans become actual geometry — corner included — and the strips
+    /// re-plan. An idle state, or a depth change under the whole-pixel
+    /// canonicalization, reproduces the exact current plan and touches
+    /// nothing: no churn, no redraw, no pool reallocation. Returns
+    /// whether the frame re-planned (the caller redraws).
+    pub fn apply_drawers<D>(
+        &mut self,
+        config: &BarConfig,
+        layer_shell: Option<&LayerShell>,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+    ) -> bool
+    where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let desktop = &config.document.desktop;
+        let Some(spans) =
+            drawer::frame_spans(desktop, self.screen, &self.drawer_sizes, &self.drawers)
+        else {
+            return false; // an off desktop never grows spans
+        };
+        let scale = self.scale.max(1);
+        let mut logical = self.logical.clone();
+        let mut device = self.device.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, scale);
+        let plan = logical.plan();
+        if plan == self.plan {
+            return false; // idle or sub-pixel: the exact current plan, no churn
+        }
+        let zones = exclusive_zones(logical.reservations());
+        let device_plan = scale_plan(&plan, scale);
+        let left_inputs_before = self.swap_plan(logical, device, plan, device_plan);
+        self.sync_strips(zones, &left_inputs_before, layer_shell, shm, qh);
+        true
+    }
+
+    /// A pointer position on one of this frame's live strips, mapped
+    /// from surface-local logical px to the edge it rode in on and the
+    /// output's logical coordinates — the local-to-output half of the
+    /// drawer routing API. Hit-test the returned point against
+    /// [`drawer::edge_drawer_at`] (hot edges) and [`drawer::drawer_at`]
+    /// (containment). `None` when the surface is not ours.
+    pub fn surface_point(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<(Edge, (f32, f32))> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        let buffer = plan_edge(&self.plan, strip.edge).buffer;
+        Some((strip.edge, (buffer.x as f32 + x as f32, buffer.y as f32 + y as f32)))
+    }
+
+    /// The drawer the pointer is over at this frame's output-space
+    /// `point` (logical px): shown contents first, then the hot-edge
+    /// band — [`drawer::drawer_at`] and [`drawer::edge_drawer_at`] over
+    /// this output's live spans. `None` is plain frame or wallpaper.
+    pub fn drawer_hit_at(&self, desktop: &DesktopConfig, point: (f32, f32)) -> Option<DrawerHit> {
+        drawer_hit_at(desktop, self.screen, &self.drawer_sizes, &self.drawers, point)
+    }
+
+    /// Routes one pointer position: the frame's routed memory decides
+    /// the transitions against `hit` — an identical re-hit decides
+    /// nothing — and returns them for the caller to apply at its own
+    /// instant.
+    pub fn route_drawer_hit(&mut self, hit: Option<DrawerHit>) -> Vec<DrawerPointerEvent> {
+        let events = drawer_pointer_events(&self.drawers, self.pointer_hit, hit);
+        self.pointer_hit = hit;
+        events
+    }
+
+    /// The pointer left this frame's surfaces: the routed memory alone
+    /// decides the leave transitions (the leave coordinates nothing) and
+    /// the hit is forgotten.
+    pub fn route_drawer_leave(&mut self) -> Vec<DrawerPointerEvent> {
+        let events = drawer_pointer_events(&self.drawers, self.pointer_hit, None);
+        self.pointer_hit = None;
+        events
+    }
+
+    /// Whether any strip owes a redraw.
+    pub fn any_dirty(&self) -> bool {
+        self.lifecycle.iter().any(|life| life.dirty)
+    }
+
+    /// Marks every strip dirty (a global data change: workspaces, tray
+    /// — the clock rides the narrower [`Self::mark_clock_strip_dirty`]).
+    pub fn mark_dirty(&mut self) {
+        for life in &mut self.lifecycle {
+            life.mark_dirty();
+        }
+    }
+
+    /// T10: a clock refresh dirties ONLY the rail strip — the shell's
+    /// 10s tick rides this instead of [`Self::mark_dirty`], so the tick
+    /// redraws the rail clock and never the three frame strips. The
+    /// drawer dashboard's own clock updates at the drawer's next driven
+    /// redraw (the drawer repaints on driven instants only).
+    pub fn mark_clock_strip_dirty(&mut self) {
+        mark_clock_strip_lifecycles(&mut self.lifecycle);
+    }
+
+    /// Feeds one configure. Marks the strip draw-able; folds a revealing
+    /// configure into the screen size (and re-plans) when the output's
+    /// true extents differ from the working assumption — clamped to
+    /// `max_screen`, the real output size, so a stale or mismatched echo
+    /// can never ratchet the geometry. Returns whether the surface was
+    /// ours. `layer_shell`/`shm`/`qh` let a re-plan recreate a strip that
+    /// had lost its buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure<D>(
+        &mut self,
+        layer: &LayerSurface,
+        new_size: (u32, u32),
+        config: &BarConfig,
+        max_screen: Option<(u32, u32)>,
+        layer_shell: Option<&LayerShell>,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+    ) -> bool
+    where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let Some(index) = self.strip_index(layer) else {
+            return false;
+        };
+        self.lifecycle[index].on_configure();
+        let (fill, margins) = self.strips[index]
+            .as_ref()
+            .map_or(((false, false), (0, 0, 0, 0)), |strip| {
+                (
+                    (strip.placement.size.0 == 0, strip.placement.size.1 == 0),
+                    strip.placement.margins,
+                )
+            });
+        if let Some(screen) =
+            adopt_configure_size(self.screen, fill, margins, new_size, max_screen)
+        {
+            self.reload(config, screen, self.scale, layer_shell, shm, qh);
+        }
+        true
+    }
+
+    /// Re-plans for a new config (live reload) and/or screen (configure
+    /// adoption): same surfaces, re-asserted placement, one redraw each;
+    /// strips whose buffer reappears are recreated through `layer_shell`.
+    pub fn reload<D>(
+        &mut self,
+        config: &BarConfig,
+        screen: (u32, u32),
+        scale: u32,
+        layer_shell: Option<&LayerShell>,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+    ) where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        let scale = scale.max(1);
+        self.screen = screen;
+        self.scale = scale;
+        let desktop = &config.document.desktop;
+        // T5: a live reload also adopts new motion timings; the drawer
+        // state itself (open targets, legs, peek, hover) is preserved.
+        self.drawers.reload_motion(desktop.motion.clone());
+        let Some((mut logical, mut device, _, _, zones)) = replan(desktop, screen, scale) else {
+            // The profile turned off (or degenerate): unmap rather than
+            // draw nonsense. A later reload remaps.
+            self.hide();
+            return;
+        };
+        // T5: live drawers survive the reload — their measured spans
+        // re-apply to the fresh geometry (scale, screen and config may
+        // all have moved under an open drawer), so no reload can snap an
+        // animation shut.
+        if let Some(spans) =
+            drawer::frame_spans(desktop, screen, &self.drawer_sizes, &self.drawers)
+        {
+            apply_drawer_spans(&mut logical, &mut device, &spans, scale);
+        }
+        let plan = logical.plan();
+        let device_plan = scale_plan(&plan, scale);
+        let left_inputs_before = self.swap_plan(logical, device, plan, device_plan);
+        self.sync_strips(zones, &left_inputs_before, layer_shell, shm, qh);
+    }
+
+    /// Replaces the frame's geometries and plans: returns the rail
+    /// evidence of the REPLACED plan — its left strip's surface-local
+    /// input rects — captured here, BEFORE the assignment, because the
+    /// post-loop verdict must compare the actual previous input rects
+    /// (a capture after the swap would read the new plan and could never
+    /// see a rail move: the published hits would route stale pixels).
+    fn swap_plan(
+        &mut self,
+        logical: FrameGeometry,
+        device: FrameGeometry,
+        plan: FramePlan,
+        device_plan: FramePlan,
+    ) -> Vec<(i32, i32, i32, i32)> {
+        let left_inputs_before = surface_local_inputs(&self.plan.left);
+        self.logical = logical;
+        self.device = device;
+        self.plan = plan;
+        self.device_plan = device_plan;
+        left_inputs_before
+    }
+
+    /// Syncs the live strips to the CURRENT plan and zones — the one
+    /// strip loop shared by reload and the per-frame drawer replans:
+    /// unmaps edges whose buffer vanished, re-asserts moved placements,
+    /// rebuilds input regions, sizes pools to the CURRENT plan
+    /// transactionally (T10: a drawer's open plan grows them, the idle
+    /// plan shrinks them back — a same-size replan swaps nothing),
+    /// recreates regained edges — and settles the published
+    /// rail hits fail-closed (only an unchanged, live, unparked left
+    /// strip keeps routing its layout).
+    fn sync_strips<D>(
+        &mut self,
+        zones: [i32; 4],
+        left_inputs_before: &[(i32, i32, i32, i32)],
+        layer_shell: Option<&LayerShell>,
+        shm: &Shm,
+        qh: &QueueHandle<D>,
+    ) where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        // The published rail hits describe the PREVIOUS pixels and input
+        // region: they are valid only while the left edge keeps its
+        // surface AND its input rects AND its ability to redraw
+        // (checked after the strip loop) — a retired, moved or parked
+        // rail invalidates them (fail-closed). The previous input rects
+        // arrive captured from the replaced plan (see [`Self::swap_plan`]).
+        let left_strip_before = self.strips[0].is_some();
+        let mut left_parked = false;
+        let wanted = wanted_strips(&self.plan);
+        for index in 0..EDGES.len() {
+            let edge = EDGES[index];
+            let strip_plan = plan_edge(&self.plan, edge);
+            if !wanted.contains(&edge) {
+                // The edge's buffer vanished (re-plan): unmap it. sctk
+                // offers no layer-surface destroy; the null-buffer commit
+                // unmaps and releases the reservation, and the dropped
+                // proxy leaves an inert server-side surface behind.
+                if let Some(strip) = self.strips[index].take() {
+                    strip.layer.wl_surface().attach(None, 0, 0);
+                    strip.layer.commit();
+                }
+                self.lifecycle[index] = StripLifecycle::new();
+                // The page surfaces are gone: no routable pages on a
+                // retired edge.
+                match edge {
+                    Edge::Left => self.controls_layout = None,
+                    Edge::Top => {
+                        self.dash_layout = None;
+                        self.notes_layout = None;
+                    }
+                    Edge::Right => self.session_layout = None,
+                    Edge::Bottom => self.launcher_layout = None,
+                }
+                continue;
+            }
+            let strip_placement = placement(strip_plan.buffer, self.screen, zones[index]);
+            match self.strips[index].as_mut() {
+                Some(strip) => {
+                    if strip.placement != strip_placement {
+                        apply_placement(&strip.layer, &strip_placement);
+                        strip.placement = strip_placement;
+                        strip.layer.commit();
+                        self.lifecycle[index].on_request();
+                    }
+                    // The input rects may have moved with the plan.
+                    if let Some(region) = build_region(&self.compositor, strip_plan) {
+                        strip.region = Some(region);
+                    }
+                    // T10: the pool rides the CURRENT plan, never the
+                    // historical maximum. An open drawer grows its edge
+                    // transactionally (R4: sctk's resize records the
+                    // length before its fallible resize (poisonable), so
+                    // a fresh pool is swapped in ONLY on success; failure
+                    // parks the strip until a growth attempt succeeds); a
+                    // closed drawer swaps back down to the plan's size;
+                    // a same-size replan swaps nothing. A failed SHRINK
+                    // keeps the oversized pool — it still satisfies the
+                    // plan, so the strip never parks for one; a park
+                    // latched by an earlier failed growth holds either
+                    // way (only a growth revives it).
+                    let required = strip_pool_bytes(scale_rect(strip_plan.buffer, self.scale));
+                    if let PoolResize::Shrink { bytes } = pool_resize(strip.pool.len(), required)
+                    {
+                        match transactional_shrink(
+                            bytes,
+                            |target| SlotPool::new(target, shm),
+                            |fresh| strip.pool = fresh,
+                        ) {
+                            // Either way the strip still owes its replan
+                            // redraw — the fresh or the kept oversized
+                            // pool both satisfy the plan.
+                            Ok(()) => self.lifecycle[index].mark_dirty(),
+                            Err(err) => {
+                                eprintln!(
+                                    "oh-shell desktop: {edge:?} pool shrink failed ({err}); keeping the oversized pool"
+                                );
+                                self.lifecycle[index].mark_dirty();
+                            }
+                        }
+                    } else {
+                        match transactional_growth(
+                            strip.pool.len(),
+                            required,
+                            |target| SlotPool::new(target, shm),
+                            |fresh| strip.pool = fresh,
+                        ) {
+                            GrowthOutcome::Grew => self.lifecycle[index].reset_for_replan(),
+                            GrowthOutcome::Failed => {
+                                eprintln!(
+                                    "oh-shell desktop: {edge:?} pool growth failed; parked until the next replan"
+                                );
+                                self.lifecycle[index].on_allocation_failure();
+                                // A parked rail cannot redraw its pixels into
+                                // agreement with the plan: remember it for the
+                                // post-loop rail-hits verdict.
+                                left_parked |= park_blinds_rail(edge);
+                            }
+                            // Capacity already sufficient: a failed latch holds
+                            // (ready() gates it) — only a growth can revive.
+                            GrowthOutcome::NoGrowth => self.lifecycle[index].mark_dirty(),
+                        }
+                    }
+                }
+                None => {
+                    // The edge regained its buffer (or its setup failed at
+                    // startup): recreate it through the shell's handles.
+                    if let Some(layer_shell) = layer_shell {
+                        if let Err(reason) =
+                            self.open_strip(index, strip_placement, shm, qh, layer_shell)
+                        {
+                            eprintln!("oh-shell desktop: {edge:?} strip stays unmapped: {reason}");
+                        }
+                    } else {
+                        eprintln!("oh-shell desktop: {edge:?} strip needs a surface but the layer shell is gone");
+                    }
+                    // A recreated strip's fresh lifecycle is already
+                    // awaiting its configure.
+                    if self.strips[index].is_none() {
+                        self.lifecycle[index].mark_dirty();
+                    }
+                }
+            }
+        }
+        // Retired left edge, moved rail input rects, or a rail parked by
+        // a failed pool growth: the old published layout no longer
+        // describes what a click hits. An unchanged, live, unparked
+        // left edge holds — no churn on a no-op sync.
+        let left_holds = rail_hits_hold_after_reload(
+            left_strip_before,
+            self.strips[0].is_some(),
+            &left_inputs_before,
+            &surface_local_inputs(&self.plan.left),
+            left_parked,
+        );
+        if !left_holds {
+            self.rail_layout = rail_hits_after(RailHitsEvent::Unmapped, self.rail_layout.take());
+        }
+    }
+
+    /// Unmaps every strip and drops the handles. Used when the profile is
+    /// disabled live or the screen turns degenerate; the surfaces cannot
+    /// be destroyed (sctk limitation) and stay inert server-side.
+    pub fn hide(&mut self) {
+        for index in 0..EDGES.len() {
+            if let Some(strip) = self.strips[index].take() {
+                strip.layer.wl_surface().attach(None, 0, 0);
+                strip.layer.commit();
+            }
+            self.lifecycle[index] = StripLifecycle::new();
+        }
+        // No live rail surface, no routable hits.
+        self.rail_layout = rail_hits_after(RailHitsEvent::Unmapped, self.rail_layout.take());
+        // No live page surface either: no routable pages anywhere.
+        self.dash_layout = None;
+        self.controls_layout = None;
+        self.notes_layout = None;
+        self.session_layout = None;
+        self.launcher_layout = None;
+        // No routable pointer either: the strips it rode are gone.
+        self.pointer_hit = None;
+    }
+
+    /// Draws every ready strip: `paint_strip` (plus `paint_rail` on the
+    /// rail, since T6 the chosen tab's dashboard page over the top
+    /// strip's carved paper, and since T7 the three panels' pages over
+    /// their own strips' carved paper) into the strip's pool, then
+    /// damage + input region + commit. A clock-only redraw (the shell's
+    /// 10s tick) damages only the painted clock boxes; every other
+    /// redraw damages the full strip. The rail's hit-test layout
+    /// publishes ONLY through [`rail_hits_after`]: a committed left draw
+    /// publishes what it painted, any failed step of a left draw
+    /// invalidates (fail-closed — the input region may already carry the
+    /// new plan), and every other strip's outcome leaves the published
+    /// value untouched. Every page's published hits follow the same rule
+    /// through [`page_hits_after`], fed by that page's own strip's draw
+    /// truth. Returns whether anything was drawn.
+    pub fn draw(&mut self, engine: &mut TextEngine, model: &BarModel, config: &BarConfig) -> bool {
+        let paper = config.theme.bg;
+        // Sizes ride the content (F15 T5 S3): since T7 the REAL panels
+        // measure — the controls page's level rows and the notification
+        // corner's center model (T5's unseen-count proxy is gone).
+        // Stored per output; the next `apply_drawers` re-plans the
+        // strips over the measured boxes, so an open drawer resizes at
+        // its next driven instant instead of mid-frame. Audio rides
+        // this contract with no event of its own: a snapshot that
+        // moves the controls height (the mic row appearing or hiding)
+        // lands in the draw the snapshot already drives — there is no
+        // DrawerModelEvent for audio.
+        let mut sizes = measured_sizes(model);
+        // F15 T8: the launcher measures its LIVE rows (the reference's own
+        // depth-at-rows rule) from the entries the wiring fed; the pinned
+        // constant rules only until then. The T7 re-measure contract
+        // carries: the drawer resizes at its next driven instant.
+        sizes.launcher_height = launcher::measured_height(&self.launcher_entries);
+        if sizes != self.drawer_sizes {
+            self.drawer_sizes = sizes;
+        }
+        // F15 T6/T7: the pages paint only while their drawer spans show;
+        // read once per draw from the same spans the geometry carries.
+        // `None` — an off desktop, or every drawer closed — paints
+        // nothing.
+        let spans = drawer::frame_spans(
+            &config.document.desktop,
+            self.screen,
+            &self.drawer_sizes,
+            &self.drawers,
+        );
+        let dash_hole = spans.as_ref().and_then(dashboard::dashboard_hole);
+        let dash_scale = self.scale as f32;
+        let mut drew = false;
+        for index in 0..EDGES.len() {
+            let edge = EDGES[index];
+            let mut painted_dash = None;
+            let mut painted_controls = None;
+            let mut painted_notes = None;
+            let mut painted_session = None;
+            let mut painted_launcher = None;
+            let mut strip_draw = StripDrawOutcome::Skipped;
+            let outcome = 'draw: {
+                let Some(strip) = self.strips[index].as_mut() else {
+                    break 'draw RailHitsEvent::Other;
+                };
+                if !self.lifecycle[index].ready() {
+                    break 'draw RailHitsEvent::Other;
+                }
+                let device_strip = plan_edge(&self.device_plan, edge);
+                let (width, height) = (device_strip.buffer.width, device_strip.buffer.height);
+                let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
+                    self.lifecycle[index].on_allocation_failure();
+                    strip_draw = StripDrawOutcome::Failed;
+                    eprintln!("oh-shell desktop: cannot allocate the {edge:?} canvas");
+                    break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                };
+                if !frame::paint_strip(&mut pixmap, &self.device, device_strip, paper) {
+                    strip_draw = StripDrawOutcome::Failed;
+                    break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                }
+                // The rail's layout is PAINTED here but PUBLISHED only on
+                // the commit below — never while the pixels are uncertain.
+                let painted_rail = (edge == Edge::Left).then(|| {
+                    rail::paint_rail(&mut pixmap, engine, model, config, self.scale as f32)
+                });
+                // F15 T6: the chosen tab's page over the carved paper,
+                // clipped to the hole in THIS strip's coordinates (the
+                // pixmap's origin rides the strip buffer's left edge; y
+                // starts at the screen's top row). No hole paints
+                // nothing — and the commit then publishes no page
+                // either: a closed drawer has no routable dashboard.
+                if edge == Edge::Top {
+                    painted_dash = dash_hole.map(|hole| {
+                        let strip_x = plan_edge(&self.plan, edge).buffer.x as f32;
+                        dashboard::paint_dashboard(
+                            &mut pixmap,
+                            engine,
+                            model,
+                            config,
+                            self.dash_tab,
+                            dashboard_hole_strip_local(hole, strip_x),
+                            dash_scale,
+                        )
+                    });
+                    // F15 T7: the notification corner over the carved
+                    // top-right — the dashboard's exact convention, the
+                    // hole in this strip's coordinates painted directly
+                    // (the strip's y origin is the screen's top row, so
+                    // the page's top row IS the corner's). A corner that
+                    // does not show paints nothing.
+                    painted_notes = spans.as_ref().and_then(|spans| {
+                        let (corner_w, corner_d) = spans.corner;
+                        if corner_w <= 0.0 || corner_d <= 0.0 {
+                            return None;
+                        }
+                        let strip_x = plan_edge(&self.plan, edge).buffer.x as f32;
+                        let width = self.screen.0 as f32;
+                        Some(controls::paint_controls(
+                            &mut pixmap,
+                            engine,
+                            model,
+                            config,
+                            Panel::Notifications,
+                            notes_hole_strip_local((corner_w, corner_d), strip_x, width),
+                            dash_scale,
+                        ))
+                    });
+                }
+                // F15 T7: the controls page beside the bar and the
+                // session page on the right edge. Their boxes ride
+                // mid-edge, so the page lands on a scratch at its full
+                // measured box and composites masked to the eased shown
+                // box ([`paint_edge_page`]); the published layout comes
+                // back already strip-local.
+                if edge == Edge::Left {
+                    painted_controls = spans.as_ref().and_then(|spans| {
+                        if spans.left == frame::Span::CLOSED {
+                            return None;
+                        }
+                        let (origin, shown) =
+                            controls_page_placement(spans.left, self.logical.rail);
+                        let page_size = controls::panel_size(model, Panel::Controls);
+                        paint_edge_page(
+                            &mut pixmap,
+                            engine,
+                            model,
+                            config,
+                            Panel::Controls,
+                            origin,
+                            shown,
+                            page_size,
+                            dash_scale,
+                        )
+                    });
+                }
+                if edge == Edge::Right {
+                    painted_session = spans.as_ref().and_then(|spans| {
+                        if spans.right == frame::Span::CLOSED {
+                            return None;
+                        }
+                        let buffer = plan_edge(&self.plan, Edge::Right).buffer;
+                        let (origin, shown) = session_page_placement(
+                            spans.right,
+                            (buffer.x, buffer.y),
+                            self.screen.0 as f32,
+                            self.scale,
+                        );
+                        let page_size = controls::panel_size(model, Panel::Session);
+                        paint_edge_page(
+                            &mut pixmap,
+                            engine,
+                            model,
+                            config,
+                            Panel::Session,
+                            origin,
+                            shown,
+                            page_size,
+                            dash_scale,
+                        )
+                    });
+                }
+                // F15 T8: the launcher page over the carved bottom paper —
+                // the edge pages' scratch-and-mask convention, rounded
+                // along the box's TOP wall at the bottom drawer's own
+                // radius. A closed launcher paints nothing.
+                if edge == Edge::Bottom {
+                    painted_launcher = spans.as_ref().and_then(|spans| {
+                        if spans.bottom == frame::Span::CLOSED {
+                            return None;
+                        }
+                        let buffer = plan_edge(&self.plan, Edge::Bottom).buffer;
+                        let (origin, shown) = launcher_page_placement(
+                            spans.bottom,
+                            (buffer.x, buffer.y),
+                            self.screen.1 as f32,
+                            self.scale,
+                        );
+                        paint_launcher_page(
+                            &mut pixmap,
+                            engine,
+                            &self.launcher_entries,
+                            config,
+                            origin,
+                            shown,
+                            spans.bottom_radius,
+                            dash_scale,
+                        )
+                    });
+                }
+                let stride = (width * 4) as i32;
+                // T10: single-copy redraw — a clock-only redraw damages
+                // just the painted clock boxes (the rest of the strip's
+                // pixels are identical to the committed frame — nothing
+                // but the time string changed since it); every other
+                // redraw damages the full strip exactly as before, and
+                // so does a clock draw with no confident clock box.
+                let damage = if edge == Edge::Left && self.lifecycle[index].clock_only_draw() {
+                    clock_damage_rects(painted_rail.as_ref(), self.scale, device_strip.buffer)
+                        .unwrap_or_else(|| vec![(0, 0, width as i32, height as i32)])
+                } else {
+                    vec![(0, 0, width as i32, height as i32)]
+                };
+                let (buffer, canvas) = match strip.pool.create_buffer(
+                    width as i32,
+                    height as i32,
+                    stride,
+                    wl_shm::Format::Argb8888,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        // R4: park the strip — no endless dirty retries; the
+                        // next re-plan (with growth) revives it.
+                        self.lifecycle[index].on_allocation_failure();
+                        strip_draw = StripDrawOutcome::Failed;
+                        eprintln!("oh-shell desktop: cannot create {edge:?} buffer: {err}");
+                        break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                    }
+                };
+                render_rgba_to_bgra(pixmap.data(), canvas);
+                let surface = strip.layer.wl_surface();
+                surface.set_buffer_scale(self.scale as i32);
+                for (dx, dy, dw, dh) in &damage {
+                    surface.damage_buffer(*dx, *dy, *dw, *dh);
+                }
+                if let Some(region) = strip.region.as_ref() {
+                    surface.set_input_region(Some(region.wl_region()));
+                }
+                if let Err(err) = buffer.attach_to(surface) {
+                    self.lifecycle[index].on_allocation_failure();
+                    strip_draw = StripDrawOutcome::Failed;
+                    eprintln!("oh-shell desktop: cannot attach {edge:?} buffer: {err}");
+                    break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                }
+                strip.layer.commit();
+                self.lifecycle[index].drawn();
+                drew = true;
+                strip_draw = StripDrawOutcome::Committed;
+                break 'draw match painted_rail {
+                    Some(layout) => RailHitsEvent::Committed(layout),
+                    None => RailHitsEvent::Other,
+                };
+            };
+            self.rail_layout = rail_hits_after(outcome, self.rail_layout.take());
+            // F15 T6/T7: every page's published hits follow its OWN
+            // strip's draw truth — another edge's draw (or failure) is no
+            // evidence about the page (the rail's rail_event_for rule,
+            // mirrored): a committed draw publishes exactly what was
+            // painted, a failed draw blinds, a skipped draw holds.
+            match edge {
+                Edge::Left => {
+                    self.controls_layout =
+                        page_hits_after(strip_draw, painted_controls, self.controls_layout.take());
+                }
+                Edge::Top => {
+                    self.dash_layout =
+                        page_hits_after(strip_draw, painted_dash, self.dash_layout.take());
+                    self.notes_layout =
+                        page_hits_after(strip_draw, painted_notes, self.notes_layout.take());
+                }
+                Edge::Right => {
+                    self.session_layout =
+                        page_hits_after(strip_draw, painted_session, self.session_layout.take());
+                }
+                Edge::Bottom => {
+                    self.launcher_layout =
+                        page_hits_after(strip_draw, painted_launcher, self.launcher_layout.take());
+                }
+            }
+        }
+        drew
+    }
+
+    /// Adopts the identity of the output a strip's surface entered
+    /// (compositor-chosen frames start nameless; the shell records the
+    /// resolved proxy + config name exactly like the bars do) and marks
+    /// the frame dirty: its workspace set may differ per output.
+    pub fn adopt_output(&mut self, output: wl_output::WlOutput, output_name: Option<String>) {
+        self.output = Some(output);
+        self.output_name = output_name;
+        self.mark_dirty();
+    }
+
+    fn strip_index(&self, layer: &LayerSurface) -> Option<usize> {
+        self.strips
+            .iter()
+            .position(|strip| strip.as_ref().is_some_and(|strip| strip.layer == *layer))
+    }
+}
+
+/// Re-asserts a placement request on the layer surface (all `set_*`
+/// requests are double-buffered surface state, applied on commit).
+fn apply_placement(layer: &LayerSurface, placement: &Placement) {
+    layer.set_anchor(placement.anchor);
+    // SCTK order: (top, right, bottom, left).
+    let (top, right, bottom, left) = placement.margins;
+    layer.set_margin(top, right, bottom, left);
+    layer.set_size(placement.size.0, placement.size.1);
+    layer.set_exclusive_zone(placement.exclusive_zone);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+}
+
+/// Builds a strip's input region from its surface-local rects.
+fn build_region(compositor: &CompositorState, strip: &StripPlan) -> Option<Region> {
+    let region = Region::new(compositor).ok()?;
+    for (x, y, width, height) in surface_local_inputs(strip) {
+        region.add(x, y, width, height);
+    }
+    Some(region)
+}
+
+/// The `tiny_skia` RGBA → shm BGRA row conversion. `render.rs`'s copy
+/// stays there — this module keeps its painting helpers local, like
+/// `osd/window.rs`, so nothing else of the shell's render pipeline is
+/// pulled into the desktop surface path.
+fn render_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+}
+
+/// Placeholder geometry for an inert frame (disabled or degenerate
+/// profile): one-pixel extents, an empty plan; nothing maps and every
+/// call no-ops.
+fn inert_geometry() -> FrameGeometry {
+    FrameGeometry::from_config(&DesktopConfig::default(), 1, 1)
+        .expect("a one-pixel screen always yields geometry")
+}
+
+fn inert_plan() -> FramePlan {
+    inert_geometry().plan()
+}
+
+// ---------------------------------------------------------------------------
+// Drawer pointer routing (F15 T5): the pure decision layer
+// ---------------------------------------------------------------------------
+
+/// What the pointer last rode on a frame's strips: a hot-edge band
+/// (resting on the frame, no drawer under it) or shown drawer contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawerHit {
+    Edge(drawer::Drawer),
+    Contents(drawer::Drawer),
+}
+
+impl DrawerHit {
+    /// The drawer this hit concerns.
+    fn drawer(self) -> drawer::Drawer {
+        match self {
+            DrawerHit::Edge(d) | DrawerHit::Contents(d) => d,
+        }
+    }
+}
+
+/// One decided pointer transition; the caller applies it onto
+/// [`DrawerState`] at its own instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawerPointerEvent {
+    /// Peek the drawer (the reference's hot-edge `peek()`).
+    EdgeEnter(drawer::Drawer),
+    /// Cancel a still-peeked drawer's armed leave (the pointer is back
+    /// on its edge; the reference's re-peek, minus the close/reopen
+    /// churn).
+    KeepPeek(drawer::Drawer),
+    /// Arm the leave grace (the pointer left a peeked edge or drawer).
+    EdgeLeave(drawer::Drawer),
+    /// Set the drawer's contents hover (the reference's `hovered`).
+    Hover(drawer::Drawer, bool),
+}
+
+/// The drawer the pointer is over at an output-space `point` (logical
+/// px): shown contents first — containment owns the pointer wherever
+/// they show, the frame band included — then the hot-edge band. `None`
+/// is plain frame or wallpaper. With `hot_edges` off the zones vanish;
+/// drawers still hover. Pure so the routing tests run without Wayland.
+fn drawer_hit_at(
+    desktop: &DesktopConfig,
+    screen: (u32, u32),
+    sizes: &DrawerSizes,
+    state: &DrawerState,
+    point: (f32, f32),
+) -> Option<DrawerHit> {
+    let spans = drawer::frame_spans(desktop, screen, sizes, state)?;
+    if let Some(d) = drawer::drawer_at(&spans, screen, point) {
+        return Some(DrawerHit::Contents(d));
+    }
+    let triggers = drawer::hot_edge_triggers(desktop, screen, sizes);
+    drawer::edge_drawer_at(&triggers, screen, desktop.frame.border, point).map(DrawerHit::Edge)
+}
+
+/// The routing decision, pure so tests pin it without Wayland: `prev`
+/// is the hit this frame last routed, `next` the hit under the fresh
+/// pointer position (`None` = gone). Events apply in order. The rules:
+///
+/// - an identical re-hit decides nothing — a resting pointer or a
+///   wiggle never re-fires, re-arms or resets a grace;
+/// - arriving on a hot edge peeks it (the model refuses while a modal
+///   drawer holds the screen) or, when that drawer already is the peek,
+///   only cancels an armed leave — the reference's re-peek without the
+///   close/reopen churn;
+/// - arriving on shown contents hovers it (cancels the grace);
+/// - leaving arms the grace once: the edge decision first (it is
+///   conditional on the hover memory), then the hover clears — a stale
+///   hover from an earlier route never survives, so a later edge leave
+///   is never blocked by it and never re-arms over an armed deadline.
+fn drawer_pointer_events(
+    state: &DrawerState,
+    prev: Option<DrawerHit>,
+    next: Option<DrawerHit>,
+) -> Vec<DrawerPointerEvent> {
+    if prev.is_some() && prev == next {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    match next {
+        Some(hit) => {
+            let drawer = hit.drawer();
+            match hit {
+                DrawerHit::Edge(d) => {
+                    if state.peeked() == Some(d) {
+                        events.push(DrawerPointerEvent::KeepPeek(d));
+                    } else {
+                        events.push(DrawerPointerEvent::EdgeEnter(d));
+                    }
+                }
+                DrawerHit::Contents(d) => {
+                    if !state.hovered(d) {
+                        events.push(DrawerPointerEvent::Hover(d, true));
+                    }
+                }
+            }
+            // Only the hit drawer may keep a hover.
+            for other in drawer::Drawer::ALL {
+                if other != drawer && state.hovered(other) {
+                    events.push(DrawerPointerEvent::Hover(other, false));
+                }
+            }
+        }
+        None => {
+            if let Some(DrawerHit::Edge(d)) = prev {
+                if !state.hovered(d) {
+                    events.push(DrawerPointerEvent::EdgeLeave(d));
+                }
+            }
+            for other in drawer::Drawer::ALL {
+                if state.hovered(other) {
+                    events.push(DrawerPointerEvent::Hover(other, false));
+                }
+            }
+        }
+    }
+    events
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the policies this unit's surfaces are built from (written first;
+// the implementations above start as stubs so the RED run shows the
+// intended failures, not compile noise).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The Ink preset's frame geometry for a 1920×1080 logical screen.
+    fn preset_geometry() -> FrameGeometry {
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        FrameGeometry::from_config(&doc.desktop, 1920, 1080).expect("the preset plans")
+    }
+
+    fn preset_plan() -> FramePlan {
+        preset_geometry().plan()
+    }
+
+    fn scale_one_config() -> DesktopConfig {
+        crate::desktop::profile::document().expect("the Ink preset parses").desktop
+    }
+
+    #[test]
+    fn every_strip_fills_its_rect_through_margins() {
+        let plan = preset_plan();
+        for edge in EDGES {
+            let strip = plan_edge(&plan, edge);
+            let p = placement(strip.buffer, (1920, 1080), -1);
+            let all = smithay_client_toolkit::shell::wlr_layer::Anchor::all();
+            assert_eq!(p.anchor, all, "{edge:?}: fill idiom anchors all four edges");
+            assert_eq!(p.size, (0, 0), "{edge:?}: both axes fill between margins");
+            // SCTK/protocol order: (top, right, bottom, left).
+            let (t, r, b, l) = p.margins;
+            assert_eq!(t, strip.buffer.y, "{edge:?}: top inset");
+            assert_eq!(l, strip.buffer.x, "{edge:?}: left inset");
+            assert_eq!(
+                r,
+                1920i32 - strip.buffer.x - strip.buffer.width as i32,
+                "{edge:?}: right inset"
+            );
+            assert_eq!(
+                b,
+                1080i32 - strip.buffer.y - strip.buffer.height as i32,
+                "{edge:?}: bottom inset"
+            );
+            assert_eq!(p.exclusive_zone, -1, "{edge:?}: strips never reserve");
+        }
+    }
+
+    #[test]
+    fn the_rail_anchors_one_horizontal_edge_with_explicit_width() {
+        // wlroots only accumulates an exclusive zone for an axis anchored
+        // to a single edge — all-four anchoring silently voids the 60 px
+        // reservation. The rail therefore anchors LEFT+TOP+BOTTOM with an
+        // explicit width, margins 0 (so the reserve is exactly the zone).
+        let geometry = preset_geometry();
+        let plan = preset_plan();
+        let zone = exclusive_zones(geometry.reservations())[0];
+        assert_eq!(zone, 60, "the preset rail reserves its configured width");
+        let p = placement(plan.left.buffer, (1920, 1080), zone);
+        use smithay_client_toolkit::shell::wlr_layer::Anchor;
+        assert_eq!(p.anchor, Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM);
+        assert_eq!(p.size, (plan.left.buffer.width as u32, 0), "explicit width, vertical fill");
+        // Generic rect insets in protocol order; on the LEFT-anchored
+        // explicit-width surface the right inset is ignored by the
+        // protocol (only the anchored edge's margin applies).
+        assert_eq!(p.margins.0, 0, "rail hugs the top edge");
+        assert_eq!(p.margins.2, 0, "rail fills the full height");
+        assert_eq!(p.margins.3, 0, "rail hugs the left edge");
+        assert_eq!(
+            p.margins.1,
+            1920 - plan.left.buffer.width as i32,
+            "right inset clears the screen"
+        );
+        assert_eq!(p.exclusive_zone, 60);
+    }
+
+    #[test]
+    fn only_the_rail_reserves_space() {
+        let geometry = preset_geometry();
+        let zones = exclusive_zones(geometry.reservations());
+        assert_eq!(zones[0], geometry.rail as i32, "rail reserves its width");
+        for zone in &zones[1..] {
+            assert_eq!(*zone, -1, "frame strips reserve nothing");
+        }
+    }
+
+    #[test]
+    fn rail_hits_publish_only_after_a_committed_left_draw() {
+        // F15 T4 verifier fix: the hit-test layout may only go live once
+        // the pixels carrying it are committed — a painted-but-uncommitted
+        // layout must never route.
+        let painted = RailLayout { width: 60.0, height: 1080.0, items: Vec::new() };
+        assert_eq!(
+            rail_hits_after(RailHitsEvent::Committed(painted.clone()), None),
+            Some(painted.clone()),
+            "a committed draw publishes what it painted"
+        );
+        // A failed draw invalidates what was published: the strip parked
+        // and the pixels are stale while the input region may already be
+        // the new plan — a stale layout must not route clicks.
+        let stale = Some(RailLayout { width: 60.0, height: 1080.0, items: Vec::new() });
+        assert_eq!(rail_hits_after(RailHitsEvent::DrawFailed, stale), None);
+    }
+
+    #[test]
+    fn rail_hits_invalidate_on_unmap_and_hold_without_new_evidence() {
+        let published = Some(RailLayout { width: 60.0, height: 1080.0, items: Vec::new() });
+        // Removed surface: a retired/hidden rail routes nothing.
+        assert_eq!(rail_hits_after(RailHitsEvent::Unmapped, published.clone()), None);
+        // Individual rail: another edge's draw (or a skipped strip) never
+        // touches the rail's published hits — and never invents one.
+        assert_eq!(rail_hits_after(RailHitsEvent::Other, published.clone()), published.clone());
+        assert_eq!(rail_hits_after(RailHitsEvent::Other, None), None);
+    }
+
+    // -----------------------------------------------------------------
+    // F15 T6: the dashboard page's published hits
+    // -----------------------------------------------------------------
+
+    use crate::audio::{AudioState, DeviceState};
+    use crate::media::{PlaybackStatus, PlayerState, TrackMeta};
+
+    fn dash_config() -> BarConfig {
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        BarConfig::new(doc).expect("the preset resolves")
+    }
+
+    fn dash_device(volume: f64, muted: bool) -> DeviceState {
+        DeviceState {
+            name: Some("test".into()),
+            volume: Some(volume),
+            muted,
+            available: true,
+            reason: None,
+        }
+    }
+
+    /// A quiet model with one drawn player — enough for the header and
+    /// the media card to paint real state.
+    fn dash_model() -> BarModel {
+        BarModel {
+            workspaces: Vec::new(),
+            focused_app: String::new(),
+            focused_app_title: String::new(),
+            focused_app_icon: None,
+            today: Some((2026, 12, 4)),
+            notif_unseen: 0,
+            notif_center: None,
+            time_text: "10:30".into(),
+            date_text: "vie 4 dic".into(),
+            popup_open: false,
+            brightness: 100.0,
+            hover_hora: false,
+            hover_button: None,
+            tray: Vec::new(),
+            audio: AudioState {
+                output: dash_device(0.75, false),
+                mic: dash_device(0.5, true),
+            },
+            media: vec![PlayerState {
+                identity: "mpd".into(),
+                bus_name: "org.mpris.MediaPlayer2.mpd".into(),
+                owner: ":1.2".into(),
+                status: PlaybackStatus::Playing,
+                track: TrackMeta {
+                    title: "Ink".into(),
+                    artists: vec!["Kitaro".into()],
+                    album: "Silk Road".into(),
+                    art_url: String::new(),
+                    length_micros: Some(180_000_000),
+                },
+                position_micros: Some(90_000_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: true,
+                can_go_previous: true,
+            }],
+            audio_mic_stale: false,
+            audio_panel: None,
+            output_bars: Vec::new(),
+            settings: None,
+        }
+    }
+
+    #[test]
+    fn dash_hits_publish_exactly_the_committed_page() {
+        // A committed top draw publishes exactly what it painted — never
+        // a guess, the same fail-closed rule the rail's hits follow.
+        let painted = Some(DashLayout::default());
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Committed, painted.clone(), None),
+            painted,
+            "a committed draw publishes what it painted"
+        );
+        // A commit with no page (the hole had closed) publishes nothing:
+        // a closed drawer has no routable dashboard.
+        let stale = Some(DashLayout::default());
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Committed, None, stale.clone()),
+            None,
+            "a closed drawer's commit blinds the page"
+        );
+        // A failed draw invalidates even a fresh painting: the pixels
+        // did not commit while the input region may already carry the
+        // new plan, so a stale page must never route clicks.
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Failed, painted.clone(), stale.clone()),
+            None
+        );
+        assert_eq!(page_hits_after(StripDrawOutcome::Failed, None, stale.clone()), None);
+        // A skipped draw holds: the strip still shows its last committed
+        // pixels, so its published page stays routable (no churn).
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Skipped, None, stale.clone()),
+            stale
+        );
+        assert_eq!(page_hits_after(StripDrawOutcome::Skipped, painted, None), None);
+    }
+
+    #[test]
+    fn panel_hits_follow_their_own_strip_draw_truth() {
+        // F15 T7: the panels' pages share the dashboard's exact publish
+        // rule (one generic rule, every layout type) — a committed draw
+        // publishes what it painted, a failed draw blinds, a skipped
+        // draw holds.
+        let painted = Some(ControlsLayout::default());
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Committed, painted.clone(), None),
+            painted,
+            "a committed page publishes what it painted"
+        );
+        let stale = Some(ControlsLayout::default());
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Failed, Some(ControlsLayout::default()), stale),
+            None,
+            "a failed page draw blinds its published hits"
+        );
+        let held = Some(ControlsLayout::default());
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Skipped, None, held.clone()),
+            held,
+            "a skipped draw holds the last committed page"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // F15 T7: the panels' pages — placements, slots, offline rehearsals
+    // -----------------------------------------------------------------
+
+    use crate::render::{CenterRow, NotifCenterModel};
+
+    /// A model with the full center (two rows), a live sink and mic,
+    /// 60% brightness — everything the panels can show.
+    fn panels_model() -> BarModel {
+        let mut model = dash_model();
+        model.brightness = 60.0;
+        model.notif_center = Some(NotifCenterModel {
+            dnd: false,
+            rows: vec![
+                CenterRow {
+                    summary: "Calendar".into(),
+                    detail: "calendar · Ink study".into(),
+                    when: "ahora".into(),
+                },
+                CenterRow {
+                    summary: "Music".into(),
+                    detail: "music · Rain".into(),
+                    when: "hace 5 min".into(),
+                },
+            ],
+        });
+        model
+    }
+
+    /// Opens one drawer settled at full depth on the preset profile.
+    fn settled_spans(drawer: drawer::Drawer) -> DrawerSpans {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.open_direct(drawer, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        drawer::frame_spans(&desktop, screen, &measured_sizes(&panels_model()), &drawers)
+            .expect("an open drawer plans")
+    }
+
+    #[test]
+    fn the_controls_page_sits_at_the_rail_and_grows_past_it() {
+        let spans = settled_spans(drawer::Drawer::Controls);
+        let (origin, shown) = controls_page_placement(spans.left, 60.0);
+        // The page origin at the rail (the box's fixed edge), y at the
+        // span's start; the shown box is the eased wall minus the band.
+        assert_eq!(origin, (60.0, spans.left.from));
+        assert_eq!(shown, (spans.left.depth - 60.0, spans.left.to - spans.left.from));
+        // Fully open: exactly the reference BODY wide.
+        assert_eq!(shown.0, crate::render::controls::BODY);
+    }
+
+    #[test]
+    fn the_session_page_rides_the_wall_in_strip_coordinates() {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let spans = settled_spans(drawer::Drawer::Session);
+        let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
+        let mut device = logical.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, 1);
+        let plan = logical.plan();
+        let buffer = plan_edge(&plan, Edge::Right).buffer;
+        let (origin, shown) =
+            session_page_placement(spans.right, (buffer.x, buffer.y), 1920.0, 1);
+        // The page origin at the moving inner wall, y at the span's
+        // start; the strip buffer's own origin subtracted on both axes.
+        assert_eq!(origin, (1920.0 - spans.right.depth - buffer.x as f32, spans.right.from - buffer.y as f32));
+        assert_eq!(shown, (spans.right.depth, spans.right.to - spans.right.from));
+        // The shown box stays inside the strip's pixmap.
+        assert!(origin.0 >= 0.0);
+        assert!(origin.0 + shown.0 <= buffer.width as f32);
+    }
+
+    #[test]
+    fn the_corner_hole_shifts_into_the_top_strip_coordinates() {
+        // The corner pinned to the screen's top-right; the top strip's
+        // buffer starts at the rail width (60), so the hole's left edge
+        // shifts left by exactly that and the depth rides verbatim.
+        let hole = notes_hole_strip_local((372.0, 200.0), 60.0, 1920.0);
+        assert_eq!(hole.from, 1920.0 - 372.0 - 60.0);
+        assert_eq!(hole.to, 1920.0 - 60.0);
+        assert_eq!(hole.depth, 200.0);
+    }
+
+    #[test]
+    fn panel_slots_resolve_items_before_sliders_and_clamp_fractions() {
+        let config = dash_config();
+        let model = panels_model();
+        let layout = controls::layout_controls(&config, &model, Panel::Controls);
+        // The volume icon's center: a mute hit, even though it rides
+        // inside the row's slider band.
+        let mute = layout
+            .items
+            .iter()
+            .find(|item| matches!(item.target, ControlTarget::Mute { device: crate::audio::Device::Output }))
+            .expect("the live sink draws a mute hit");
+        let (cx, cy) = (mute.rect.0 + mute.rect.2 / 2.0, mute.rect.1 + mute.rect.3 / 2.0);
+        assert_eq!(
+            panel_slot_in(&layout, cx, cy),
+            Some(PanelSlot::Item(ControlTarget::Mute { device: crate::audio::Device::Output }))
+        );
+        // The band beside the icon (over the groove's start): the row
+        // slider with the groove fraction under the pointer.
+        let slider = layout.sliders.iter().find(|s| s.kind == SliderKind::Volume).expect("volume row");
+        let (bx, by) = (slider.groove.0 + slider.groove.2 * 0.25, slider.band.1 + 18.0);
+        assert_eq!(
+            panel_slot_in(&layout, bx, by),
+            Some(PanelSlot::Slider(SliderKind::Volume, 0.25))
+        );
+        // A point off every row: no slot at all.
+        assert_eq!(panel_slot_in(&layout, 5.0, 5.0), None);
+    }
+
+    /// One offline rehearsal for an EDGE page: plan the spans, lift the
+    /// geometry, paint the strip's paper (kept as the page-less
+    /// reference), paint the page over it, and answer strip-local
+    /// presses from the returned layout — the full draw path without
+    /// Wayland. The reference lets proofs assert "only the shown box
+    /// changed" against the strip's own scrim, byte for byte.
+    fn rehearse_edge_page(
+        drawer: drawer::Drawer,
+        panel: Panel,
+    ) -> (
+        tiny_skia::Pixmap,
+        tiny_skia::Pixmap,
+        ControlsLayout,
+        (f32, f32),
+        [u8; 4],
+    ) {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let spans = settled_spans(drawer);
+        let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
+        let mut device = logical.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, 1);
+        let plan = logical.plan();
+        let device_plan = device.plan();
+        let edge = match drawer {
+            drawer::Drawer::Controls => Edge::Left,
+            drawer::Drawer::Session => Edge::Right,
+            _ => unreachable!("edge pages are the controls and session only"),
+        };
+        let strip = plan_edge(&plan, edge);
+        let mut pixmap =
+            tiny_skia::Pixmap::new(strip.buffer.width, strip.buffer.height).expect("strip canvas");
+        let config = dash_config();
+        assert!(frame::paint_strip(
+            &mut pixmap,
+            &device,
+            plan_edge(&device_plan, edge),
+            config.theme.bg
+        ));
+        let reference = pixmap.clone();
+        let model = panels_model();
+        let (origin, shown) = match edge {
+            Edge::Left => controls_page_placement(spans.left, logical.rail),
+            _ => {
+                let buffer = strip.buffer;
+                session_page_placement(spans.right, (buffer.x, buffer.y), screen.0 as f32, 1)
+            }
+        };
+        let page_size = controls::panel_size(&model, panel);
+        let mut engine = TextEngine::new();
+        let layout = paint_edge_page(
+            &mut pixmap,
+            &mut engine,
+            &model,
+            &config,
+            panel,
+            origin,
+            shown,
+            page_size,
+            1.0,
+        )
+        .expect("the shown page paints and publishes");
+        let paper_rgba = config.theme.bg;
+        let paper = [paper_rgba.r, paper_rgba.g, paper_rgba.b, paper_rgba.a];
+        (pixmap, reference, layout, origin, paper)
+    }
+
+    fn pixel(pixmap: &tiny_skia::Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let c = pixmap.pixel(x, y).expect("in bounds").demultiply();
+        [c.red(), c.green(), c.blue(), c.alpha()]
+    }
+
+    #[test]
+    fn the_session_page_paints_into_the_right_strip_and_routes_presses() {
+        let (pixmap, _reference, layout, origin, paper) =
+            rehearse_edge_page(drawer::Drawer::Session, Panel::Session);
+        // Every page item lands exactly `origin` off its page position.
+        let config = dash_config();
+        let page = controls::layout_controls(&config, &panels_model(), Panel::Session);
+        for (page_item, strip_item) in page.items.iter().zip(&layout.items) {
+            assert_eq!(
+                strip_item.rect,
+                (page_item.rect.0 + origin.0, page_item.rect.1 + origin.1, page_item.rect.2, page_item.rect.3)
+            );
+            assert_eq!(strip_item.target, page_item.target);
+        }
+        // A press at the drawn Log out button's center resolves to it.
+        let logout = page
+            .items
+            .iter()
+            .find(|item| matches!(item.target, ControlTarget::Session(crate::render::controls::SessionAction::Logout)))
+            .expect("the menu draws Log out");
+        let (cx, cy) = (
+            logout.rect.0 + logout.rect.2 / 2.0 + origin.0,
+            logout.rect.1 + logout.rect.3 / 2.0 + origin.1,
+        );
+        assert_eq!(
+            panel_slot_in(&layout, cx, cy),
+            Some(PanelSlot::Item(ControlTarget::Session(
+                crate::render::controls::SessionAction::Logout
+            )))
+        );
+        // The page really painted over the paper, and nothing painted
+        // past the wall (the strip side beyond the shown box).
+        let mut differing = 0u32;
+        for dy in 0..logout.rect.3 as u32 {
+            for dx in 0..logout.rect.2 as u32 {
+                let px = pixel(
+                    &pixmap,
+                    (logout.rect.0 + origin.0 + dx as f32) as u32,
+                    (logout.rect.1 + origin.1 + dy as f32) as u32,
+                );
+                if px != paper {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 50, "the buttons painted over the paper, got {differing}");
+    }
+
+    #[test]
+
+    #[test]
+    fn the_controls_page_paints_beside_the_bar_and_never_off_its_box() {
+        let (pixmap, reference, layout, origin, paper) =
+            rehearse_edge_page(drawer::Drawer::Controls, Panel::Controls);
+        // The published layout is strip-local: items exactly `origin` off
+        // their page positions, sliders along.
+        let config = dash_config();
+        let model = panels_model();
+        let page = controls::layout_controls(&config, &model, Panel::Controls);
+        for (page_slider, strip_slider) in page.sliders.iter().zip(&layout.sliders) {
+            assert_eq!(
+                strip_slider.band,
+                (page_slider.band.0 + origin.0, page_slider.band.1 + origin.1, page_slider.band.2, page_slider.band.3)
+            );
+            assert_eq!(strip_slider.kind, page_slider.kind);
+        }
+        // A press over the brightness groove resolves its fraction.
+        let bright = layout.sliders.iter().find(|s| s.kind == SliderKind::Brightness).expect("brightness row");
+        let (bx, by) = (bright.groove.0 + bright.groove.2 * 0.5, bright.band.1 + 18.0);
+        assert_eq!(
+            panel_slot_in(&layout, bx, by),
+            Some(PanelSlot::Slider(SliderKind::Brightness, 0.5))
+        );
+        // The page painted inside the shown box…
+        let volume = layout.sliders.iter().find(|s| s.kind == SliderKind::Volume).expect("volume row");
+        let mut differing = 0u32;
+        for dy in 0..volume.band.3 as u32 {
+            for dx in 0..volume.band.2 as u32 {
+                let px = pixel(&pixmap, (volume.band.0 + dx as f32) as u32, (volume.band.1 + dy as f32) as u32);
+                if px != paper {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 100, "the level rows painted over the paper, got {differing}");
+        // …and nothing painted off the box: above the shown extent the
+        // strip stays byte-identical to the page-less reference (its own
+        // scrim, untouched) — the mask kept every page pixel inside the
+        // shown box.
+        for dx in 0u32..340 {
+            for dy in 0u32..40 {
+                let x = origin.0 as u32 + dx;
+                let y = (origin.1 - 60.0) as u32 + dy;
+                assert_eq!(
+                    pixel(&pixmap, x, y),
+                    pixel(&reference, x, y),
+                    "no page pixels off the box at {x},{y}"
+                );
+            }
+        }
+        // Below the box too.
+        for dx in 0u32..340 {
+            for dy in 0u32..20 {
+                let x = origin.0 as u32 + dx;
+                let y = (origin.1 + 160.0) as u32 + dy;
+                assert_eq!(
+                    pixel(&pixmap, x, y),
+                    pixel(&reference, x, y),
+                    "no page pixels below the box at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_dashboard_hole_shifts_into_the_strip_coordinates() {
+        // The pinned 1920×1080 box, centered: 589..1389 on screen; the
+        // top strip's buffer starts at the rail width (60), so the
+        // page's origin shifts left by exactly that. The depth rides
+        // verbatim — the strip's y origin is the screen's top row.
+        let hole = dashboard::DashHole { from: 589.0, to: 1389.0, depth: 446.0 };
+        assert_eq!(
+            dashboard_hole_strip_local(hole, 60.0),
+            dashboard::DashHole { from: 529.0, to: 1329.0, depth: 446.0 }
+        );
+    }
+
+    #[test]
+    fn the_painted_page_routes_presses_in_strip_coordinates() {
+        // The full draw-path rehearsal, offline: planned spans → the
+        // strip-local hole → paint into the planned top strip → the
+        // returned layout answers strip-local presses.
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.open_direct(drawer::Drawer::Dashboard, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        let spans = drawer::frame_spans(&desktop, screen, &DrawerSizes::reference(), &drawers)
+            .expect("an open drawer plans");
+        let hole = dashboard::dashboard_hole(&spans).expect("the open dashboard shows a hole");
+        let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
+        let mut device = logical.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, 1);
+        let plan = logical.plan();
+        let top = plan_edge(&plan, Edge::Top);
+        let local = dashboard_hole_strip_local(hole, top.buffer.x as f32);
+        // The shift is exactly the strip buffer's own x origin.
+        assert_eq!(local.from, hole.from - top.buffer.x as f32);
+        assert_eq!(local.to, hole.to - top.buffer.x as f32);
+        assert_eq!(local.depth, hole.depth);
+        // The shifted hole stays inside the strip's pixmap.
+        assert!(local.from >= 0.0 && local.to <= top.buffer.width as f32);
+
+        let config = dash_config();
+        let model = dash_model();
+        let page = dashboard::layout_dashboard(&config, &model, DashTab::Dashboard);
+        let (w, h) = (top.buffer.width, top.buffer.height);
+        let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("top strip canvas");
+        let device_plan = device.plan();
+        assert!(frame::paint_strip(
+            &mut pixmap,
+            &device,
+            plan_edge(&device_plan, Edge::Top),
+            config.theme.bg
+        ));
+        let mut engine = TextEngine::new();
+        let layout = dashboard::paint_dashboard(
+            &mut pixmap,
+            &mut engine,
+            &model,
+            &config,
+            DashTab::Dashboard,
+            local,
+            1.0,
+        );
+        // Every page item lands on the strip exactly `local.from` right
+        // of its page position — the coordinate contract the press
+        // routing rides — carrying the same target.
+        for (page_item, strip_item) in page.items.iter().zip(&layout.items) {
+            assert_eq!(
+                strip_item.rect,
+                (
+                    page_item.rect.0 + local.from,
+                    page_item.rect.1,
+                    page_item.rect.2,
+                    page_item.rect.3
+                )
+            );
+            assert_eq!(strip_item.target, page_item.target);
+        }
+        // A press at the Media tab's drawn rect resolves to that tab.
+        let media = page
+            .items
+            .iter()
+            .find(|item| matches!(item.target, DashTarget::Tab(DashTab::Media)))
+            .expect("the header draws the Media tab");
+        let (x, y) = (
+            media.rect.0 + media.rect.2 / 2.0 + local.from,
+            media.rect.1 + media.rect.3 / 2.0,
+        );
+        assert_eq!(
+            layout.hit_at(x, y).expect("the drawn tab hits").target,
+            media.target
+        );
+        // And the page really painted: ink over the carved paper.
+        let paper = config.theme.bg;
+        let mut differing = 0u32;
+        'scan: for y in 0..(local.depth.min(top.buffer.height as f32) as u32) {
+            for x in (local.from as u32)..(local.to.min(top.buffer.width as f32) as u32) {
+                let Some(px) = pixmap.pixel(x, y) else { continue };
+                let px = px.demultiply();
+                if px.alpha() > 0
+                    && (px.red() != paper.r || px.green() != paper.g || px.blue() != paper.b)
+                {
+                    differing += 1;
+                    if differing > 50 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        assert!(differing > 50, "the page painted ink over the paper");
+    }
+
+    // ---------------------------------------------------------------
+    // F15 T8: the bottom launcher page
+    // ---------------------------------------------------------------
+
+    /// Four apps shaped like the F12 catalog's output: id keys, names,
+    /// generic-name details and theme icon names nothing resolves (the
+    /// rail's deterministic test names).
+    fn launcher_entries() -> Vec<LauncherEntry> {
+        [
+            ("firefox", "Firefox", Some("Web browser")),
+            ("files", "Files", Some("File manager")),
+            ("terminal", "Terminal", None),
+            ("settings", "Settings", Some("Preferences")),
+        ]
+        .into_iter()
+        .map(|(key, name, detail)| LauncherEntry {
+            key: key.to_string(),
+            name: name.to_string(),
+            detail: detail.map(str::to_string),
+            icon: "no-theme-carries-this-icon".to_string(),
+        })
+        .collect()
+    }
+
+    /// Rehearses the bottom drawer's launcher page offline: the Ink
+    /// preset on a 1920×1080 screen, the launcher opened directly and
+    /// settled, the measured boxes fed from the given entries, the
+    /// planned spans mapped into the bottom strip's coordinates, the
+    /// page painted over the carved paper. Returns the strip pixmap, its
+    /// page-less reference, the published layout, the page origin and
+    /// the paper color.
+    fn rehearse_launcher_page(
+        entries: &[LauncherEntry],
+    ) -> (tiny_skia::Pixmap, tiny_skia::Pixmap, LauncherLayout, (f32, f32), [u8; 4]) {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.open_direct(drawer::Drawer::Launcher, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        let sizes =
+            DrawerSizes { launcher_height: launcher::measured_height(entries), ..DrawerSizes::reference() };
+        let spans = drawer::frame_spans(&desktop, screen, &sizes, &drawers)
+            .expect("an open drawer plans");
+        let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
+        let mut device = logical.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, 1);
+        let plan = logical.plan();
+        let device_plan = device.plan();
+        let strip = plan_edge(&plan, Edge::Bottom);
+        let mut pixmap =
+            tiny_skia::Pixmap::new(strip.buffer.width, strip.buffer.height).expect("strip canvas");
+        let config = dash_config();
+        assert!(frame::paint_strip(
+            &mut pixmap,
+            &device,
+            plan_edge(&device_plan, Edge::Bottom),
+            config.theme.bg
+        ));
+        let reference = pixmap.clone();
+        let (origin, shown) = launcher_page_placement(
+            spans.bottom,
+            (strip.buffer.x, strip.buffer.y),
+            screen.1 as f32,
+            1,
+        );
+        let mut engine = TextEngine::new();
+        let layout = paint_launcher_page(
+            &mut pixmap,
+            &mut engine,
+            entries,
+            &config,
+            origin,
+            shown,
+            spans.bottom_radius,
+            1.0,
+        )
+        .expect("the shown launcher page paints and publishes");
+        let paper_rgba = config.theme.bg;
+        let paper = [paper_rgba.r, paper_rgba.g, paper_rgba.b, paper_rgba.a];
+        (pixmap, reference, layout, origin, paper)
+    }
+
+    #[test]
+    fn the_launcher_hole_shifts_into_the_bottom_strip_coordinates() {
+        // The pinned four-row box (683 wide, 325 deep) centered at x
+        // 589..1272 on the 1920×1080 screen; the bottom strip's buffer
+        // starts at the rail width (60) and some bot_y above the box, so
+        // the page's origin subtracts both — the y origin landing at the
+        // box's top wall (screen height − depth) lifted into strip
+        // coordinates.
+        let span = frame::Span { from: 589.0, to: 1272.0, depth: 325.0, radius: 32.8125 };
+        let ((x, y), shown) = launcher_page_placement(span, (60, 1019), 1080.0, 1);
+        assert_eq!((x, y), (589.0 - 60.0, 1080.0 - 325.0 - 1019.0));
+        assert_eq!(shown, (683.0, 325.0));
+        // Scale 2: the buffer origin arrives in device px and divides
+        // down — the same logical placement.
+        let ((x, y), _) = launcher_page_placement(span, (120, 2038), 1080.0, 2);
+        assert_eq!((x, y), (589.0 - 60.0, 1080.0 - 325.0 - 1019.0));
+    }
+
+    #[test]
+    fn the_launcher_page_paints_into_the_bottom_strip_and_routes_presses() {
+        let entries = launcher_entries();
+        let (pixmap, reference, layout, origin, paper) = rehearse_launcher_page(&entries);
+        // The published layout is strip-local: every row and the field
+        // sit exactly `origin` off their page positions, carrying the
+        // same targets.
+        let page = launcher::layout_launcher(&entries);
+        for (page_item, strip_item) in page.items.iter().zip(&layout.items) {
+            assert_eq!(
+                strip_item.rect,
+                (
+                    page_item.rect.0 + origin.0,
+                    page_item.rect.1 + origin.1,
+                    page_item.rect.2,
+                    page_item.rect.3
+                )
+            );
+            assert_eq!(strip_item.target, page_item.target);
+        }
+        assert_eq!(
+            layout.field,
+            (page.field.0 + origin.0, page.field.1 + origin.1, page.field.2, page.field.3)
+        );
+        // A press at the second row's center resolves to it; the field's
+        // center resolves the field.
+        let second = &layout.items[1];
+        assert_eq!(
+            launcher_slot_in(&layout, second.rect.0 + 10.0, second.rect.1 + second.rect.3 / 2.0),
+            Some(LauncherSlot::App("files".to_string()))
+        );
+        let (fx, fy) = (layout.field.0 + 40.0, layout.field.1 + layout.field.3 / 2.0);
+        assert_eq!(launcher_slot_in(&layout, fx, fy), Some(LauncherSlot::SearchField));
+        // Off the shown box — left of it, above it — nothing resolves.
+        assert_eq!(launcher_slot_in(&layout, origin.0 - 5.0, origin.1 + 5.0), None);
+        assert_eq!(launcher_slot_in(&layout, origin.0 + 5.0, origin.1 - 5.0), None);
+        // The page really painted over the paper: the field pill fills
+        // card over its whole box.
+        let mut differing = 0u32;
+        for dy in 0..layout.field.3 as u32 {
+            for dx in 0..layout.field.2 as u32 {
+                let px = pixel(
+                    &pixmap,
+                    (layout.field.0 + dx as f32) as u32,
+                    (layout.field.1 + dy as f32) as u32,
+                );
+                if px != paper {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 10_000, "the pill painted over the paper, got {differing}");
+        // And nothing painted above the shown box: the strip stays
+        // byte-identical to the page-less reference there — the top
+        // rounded mask kept every page pixel inside the shown box.
+        for dx in 0u32..683 {
+            for dy in 0u32..25 {
+                let x = origin.0 as u32 + dx;
+                let y = (origin.1 - 25.0) as u32 + dy;
+                assert_eq!(
+                    pixel(&pixmap, x, y),
+                    pixel(&reference, x, y),
+                    "no page pixels above the box at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_launcher_paints_the_no_matches_row_and_the_field_only() {
+        let entries: Vec<LauncherEntry> = Vec::new();
+        let (pixmap, _reference, layout, origin, paper) = rehearse_launcher_page(&entries);
+        // No rows hit; the field still routes (the overlay stays one
+        // press away even with nothing installed).
+        assert!(layout.items.is_empty());
+        assert_eq!(
+            launcher_slot_in(&layout, layout.field.0 + 10.0, layout.field.1 + 5.0),
+            Some(LauncherSlot::SearchField)
+        );
+        // The "No matches" caption paints over the paper in the rows
+        // area.
+        let mut differing = 0u32;
+        for dy in 0..launcher::ROW as u32 {
+            for dx in 0..launcher::ROW_W as u32 {
+                let px = pixel(
+                    &pixmap,
+                    (origin.0 + launcher::PAD + dx as f32) as u32,
+                    (origin.1 + launcher::PAD + dy as f32) as u32,
+                );
+                if px != paper {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 30, "the empty row painted, got {differing}");
+        // And the drawer itself measured the one-row depth, not the
+        // pinned four rows — the reference's own depth-at-rows rule.
+        assert_eq!(launcher::measured_height(&entries), 150.25);
+    }
+
+    #[test]
+    fn a_parked_rail_blinds_its_published_hits_even_with_identical_input_rects() {
+        // F15 T4 verifier fix: a scale-only reload whose pool growth
+        // failed leaves the logical plan — and so the input rects —
+        // untouched and the surface in place, yet parks the strip: its
+        // pixels froze while the shell's scale, the plan and the
+        // pending input region moved on. The published hits describe
+        // pixels the strip can no longer reconcile, so they must not
+        // route (fail-closed, exactly like a failed draw).
+        let rects = vec![(0, 0, 60, 1080)];
+        assert!(
+            !rail_hits_hold_after_reload(true, true, &rects, &rects, true),
+            "a parked rail must not keep routing its published hits"
+        );
+        assert!(
+            park_blinds_rail(Edge::Left),
+            "a growth failure on the rail's own edge is evidence against its hits"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_live_rail_keeps_its_published_hits() {
+        // PRESERVE: unchanged geometry (same input rects) on a live,
+        // unparked strip — a no-op reload must not churn the layout.
+        let rects = vec![(0, 0, 60, 1080)];
+        assert!(rail_hits_hold_after_reload(true, true, &rects, &rects, false));
+    }
+
+    #[test]
+    fn reload_hits_blind_only_on_real_rail_evidence() {
+        // TRIANGULATE: the pre-existing failure conditions still blind…
+        let before = vec![(0, 0, 60, 1080)];
+        let moved = vec![(0, 0, 80, 1080)];
+        assert!(!rail_hits_hold_after_reload(false, true, &before, &before, false), "retired rail");
+        assert!(!rail_hits_hold_after_reload(true, false, &before, &before, false), "recreated rail");
+        assert!(!rail_hits_hold_after_reload(true, true, &before, &moved, false), "moved rail rects");
+        assert!(!rail_hits_hold_after_reload(true, true, &before, &moved, true), "moved and parked");
+        // …and another edge's parked strip never blinds the rail's hits.
+        assert!(!park_blinds_rail(Edge::Top));
+        assert!(!park_blinds_rail(Edge::Right));
+        assert!(!park_blinds_rail(Edge::Bottom));
+    }
+
+    #[test]
+    fn input_rects_become_surface_local() {
+        let plan = preset_plan();
+        // The rail's buffer sits at the screen origin: its rects pass
+        // through unchanged.
+        let rail = surface_local_inputs(plan_edge(&plan, Edge::Left));
+        assert!(
+            rail.iter().any(|&(x, y, w, h)| x == 0 && y == 0 && w > 0 && h > 0),
+            "the rail keeps a rect at the surface origin: {rail:?}"
+        );
+        // Every other strip's buffer origin shifts its rects: the first
+        // paper band of the top strip starts at the surface origin.
+        for edge in [Edge::Top, Edge::Right, Edge::Bottom] {
+            let strip = plan_edge(&plan, edge);
+            if strip.buffer.width == 0 || strip.buffer.height == 0 {
+                continue;
+            }
+            let local = surface_local_inputs(strip);
+            assert!(!local.is_empty(), "{edge:?}: paper rects survive");
+            for &(x, y, w, h) in &local {
+                assert!(x >= 0 && y >= 0, "{edge:?}: rects stay inside: ({x},{y})");
+                assert!(
+                    x + w <= strip.buffer.width as i32 && y + h <= strip.buffer.height as i32,
+                    "{edge:?}: surface-local rect exceeds the buffer: ({x},{y},{w},{h})"
+                );
+            }
+            let (ox, oy) = (strip.buffer.x, strip.buffer.y);
+            let first = strip.input.first().copied();
+            let expected =
+                first.map(|r| (r.x - ox, r.y - oy, r.width as i32, r.height as i32));
+            assert_eq!(local.first().copied(), expected, "{edge:?}: origin subtracted");
+        }
+    }
+
+    #[test]
+    fn scaling_lifts_the_plan_into_device_pixels_once() {
+        let plan = preset_plan();
+        let device = scale_plan(&plan, 2);
+        let left = plan_edge(&plan, Edge::Left);
+        let device_left = plan_edge(&device, Edge::Left);
+        assert_eq!(device_left.buffer.x, left.buffer.x * 2);
+        assert_eq!(device_left.buffer.y, left.buffer.y * 2);
+        assert_eq!(device_left.buffer.width, left.buffer.width * 2);
+        assert_eq!(device_left.buffer.height, left.buffer.height * 2);
+        let (lx, ly, lw, lh) = surface_local_inputs(device_left)[0];
+        let (sx, sy, sw, sh) = surface_local_inputs(left)[0];
+        assert_eq!((lx, ly, lw, lh), (sx * 2, sy * 2, sw * 2, sh * 2));
+    }
+
+    #[test]
+    fn scale_rect_multiplies_every_component() {
+        let rect = PixelRect { x: 73, y: 19, width: 1847, height: 19 };
+        assert_eq!(scale_rect(rect, 1), rect);
+        assert_eq!(
+            scale_rect(rect, 2),
+            PixelRect { x: 146, y: 38, width: 3694, height: 38 }
+        );
+    }
+
+    #[test]
+    fn scaled_config_multiplies_only_pixel_thicknesses() {
+        let config = scale_one_config();
+        let device = scaled_config(&config, 2);
+        assert_eq!(device.rail.width, config.rail.width * 2);
+        assert_eq!(device.frame.border, config.frame.border * 2);
+        assert_eq!(device.frame.screen_radius, config.frame.screen_radius * 2);
+        assert_eq!(device.frame.drawer_radius, config.frame.drawer_radius * 2);
+        assert_eq!(device.rail.groups, config.rail.groups, "layout knobs untouched");
+        assert_eq!(device.fonts, config.fonts, "fonts untouched");
+        assert_eq!(device.motion, config.motion, "motion untouched");
+    }
+
+    #[test]
+    fn device_geometry_paints_at_the_screen_times_scale() {
+        let config = scale_one_config();
+        let device = device_geometry(&config, (1920, 1080), 2).expect("device geometry");
+        assert_eq!(device.width, 3840.0);
+        assert_eq!(device.height, 2160.0);
+        assert_eq!(device.rail, 120.0, "rail thickness in device px");
+        assert_eq!(device.border, 12.0, "frame border in device px");
+        // The device plan's buffers are device pixels too, and paint_strip
+        // takes them directly: pixmap dims == strip.buffer dims.
+        let device_plan = scale_plan(&preset_plan(), 2);
+        let strip = plan_edge(&device_plan, Edge::Left);
+        let mut pixmap = tiny_skia::Pixmap::new(strip.buffer.width, strip.buffer.height)
+            .expect("strip pixmap");
+        assert!(
+            crate::desktop::frame::paint_strip(
+                &mut pixmap,
+                &device,
+                strip,
+                crate::theme::Rgba::rgb(0xfc, 0xf5, 0xf3),
+            ),
+            "paint_strip accepts the scaled plan against the device geometry"
+        );
+    }
+
+    #[test]
+    fn pools_hold_two_idle_strip_buffers_not_a_full_screen() {
+        let plan = preset_plan();
+        let mut total = 0usize;
+        for edge in EDGES {
+            let strip = plan_edge(&plan, edge);
+            let bytes = strip_pool_bytes(strip.buffer);
+            assert_eq!(
+                bytes,
+                strip.buffer.width as usize
+                    * strip.buffer.height as usize
+                    * 4
+                    * POOL_SLOTS,
+                "{edge:?}: exactly two device buffers"
+            );
+            total += bytes;
+            let full = strip_pool_bytes(PixelRect { x: 0, y: 0, width: 1920, height: 1080 });
+            assert!(bytes < full, "{edge:?}: never a full-screen pool");
+        }
+        let fullscreen = 1920 * 1080 * 4 * POOL_SLOTS;
+        assert!(
+            total * 5 < fullscreen,
+            "idle strips stay under a fifth of one full-screen canvas: {total} vs {fullscreen}"
+        );
+    }
+
+    #[test]
+    fn empty_strips_get_no_surface() {
+        // A screen narrower than the rail degenerates: the plan clamps to
+        // empty buffers and the frame must not map them.
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        let geometry = FrameGeometry::from_config(&doc.desktop, 24, 24).expect("geometry clamps");
+        let plan = geometry.plan();
+        let wanted = wanted_strips(&plan);
+        let empty = |r: &PixelRect| r.width == 0 || r.height == 0;
+        for edge in EDGES {
+            let strip = plan_edge(&plan, edge);
+            assert_eq!(
+                wanted.contains(&edge),
+                !empty(&strip.buffer),
+                "{edge:?}: wanted iff its buffer is non-empty"
+            );
+        }
+        // The preset on a real screen maps all four.
+        assert_eq!(wanted_strips(&preset_plan()).len(), 4);
+    }
+
+    #[test]
+    fn a_configure_reveals_the_true_screen_size() {
+        // Created before the output reported its mode: the shell guesses
+        // 1920×1080, a fill strip's configure tells the truth.
+        let guessed = (1920u32, 1080u32);
+        // Frame strip: both axes fill; margins in protocol order
+        // (top, right, bottom, left).
+        let strip_fill = (true, true);
+        let strip_margins = (19i32, 73i32, 19i32, 73i32);
+        let bound = Some((2560u32, 2560u32));
+        let adopted = adopt_configure_size(guessed, strip_fill, strip_margins, (1847, 2160), bound)
+            .expect("both axes adopt");
+        assert_eq!(adopted, (1993, 2198), "echo plus its margins is the screen extent");
+        // The rail: only its height is a fill axis — its explicit width
+        // echo (a client-chosen size, also echoed on resolution changes)
+        // must never fold into the screen.
+        let rail = adopt_configure_size(guessed, (false, true), (0, 1847, 0, 0), (73, 2160), bound)
+            .expect("the rail's height adopts");
+        assert_eq!(rail, (1920, 2160), "width unchanged, height folded in");
+        // Nothing new: no adoption — the echo consistent with the current
+        // margins (width 1920 − 73 − 73, height 1080 − 19 − 19) is a fixpoint.
+        assert_eq!(
+            adopt_configure_size(guessed, strip_fill, strip_margins, (1774, 1042), bound),
+            None
+        );
+        // A zero dimension reports nothing for its axis — the other one
+        // still adopts.
+        assert_eq!(
+            adopt_configure_size(guessed, strip_fill, strip_margins, (0, 1080), bound),
+            Some((1920, 1118))
+        );
+    }
+
+    #[test]
+    fn a_mismatched_configure_cannot_ratchet_the_screen() {
+        // The F15 reproduction: a stale/mismatched echo folded into the
+        // screen on every configure, re-planning ever-wider buffers (niri
+        // logged width=17954 on a 1280×800 output). The adoption must be
+        // clamped to the real output dimensions and idempotent.
+        let real = Some((1280u32, 800u32));
+        let fill = (true, true);
+        let margins = (0i32, 0i32, 0i32, 73i32);
+        // A runaway echo clamps to the real output — and, equal to the
+        // current screen, adopts nothing: the loop terminates.
+        assert_eq!(adopt_configure_size((1280, 800), fill, margins, (17954, 800), real), None);
+        // Without a known output size nothing is adopted at all.
+        assert_eq!(adopt_configure_size((1280, 800), fill, margins, (17954, 800), None), None);
+        // A legitimate mode change still adopts, within the bound.
+        assert_eq!(
+            adopt_configure_size((1920, 1080), fill, margins, (1207, 800), real),
+            Some((1280, 800))
+        );
+        // Idempotent: the correct echo for the current plan changes nothing.
+        assert_eq!(adopt_configure_size((1280, 800), fill, margins, (1207, 800), real), None);
+        // A fixed-axis echo (the rail's width) never moves the screen, no
+        // matter how large — the width is not ours to read.
+        assert_eq!(
+            adopt_configure_size((1280, 800), (false, true), (0, 1207, 0, 0), (9999, 800), real),
+            None
+        );
+    }
+
+    #[test]
+    fn frame_events_reconcile_in_both_orders() {
+        let guess = (1920u32, 1080u32);
+        let real = Some((1280u32, 800u32));
+        // Order 1 (mode lands after association): the enter adopts with no
+        // size known yet; the later update reloads the frame.
+        let plan = frame_event_plan(FrameEvent::Enter, false, guess, None);
+        assert!(plan.adopt, "identity is the enter's");
+        assert_eq!(plan.reload, None, "mode unknown at enter");
+        let plan = frame_event_plan(FrameEvent::OutputUpdate, true, guess, real);
+        assert!(!plan.adopt, "updates never adopt");
+        assert_eq!(plan.reload, Some((1280, 800)), "the true size reloads");
+
+        // Order 2 (inverse reproduction): update_output delivers the true
+        // size BEFORE the frame is associated. A nameless frame's surfaces
+        // may enter any output, so the update cannot attribute it — and
+        // must not adopt. The enter then adopts AND reconciles in the same
+        // breath: no reliance on a later event.
+        let plan = frame_event_plan(FrameEvent::OutputUpdate, false, guess, real);
+        assert_eq!(plan, FrameEventPlan { adopt: false, reload: None });
+        let plan = frame_event_plan(FrameEvent::Enter, false, guess, real);
+        assert!(plan.adopt, "identity association");
+        assert_eq!(plan.reload, Some((1280, 800)), "the known size reloads on association");
+
+        // Steady state: an unchanged or unknown report reloads nothing,
+        // whatever the batch frequency.
+        assert_eq!(frame_event_plan(FrameEvent::OutputUpdate, true, (1280, 800), real).reload, None);
+        assert_eq!(frame_event_plan(FrameEvent::OutputUpdate, true, (1280, 800), None).reload, None);
+    }
+
+    #[test]
+    fn resolved_screen_falls_back_to_the_mode_when_logical_size_is_absent() {
+        use wayland_client::protocol::wl_output::Transform;
+        // R3-1 regression: zxdg_output's logical size is often absent
+        // entirely; the current wl_output mode (device px) adjusted for
+        // scale and transform is the reliable screen.
+        assert_eq!(resolved_screen(None, Some((1280, 800)), 1, Transform::Normal), Some((1280, 800)));
+        assert_eq!(resolved_screen(None, Some((1280, 800)), 2, Transform::Normal), Some((640, 400)));
+        assert_eq!(resolved_screen(None, Some((1280, 800)), 1, Transform::_90), Some((800, 1280)));
+        assert_eq!(resolved_screen(None, Some((1280, 800)), 1, Transform::Flipped270), Some((800, 1280)));
+        // The reported logical size wins when present; nothing known: none.
+        assert_eq!(
+            resolved_screen(Some((1920, 1080)), Some((1280, 800)), 1, Transform::Normal),
+            Some((1920, 1080))
+        );
+        assert_eq!(resolved_screen(None, None, 1, Transform::Normal), None);
+    }
+
+    #[test]
+    fn pool_growth_is_transactional_failure_parks_until_a_safe_replan() {
+        use std::cell::Cell;
+        use std::io;
+        // Failure: the fresh pool cannot be constructed — nothing is
+        // committed, the outcome is Failed.
+        let committed = Cell::new(false);
+        let outcome = transactional_growth(
+            100,
+            200,
+            |target| {
+                let _ = target;
+                Err::<usize, _>(io::Error::other("fd exhausted"))
+            },
+            |_| committed.set(true),
+        );
+        assert_eq!(outcome, GrowthOutcome::Failed);
+        assert!(!committed.get(), "a failed growth must not touch the pool");
+        // The caller parks: the latch holds through later global changes.
+        let mut life = StripLifecycle::new();
+        life.on_request();
+        life.on_configure();
+        life.drawn();
+        life.mark_dirty();
+        assert!(life.ready());
+        life.on_allocation_failure();
+        life.mark_dirty();
+        assert!(!life.ready(), "parked: no redraw until a safe replan");
+        // Recovery: a succeeding growth swaps the fresh pool in and the
+        // caller's reset revives exactly once.
+        let swapped = Cell::new(0);
+        let outcome = transactional_growth(
+            100,
+            200,
+            |target| Ok::<usize, io::Error>(target),
+            |pool| swapped.set(pool),
+        );
+        assert_eq!(outcome, GrowthOutcome::Grew);
+        assert_eq!(swapped.get(), 200);
+        life.reset_for_replan();
+        assert!(life.ready());
+        // No growth required: the pool is untouched (no construction).
+        let constructed = Cell::new(false);
+        let outcome = transactional_growth(
+            200,
+            200,
+            |_: usize| {
+                constructed.set(true);
+                Ok::<usize, io::Error>(200)
+            },
+            |_: usize| unreachable!(),
+        );
+        assert_eq!(outcome, GrowthOutcome::NoGrowth);
+        assert!(!constructed.get());
+    }
+
+    #[test]
+    fn an_allocation_failure_stops_the_dirty_retry_loop() {
+        // R4: a failed allocation must not leave the strip dirty — the
+        // sweep would retry forever. Parked until a re-plan revives it.
+        let mut life = StripLifecycle::new();
+        life.on_request();
+        life.on_configure();
+        life.drawn();
+        life.mark_dirty();
+        assert!(life.ready(), "the failing draw is about to run");
+        life.on_allocation_failure();
+        assert!(!life.ready(), "parked after the failure");
+        life.mark_dirty();
+        assert!(!life.ready(), "global changes do not revive a failed strip");
+        life.reset_for_replan();
+        assert!(life.ready(), "new capacity: one redraw");
+        life.drawn();
+        assert!(!life.ready());
+    }
+
+    // -- T10: buffers under demand + single-copy clock redraws ----------
+
+    fn rail_layout_fixture() -> RailLayout {
+        RailLayout {
+            width: 73.0,
+            height: 1080.0,
+            items: vec![
+                RailItem {
+                    rect: (12.0, 20.0, 48.0, 90.0),
+                    group: 0,
+                    module: "clock".into(),
+                    target: rail::RailTarget::Clock,
+                },
+                RailItem {
+                    rect: (12.0, 120.0, 48.0, 24.0),
+                    group: 1,
+                    module: "workspaces".into(),
+                    target: rail::RailTarget::Workspace { index: 0 },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn pool_resize_decides_grow_shrink_or_nothing() {
+        // The pool rides the CURRENT plan: never grows below the need,
+        // never swaps (or parks) on a same-size replan, and follows the
+        // plan back DOWN when a drawer closes (buffers under demand).
+        assert_eq!(pool_resize(100, 200), PoolResize::Grow { bytes: 200 });
+        assert_eq!(
+            pool_resize(200, 200),
+            PoolResize::SameSize,
+            "same size: no swap, no park"
+        );
+        assert_eq!(pool_resize(200, 100), PoolResize::Shrink { bytes: 100 });
+        assert_eq!(pool_resize(0, 0), PoolResize::SameSize);
+    }
+
+    #[test]
+    fn pool_bytes_follow_the_plan_across_a_drawer_cycle() {
+        // T10: the pool decision follows the replan's byte deltas — an
+        // open drawer grows its edge's need, a closed drawer shrinks
+        // back to the exact idle bytes, idle stays idle-size.
+        let idle_geometry = preset_geometry();
+        let idle = idle_geometry.plan();
+        let mut open_geometry = idle_geometry.clone();
+        let mut open_device = idle_geometry.clone();
+        apply_drawer_spans(&mut open_geometry, &mut open_device, &session_spans(), 1);
+        let open = open_geometry.plan();
+        // The right edge's need grows with the drawer and shrinks back.
+        let idle_bytes = strip_pool_bytes(scale_rect(plan_edge(&idle, Edge::Right).buffer, 1));
+        let open_bytes = strip_pool_bytes(scale_rect(plan_edge(&open, Edge::Right).buffer, 1));
+        assert!(open_bytes > idle_bytes, "an open drawer grows its edge's pool need");
+        // Idle pools are already idle-size: no swap at all (no park).
+        assert_eq!(pool_resize(idle_bytes, idle_bytes), PoolResize::SameSize);
+        // Opening: grow to exactly the open plan's bytes.
+        assert_eq!(
+            pool_resize(idle_bytes, open_bytes),
+            PoolResize::Grow { bytes: open_bytes }
+        );
+        // Closing: shrink back to exactly the idle bytes.
+        assert_eq!(
+            pool_resize(open_bytes, idle_bytes),
+            PoolResize::Shrink { bytes: idle_bytes }
+        );
+        // Every idle strip stays at its own plan size.
+        for edge in EDGES {
+            let bytes = strip_pool_bytes(scale_rect(plan_edge(&idle, edge).buffer, 1));
+            assert_eq!(
+                pool_resize(bytes, bytes),
+                PoolResize::SameSize,
+                "{edge:?}: idle stays idle-size"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_shrink_keeps_the_oversized_pool_and_never_parks() {
+        // The shrink counterpart of transactional_growth: the fresh pool
+        // is committed ONLY on success; a failure keeps the oversized
+        // pool — it still satisfies the plan, so the strip stays
+        // drawable (a park is reserved for growth failures, as today).
+        use std::cell::Cell;
+        use std::io;
+        let committed = Cell::new(false);
+        let outcome = transactional_shrink(
+            100,
+            |target| {
+                let _ = target;
+                Err::<usize, _>(io::Error::other("fd exhausted"))
+            },
+            |_| committed.set(true),
+        );
+        assert!(outcome.is_err(), "the failure surfaces");
+        assert!(!committed.get(), "a failed shrink must not touch the pool");
+        // And no park: the oversized pool can still serve draws — only
+        // the failure latch parks, and a shrink never sets it.
+        let mut life = StripLifecycle::new();
+        life.on_request();
+        life.on_configure();
+        life.drawn();
+        life.mark_dirty();
+        assert!(
+            life.ready(),
+            "an oversized pool keeps drawing through a shrink failure"
+        );
+        // Success swaps the fresh pool in.
+        let swapped = Cell::new(0);
+        transactional_shrink(100, |target| Ok::<usize, io::Error>(target), |pool| {
+            swapped.set(pool)
+        })
+        .expect("the swap succeeds");
+        assert_eq!(swapped.get(), 100);
+    }
+
+    #[test]
+    fn a_clock_mark_dirties_only_the_rail_lifecycle() {
+        // T10: the 10s tick's narrow mark — the left edge owes a
+        // clock-only redraw; the other three strips are byte-untouched
+        // (no dirty flag, ready stays false), so the tick never
+        // repaints the frame strips.
+        let mut lifecycle = [StripLifecycle::new(); 4];
+        // Every strip settled: configured, drawn, nothing owed.
+        for life in &mut lifecycle {
+            life.on_request();
+            life.on_configure();
+            life.drawn();
+        }
+        assert!(!lifecycle[0].ready());
+        mark_clock_strip_lifecycles(&mut lifecycle);
+        // Left: owed, and narrowed to the clock box.
+        assert!(lifecycle[0].ready(), "the rail redraws");
+        assert!(
+            lifecycle[0].clock_only_draw(),
+            "the redraw may damage only the clock"
+        );
+        // The others: untouched — no dirty flag, no narrow claim.
+        for index in [1, 2, 3] {
+            assert!(!lifecycle[index].ready(), "strip {index} does not redraw");
+            assert!(!lifecycle[index].clock_only_draw());
+        }
+        // A coarser mark absorbs the narrow claim (never under-damage).
+        lifecycle[0].mark_dirty();
+        assert!(!lifecycle[0].clock_only_draw(), "a global mark redraws in full");
+        assert!(lifecycle[0].ready());
+        // The drawn redraw consumes the narrow claim.
+        lifecycle[0].drawn();
+        assert!(!lifecycle[0].ready());
+        assert!(!lifecycle[0].clock_only_draw());
+        // A second tick while the narrow mark is pending stays narrow.
+        let mut pending = [StripLifecycle::new(); 4];
+        for life in &mut pending {
+            life.on_request();
+            life.on_configure();
+            life.drawn();
+        }
+        mark_clock_strip_lifecycles(&mut pending);
+        mark_clock_strip_lifecycles(&mut pending);
+        assert!(pending[0].clock_only_draw(), "consecutive ticks stay narrow");
+        // But any other strip's mark never leaks onto the rail's claim.
+        pending[1].mark_dirty();
+        assert!(pending[0].clock_only_draw(), "another strip's mark is unrelated");
+        assert!(pending[1].ready());
+    }
+
+    #[test]
+    fn clock_damage_lands_on_the_painted_clock_box_in_device_pixels() {
+        // The left strip's device buffer at scale 2: 73 logical × 2 wide.
+        let buffer = PixelRect { x: 0, y: 0, width: 146, height: 2160 };
+        let rects = clock_damage_rects(Some(&rail_layout_fixture()), 2, buffer)
+            .expect("a clock item narrows the damage");
+        assert_eq!(rects.len(), 1, "one clock item, one rect");
+        // Logical (12, 20, 48, 90) + a 12px margin, scale 2, rounded
+        // outward: x0=(12−12)·2=0, y0=(20−12)·2=16, x1=(60+12)·2=144,
+        // y1=(110+12)·2=244.
+        assert_eq!(rects[0], (0, 16, 144, 228));
+    }
+
+    #[test]
+    fn clock_damage_without_a_confident_clock_box_falls_back_to_full_damage() {
+        let buffer = PixelRect { x: 0, y: 0, width: 73, height: 1080 };
+        // No layout at all: no confident clock box.
+        assert_eq!(clock_damage_rects(None, 1, buffer), None);
+        // A layout without a clock item: the same fallback (the
+        // workspace item is not clock evidence).
+        let mut others = rail_layout_fixture();
+        others.items.retain(|item| !matches!(item.target, rail::RailTarget::Clock));
+        assert_eq!(clock_damage_rects(Some(&others), 1, buffer), None);
+        // A clock that straddles the buffer edge clamps to it — never a
+        // negative origin, never an out-of-buffer extent.
+        let mut partial = rail_layout_fixture();
+        partial.items[0].rect = (-30.0, 1050.0, 48.0, 90.0);
+        let rects = clock_damage_rects(Some(&partial), 1, buffer).expect("clamped");
+        assert_eq!(
+            rects[0],
+            (0, 1038, 30, 42),
+            "clamped to the buffer bounds"
+        );
+        // A clock entirely outside the buffer: no confident box — the
+        // full-strip fallback (over-damage, never stale pixels).
+        let mut outside = rail_layout_fixture();
+        outside.items[0].rect = (-30.0, 2000.0, 48.0, 90.0);
+        assert_eq!(clock_damage_rects(Some(&outside), 1, buffer), None);
+    }
+
+    #[test]
+    fn a_late_logical_size_reconciles_the_guessed_screen_once() {
+        // Created before the mode landed (the 1920×1080 fallback), then
+        // wl_output reports 1280×800: reconcile exactly once.
+        assert_eq!(
+            reconciled_screen((1920, 1080), Some((1280, 800))),
+            Some((1280, 800)),
+            "delayed mode adopts"
+        );
+        // Unchanged report: no churn — update_output fires on every batch.
+        assert_eq!(reconciled_screen((1280, 800), Some((1280, 800))), None);
+        // Mode still unknown: keep the plan.
+        assert_eq!(reconciled_screen((1920, 1080), None), None);
+        // A degenerate report clamps instead of collapsing the frame.
+        assert_eq!(reconciled_screen((1280, 800), Some((0, 800))), Some((1, 800)));
+    }
+
+    #[test]
+    fn replan_recomputes_the_whole_frame_or_turns_it_off() {
+        let config = scale_one_config();
+        let (logical, device, plan, device_plan, zones) =
+            replan(&config, (1920, 1080), 2).expect("an enabled profile replans");
+        assert_eq!((logical.width, logical.height), (1920.0, 1080.0));
+        assert_eq!((device.width, device.height), (3840.0, 2160.0));
+        assert_eq!(zones, exclusive_zones(logical.reservations()));
+        // The device plan is the logical plan scaled once.
+        for edge in EDGES {
+            assert_eq!(
+                plan_edge(&device_plan, edge).buffer,
+                scale_rect(plan_edge(&plan, edge).buffer, 2)
+            );
+        }
+        // A disabled profile replans to nothing: the caller unmaps.
+        let mut off = config.clone();
+        off.enabled = false;
+        assert!(replan(&off, (1920, 1080), 1).is_none());
+    }
+
+    #[test]
+    fn a_strip_draws_only_after_its_configure_lands() {
+        let mut life = StripLifecycle::new();
+        assert!(!life.ready(), "unmapped strips never draw");
+        life.on_request();
+        assert!(!life.ready(), "a committed strip waits for its configure");
+        life.on_configure();
+        assert!(life.ready(), "the acked configure opens the draw gate");
+        life.drawn();
+        assert!(!life.ready(), "drawn: nothing owed");
+        // The surface stays mapped; the next global change redraws at once.
+        life.mark_dirty();
+        assert!(life.ready(), "mapped strips redraw without a new roundtrip");
+    }
+
+    #[test]
+    fn a_moved_rail_invalidates_published_hits_across_a_replan() {
+        // The evidence sequence both replan paths must run — capture the
+        // left strip's input rects from the OLD plan (swap_plan does it
+        // before the assignment), swap, run the strip loop, then verdict
+        // against the NEW plan: a rail whose input rects moved must blind
+        // the published layout, while an unchanged rail holds (no churn).
+        let old = preset_geometry().plan();
+        let before = surface_local_inputs(&old.left);
+        let mut moved = preset_geometry();
+        moved.left = frame::Span { from: 380.0, to: 620.0, depth: 200.0, radius: 0.0 };
+        let inputs_after = surface_local_inputs(&moved.plan().left);
+        assert_ne!(before, inputs_after, "the replan moved the rail's input rects");
+        assert!(
+            !rail_hits_hold_after_reload(true, true, &before, &inputs_after, false),
+            "moved rail inputs must blind the published hits across the replan"
+        );
+        assert!(
+            rail_hits_hold_after_reload(true, true, &before, &before, false),
+            "an unchanged rail keeps routing"
+        );
+    }
+
+    #[test]
+    fn a_configure_without_a_request_still_opens_the_gate() {
+        let mut life = StripLifecycle::new();
+        // The compositor re-configured a mapped surface we did not
+        // re-request: the ack landed, so a draw is legal.
+        life.on_configure();
+        life.mark_dirty();
+        assert!(life.ready());
+    }
+
+    // -- T5: the drawer bridge (spans -> actual geometry -> replans) ------
+
+    fn session_spans() -> DrawerSpans {
+        DrawerSpans {
+            top: frame::Span::CLOSED,
+            corner: (0.0, 0.0),
+            right: frame::Span { from: 296.0, to: 784.0, depth: 88.0, radius: 0.0 },
+            bottom: frame::Span::CLOSED,
+            bottom_radius: 0.0,
+            left: frame::Span::CLOSED,
+        }
+    }
+
+    fn pool_bytes(plan: &FramePlan) -> usize {
+        EDGES
+            .iter()
+            .map(|edge| strip_pool_bytes(scale_rect(plan_edge(plan, *edge).buffer, 1)))
+            .sum()
+    }
+
+    #[test]
+    fn drawer_sizes_measure_from_the_real_panels() {
+        // F15 T7: the controls drawer measures its level rows — all
+        // three rows with a source available (14 + 3×36 + 2×12 + 14),
+        // two without a mic (the row hides entirely).
+        let mut model = dash_model();
+        assert_eq!(measured_sizes(&model).controls_height, 160.0);
+        model.audio.mic = DeviceState::default();
+        assert_eq!(measured_sizes(&model).controls_height, 112.0);
+        // The corner measures its center model: nothing at all without a
+        // shown center (a closed corner has no drawer), the open header
+        // plus the empty card with one and no rows, and the capped card
+        // stack with rows.
+        use crate::render::{CenterRow, NotifCenterModel};
+        let mut bare = dash_model();
+        bare.notif_center = None;
+        assert_eq!(measured_sizes(&bare).notes_height, 0.0);
+        bare.notif_center = Some(NotifCenterModel { dnd: false, rows: Vec::new() });
+        assert_eq!(measured_sizes(&bare).notes_height, 18.0 + 32.0 + 8.0 + 48.0 + 16.0);
+        let row = |summary: &str| CenterRow {
+            summary: summary.into(),
+            detail: "app · snippet".into(),
+            when: "ahora".into(),
+        };
+        bare.notif_center =
+            Some(NotifCenterModel { dnd: false, rows: vec![row("a"), row("b")] });
+        // Two 58 px cards + one 8 px gap over the open header block.
+        assert_eq!(measured_sizes(&bare).notes_height, 18.0 + 40.0 + 58.0 * 2.0 + 8.0 + 16.0);
+        // Fixed contents keep their measured boxes.
+        let sizes = measured_sizes(&model);
+        assert_eq!(sizes.launcher_height, LAUNCHER_HEIGHT);
+        assert_eq!(sizes.dashboard, drawer::DASHBOARD_SIZE);
+    }
+
+    #[test]
+    fn scale_span_lifts_every_component_once() {
+        let span = frame::Span { from: 587.0, to: 1387.0, depth: 446.0, radius: 12.5 };
+        assert_eq!(scale_span(span, 1), span);
+        assert_eq!(
+            scale_span(span, 2),
+            frame::Span { from: 1174.0, to: 2774.0, depth: 892.0, radius: 25.0 }
+        );
+    }
+
+    #[test]
+    fn drawer_spans_land_in_both_geometries_with_the_corner_pinned_right() {
+        let doc = scale_one_config();
+        let mut logical = FrameGeometry::from_config(&doc, 1920, 1080).expect("logical");
+        let mut device = device_geometry(&doc, (1920, 1080), 2).expect("device");
+        let spans = DrawerSpans {
+            corner: (60.0, 30.0),
+            ..session_spans()
+        };
+        apply_drawer_spans(&mut logical, &mut device, &spans, 2);
+        // Logical spans land verbatim; the corner pins to the top-right.
+        assert_eq!(logical.right, spans.right);
+        assert_eq!(
+            logical.corner,
+            frame::Span { from: 1860.0, to: 1920.0, depth: 30.0, radius: 0.0 }
+        );
+        // Device spans are lifted exactly once.
+        assert_eq!(device.right, scale_span(spans.right, 2));
+        assert_eq!(
+            device.corner,
+            frame::Span { from: 3720.0, to: 3840.0, depth: 60.0, radius: 0.0 }
+        );
+        // A closed corner snaps shut in both spaces.
+        let mut shut = spans;
+        shut.corner = (0.0, 0.0);
+        apply_drawer_spans(&mut logical, &mut device, &shut, 2);
+        assert_eq!(logical.corner, frame::Span::CLOSED);
+        assert_eq!(device.corner, frame::Span::CLOSED);
+    }
+
+    #[test]
+    fn an_open_then_closed_bridge_round_trips_to_the_exact_idle_plan() {
+        // PRESERVE + bounded memory: the idle bridge reproduces the
+        // untouched plan byte for byte, and closing a drawer returns to
+        // it — so the pools' required capacity returns to what it was,
+        // and T10's pool decision follows it back down (a shrink to the
+        // exact idle bytes; see pool_bytes_follow_the_plan_across_a_drawer_cycle).
+        let idle_geometry = preset_geometry();
+        let idle = idle_geometry.plan();
+        let idle_bytes = pool_bytes(&idle);
+        let mut open_geometry = idle_geometry.clone();
+        let mut open_device = idle_geometry.clone();
+        apply_drawer_spans(&mut open_geometry, &mut open_device, &session_spans(), 1);
+        let open = open_geometry.plan();
+        assert!(open.right.buffer.width > idle.right.buffer.width, "the session deepens the plan");
+        assert!(pool_bytes(&open) > idle_bytes, "an open drawer grows its edge's pool need");
+        let mut back_geometry = idle_geometry.clone();
+        let mut back_device = idle_geometry.clone();
+        let shut = DrawerSpans { right: frame::Span::CLOSED, ..session_spans() };
+        apply_drawer_spans(&mut back_geometry, &mut back_device, &shut, 1);
+        assert_eq!(back_geometry.plan(), idle, "closing returns the exact idle plan");
+        assert_eq!(pool_bytes(&back_geometry.plan()), idle_bytes, "no shrink, no drift");
+    }
+
+    // -- T5: pointer routing (hit decision + state transitions) ----------
+
+    fn router_state() -> DrawerState {
+        DrawerState::new(crate::desktop::MotionConfig {
+            open_ms: 420,
+            close_ms: 240,
+            leave_ms: 220,
+        })
+    }
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    /// Applies the decided events — the shell's apply loop, minus the
+    /// Wayland.
+    fn apply(state: &mut DrawerState, events: &[DrawerPointerEvent], now: Duration) {
+        for event in events.iter().copied() {
+            match event {
+                DrawerPointerEvent::EdgeEnter(d) => state.edge_enter(d, now),
+                DrawerPointerEvent::KeepPeek(d) => state.keep_peek(d),
+                DrawerPointerEvent::EdgeLeave(d) => state.edge_leave(d, now),
+                DrawerPointerEvent::Hover(d, hovering) => state.set_hover(d, hovering, now),
+            }
+        }
+    }
+
+    #[test]
+    fn the_hit_decision_rides_contents_first_then_hot_edges() {
+        let desktop = scale_one_config();
+        let sizes = drawer::DrawerSizes::reference();
+        let screen = (1920u32, 1080u32);
+        let state = router_state();
+        // Closed: the band hit is the hot edge, the wallpaper is nothing.
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 3.0)),
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard))
+        );
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 1077.0)),
+            Some(DrawerHit::Edge(drawer::Drawer::Launcher))
+        );
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (1917.0, 540.0)),
+            Some(DrawerHit::Edge(drawer::Drawer::Session))
+        );
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 540.0)),
+            None,
+            "wallpaper matches nothing"
+        );
+        // Between the dashboard and notes zones: plain band, no edge.
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (1450.0, 3.0)),
+            None,
+            "the gap between zones is plain frame"
+        );
+    }
+
+    #[test]
+    fn shown_contents_own_the_pointer_wherever_they_show() {
+        let desktop = scale_one_config();
+        let sizes = drawer::DrawerSizes::reference();
+        let screen = (1920u32, 1080u32);
+        let mut state = router_state();
+        state.open_direct(drawer::Drawer::Dashboard, ms(0));
+        state.tick(ms(1_000));
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 100.0)),
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard))
+        );
+        // In-band pixels over shown contents hover, they do not re-peek.
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 3.0)),
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard))
+        );
+        // The notification corner is contents too.
+        let mut notes = router_state();
+        notes.open_direct(drawer::Drawer::Notifications, ms(0));
+        notes.tick(ms(1_000));
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &notes, (1900.0, 100.0)),
+            Some(DrawerHit::Contents(drawer::Drawer::Notifications))
+        );
+    }
+
+    #[test]
+    fn hot_edges_off_lose_only_the_zones_not_the_contents() {
+        let desktop = scale_one_config();
+        let sizes = drawer::DrawerSizes::reference();
+        let screen = (1920u32, 1080u32);
+        let mut no_edges = desktop.clone();
+        no_edges.hot_edges = false;
+        let closed = router_state();
+        assert_eq!(
+            drawer_hit_at(&no_edges, screen, &sizes, &closed, (987.0, 3.0)),
+            None,
+            "hot_edges off closes the edge zones"
+        );
+        let mut open = router_state();
+        open.open_direct(drawer::Drawer::Dashboard, ms(0));
+        open.tick(ms(1_000));
+        assert_eq!(
+            drawer_hit_at(&no_edges, screen, &sizes, &open, (987.0, 100.0)),
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard)),
+            "drawers still hover when the edges are off"
+        );
+    }
+
+    #[test]
+    fn entering_a_hot_edge_peeks_and_repeated_motion_redecides_nothing() {
+        let mut state = router_state();
+        let enter = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+        );
+        assert_eq!(
+            enter,
+            vec![DrawerPointerEvent::EdgeEnter(drawer::Drawer::Dashboard)]
+        );
+        apply(&mut state, &enter, ms(0));
+        let resting = Some(DrawerHit::Edge(drawer::Drawer::Dashboard));
+        // Wiggle on the edge: identical hits decide nothing, so the
+        // peek's settled state cannot churn or arm anything.
+        for _ in 0..3 {
+            let again = drawer_pointer_events(&state, resting, resting);
+            assert!(again.is_empty(), "repeated motion must not re-fire: {again:?}");
+            apply(&mut state, &again, ms(1_000));
+        }
+        state.tick(ms(2_000));
+        assert!(state.is_open(drawer::Drawer::Dashboard));
+        assert_eq!(state.next_wakeup(), None, "a resting pointer arms nothing");
+    }
+
+    #[test]
+    fn sliding_from_the_contents_to_the_edge_never_reopens_or_reverses() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Session)));
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let hover = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Edge(drawer::Drawer::Session)),
+            Some(DrawerHit::Contents(drawer::Drawer::Session)),
+        );
+        assert_eq!(hover, vec![DrawerPointerEvent::Hover(drawer::Drawer::Session, true)]);
+        apply(&mut state, &hover, ms(1_000));
+        // The pointer slides back onto the edge band: the still-peeked
+        // drawer only cancels a (nonexistent) deadline — never a close.
+        let back = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Contents(drawer::Drawer::Session)),
+            Some(DrawerHit::Edge(drawer::Drawer::Session)),
+        );
+        assert_eq!(back, vec![DrawerPointerEvent::KeepPeek(drawer::Drawer::Session)]);
+        apply(&mut state, &back, ms(1_000));
+        state.tick(ms(2_000));
+        assert_eq!(state.progress(drawer::Drawer::Session), 1.0, "no reverse churn");
+        assert!(state.is_open(drawer::Drawer::Session));
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Session));
+        // Leaving from the edge (stale contents hover intact) still arms
+        // the grace exactly once — the stale hover must not block it.
+        let gone = drawer_pointer_events(&state, Some(DrawerHit::Edge(drawer::Drawer::Session)), None);
+        apply(&mut state, &gone, ms(2_000));
+        assert_eq!(state.next_wakeup(), Some(ms(2_220)));
+    }
+
+    #[test]
+    fn entering_the_contents_cancels_an_armed_grace() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+        );
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let gone = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+            None,
+        );
+        assert_eq!(gone, vec![DrawerPointerEvent::EdgeLeave(drawer::Drawer::Dashboard)]);
+        apply(&mut state, &gone, ms(1_000));
+        assert_eq!(state.next_wakeup(), Some(ms(1_220)), "the grace armed");
+        // The pointer reaches the contents before the deadline.
+        let back = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard)),
+        );
+        assert_eq!(back, vec![DrawerPointerEvent::Hover(drawer::Drawer::Dashboard, true)]);
+        apply(&mut state, &back, ms(1_100));
+        assert_eq!(state.next_wakeup(), None, "hover cancelled the grace");
+        state.tick(ms(5_000));
+        state.expire_due_leave(ms(5_000));
+        assert!(state.is_open(drawer::Drawer::Dashboard));
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Dashboard));
+    }
+
+    #[test]
+    fn leaving_arms_the_grace_once_and_redundant_leaves_never_reset_it() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Session)));
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let gone = drawer_pointer_events(&state, Some(DrawerHit::Edge(drawer::Drawer::Session)), None);
+        assert_eq!(gone, vec![DrawerPointerEvent::EdgeLeave(drawer::Drawer::Session)]);
+        apply(&mut state, &gone, ms(1_000));
+        assert_eq!(state.next_wakeup(), Some(ms(1_220)));
+        // A second Leave — the pointer was already routed out of every
+        // zone — decides nothing: the deadline is never restarted.
+        let again = drawer_pointer_events(&state, None, None);
+        assert!(again.is_empty(), "redundant leave must not re-arm: {again:?}");
+        apply(&mut state, &again, ms(1_100));
+        assert_eq!(state.next_wakeup(), Some(ms(1_220)), "no reset");
+        state.expire_due_leave(ms(1_219));
+        assert!(state.is_open(drawer::Drawer::Session), "one millisecond early");
+        state.expire_due_leave(ms(1_220));
+        assert!(!state.is_open(drawer::Drawer::Session));
+    }
+
+    #[test]
+    fn leaving_modal_contents_arms_nothing() {
+        let mut state = router_state();
+        state.open_direct(drawer::Drawer::Dashboard, ms(0));
+        let hover = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard)),
+        );
+        apply(&mut state, &hover, ms(0));
+        let out = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard)),
+            None,
+        );
+        assert_eq!(out, vec![DrawerPointerEvent::Hover(drawer::Drawer::Dashboard, false)]);
+        apply(&mut state, &out, ms(1_000));
+        state.tick(ms(1_000)); // retire the long-finished open leg
+        assert_eq!(state.next_wakeup(), None, "a modal drawer never auto-closes");
+        assert!(state.is_open(drawer::Drawer::Dashboard));
+    }
+
+    #[test]
+    fn returning_to_the_edge_cancels_the_armed_grace() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Launcher)));
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let gone = drawer_pointer_events(&state, Some(DrawerHit::Edge(drawer::Drawer::Launcher)), None);
+        apply(&mut state, &gone, ms(1_000));
+        assert_eq!(state.next_wakeup(), Some(ms(1_220)));
+        // The pointer re-enters the edge band: the reference's re-peek —
+        // the deadline cancels, the peek stays, nothing re-animates.
+        let back = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Launcher)));
+        assert_eq!(back, vec![DrawerPointerEvent::KeepPeek(drawer::Drawer::Launcher)]);
+        apply(&mut state, &back, ms(1_100));
+        assert_eq!(state.next_wakeup(), None, "the grace cancelled");
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Launcher));
+        state.tick(ms(5_000));
+        assert!(state.is_open(drawer::Drawer::Launcher));
+    }
+
+    #[test]
+    fn crossing_zones_switches_the_peek_and_a_modal_refuses_edges() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+        );
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let cross = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+            Some(DrawerHit::Edge(drawer::Drawer::Session)),
+        );
+        assert_eq!(cross, vec![DrawerPointerEvent::EdgeEnter(drawer::Drawer::Session)]);
+        apply(&mut state, &cross, ms(1_000));
+        assert!(!state.is_open(drawer::Drawer::Dashboard), "other peek closed");
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Session));
+        // A modal drawer refuses the edge arrival inside the model — the
+        // event is emitted but the state ignores it.
+        let mut modal = router_state();
+        modal.open_direct(drawer::Drawer::Dashboard, ms(0));
+        let refused = drawer_pointer_events(&modal, None, Some(DrawerHit::Edge(drawer::Drawer::Session)));
+        assert_eq!(refused, vec![DrawerPointerEvent::EdgeEnter(drawer::Drawer::Session)]);
+        apply(&mut modal, &refused, ms(1_000));
+        assert_eq!(modal.peeked(), None, "modal blocks the peek");
+        assert!(!modal.is_open(drawer::Drawer::Session));
+        assert!(modal.is_open(drawer::Drawer::Dashboard));
+    }
+
+    #[test]
+    fn a_stale_hover_never_survives_a_reroute() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Edge(drawer::Drawer::Notifications)),
+        );
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let hover = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Edge(drawer::Drawer::Notifications)),
+            Some(DrawerHit::Contents(drawer::Drawer::Notifications)),
+        );
+        apply(&mut state, &hover, ms(1_000));
+        assert!(state.hovered(drawer::Drawer::Notifications));
+        // The pointer slides along the band into the dashboard zone: the
+        // notes hover must clear with the reroute — a stale hover could
+        // block a later leave arm forever.
+        let slide = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Contents(drawer::Drawer::Notifications)),
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+        );
+        assert_eq!(
+            slide,
+            vec![
+                DrawerPointerEvent::EdgeEnter(drawer::Drawer::Dashboard),
+                DrawerPointerEvent::Hover(drawer::Drawer::Notifications, false),
+            ]
+        );
+        apply(&mut state, &slide, ms(1_000));
+        assert!(!state.hovered(drawer::Drawer::Notifications));
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Dashboard));
+    }
+
+    #[test]
+    fn a_reload_reapplies_live_drawer_spans_to_the_fresh_geometry() {
+        // The policy the reload relies on: spans applied to a fresh
+        // from-config geometry reproduce the same plan, so a scale or
+        // mode change under an open drawer cannot snap it shut.
+        let mut before = preset_geometry();
+        let mut before_device = preset_geometry();
+        apply_drawer_spans(&mut before, &mut before_device, &session_spans(), 1);
+        let fresh = preset_geometry();
+        assert_ne!(fresh.plan(), before.plan(), "the raw replan loses the drawer");
+        let mut after = fresh.clone();
+        let mut after_device = fresh.clone();
+        apply_drawer_spans(&mut after, &mut after_device, &session_spans(), 1);
+        assert_eq!(after.plan(), before.plan(), "the re-apply restores the drawer");
+    }
+}
