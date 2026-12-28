@@ -58,8 +58,10 @@
 //!   delivering, the bar's convention), every configure and every
 //!   [`DesktopFrame::mark_dirty`] schedules one redraw, and the shell's
 //!   ordinary `dirty_all` → `draw` sweep drives it with the real
-//!   [`BarModel`](crate::render::BarModel). Drawers will re-plan per
-//!   frame in T5; today the plan is static per (config, screen, scale).
+//!   [`BarModel`](crate::render::BarModel). Drawers re-plan per draw:
+//!   the sizes ride the measured boxes (T5's bridge, real panels since
+//!   T7), starting from the reference preset until the first draw
+//!   measures.
 //!
 //! The horizontal bar path is untouched: the shell creates
 //! [`DesktopFrame`]s instead of bars only when `desktop.enabled` is true.
@@ -111,8 +113,10 @@ pub const LAUNCHER_HEIGHT: f32 = 325.0;
 /// drawer), and the controls drawer's height measures its level rows
 /// (the mic row hides without a source). The launcher and dashboard
 /// contents stay the pinned constants (four in-view rows; the pinned
-/// Dashboard tab — per-tab heights land with their own slice). Pure
-/// arithmetic: no clocks, channels or surfaces.
+/// Dashboard tab's 800×446 box for every tab — the reference reshapes
+/// per tab, Media 800×392 and Performance 800×360, a divergence
+/// documented at `render::dashboard` until a `DrawerSizes` change
+/// lands). Pure arithmetic: no clocks, channels or surfaces.
 pub fn measured_sizes(model: &BarModel) -> DrawerSizes {
     DrawerSizes {
         dashboard: drawer::DASHBOARD_SIZE,
@@ -1618,7 +1622,11 @@ impl DesktopFrame {
         // corner's center model (T5's unseen-count proxy is gone).
         // Stored per output; the next `apply_drawers` re-plans the
         // strips over the measured boxes, so an open drawer resizes at
-        // its next driven instant instead of mid-frame.
+        // its next driven instant instead of mid-frame. Audio rides
+        // this contract with no event of its own: a snapshot that
+        // moves the controls height (the mic row appearing or hiding)
+        // lands in the draw the snapshot already drives — there is no
+        // DrawerModelEvent for audio.
         let sizes = measured_sizes(model);
         if sizes != self.drawer_sizes {
             self.drawer_sizes = sizes;

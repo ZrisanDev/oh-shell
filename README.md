@@ -370,10 +370,11 @@ workspaces by their stable niri id (one positional-free command), a
 padded placeholder slot via the output-paired number commands — tray
 icons activate their SNI item, the speaker and mic toggle mute when the
 device is actionable, and the now-playing column pauses the exact
-player it rendered, never a retargeted one (resume lands with the T6
-dashboard's media tab). The panel-opening slots stay reserved until
-their desktop surfaces land (clock/dashboard T6, status, session and
-notifications T7, layout once compositor layout state exists), and the
+player it rendered, never a retargeted one (the dashboard's media tab
+resumes). The panel-opening slots route into their desktop drawers now:
+the clock and dashboard presses open the dashboard, session and
+notifications open their corners, the status pill opens the controls
+drawer; only the layout slot waits for compositor layout state — and the
 rail's modules count like bar slots for backend startup: an audio or
 media module composed only by an enabled rail still spawns its backend.
 The launcher (T8) lands later. With the table omitted the horizontal
@@ -396,15 +397,19 @@ card and performance gauges show the no-data dash, resource tracks draw
 without fills, and artwork uses the reference's folder-music fallback
 until the art hand-off lands. Pages paint strictly inside the planned
 drawer spans — a mid-animation reveal clips at the shown box — and the
-click APIs (`DashLayout::hit_at`, `transport_press`) are exposed for the
-routing slice, which also owns per-tab drawer heights, tab memory and
-the rail's dashboard button.
+click APIs (`DashLayout::hit_at`, `transport_press`) are the routed
+press surface: the wiring is live (tab presses and media presses
+repaint the strips), the desktop keeps the `current_tab` tab memory,
+the rail's clock/dashboard button opens the drawer, and the drawer
+hole stays the pinned Dashboard-tab box — per-tab drawer heights
+remain the documented divergence above.
 
 The controls, notifications and session panels (F15 T7) restate the
-reference's `control.rs` + `side.rs` the same way, as pure geometry,
-pixels and press APIs (`render/controls.rs`) — no Wayland wiring yet:
-the routing slice owns the spans, pointer routing and the rail Status
-button's reservation. The controls page draws the reference's
+reference's `control.rs` + `side.rs` the same way — pure geometry,
+pixels and press APIs (`render/controls.rs`) — with the wiring live:
+the strips own the spans, pointer routing presses the pages, and the
+rail Status button's reservation is complete (it opens the controls
+drawer). The controls page draws the reference's
 percentage level rows — speaker and microphone bound to the real audio
 snapshot through the F10 panel's exact seams (an unavailable device
 draws a bare dimmed groove with no invented value and never retries; a
@@ -421,7 +426,10 @@ index (the F9 center's path), and session actions map onto the popout's
 power paths (niri quit, systemctl suspend/reboot/poweroff) — Lock and
 Hibernate have no existing path, so they stay inert instead of inventing
 one. Measured heights (`controls_panel_height`, `notes_panel_height`)
-feed the drawer size re-measure when the panels go live.
+feed the drawer size re-measure the strips run on every draw: an open
+drawer resizes at its next driven instant, and an audio snapshot that
+moves the controls height (the mic row appearing or hiding) needs no
+new event — the snapshot's own draw re-measures it.
 
 ### What the chips show
 

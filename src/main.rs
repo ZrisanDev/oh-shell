@@ -1902,7 +1902,10 @@ fn rail_drawer_target(target: &render::rail::RailTarget) -> Option<desktop::draw
 /// and the notification corner's center model) and the motion timings
 /// ride the config, so those model
 /// changes must re-drive the bridge even with the pointer idle and the
-/// animation timer dropped.
+/// animation timer dropped. Audio is deliberately absent: a snapshot
+/// that moves the controls height re-measures in the ordinary draw it
+/// already drives — the height re-plans at that next driven instant,
+/// and no drawer event exists for audio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrawerModelEvent {
     /// A notification landed with a moved unseen count: the bell badge
@@ -3475,10 +3478,12 @@ impl Shell {
     }
 
     /// Applies one audio backend event (push-driven, F10 S4). Snapshots
-    /// feed the two indicators and resolve the panel's transient marks;
-    /// a lost stream marks the mic unknown (R1-1) but never triggers a
-    /// resync loop — revival stays on-demand (the panel's Refresh), and
-    /// the last snapshot keeps showing until then.
+    /// feed the two indicators, resolve the panel's transient marks and
+    /// re-measure the desktop's controls height on the draw they already
+    /// drive (no drawer event — the height re-plans at that driven
+    /// instant); a lost stream marks the mic unknown (R1-1) but never
+    /// triggers a resync loop — revival stays on-demand (the panel's
+    /// Refresh), and the last snapshot keeps showing until then.
     fn handle_audio_event(&mut self, (generation, event): (u64, audio::AudioEvent)) {
         // A snapshot from any other generation is a straggler of a
         // disabled or superseded backend — drop it unapplied, deterministically,

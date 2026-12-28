@@ -25,14 +25,16 @@
 //! draw tracks without fills, and the battery slot stays hidden (the
 //! reference hides it when absent). Nothing is invented.
 //!
-//! Deliberate divergences, all documented for the wiring slices:
+//! Deliberate divergences, all documented:
 //!
 //! - The drawer hole keeps the pinned Dashboard tab's 800×446 box
 //!   (`drawer::DASHBOARD_SIZE`); the reference reshapes it per tab
 //!   (Media 800×392, Performance 800×360). Per-tab boxes need a
-//!   `DrawerSizes` change (`src/desktop/drawer.rs`, out of this slice's
-//!   scope); until then the shorter pages hang from the screen edge
-//!   inside the taller box, paper below them.
+//!   `DrawerSizes` change (`src/desktop/drawer.rs`); the T6 wiring
+//!   shipped with the pinned box and the divergence stands — the
+//!   shorter pages hang from the screen edge inside the taller box,
+//!   paper below them, while the page-local layout already sizes each
+//!   tab ([`DashTab::size`]).
 //! - Artwork: [`BarModel::media`] carries no decoded pixmaps, so the art
 //!   circles draw the reference's own folder-music fallback. The
 //!   art_url→pixmap hand-off joins with the artwork cache wiring.
@@ -43,7 +45,8 @@
 //!   pinned sizes. The name seal draws unrotated (its −4° is cosmetic).
 //! - The media tab's spectrum ring has no spectrum backend; it draws a
 //!   static track ring at the spectrum's base radius. Hover fills and
-//!   keyboard tab-cycling are input-layer concerns for the wiring slice.
+//!   keyboard tab-cycling are not routed: the wiring landed with
+//!   presses only, and the drawer hovers as a whole.
 //! - Seek commands do not exist yet (`media::MediaCommand` has no
 //!   SetPosition); the slider draws real progress and exposes
 //!   [`DashLayout::slider_value_at`] for the seek slice.
@@ -56,7 +59,8 @@
 //! rule; the backend still rejects a dead owner).
 //!
 //! No Wayland input code here: [`DashLayout::hit_at`] and
-//! [`transport_press`] are the click API the routing slice consumes.
+//! [`transport_press`] are the click API the desktop's pointer router
+//! consumes.
 
 use crate::desktop::drawer::{self, DrawerSpans};
 use crate::media::PlaybackStatus;
@@ -251,7 +255,8 @@ pub struct DashItem {
     pub target: DashTarget,
 }
 
-/// One display-only region, named for tests and future hover wiring.
+/// One display-only region, named for tests; the router hovers the
+/// drawer as a whole, never one card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DashCard {
     pub name: &'static str,
@@ -427,7 +432,7 @@ pub fn transport_press(
 /// The dashboard's layout for one tab: pure page-local geometry (no
 /// painting, no engine). Hit-test pointers against it after translating
 /// them into page coordinates; [`paint_dashboard`] returns the
-/// pixmap-translated layout for the wiring that prefers surface-local.
+/// pixmap-translated layout for the router that prefers surface-local.
 pub fn layout_dashboard(config: &BarConfig, model: &BarModel, tab: DashTab) -> DashLayout {
     let plan = plan_page(config, model, tab);
     let (width, depth) = tab.size();

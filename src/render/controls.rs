@@ -37,13 +37,14 @@
 //! map through [`SessionCommand::power_action`] — the exact arms of
 //! `main::run_power_action` (niri quit, systemctl suspend/reboot/poweroff).
 //!
-//! Deliberate divergences, all documented for the wiring slices:
+//! Deliberate divergences, all documented:
 //!
-//! - **No Wayland wiring here.** The desktop's drawer state has no
-//!   Controls drawer yet and the session/notifications spans paint no
-//!   pages; this slice lands the pure geometry, pixels and press APIs.
-//!   The routing slice owns the span adoption, pointer routing and the
-//!   rail Status button's reservation (T7's control center).
+//! - **No Wayland code in this module.** The wiring lives in the
+//!   desktop: since T7 the drawer state owns the Controls drawer, the
+//!   session/notifications spans paint these pages, the desktop's
+//!   pointer router consumes the layouts below, and the rail Status
+//!   button opens the controls drawer. This slice stays the pure
+//!   geometry, pixels and press APIs that wiring consumes.
 //! - The reference session menu's **Lock** and **Hibernate** have no
 //!   existing command path in the shell (no lock-screen integration, no
 //!   hibernate arm in `run_power_action`). The buttons draw exactly like
@@ -66,13 +67,13 @@
 //!   no [`TextSpec`] slot; text uses the configured sans at the pinned
 //!   sizes.
 //! - The corner's list draws the rows that fit the reference's 480px
-//!   viewport ([`MAX_ROWS`]); scrolling waits for the wiring slice, and
-//!   the measured [`notes_panel_height`] keeps the T5 re-measure honest
-//!   in the meantime.
+//!   viewport ([`MAX_ROWS`]); scrolling has no implementation — rows
+//!   past the cap stay unpainted — and the measured
+//!   [`notes_panel_height`] covers exactly that drawn stack.
 //!
 //! No Wayland input code here: [`ControlsLayout::hit_at`],
 //! [`ControlsLayout::slider_value_at`] and the press functions are the
-//! click API the routing slice consumes.
+//! click API the desktop's pointer router consumes.
 
 use crate::audio::{self, Device, DeviceState};
 use crate::desktop::drawer::{NOTES_WIDTH, SESSION_SIZE};
@@ -382,7 +383,8 @@ pub struct ControlItem {
     pub target: ControlTarget,
 }
 
-/// One display-only region, named for tests and future hover wiring.
+/// One display-only region, named for tests; the router hovers the
+/// drawer as a whole, never one card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlCard {
     pub name: &'static str,
@@ -557,11 +559,12 @@ pub fn panel_size(model: &BarModel, panel: Panel) -> (f32, f32) {
 /// The panel's layout for one frame: pure page-local geometry (no
 /// painting, no engine). Hit-test pointers against it after translating
 /// them into page coordinates; [`paint_controls`] returns the
-/// pixmap-translated layout for the wiring that prefers surface-local.
+/// pixmap-translated layout for the router that prefers surface-local.
 pub fn layout_controls(config: &BarConfig, model: &BarModel, panel: Panel) -> ControlsLayout {
     // The layout is all pinned geometry today; the config rides the
-    // signature for parity with [`paint_controls`] (per-config layout
-    // lands with the wiring slices, the dashboard's precedent).
+    // signature for parity with [`paint_controls`] (the wiring landed
+    // on pinned geometry and per-config layout has no caller yet — the
+    // dashboard's precedent).
     let _ = config;
     let plan = plan_page(model, panel);
     let (width, height) = panel_size(model, panel);
