@@ -25,6 +25,9 @@ use crate::config::{ConfigError, ModuleDecl};
 
 pub mod profile;
 
+/// Frame geometry, edge reservations and thin-strip rendering (F15 T2).
+pub mod frame;
+
 // ---------------------------------------------------------------------------
 // Bounded knobs
 // ---------------------------------------------------------------------------
