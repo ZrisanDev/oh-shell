@@ -40,6 +40,12 @@ pub mod dashboard;
 /// paths, drawn with this module's text/icon machinery.
 pub mod controls;
 
+/// F15 T8: the bottom launcher page — the pinned reference `launcher.rs`
+/// row list, empty state and search field, fed by the F12 catalog and
+/// pressed through the existing launch/overlay paths, drawn with this
+/// module's text/icon machinery inside the T5 bottom drawer box.
+pub mod launcher;
+
 /// Geometry copied from the quickshell shell.qml (logical pixels).
 pub const BAR_HEIGHT: u32 = 40;
 const TEXT_SIZE: f32 = 12.0;

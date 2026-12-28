@@ -71,6 +71,7 @@ use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, Str
 use crate::desktop::DesktopConfig;
 use crate::render::controls::{self, ControlTarget, ControlsLayout, Panel, PanelHole, SliderKind};
 use crate::render::dashboard::{self, DashLayout, DashTab, DashTarget};
+use crate::render::launcher::{self, LauncherEntry, LauncherItem, LauncherLayout, LauncherTarget};
 use crate::render::rail::{self, RailLayout};
 use crate::render::{BarConfig, BarModel, Rect, TextEngine};
 use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
@@ -595,6 +596,30 @@ pub enum PanelSlot {
     Slider(SliderKind, f64),
 }
 
+/// F15 T8: the launcher slot a bottom-strip press resolves to. `App` is
+/// an entry row off the published page layout, keyed by the catalog id
+/// the drawn row rendered; `SearchField` is the pill — the wiring opens
+/// the oh-launcher overlay there (the keyboard's owner), never a new
+/// input surface here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherSlot {
+    App(String),
+    SearchField,
+}
+
+/// The slot under a point in one PUBLISHED launcher layout — pure so the
+/// frame method and the offline rehearsals share it. Rows first, then
+/// the field (the empty state draws no rows and answers nothing there,
+/// the reference's own rule).
+fn launcher_slot_in(layout: &LauncherLayout, x: f32, y: f32) -> Option<LauncherSlot> {
+    if let Some(item) = layout.hit_at(x, y) {
+        if let LauncherTarget::App(key) = &item.target {
+            return Some(LauncherSlot::App(key.clone()));
+        }
+    }
+    layout.field_hit_at(x, y).then_some(LauncherSlot::SearchField)
+}
+
 /// The slot under a point in one PUBLISHED page layout — pure so the
 /// frame method and the offline rehearsals share it. Items first (the
 /// mute icon rides inside its row's slider band), then the row slider.
@@ -638,6 +663,115 @@ fn session_page_placement(
         ),
         (span.depth.max(0.0), span.to - span.from),
     )
+}
+
+/// F15 T8: the launcher page's strip-local placement for one shown bottom
+/// span on a screen `height`, the strip's buffer origin already in device
+/// px: the page origin rides the box's moving top wall (the page's content
+/// rides the rising box — the session page's own convention), x at the
+/// span's start. Pure so tests pin the placement contract the page's
+/// pixels and its published hits share.
+fn launcher_page_placement(
+    span: frame::Span,
+    strip_origin: (i32, i32),
+    screen_height: f32,
+    scale: u32,
+) -> ((f32, f32), (f32, f32)) {
+    let s = scale.max(1) as f32;
+    (
+        (
+            span.from - strip_origin.0 as f32 / s,
+            screen_height - span.depth - strip_origin.1 as f32 / s,
+        ),
+        ((span.to - span.from).max(0.0), span.depth.max(0.0)),
+    )
+}
+
+/// F15 T8: the rounded shown-box path for the BOTTOM drawer's clip mask —
+/// [`shown_box_path`] mirrored: rounded along the box's TOP wall (the
+/// launcher's own radius), square at the screen's bottom edge, local to
+/// this module like every other painting helper.
+fn shown_box_path_top_rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = r.max(0.0).min(w * 0.5).min(h * 0.5);
+    const K: f32 = 0.552_284_75;
+    let mut pb = tiny_skia::PathBuilder::new();
+    if r <= 0.01 {
+        let rect = tiny_skia::Rect::from_xywh(x, y, w, h)?;
+        pb.push_rect(rect);
+        return pb.finish();
+    }
+    let k = r * (1.0 - K);
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - k, y, x + w, y + k, x + w, y + r);
+    pb.line_to(x + w, y + h);
+    pb.line_to(x, y + h);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + k, x + k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+/// F15 T8: translates a page-local painted launcher layout (the scratch's
+/// origin) into strip-local coordinates. Pure.
+fn translate_launcher_layout(layout: &LauncherLayout, origin: (f32, f32)) -> LauncherLayout {
+    let off = |r: Rect| (r.0 + origin.0, r.1 + origin.1, r.2, r.3);
+    LauncherLayout {
+        hole: off(layout.hole),
+        items: layout
+            .items
+            .iter()
+            .map(|item| LauncherItem { rect: off(item.rect), target: item.target.clone() })
+            .collect(),
+        field: off(layout.field),
+    }
+}
+
+fn paint_launcher_page(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    entries: &[LauncherEntry],
+    config: &BarConfig,
+    origin: (f32, f32),
+    shown: (f32, f32),
+    radius: f32,
+    scale: f32,
+) -> Option<LauncherLayout> {
+    if shown.0 <= 0.0 || shown.1 <= 0.0 {
+        return None;
+    }
+    let (page_w, page_h) = (launcher::WIDTH, launcher::measured_height(entries));
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return None;
+    }
+    let mut page = tiny_skia::Pixmap::new(
+        (page_w * scale).ceil() as u32,
+        (page_h * scale).ceil() as u32,
+    )?;
+    let layout = launcher::paint_launcher(&mut page, engine, entries, config, scale);
+    // The shown-box mask: rounded at the box's top wall, square at the
+    // screen edge, at the page's strip-local origin.
+    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+    let path = shown_box_path_top_rounded(
+        origin.0 * scale,
+        origin.1 * scale,
+        shown.0 * scale,
+        shown.1 * scale,
+        radius * scale,
+    )?;
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+    pixmap.draw_pixmap(
+        (origin.0 * scale).round() as i32,
+        (origin.1 * scale).round() as i32,
+        page.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        Some(&mask),
+    );
+    Some(translate_launcher_layout(&layout, origin))
 }
 
 /// F15 T7: paints one edge page (the controls beside the bar, the
@@ -938,6 +1072,12 @@ pub struct DesktopFrame {
     controls_layout: Option<ControlsLayout>,
     notes_layout: Option<ControlsLayout>,
     session_layout: Option<ControlsLayout>,
+    /// F15 T8: the launcher page's entries — the F12 catalog's apps, fed
+    /// by the wiring once per process — and the PUBLISHED hit-test layout
+    /// of the last committed bottom-strip draw (strip-local logical px),
+    /// the same fail-closed publish rule as every page.
+    launcher_entries: Vec<LauncherEntry>,
+    launcher_layout: Option<LauncherLayout>,
     /// Cloned handle so surfaces and input regions can be (re)built on
     /// demand, like the shell keeps one for the tray menu popup.
     compositor: CompositorState,
@@ -996,6 +1136,8 @@ impl DesktopFrame {
                     controls_layout: None,
                     notes_layout: None,
                     session_layout: None,
+                    launcher_entries: Vec::new(),
+                    launcher_layout: None,
                     compositor: compositor.clone(),
                 };
             }
@@ -1026,6 +1168,8 @@ impl DesktopFrame {
             controls_layout: None,
             notes_layout: None,
             session_layout: None,
+            launcher_entries: Vec::new(),
+            launcher_layout: None,
             compositor: compositor.clone(),
         };
         for index in 0..EDGES.len() {
@@ -1213,7 +1357,8 @@ impl DesktopFrame {
     /// drawer) has no published layout to hit. The left strip answers
     /// the controls page, the right the session page, the top the
     /// notification corner (the dashboard's own route stays separate);
-    /// the bottom strip carries no page. The published layouts are
+    /// the bottom strip's launcher page routes separately since T8
+    /// ([`Self::launcher_slot_at`]). The published layouts are
     /// strip-local logical px, the surface-local pointer position's own
     /// space.
     pub fn panel_slot_at(
@@ -1234,6 +1379,39 @@ impl DesktopFrame {
             Edge::Bottom => return None,
         };
         panel_slot_in(layout, x as f32, y as f32)
+    }
+
+    /// F15 T8: the launcher slot a pointer press on this frame's strips
+    /// resolves to: an entry row or the search field off the PUBLISHED
+    /// page layout, fail-closed like every page — only a committed bottom
+    /// draw routes, and a closed launcher has no published layout to hit.
+    /// The bottom strip's surface-local position IS the published
+    /// layout's coordinate space (strip-local logical px).
+    pub fn launcher_slot_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<LauncherSlot> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Bottom {
+            return None;
+        }
+        launcher_slot_in(self.launcher_layout.as_ref()?, x as f32, y as f32)
+    }
+
+    /// F15 T8: replaces the launcher page's entries (the wiring feeds the
+    /// catalog once per process). Marks the frame dirty: the next draw
+    /// re-measures the launcher's depth from the fresh rows (the T7
+    /// re-measure contract — the drawer resizes at its next driven
+    /// instant).
+    pub fn set_launcher_entries(&mut self, entries: Vec<LauncherEntry>) {
+        self.launcher_entries = entries;
+        self.mark_dirty();
     }
 
     /// Replaces the measured drawer boxes (an explicit override seam;
@@ -1501,7 +1679,7 @@ impl DesktopFrame {
                         self.notes_layout = None;
                     }
                     Edge::Right => self.session_layout = None,
-                    Edge::Bottom => {}
+                    Edge::Bottom => self.launcher_layout = None,
                 }
                 continue;
             }
@@ -1599,6 +1777,7 @@ impl DesktopFrame {
         self.controls_layout = None;
         self.notes_layout = None;
         self.session_layout = None;
+        self.launcher_layout = None;
         // No routable pointer either: the strips it rode are gone.
         self.pointer_hit = None;
     }
@@ -1627,7 +1806,12 @@ impl DesktopFrame {
         // moves the controls height (the mic row appearing or hiding)
         // lands in the draw the snapshot already drives — there is no
         // DrawerModelEvent for audio.
-        let sizes = measured_sizes(model);
+        let mut sizes = measured_sizes(model);
+        // F15 T8: the launcher measures its LIVE rows (the reference's own
+        // depth-at-rows rule) from the entries the wiring fed; the pinned
+        // constant rules only until then. The T7 re-measure contract
+        // carries: the drawer resizes at its next driven instant.
+        sizes.launcher_height = launcher::measured_height(&self.launcher_entries);
         if sizes != self.drawer_sizes {
             self.drawer_sizes = sizes;
         }
@@ -1650,6 +1834,7 @@ impl DesktopFrame {
             let mut painted_controls = None;
             let mut painted_notes = None;
             let mut painted_session = None;
+            let mut painted_launcher = None;
             let mut strip_draw = StripDrawOutcome::Skipped;
             let outcome = 'draw: {
                 let Some(strip) = self.strips[index].as_mut() else {
@@ -1771,6 +1956,34 @@ impl DesktopFrame {
                         )
                     });
                 }
+                // F15 T8: the launcher page over the carved bottom paper —
+                // the edge pages' scratch-and-mask convention, rounded
+                // along the box's TOP wall at the bottom drawer's own
+                // radius. A closed launcher paints nothing.
+                if edge == Edge::Bottom {
+                    painted_launcher = spans.as_ref().and_then(|spans| {
+                        if spans.bottom == frame::Span::CLOSED {
+                            return None;
+                        }
+                        let buffer = plan_edge(&self.plan, Edge::Bottom).buffer;
+                        let (origin, shown) = launcher_page_placement(
+                            spans.bottom,
+                            (buffer.x, buffer.y),
+                            self.screen.1 as f32,
+                            self.scale,
+                        );
+                        paint_launcher_page(
+                            &mut pixmap,
+                            engine,
+                            &self.launcher_entries,
+                            config,
+                            origin,
+                            shown,
+                            spans.bottom_radius,
+                            dash_scale,
+                        )
+                    });
+                }
                 let stride = (width * 4) as i32;
                 let (buffer, canvas) = match strip.pool.create_buffer(
                     width as i32,
@@ -1831,7 +2044,10 @@ impl DesktopFrame {
                     self.session_layout =
                         page_hits_after(strip_draw, painted_session, self.session_layout.take());
                 }
-                Edge::Bottom => {}
+                Edge::Bottom => {
+                    self.launcher_layout =
+                        page_hits_after(strip_draw, painted_launcher, self.launcher_layout.take());
+                }
             }
         }
         drew
@@ -2677,6 +2893,206 @@ mod policy_tests {
             }
         }
         assert!(differing > 50, "the page painted ink over the paper");
+    }
+
+    // ---------------------------------------------------------------
+    // F15 T8: the bottom launcher page
+    // ---------------------------------------------------------------
+
+    /// Four apps shaped like the F12 catalog's output: id keys, names,
+    /// generic-name details and theme icon names nothing resolves (the
+    /// rail's deterministic test names).
+    fn launcher_entries() -> Vec<LauncherEntry> {
+        [
+            ("firefox", "Firefox", Some("Web browser")),
+            ("files", "Files", Some("File manager")),
+            ("terminal", "Terminal", None),
+            ("settings", "Settings", Some("Preferences")),
+        ]
+        .into_iter()
+        .map(|(key, name, detail)| LauncherEntry {
+            key: key.to_string(),
+            name: name.to_string(),
+            detail: detail.map(str::to_string),
+            icon: "no-theme-carries-this-icon".to_string(),
+        })
+        .collect()
+    }
+
+    /// Rehearses the bottom drawer's launcher page offline: the Ink
+    /// preset on a 1920×1080 screen, the launcher opened directly and
+    /// settled, the measured boxes fed from the given entries, the
+    /// planned spans mapped into the bottom strip's coordinates, the
+    /// page painted over the carved paper. Returns the strip pixmap, its
+    /// page-less reference, the published layout, the page origin and
+    /// the paper color.
+    fn rehearse_launcher_page(
+        entries: &[LauncherEntry],
+    ) -> (tiny_skia::Pixmap, tiny_skia::Pixmap, LauncherLayout, (f32, f32), [u8; 4]) {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.open_direct(drawer::Drawer::Launcher, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        let sizes =
+            DrawerSizes { launcher_height: launcher::measured_height(entries), ..DrawerSizes::reference() };
+        let spans = drawer::frame_spans(&desktop, screen, &sizes, &drawers)
+            .expect("an open drawer plans");
+        let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
+        let mut device = logical.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, 1);
+        let plan = logical.plan();
+        let device_plan = device.plan();
+        let strip = plan_edge(&plan, Edge::Bottom);
+        let mut pixmap =
+            tiny_skia::Pixmap::new(strip.buffer.width, strip.buffer.height).expect("strip canvas");
+        let config = dash_config();
+        assert!(frame::paint_strip(
+            &mut pixmap,
+            &device,
+            plan_edge(&device_plan, Edge::Bottom),
+            config.theme.bg
+        ));
+        let reference = pixmap.clone();
+        let (origin, shown) = launcher_page_placement(
+            spans.bottom,
+            (strip.buffer.x, strip.buffer.y),
+            screen.1 as f32,
+            1,
+        );
+        let mut engine = TextEngine::new();
+        let layout = paint_launcher_page(
+            &mut pixmap,
+            &mut engine,
+            entries,
+            &config,
+            origin,
+            shown,
+            spans.bottom_radius,
+            1.0,
+        )
+        .expect("the shown launcher page paints and publishes");
+        let paper_rgba = config.theme.bg;
+        let paper = [paper_rgba.r, paper_rgba.g, paper_rgba.b, paper_rgba.a];
+        (pixmap, reference, layout, origin, paper)
+    }
+
+    #[test]
+    fn the_launcher_hole_shifts_into_the_bottom_strip_coordinates() {
+        // The pinned four-row box (683 wide, 325 deep) centered at x
+        // 589..1272 on the 1920×1080 screen; the bottom strip's buffer
+        // starts at the rail width (60) and some bot_y above the box, so
+        // the page's origin subtracts both — the y origin landing at the
+        // box's top wall (screen height − depth) lifted into strip
+        // coordinates.
+        let span = frame::Span { from: 589.0, to: 1272.0, depth: 325.0, radius: 32.8125 };
+        let ((x, y), shown) = launcher_page_placement(span, (60, 1019), 1080.0, 1);
+        assert_eq!((x, y), (589.0 - 60.0, 1080.0 - 325.0 - 1019.0));
+        assert_eq!(shown, (683.0, 325.0));
+        // Scale 2: the buffer origin arrives in device px and divides
+        // down — the same logical placement.
+        let ((x, y), _) = launcher_page_placement(span, (120, 2038), 1080.0, 2);
+        assert_eq!((x, y), (589.0 - 60.0, 1080.0 - 325.0 - 1019.0));
+    }
+
+    #[test]
+    fn the_launcher_page_paints_into_the_bottom_strip_and_routes_presses() {
+        let entries = launcher_entries();
+        let (pixmap, reference, layout, origin, paper) = rehearse_launcher_page(&entries);
+        // The published layout is strip-local: every row and the field
+        // sit exactly `origin` off their page positions, carrying the
+        // same targets.
+        let page = launcher::layout_launcher(&entries);
+        for (page_item, strip_item) in page.items.iter().zip(&layout.items) {
+            assert_eq!(
+                strip_item.rect,
+                (
+                    page_item.rect.0 + origin.0,
+                    page_item.rect.1 + origin.1,
+                    page_item.rect.2,
+                    page_item.rect.3
+                )
+            );
+            assert_eq!(strip_item.target, page_item.target);
+        }
+        assert_eq!(
+            layout.field,
+            (page.field.0 + origin.0, page.field.1 + origin.1, page.field.2, page.field.3)
+        );
+        // A press at the second row's center resolves to it; the field's
+        // center resolves the field.
+        let second = &layout.items[1];
+        assert_eq!(
+            launcher_slot_in(&layout, second.rect.0 + 10.0, second.rect.1 + second.rect.3 / 2.0),
+            Some(LauncherSlot::App("files".to_string()))
+        );
+        let (fx, fy) = (layout.field.0 + 40.0, layout.field.1 + layout.field.3 / 2.0);
+        assert_eq!(launcher_slot_in(&layout, fx, fy), Some(LauncherSlot::SearchField));
+        // Off the shown box — left of it, above it — nothing resolves.
+        assert_eq!(launcher_slot_in(&layout, origin.0 - 5.0, origin.1 + 5.0), None);
+        assert_eq!(launcher_slot_in(&layout, origin.0 + 5.0, origin.1 - 5.0), None);
+        // The page really painted over the paper: the field pill fills
+        // card over its whole box.
+        let mut differing = 0u32;
+        for dy in 0..layout.field.3 as u32 {
+            for dx in 0..layout.field.2 as u32 {
+                let px = pixel(
+                    &pixmap,
+                    (layout.field.0 + dx as f32) as u32,
+                    (layout.field.1 + dy as f32) as u32,
+                );
+                if px != paper {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 10_000, "the pill painted over the paper, got {differing}");
+        // And nothing painted above the shown box: the strip stays
+        // byte-identical to the page-less reference there — the top
+        // rounded mask kept every page pixel inside the shown box.
+        for dx in 0u32..683 {
+            for dy in 0u32..25 {
+                let x = origin.0 as u32 + dx;
+                let y = (origin.1 - 25.0) as u32 + dy;
+                assert_eq!(
+                    pixel(&pixmap, x, y),
+                    pixel(&reference, x, y),
+                    "no page pixels above the box at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_launcher_paints_the_no_matches_row_and_the_field_only() {
+        let entries: Vec<LauncherEntry> = Vec::new();
+        let (pixmap, _reference, layout, origin, paper) = rehearse_launcher_page(&entries);
+        // No rows hit; the field still routes (the overlay stays one
+        // press away even with nothing installed).
+        assert!(layout.items.is_empty());
+        assert_eq!(
+            launcher_slot_in(&layout, layout.field.0 + 10.0, layout.field.1 + 5.0),
+            Some(LauncherSlot::SearchField)
+        );
+        // The "No matches" caption paints over the paper in the rows
+        // area.
+        let mut differing = 0u32;
+        for dy in 0..launcher::ROW as u32 {
+            for dx in 0..launcher::ROW_W as u32 {
+                let px = pixel(
+                    &pixmap,
+                    (origin.0 + launcher::PAD + dx as f32) as u32,
+                    (origin.1 + launcher::PAD + dy as f32) as u32,
+                );
+                if px != paper {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 30, "the empty row painted, got {differing}");
+        // And the drawer itself measured the one-row depth, not the
+        // pinned four rows — the reference's own depth-at-rows rule.
+        assert_eq!(launcher::measured_height(&entries), 150.25);
     }
 
     #[test]

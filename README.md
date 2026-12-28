@@ -377,7 +377,7 @@ notifications open their corners, the status pill opens the controls
 drawer; only the layout slot waits for compositor layout state — and the
 rail's modules count like bar slots for backend startup: an audio or
 media module composed only by an enabled rail still spawns its backend.
-The launcher (T8) lands later. With the table omitted the horizontal
+With the table omitted the horizontal
 bar behaves exactly as before.
 
 The dashboard drawer (F15 T6) draws the reference's tabbed page inside
@@ -431,6 +431,28 @@ drawer resizes at its next driven instant, and an audio snapshot that
 moves the controls height (the mic row appearing or hiding) needs no
 new event — the snapshot's own draw re-measures it.
 
+The bottom launcher (F15 T8) completes the drawers: the reference's row
+list rises from the bottom hot edge — one row per installed application
+(name over its generic line, theme icon leading) up to the four rows the
+measured depth shows, the fully-rounded search field pinned below, and
+the reference's own "No matches" row when nothing lists. The entries
+come from the same XDG discovery the `oh-launcher` overlay uses (the F12
+catalog, loaded once per process — the overlay re-discovers fresh on
+every open). Presses route through existing paths only: an entry row
+launches its desktop entry through oh-launcher's `gio launch` seam and
+dismisses the drawer, and the search field opens the `oh-launcher`
+overlay, which owns typing, `>` commands, math and the keyboard — the
+drawer page draws the field but accepts no input, and the desktop strips
+keep their no-keyboard reservation. The drawer's depth follows its
+content (the reference's own depth-at-rows rule; four rows land exactly
+on the pinned 325px box), presses fail closed (a row the catalog no
+longer lists stays inert), and unresolved icons stay blank instead of
+inventing a glyph. The launcher opens from the bottom hot edge — the
+reference's own opener (its logo is not a button). The reference's `>`
+commands, calculator and clipboard rows stay overlay-only: the shell has
+no clipboard history or math evaluator to back them, so the drawer lists
+applications and one field press hands all of that to the overlay.
+
 ### What the chips show
 
 - **workspaces** — one chip per workspace; the focused one accented, a
@@ -446,7 +468,10 @@ new event — the snapshot's own draw re-measures it.
 
 A standalone overlay binary: one keybind opens a centered 480×480 search
 field over your apps, relevance-ranked (name, id, generic name, keywords —
-a blank query lists everything alphabetically). The process **exists only
+a blank query lists everything alphabetically). Inside the F15 framed
+desktop, the bottom launcher drawer's search field opens this same
+overlay (its entry rows launch through the same seam below), so the
+keybind and the drawer share one typed surface. The process **exists only
 while open** — Escape, a successful launch, keyboard-focus loss or the
 compositor closing the layer all end it; there is no daemon. The bar
 (`oh-shell`) is untouched; `default-run` keeps bare `cargo run` on the bar.

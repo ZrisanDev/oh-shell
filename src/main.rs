@@ -29,6 +29,15 @@ mod notifications;
 mod osd;
 mod render;
 
+// F15 T8: the launcher page's app source and launch seam — the F12
+// catalog (XDG desktop-entry discovery) and its `gio launch` hand-off,
+// included verbatim like `osd/view.rs` includes the launcher's text
+// engine. Both are std-only and carry their own pinned tests.
+#[path = "bin/oh-launcher/catalog.rs"]
+mod launcher_catalog;
+#[path = "bin/oh-launcher/launch.rs"]
+mod launcher_launch;
+
 mod raster;
 mod settings;
 mod theme;
@@ -40,9 +49,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -1848,7 +1858,7 @@ fn create_desktop_frame(
         .and_then(|o| output_state.info(o))
         .and_then(|info| output_screen_size(&info))
         .unwrap_or((1920, 1080));
-    let frame = desktop::window::DesktopFrame::new(
+    let mut frame = desktop::window::DesktopFrame::new(
         compositor,
         layer_shell,
         shm,
@@ -1859,6 +1869,9 @@ fn create_desktop_frame(
         scale,
         config,
     );
+    // F15 T8: the launcher page's entries — the F12 catalog, loaded once
+    // per process and fed to every frame the shell creates.
+    frame.set_launcher_entries(launcher_page_entries(launcher_catalog_apps()));
     frames.push(frame);
     Ok(())
 }
@@ -1893,6 +1906,74 @@ fn rail_drawer_target(target: &render::rail::RailTarget) -> Option<desktop::draw
         render::rail::RailTarget::Notifications => Some(desktop::drawer::Drawer::Notifications),
         render::rail::RailTarget::Status => Some(desktop::drawer::Drawer::Controls),
         _ => None,
+    }
+}
+
+// --- F15 T8: the bottom launcher's live wiring ---------------------------
+
+/// F15 T8: the launcher page's app source, loaded once per process — the
+/// F12 catalog's own discovery (`XDG_DATA_*` walk, OnlyShowIn filters,
+/// deterministic name order). The oh-launcher overlay re-runs a fresh
+/// catalog on every open — typing, ranking and this page's full list
+/// live there; this startup snapshot is the documented divergence.
+static LAUNCHER_CATALOG: OnceLock<Vec<launcher_catalog::AppEntry>> = OnceLock::new();
+
+/// F15 T8: the catalog behind the launcher page, loaded on first use.
+/// A HOME-less or app-less machine degrades to an empty list — the page
+/// draws the reference's own "No matches" row and the field still opens
+/// the overlay, whose own fresh discovery may still find apps.
+fn launcher_catalog_apps() -> &'static [launcher_catalog::AppEntry] {
+    LAUNCHER_CATALOG.get_or_init(|| launcher_catalog::Catalog::from_env().entries)
+}
+
+/// F15 T8: the page entries the catalog feeds — the row's name over its
+/// `GenericName=` (absent draws a name-only row, never an invented
+/// detail) and the raw `Icon=` value (the theme resolves at paint).
+/// Capped at the reference's own search take (40): the viewport shows
+/// four rows and the overlay owns the rest.
+fn launcher_page_entries(
+    apps: &[launcher_catalog::AppEntry],
+) -> Vec<render::launcher::LauncherEntry> {
+    apps.iter()
+        .take(40)
+        .map(|app| render::launcher::LauncherEntry {
+            key: app.id.clone(),
+            name: app.name.clone(),
+            detail: app.generic.clone().filter(|generic| !generic.is_empty()),
+            icon: app.icon.clone(),
+        })
+        .collect()
+}
+
+/// F15 T8: one launcher page press's decision, pure so tests pin it —
+/// the page routes through EXISTING paths only. An entry row resolves
+/// against the catalog the page was drawn from and launches that
+/// entry's desktop path through the oh-launcher launch seam (`gio
+/// launch`, the F12 rule: never `Exec=` here); a key the catalog does
+/// not list stays inert (fail-closed, the drawn-row rule). The search
+/// field opens the oh-launcher overlay — the typed surface the keyboard
+/// stays reserved for; the page invents no input of its own.
+#[derive(Clone, Debug, PartialEq)]
+enum LauncherPress {
+    Launch { key: String, desktop_path: PathBuf },
+    OpenOverlay,
+    Inert,
+}
+
+fn launcher_press_decision(
+    slot: Option<desktop::window::LauncherSlot>,
+    apps: &[launcher_catalog::AppEntry],
+) -> LauncherPress {
+    match slot {
+        Some(desktop::window::LauncherSlot::App(key)) => apps
+            .iter()
+            .find(|app| app.id == key)
+            .map_or(LauncherPress::Inert, |app| LauncherPress::Launch {
+                key: app.id.clone(),
+                desktop_path: app.desktop_path.clone(),
+            }),
+        Some(desktop::window::LauncherSlot::SearchField) => LauncherPress::OpenOverlay,
+        None => LauncherPress::Inert,
     }
 }
 
@@ -4652,6 +4733,52 @@ impl Shell {
         }
     }
 
+    /// F15 T8: the launcher slot under a pointer press on a desktop
+    /// strip — the bottom strip's PUBLISHED page layout (fail-closed,
+    /// the dashboard route's rule: only a committed page draw routes).
+    /// The frame is resolved BY SURFACE IDENTITY per event; resolves only
+    /// what the rail, dashboard and panel routes missed.
+    fn desktop_launcher_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, desktop::window::LauncherSlot)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        let slot = frame.launcher_slot_at(surface, position.0, position.1)?;
+        Some((index, slot))
+    }
+
+    /// F15 T8: one launcher page press. An entry launch hands the
+    /// catalog's desktop path to the oh-launcher launch seam (`gio
+    /// launch`, the F12 contract's bounded wait) and closes the drawer
+    /// on success — the reference's run() dismisses its launcher. The
+    /// field opens the oh-launcher overlay and closes the drawer: the
+    /// overlay owns typing and the keyboard from there, and the strips'
+    /// surfaces keep their `KeyboardInteractivity::None` reservation.
+    /// A missing binary or a failed launch degrades to a logged, inert
+    /// press — never a new command path. Inert and outside presses do
+    /// nothing.
+    fn desktop_launcher_press(&mut self, index: usize, slot: desktop::window::LauncherSlot) {
+        let decision = launcher_press_decision(Some(slot), launcher_catalog_apps());
+        match decision {
+            LauncherPress::Launch { desktop_path, .. } => {
+                match launcher_launch::launch(&desktop_path) {
+                    Ok(()) => self.desktop_drawer_press(index, desktop::drawer::Drawer::Launcher),
+                    Err(err) => eprintln!("oh-shell launcher: gio launch failed: {err}"),
+                }
+            }
+            LauncherPress::OpenOverlay => match Command::new("oh-launcher").spawn() {
+                Ok(_) => self.desktop_drawer_press(index, desktop::drawer::Drawer::Launcher),
+                Err(err) => eprintln!("oh-shell launcher: cannot open oh-launcher: {err}"),
+            },
+            LauncherPress::Inert => {}
+        }
+    }
+
     /// F15 T5: pointer enter/motion on a desktop strip. The surface
     /// maps to its frame and the output-space point to a drawer hit
     /// (shown contents first, then the hot-edge band); the frame's
@@ -6268,6 +6395,14 @@ impl PointerHandler for Shell {
                             // paths; the rail and dashboard routes above
                             // stay untouched.
                             self.desktop_panel_press(index, slot);
+                        } else if let Some((index, slot)) =
+                            self.desktop_launcher_hit(&event.surface, event.position)
+                        {
+                            // F15 T8: the bottom strip routes the drawn
+                            // launcher page — entry rows launch through
+                            // the oh-launcher seam, the field opens the
+                            // overlay; the routes above stay untouched.
+                            self.desktop_launcher_press(index, slot);
                         }
                     }
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -7158,6 +7293,97 @@ mod tests {
             DashPress::Inert,
             "a same-tab press repaints nothing"
         );
+    }
+
+    // -- F15 T8: the launcher page's press decisions ---------------------
+
+    /// Two catalog entries shaped like the F12 discovery: one with every
+    /// field, one with no generic name and an empty icon.
+    fn launcher_test_apps() -> Vec<launcher_catalog::AppEntry> {
+        vec![
+            launcher_catalog::AppEntry {
+                id: "firefox".into(),
+                name: "Firefox".into(),
+                icon: "firefox".into(),
+                desktop_path: PathBuf::from("/usr/share/applications/firefox.desktop"),
+                generic: Some("Web browser".into()),
+                keywords: Vec::new(),
+            },
+            launcher_catalog::AppEntry {
+                id: "bare".into(),
+                name: "Bare".into(),
+                icon: String::new(),
+                desktop_path: PathBuf::from("/usr/share/applications/bare.desktop"),
+                generic: None,
+                keywords: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn launcher_presses_route_existing_paths_only() {
+        // An entry row resolves against the catalog the page was drawn
+        // from and carries its desktop path for the launch seam.
+        assert_eq!(
+            launcher_press_decision(
+                Some(desktop::window::LauncherSlot::App("firefox".into())),
+                &launcher_test_apps()
+            ),
+            LauncherPress::Launch {
+                key: "firefox".into(),
+                desktop_path: PathBuf::from("/usr/share/applications/firefox.desktop")
+            }
+        );
+        // TRIANGULATE: a key the catalog does not list stays inert — a
+        // press on a row that already left the drawn set never launches
+        // (fail-closed, the drawn-row rule).
+        assert_eq!(
+            launcher_press_decision(
+                Some(desktop::window::LauncherSlot::App("ghost".into())),
+                &launcher_test_apps()
+            ),
+            LauncherPress::Inert
+        );
+        // The field opens the oh-launcher overlay — the typed surface
+        // the keyboard stays reserved for.
+        assert_eq!(
+            launcher_press_decision(
+                Some(desktop::window::LauncherSlot::SearchField),
+                &launcher_test_apps()
+            ),
+            LauncherPress::OpenOverlay
+        );
+        // Off every routable region: inert.
+        assert_eq!(
+            launcher_press_decision(None, &launcher_test_apps()),
+            LauncherPress::Inert
+        );
+    }
+
+    #[test]
+    fn the_page_entries_map_the_catalog_rows_and_cap_at_the_reference_view() {
+        let entries = launcher_page_entries(&launcher_test_apps());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "firefox");
+        assert_eq!(entries[0].name, "Firefox");
+        assert_eq!(entries[0].detail.as_deref(), Some("Web browser"));
+        assert_eq!(entries[0].icon, "firefox");
+        // A missing generic draws a name-only row — never an invented
+        // detail line.
+        assert_eq!(entries[1].detail, None);
+        // The list caps at the reference's own search take (40): the
+        // viewport shows four rows and the overlay owns the rest.
+        let many: Vec<launcher_catalog::AppEntry> = (0..45)
+            .map(|i| launcher_catalog::AppEntry {
+                id: format!("app{i}"),
+                name: format!("App {i}"),
+                icon: String::new(),
+                desktop_path: PathBuf::from(format!("/tmp/app{i}.desktop")),
+                generic: None,
+                keywords: Vec::new(),
+            })
+            .collect();
+        assert_eq!(launcher_page_entries(&many).len(), 40);
     }
 
     #[test]
