@@ -1881,8 +1881,9 @@ fn drawer_frame_delay(now: Duration, drawers: &desktop::drawer::DrawerState) -> 
 /// F15 T5: the drawer one rail target's press opens — the reference
 /// bindings (the clock and the dashboard button open the dashboard, the
 /// power button opens the session, the bell opens the notifications).
-/// `None` = still reserved until its desktop surfaces land (Layout's
-/// compositor state, Status's T7 control center).
+/// `None` = still reserved until its desktop surface lands (Layout's
+/// compositor state). F15 T7: the status pill's reservation is complete
+/// — it opens the controls drawer (T7's control center).
 fn rail_drawer_target(target: &render::rail::RailTarget) -> Option<desktop::drawer::Drawer> {
     match target {
         render::rail::RailTarget::Clock | render::rail::RailTarget::Dashboard => {
@@ -1890,14 +1891,16 @@ fn rail_drawer_target(target: &render::rail::RailTarget) -> Option<desktop::draw
         }
         render::rail::RailTarget::Session => Some(desktop::drawer::Drawer::Session),
         render::rail::RailTarget::Notifications => Some(desktop::drawer::Drawer::Notifications),
+        render::rail::RailTarget::Status => Some(desktop::drawer::Drawer::Controls),
         _ => None,
     }
 }
 
 /// F15 T5: the model events the drawer bridge rides. The drawers'
 /// measured boxes re-measure from the bar model on every strip draw
-/// (the unseen notification count today; T7's real panel replaces the
-/// proxy) and the motion timings ride the config, so those model
+/// (since T7 the real panels measure — the controls page's level rows
+/// and the notification corner's center model) and the motion timings
+/// ride the config, so those model
 /// changes must re-drive the bridge even with the pointer idle and the
 /// animation timer dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2300,6 +2303,134 @@ enum DashPress {
     Inert,
     /// Page pixels outside every routable region.
     Outside,
+}
+
+/// F15 T7: the action one controls-page press resolves to (see
+/// [`panel_press_decision`]).
+#[derive(Clone, Debug, PartialEq)]
+enum PanelPress {
+    /// Send this audio command through the audio backend — a level's
+    /// SetVolume or an icon's ToggleMute.
+    Audio(audio::AudioCommand),
+    /// Mirror do-not-disturb to this state through the daemon path.
+    Dnd(bool),
+    /// Clear the center's history (the F9 footer's path).
+    Clear,
+    /// Dismiss the center row at this index (the F9 center's exact
+    /// dismiss-by-index path).
+    DismissNote(usize),
+    /// Store this brightness percent through the gamma rig's path.
+    Brightness(f32),
+    /// Run this session action through `run_power_action`'s arm.
+    Session(render::controls::SessionCommand),
+    /// Consumed inside the page but nothing to route: a stale mic's
+    /// mute, an unavailable device's level, a lock/hibernate press (no
+    /// existing command path), a center that closed between draw and
+    /// press.
+    Inert,
+    /// Page pixels outside every routable region.
+    Outside,
+}
+
+/// F15 T7: what one controls-page press means. `slot` is the resolved
+/// press site (`None` = page pixels outside every routable region),
+/// `model` the per-output model read fresh at press time (the
+/// dashboard's rule: no snapshot binding, the current truth gates).
+/// The press contract is `render::controls`' own, verbatim: a level
+/// press means SetVolume only for an available device (the F10 panel's
+/// drag-commit rule — an unavailable device never retries), an icon
+/// press means ToggleMute through the F10 mute rows' exact gating (an
+/// unavailable device and a stale mic never retry — R1-1), the switch
+/// flips the daemon's DND, a note press dismisses by index, Clear
+/// empties the history, and session actions map onto
+/// `run_power_action`'s existing arms — Lock and Hibernate have no
+/// existing path, so they stay inert, never a new command path. Pure so
+/// tests pin the routing.
+fn panel_press_decision(
+    slot: Option<desktop::window::PanelSlot>,
+    model: &render::BarModel,
+) -> PanelPress {
+    let Some(slot) = slot else {
+        return PanelPress::Outside;
+    };
+    let center = model.notif_center.as_ref();
+    match slot {
+        desktop::window::PanelSlot::Slider(kind, fraction) => match kind {
+            render::controls::SliderKind::Volume => {
+                match render::controls::volume_press(
+                    model.audio.output.available,
+                    fraction,
+                    audio::Device::Output,
+                ) {
+                    Some(command) => PanelPress::Audio(command),
+                    None => PanelPress::Inert,
+                }
+            }
+            render::controls::SliderKind::Mic => {
+                match render::controls::volume_press(
+                    model.audio.mic.available,
+                    fraction,
+                    audio::Device::Mic,
+                ) {
+                    Some(command) => PanelPress::Audio(command),
+                    None => PanelPress::Inert,
+                }
+            }
+            render::controls::SliderKind::Brightness => {
+                PanelPress::Brightness(render::controls::brightness_press(fraction))
+            }
+        },
+        desktop::window::PanelSlot::Item(target) => match target {
+            render::controls::ControlTarget::Mute { device } => {
+                let (state, stale) = match device {
+                    // The output is never marked stale (R1-1 is about
+                    // the mic's privacy; a stale volume is harmless).
+                    audio::Device::Output => (&model.audio.output, false),
+                    audio::Device::Mic => (&model.audio.mic, model.audio_mic_stale),
+                };
+                match render::controls::mute_press(state, stale, device) {
+                    Some(command) => PanelPress::Audio(command),
+                    None => PanelPress::Inert,
+                }
+            }
+            render::controls::ControlTarget::Dnd => match center {
+                // The drawn switch means its flipped state, through the
+                // render module's own press API; a center that closed
+                // between draw and press routes nothing.
+                Some(center) => match render::controls::dnd_press(center.dnd) {
+                    notifications::Command::SetDnd(on) => PanelPress::Dnd(on),
+                    _ => PanelPress::Inert,
+                },
+                None => PanelPress::Inert,
+            },
+            render::controls::ControlTarget::Clear => {
+                // The F9 footer exists only while there is something to
+                // clear; a center without rows routes nothing.
+                if center.is_some_and(|center| !center.rows.is_empty()) {
+                    PanelPress::Clear
+                } else {
+                    PanelPress::Inert
+                }
+            }
+            render::controls::ControlTarget::Note { index } => {
+                // The F9 center's dismiss-by-index path, over the rows
+                // the drawn page rendered.
+                if center.is_some() {
+                    PanelPress::DismissNote(index)
+                } else {
+                    PanelPress::Inert
+                }
+            }
+            render::controls::ControlTarget::Session(action) => {
+                match render::controls::session_command(action) {
+                    Some(command) => PanelPress::Session(command),
+                    // Lock and Hibernate: no existing command path, the
+                    // press stays inert (the module docs).
+                    None => PanelPress::Inert,
+                }
+            }
+        },
+    }
 }
 
 /// F15 T4: the mute command one rail speaker/mic press sends, if any —
@@ -3004,6 +3135,19 @@ impl BannerConfigure {
 }
 
 impl Shell {
+    /// F15 T7: whether this output's desktop notifications drawer is
+    /// showing — any progress means the corner is (still) on screen, so
+    /// the per-output model carries the center model (the reference's
+    /// corner IS the notification center). A closing drawer keeps
+    /// showing until it settles: the page keeps its header and the
+    /// corner animates shut instead of snapping.
+    fn desktop_center_showing(&self, output_name: Option<&str>) -> bool {
+        self.desktop_frames.iter().any(|frame| {
+            frame.output_name() == output_name
+                && frame.drawers().progress(desktop::drawer::Drawer::Notifications) > 0.0
+        })
+    }
+
     /// Per-bar model: workspace chips filtered to this bar's output; the
     /// clock, focused app and tray stay global across bars (T4 finishes the
     /// per-output focused app).
@@ -3051,7 +3195,14 @@ impl Shell {
                 Some((now.year(), now.month(), now.day()))
             },
             notif_unseen: self.notif_unseen,
-            notif_center: self.center_open.then(|| render::NotifCenterModel {
+            // F15 T7: the center model rides the horizontal center's
+            // openness, or — under the desktop — this output's showing
+            // notifications drawer (the corner is the center; the
+            // horizontal path never runs under the desktop and the
+            // desktop drawers never run without it, so exactly one of
+            // the two can ever hold).
+            notif_center: (self.center_open || self.desktop_center_showing(output_name))
+                .then(|| render::NotifCenterModel {
                 dnd: self.notif_dnd,
                 rows: self
                     .notif_history
@@ -4263,10 +4414,11 @@ impl Shell {
 
     /// F15 T4: one rail press's real actions — the same ones the
     /// horizontal bar routes: workspace focus, SNI activate, mute
-    /// toggles and the drawn player's play/pause. The panel-opening
-    /// targets stay reserved until their desktop surfaces land: Clock/
-    /// Dashboard for T6, Status/Session and the desktop notification
-    /// surface for T7, Layout once compositor layout state exists.
+    /// toggles and the drawn player's play/pause. The drawer-bound
+    /// targets open their desktop surfaces (Clock/Dashboard since T6;
+    /// Status's controls drawer, Session and the notifications corner
+    /// since T7); Layout stays reserved until compositor layout state
+    /// exists.
     fn desktop_press(
         &mut self,
         index: usize,
@@ -4330,7 +4482,10 @@ impl Shell {
     /// F15 T5: one rail press on a drawer-opening target: an open drawer
     /// toggles closed (the dismissal), a closed one opens directly —
     /// modal, so hot edges stand down until it closes (the reference's
-    /// `only()` through `open_direct`).
+    /// `only()` through `open_direct`). F15 T7: opening the
+    /// notifications drawer IS opening the notification center (the
+    /// corner is the center) — the unseen badge resets, exactly the
+    /// horizontal center's open rule.
     fn desktop_drawer_press(&mut self, index: usize, drawer: desktop::drawer::Drawer) {
         let now = self.desktop_now();
         {
@@ -4342,6 +4497,9 @@ impl Shell {
                 drawers.toggle(drawer, now);
             } else {
                 drawers.open_direct(drawer, now);
+                if drawer == desktop::drawer::Drawer::Notifications {
+                    self.notif_unseen = 0;
+                }
             }
         }
         self.apply_desktop_drawers();
@@ -4396,6 +4554,96 @@ impl Shell {
                 }
             }
             DashPress::Inert | DashPress::Outside => {}
+        }
+    }
+
+    /// F15 T7: the controls-page slot under a pointer press on a desktop
+    /// strip — the PUBLISHED page layout (fail-closed: only a committed
+    /// page draw routes). The frame is resolved BY SURFACE IDENTITY per
+    /// event, the rail route's rule — frames vanish and are re-created
+    /// between events. `None` off a panel's strip, before the first
+    /// committed page draw, or outside every routable region. The rail
+    /// and dashboard routes run first; this resolves only what they
+    /// missed.
+    fn desktop_panel_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, desktop::window::PanelSlot)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        let slot = frame.panel_slot_at(surface, position.0, position.1)?;
+        Some((index, slot))
+    }
+
+    /// F15 T7: one controls-page press. Every routed action goes through
+    /// an EXISTING command path — the level presses and mute icons
+    /// through the audio backend (the echo repaints through the model
+    /// sweep, the rail mute press's rule), the switch through the
+    /// daemon's SetDnd mirror, Clear and note dismisses through the F9
+    /// center's history paths (the drawer bridge re-drives so the
+    /// corner re-measures and re-plans over the changed center),
+    /// brightness through the gamma rig's single write path, and
+    /// session actions through `run_power_action`'s arms. Inert and
+    /// outside presses do nothing.
+    fn desktop_panel_press(&mut self, index: usize, slot: desktop::window::PanelSlot) {
+        let output_name = self
+            .desktop_frames
+            .get(index)
+            .and_then(|frame| frame.output_name().map(str::to_string));
+        let model = self.model_for_output(output_name.as_deref());
+        match panel_press_decision(Some(slot), &model) {
+            PanelPress::Audio(command) => {
+                if let Some(commands) = &self.audio_commands {
+                    let _ = commands.send(command);
+                }
+                // The rail's mute press repaints now and trusts the echo;
+                // the panel's presses do the same.
+                self.dirty_all();
+                self.draw_desktop();
+            }
+            PanelPress::Dnd(on) => {
+                // The F9 S2 path: the shell's flag and the daemon mirror
+                // move together; the corner repaints over the flip.
+                self.set_notification_dnd(on);
+                self.dirty_all();
+                self.draw_desktop();
+            }
+            PanelPress::Clear => {
+                // The F9 footer's path, verbatim: the history empties,
+                // the unseen badge resets, and the drawer bridge re-drives
+                // so the corner re-measures over the emptied center.
+                self.notif_history.clear();
+                self.notif_unseen = 0;
+                self.drive_desktop_drawers();
+            }
+            PanelPress::DismissNote(row) => {
+                // The F9 center's dismiss-by-index path, over the rows
+                // the drawn page rendered; a row that already left the
+                // history between draw and press consumes silently.
+                if row < self.notif_history.len() {
+                    self.notif_history.remove(row);
+                }
+                self.drive_desktop_drawers();
+            }
+            PanelPress::Brightness(value) => {
+                // F13's single write path: the OSD, the live gamma push
+                // and the shell's brightness field move together; the
+                // redraw shows the groove's new fill.
+                if self.store_brightness(value) {
+                    self.dirty_all();
+                    self.draw();
+                }
+            }
+            PanelPress::Session(command) => {
+                // `run_power_action`'s own arm — the popout's exact
+                // power paths, never a new command surface.
+                run_power_action(command.power_action());
+            }
+            PanelPress::Inert | PanelPress::Outside => {}
         }
     }
 
@@ -6005,6 +6253,16 @@ impl PointerHandler for Shell {
                             // dashboard page (tabs, transport, slider);
                             // the rail route above stays untouched.
                             self.desktop_dashboard_press(index, slot);
+                        } else if let Some((index, slot)) =
+                            self.desktop_panel_hit(&event.surface, event.position)
+                        {
+                            // F15 T7: the strips route the drawn panels —
+                            // mute icons, level sliders, the DND switch,
+                            // Clear all, note dismisses, session actions
+                            // — through the shell's existing command
+                            // paths; the rail and dashboard routes above
+                            // stay untouched.
+                            self.desktop_panel_press(index, slot);
                         }
                     }
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -6391,9 +6649,15 @@ mod tests {
             rail_drawer_target(&render::rail::RailTarget::Notifications),
             Some(Drawer::Notifications)
         );
-        // Still reserved until their desktop surfaces land.
+        // F15 T7: the status pill opens its control center — the
+        // reservation is complete.
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Status),
+            Some(Drawer::Controls),
+            "the status pill opens the controls drawer"
+        );
+        // Still reserved until its desktop surface lands.
         assert_eq!(rail_drawer_target(&render::rail::RailTarget::Layout), None);
-        assert_eq!(rail_drawer_target(&render::rail::RailTarget::Status), None);
         assert_eq!(
             rail_drawer_target(&render::rail::RailTarget::Workspace { index: 0 }),
             None
@@ -7020,6 +7284,282 @@ mod tests {
             dash_press_decision(None, &model, render::dashboard::DashTab::Media),
             DashPress::Outside
         );
+    }
+
+    // -- F15 T7: controls-page press routing -------------------------------
+
+    /// The panels' full model: a live sink at 75%, a muted available mic,
+    /// 60% brightness, an open center with two rows and DND off.
+    fn panel_model() -> render::BarModel {
+        let mut model = dash_model(Vec::new());
+        model.brightness = 60.0;
+        model.audio.output.volume = Some(0.75);
+        model.audio.output.muted = false;
+        model.audio.mic.volume = Some(0.5);
+        model.audio.mic.muted = true;
+        model.notif_center = Some(render::NotifCenterModel {
+            dnd: false,
+            rows: vec![
+                render::CenterRow {
+                    summary: "Calendar".into(),
+                    detail: "calendar · Ink study".into(),
+                    when: "ahora".into(),
+                },
+                render::CenterRow {
+                    summary: "Music".into(),
+                    detail: "music · Rain".into(),
+                    when: "hace 5 min".into(),
+                },
+            ],
+        });
+        model
+    }
+
+    #[test]
+    fn level_presses_bind_the_real_devices_through_the_gating() {
+        let model = panel_model();
+        // The volume groove press means SetVolume with the groove
+        // fraction, clamped into 0..=1 (the backend clamps again).
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Volume,
+                    0.42
+                )),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::SetVolume(audio::Device::Output, 0.42))
+        );
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Volume,
+                    1.5
+                )),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::SetVolume(audio::Device::Output, 1.0))
+        );
+        // The mic slider rides the default source.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Mic,
+                    0.3
+                )),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::SetVolume(audio::Device::Mic, 0.3))
+        );
+        // R1-1, the F10 drag-commit rule: an unavailable device never
+        // retries — the press consumes silently.
+        let mut dead_sink = panel_model();
+        dead_sink.audio.output.available = false;
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Volume,
+                    0.42
+                )),
+                &dead_sink
+            ),
+            PanelPress::Inert,
+            "an unavailable sink's level press never sends a command"
+        );
+        let mut dead_mic = panel_model();
+        dead_mic.audio.mic.available = false;
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Mic,
+                    0.3
+                )),
+                &dead_mic
+            ),
+            PanelPress::Inert
+        );
+    }
+
+    #[test]
+    fn brightness_press_maps_the_gamma_rig_range() {
+        let model = panel_model();
+        // The groove fraction lands in the rig's 20..=100 percent range —
+        // the value store_brightness writes.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Brightness,
+                    0.5
+                )),
+                &model
+            ),
+            PanelPress::Brightness(60.0)
+        );
+        // Fractions clamp; garbage fractions too.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Brightness,
+                    -0.2
+                )),
+                &model
+            ),
+            PanelPress::Brightness(20.0)
+        );
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Slider(
+                    render::controls::SliderKind::Brightness,
+                    f64::NAN
+                )),
+                &model
+            ),
+            PanelPress::Brightness(20.0)
+        );
+    }
+
+    #[test]
+    fn mute_presses_follow_the_f10_gating_verbatim() {
+        let model = panel_model();
+        // A live sink toggles.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Mute {
+                    device: audio::Device::Output
+                })),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::ToggleMute(audio::Device::Output))
+        );
+        // R1-1: a stale mic snapshot never backs a blind mute — even
+        // though the drawn slider keeps its live value.
+        let mut stale = panel_model();
+        stale.audio_mic_stale = true;
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Mute {
+                    device: audio::Device::Mic
+                })),
+                &stale
+            ),
+            PanelPress::Inert,
+            "a stale mic's mute press never retries"
+        );
+        // A fresh mic toggles.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Mute {
+                    device: audio::Device::Mic
+                })),
+                &model
+            ),
+            PanelPress::Audio(audio::AudioCommand::ToggleMute(audio::Device::Mic))
+        );
+        // An unavailable device never retries either.
+        let mut dead = panel_model();
+        dead.audio.output.available = false;
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Mute {
+                    device: audio::Device::Output
+                })),
+                &dead
+            ),
+            PanelPress::Inert
+        );
+    }
+
+    #[test]
+    fn corner_presses_route_the_f9_paths() {
+        let model = panel_model();
+        // The switch flips the daemon's DND.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Dnd)),
+                &model
+            ),
+            PanelPress::Dnd(true)
+        );
+        // A note press dismisses by index — the F9 center's exact path.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Note { index: 1 })),
+                &model
+            ),
+            PanelPress::DismissNote(1)
+        );
+        // Clear empties the history while there is something to clear.
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Clear)),
+                &model
+            ),
+            PanelPress::Clear
+        );
+        // TRIANGULATE: a center that closed between draw and press
+        // blinds every corner press (fail-closed against the fresh
+        // model, exactly the dashboard's dead-player rule).
+        let mut closed = panel_model();
+        closed.notif_center = None;
+        for target in [
+            render::controls::ControlTarget::Dnd,
+            render::controls::ControlTarget::Clear,
+            render::controls::ControlTarget::Note { index: 0 },
+        ] {
+            assert_eq!(
+                panel_press_decision(Some(desktop::window::PanelSlot::Item(target)), &closed),
+                PanelPress::Inert,
+                "a closed center routes nothing"
+            );
+        }
+        // And a Clear with nothing to clear stays consumed but inert.
+        let mut empty = panel_model();
+        empty.notif_center = Some(render::NotifCenterModel { dnd: false, rows: Vec::new() });
+        assert_eq!(
+            panel_press_decision(
+                Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Clear)),
+                &empty
+            ),
+            PanelPress::Inert
+        );
+    }
+
+    #[test]
+    fn session_presses_map_onto_the_existing_power_arms() {
+        let model = panel_model();
+        let cases = [
+            (render::controls::SessionAction::Logout, render::controls::SessionCommand::Logout),
+            (render::controls::SessionAction::Suspend, render::controls::SessionCommand::Suspend),
+            (render::controls::SessionAction::Reboot, render::controls::SessionCommand::Reboot),
+            (render::controls::SessionAction::PowerOff, render::controls::SessionCommand::PowerOff),
+        ];
+        for (action, command) in cases {
+            assert_eq!(
+                panel_press_decision(
+                    Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Session(action))),
+                    &model
+                ),
+                PanelPress::Session(command)
+            );
+            // Every routed command lands on run_power_action's own arm.
+            assert!(command.power_action() <= 3);
+        }
+        // Lock and Hibernate have no existing command path: the presses
+        // stay inert, never a new command path (the module docs).
+        for action in [
+            render::controls::SessionAction::Lock,
+            render::controls::SessionAction::Hibernate,
+        ] {
+            assert_eq!(
+                panel_press_decision(
+                    Some(desktop::window::PanelSlot::Item(render::controls::ControlTarget::Session(action))),
+                    &model
+                ),
+                PanelPress::Inert
+            );
+        }
+        // Page pixels outside every routable region route nothing.
+        assert_eq!(panel_press_decision(None, &model), PanelPress::Outside);
     }
 
     #[test]

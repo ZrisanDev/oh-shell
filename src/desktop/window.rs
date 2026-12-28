@@ -67,9 +67,10 @@
 use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState};
 use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
 use crate::desktop::DesktopConfig;
+use crate::render::controls::{self, ControlTarget, ControlsLayout, Panel, PanelHole, SliderKind};
 use crate::render::dashboard::{self, DashLayout, DashTab, DashTarget};
 use crate::render::rail::{self, RailLayout};
-use crate::render::{BarConfig, BarModel, TextEngine};
+use crate::render::{BarConfig, BarModel, Rect, TextEngine};
 use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
 use smithay_client_toolkit::shell::wlr_layer::{
     KeyboardInteractivity, Layer, LayerShell, LayerSurface, LayerSurfaceData,
@@ -94,34 +95,33 @@ pub const NAMESPACE: &str = "oh-shell-desktop";
 pub const EDGES: [Edge; 4] = [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom];
 
 // ---------------------------------------------------------------------------
-// Drawer sizes measured from content (F15 T5 S3)
+// Drawer sizes measured from content (F15 T5 S3, real panels since F15 T7)
 // ---------------------------------------------------------------------------
-
-/// The notification drawer's card-row pitch: the pinned 184 px card plus
-/// its 16 px of list padding — the reference measures `notes_height`
-/// from the cards, and one row measures 200 (the pinned box).
-pub const NOTES_ROW_PITCH: f32 = 200.0;
 
 /// The launcher drawer's measured height: its four in-view rows with the
 /// border band (reference `launcher::height` at the pinned content). T8
 /// feeds live rows; the measured viewport rules until then.
 pub const LAUNCHER_HEIGHT: f32 = 325.0;
 
-/// Measures the drawer boxes from the content they will draw — the
-/// reference measures its panels at runtime; `DrawerSizes::reference`
-/// pinned the boxes until this measurement existed. The notification
-/// drawer grows one card pitch per card (today the unseen count stands
-/// in for the card list, never below one row: an empty drawer still fits
-/// its backdrop); the launcher and session contents are fixed (four
-/// in-view rows; the fixed action set), so their measured boxes stay
-/// the pinned constants until T7/T8 feed live panels. Pure arithmetic:
-/// no clocks, channels or surfaces.
-pub fn measured_sizes(notification_cards: u32) -> DrawerSizes {
-    let cards = notification_cards.max(1);
+/// Measures the drawer boxes from the model they will draw — the
+/// reference measures its panels at runtime. T7's real panels replaced
+/// the proxies: the notification corner's height measures its center
+/// model (the rows that fit the viewport, the open header when a center
+/// shows, nothing at all when no center does — a closed corner has no
+/// drawer), and the controls drawer's height measures its level rows
+/// (the mic row hides without a source). The launcher and dashboard
+/// contents stay the pinned constants (four in-view rows; the pinned
+/// Dashboard tab — per-tab heights land with their own slice). Pure
+/// arithmetic: no clocks, channels or surfaces.
+pub fn measured_sizes(model: &BarModel) -> DrawerSizes {
     DrawerSizes {
         dashboard: drawer::DASHBOARD_SIZE,
         launcher_height: LAUNCHER_HEIGHT,
-        notes_height: cards as f32 * NOTES_ROW_PITCH,
+        notes_height: controls::notes_panel_height(
+            model.notif_center.as_ref().map_or(0, |center| center.rows.len()),
+            model.notif_center.is_some(),
+        ),
+        controls_height: controls::controls_panel_height(model),
     }
 }
 
@@ -267,10 +267,12 @@ pub fn apply_drawer_spans(
     logical.top = spans.top;
     logical.right = spans.right;
     logical.bottom = spans.bottom;
+    logical.left = spans.left;
     logical.corner = corner_span(logical.width, spans.corner);
     device.top = scale_span(spans.top, scale);
     device.right = scale_span(spans.right, scale);
     device.bottom = scale_span(spans.bottom, scale);
+    device.left = scale_span(spans.left, scale);
     device.corner = corner_span(device.width, (spans.corner.0 * scale.max(1) as f32, spans.corner.1 * scale.max(1) as f32));
 }
 
@@ -535,19 +537,21 @@ pub enum DashSlot {
     Slider,
 }
 
-/// F15 T6: the dashboard page's PUBLISHED hit-test layout after one
-/// top-strip draw — the rail's fail-closed rule applied to the page: a
-/// committed draw publishes exactly what it painted (a commit with no
-/// hole publishes nothing: a closed drawer has no routable page), a
-/// failed draw invalidates (the input region may already carry the new
-/// plan while the pixels do not), and a skipped draw holds (a strip
-/// that did not attempt a redraw still shows its last committed
-/// pixels). Pure so tests pin it without Wayland.
-fn dash_hits_after(
+/// F15 T6/T7: one page's PUBLISHED hit-test layout after one strip draw
+/// — the rail's fail-closed rule applied to every page (the dashboard,
+/// the controls and session pages, the notification corner): a committed
+/// draw publishes exactly what it painted (a commit with no page
+/// publishes nothing: a closed drawer has no routable page), a failed
+/// draw invalidates (the input region may already carry the new plan
+/// while the pixels do not), and a skipped draw holds (a strip that did
+/// not attempt a redraw still shows its last committed pixels). The
+/// rule is one rule, so one generic function carries it for every
+/// page's layout type. Pure so tests pin it without Wayland.
+fn page_hits_after<T>(
     outcome: StripDrawOutcome,
-    painted: Option<DashLayout>,
-    published: Option<DashLayout>,
-) -> Option<DashLayout> {
+    painted: Option<T>,
+    published: Option<T>,
+) -> Option<T> {
     match outcome {
         StripDrawOutcome::Committed => painted,
         StripDrawOutcome::Failed => None,
@@ -562,6 +566,189 @@ fn dash_hits_after(
 /// page and its published hits share.
 fn dashboard_hole_strip_local(hole: dashboard::DashHole, strip_x: f32) -> dashboard::DashHole {
     dashboard::DashHole { from: hole.from - strip_x, to: hole.to - strip_x, depth: hole.depth }
+}
+
+/// F15 T7: the notification corner's strip-local hole for one showing
+/// corner `(width, depth)` on a screen `width` and the top strip's
+/// buffer x — the dashboard hole's exact convention (the strip's y
+/// origin is the screen's top row, so the depth rides verbatim). Pure.
+fn notes_hole_strip_local(corner: (f32, f32), strip_x: f32, screen_width: f32) -> PanelHole {
+    PanelHole {
+        from: screen_width - corner.0 - strip_x,
+        to: screen_width - strip_x,
+        depth: corner.1,
+    }
+}
+
+/// F15 T7: the controls-page slot a strip press resolves to. `Item` is a
+/// routable hit off the published page layout (a mute icon, the DND
+/// switch, Clear all, a note card, a session button); `Slider` is a
+/// level row press with the groove fraction resolved from the published
+/// groove (volume, mic, brightness).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanelSlot {
+    Item(ControlTarget),
+    Slider(SliderKind, f64),
+}
+
+/// The slot under a point in one PUBLISHED page layout — pure so the
+/// frame method and the offline rehearsals share it. Items first (the
+/// mute icon rides inside its row's slider band), then the row slider.
+fn panel_slot_in(layout: &ControlsLayout, x: f32, y: f32) -> Option<PanelSlot> {
+    if let Some(item) = layout.hit_at(x, y) {
+        return Some(PanelSlot::Item(item.target.clone()));
+    }
+    let slider = layout.slider_at(x, y)?;
+    Some(PanelSlot::Slider(
+        slider.kind,
+        layout.slider_value_at(slider.kind, x)?,
+    ))
+}
+
+/// F15 T7: the controls page's strip-local placement for one shown left
+/// span on a `rail`-wide rail: the page origin sits at the box's fixed
+/// edge (the rail), y at the span's start; the shown box is the eased
+/// wall minus the rail band. Pure so tests pin the placement contract
+/// the page's pixels and its published hits share.
+fn controls_page_placement(span: frame::Span, rail: f32) -> ((f32, f32), (f32, f32)) {
+    ((rail, span.from), ((span.depth - rail).max(0.0), span.to - span.from))
+}
+
+/// F15 T7: the session page's strip-local placement for one shown right
+/// span on a screen `width`, the strip's buffer origin already lifted
+/// into device px: the page origin rides the box's moving inner wall
+/// (the page's content rides the edge, the corner page's own
+/// convention), y at the span's start. Pure.
+fn session_page_placement(
+    span: frame::Span,
+    strip_origin: (i32, i32),
+    screen_width: f32,
+    scale: u32,
+) -> ((f32, f32), (f32, f32)) {
+    let s = scale.max(1) as f32;
+    let wall = screen_width - span.depth;
+    (
+        (
+            wall - strip_origin.0 as f32 / s,
+            span.from - strip_origin.1 as f32 / s,
+        ),
+        (span.depth.max(0.0), span.to - span.from),
+    )
+}
+
+/// F15 T7: paints one edge page (the controls beside the bar, the
+/// session on the right edge) into a strip pixmap. paint_controls clips
+/// pages from their top row, and these boxes ride
+/// mid-edge, so the full page lands on a scratch at its measured box
+/// first; the scratch then composites onto the strip masked to the
+/// eased shown box — the same rounded clip the direct pages (the
+/// dashboard, the corner) draw through. Returns the page's strip-local
+/// hit layout (the scratch's page-local layout translated to the
+/// origin), `None` with nothing shown or any allocation failed —
+/// fail-closed: the caller publishes only what this returns.
+fn paint_edge_page(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    model: &BarModel,
+    config: &BarConfig,
+    panel: Panel,
+    origin: (f32, f32),
+    shown: (f32, f32),
+    page_size: (f32, f32),
+    scale: f32,
+) -> Option<ControlsLayout> {
+    if shown.0 <= 0.0 || shown.1 <= 0.0 || page_size.0 <= 0.0 || page_size.1 <= 0.0 {
+        return None;
+    }
+    let mut page = tiny_skia::Pixmap::new(
+        (page_size.0 * scale).ceil() as u32,
+        (page_size.1 * scale).ceil() as u32,
+    )?;
+    let layout = controls::paint_controls(
+        &mut page,
+        engine,
+        model,
+        config,
+        panel,
+        PanelHole::full(page_size.0, page_size.1),
+        scale,
+    );
+    // The shown-box mask: the same rounded clip paint_controls would
+    // draw through, at the page's strip-local origin.
+    let radius = config.document.desktop.frame.drawer_radius as f32 * scale;
+    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+    let path = shown_box_path(
+        origin.0 * scale,
+        origin.1 * scale,
+        shown.0 * scale,
+        shown.1 * scale,
+        radius,
+    )?;
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+    pixmap.draw_pixmap(
+        (origin.0 * scale).round() as i32,
+        (origin.1 * scale).round() as i32,
+        page.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        Some(&mask),
+    );
+    Some(translate_layout(&layout, origin))
+}
+
+/// F15 T7: the rounded shown-box path for an edge page's clip mask —
+/// the dashboard's `box_path` convention (r clamped into the box,
+/// straight walls at r 0), local to this module like every other
+/// painting helper.
+fn shown_box_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = r.max(0.0).min(w * 0.5).min(h * 0.5);
+    const K: f32 = 0.552_284_75;
+    let mut pb = tiny_skia::PathBuilder::new();
+    if r <= 0.01 {
+        let rect = tiny_skia::Rect::from_xywh(x, y, w, h)?;
+        pb.push_rect(rect);
+        return pb.finish();
+    }
+    let k = r * (1.0 - K);
+    pb.move_to(x, y);
+    pb.line_to(x + w, y);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - k, x + w - k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + k, y + h, x, y + h - k, x, y + h - r);
+    pb.close();
+    pb.finish()
+}
+
+/// F15 T7: translates a page-local painted layout (the scratch's
+/// origin) into strip-local coordinates. Pure.
+fn translate_layout(layout: &ControlsLayout, origin: (f32, f32)) -> ControlsLayout {
+    let off = |r: Rect| (r.0 + origin.0, r.1 + origin.1, r.2, r.3);
+    ControlsLayout {
+        hole: off(layout.hole),
+        items: layout
+            .items
+            .iter()
+            .map(|item| controls::ControlItem { rect: off(item.rect), target: item.target.clone() })
+            .collect(),
+        cards: layout
+            .cards
+            .iter()
+            .map(|card| controls::ControlCard { name: card.name, rect: off(card.rect) })
+            .collect(),
+        sliders: layout
+            .sliders
+            .iter()
+            .map(|slider| controls::ControlSlider {
+                groove: off(slider.groove),
+                band: off(slider.band),
+                kind: slider.kind,
+            })
+            .collect(),
+    }
 }
 
 /// The post-reload verdict for the left edge's PUBLISHED rail hits: do
@@ -739,6 +926,14 @@ pub struct DesktopFrame {
     /// committed top-strip draw (strip-local logical px) — the rail's
     /// fail-closed publish rule applied to the page.
     dash_layout: Option<DashLayout>,
+    /// F15 T7: the three panels' PUBLISHED hit-test layouts of the last
+    /// committed draws of their own strips (strip-local logical px) —
+    /// the same fail-closed publish rule, one layout per strip: the
+    /// controls page on the left, the notification corner on the top,
+    /// the session page on the right.
+    controls_layout: Option<ControlsLayout>,
+    notes_layout: Option<ControlsLayout>,
+    session_layout: Option<ControlsLayout>,
     /// Cloned handle so surfaces and input regions can be (re)built on
     /// demand, like the shell keeps one for the tray menu popup.
     compositor: CompositorState,
@@ -788,12 +983,15 @@ impl DesktopFrame {
                     lifecycle: Default::default(),
                     rail_layout: None,
                     drawers: DrawerState::new(desktop.motion.clone()),
-                    // Boot at the pinned one-card measurement; every
-                    // draw re-measures from the output's content.
-                    drawer_sizes: measured_sizes(1),
+                    // Boot at the pinned reference boxes; every draw
+                    // re-measures from the output's content.
+                    drawer_sizes: DrawerSizes::reference(),
                     pointer_hit: None,
                     dash_tab: DashTab::Dashboard,
                     dash_layout: None,
+                    controls_layout: None,
+                    notes_layout: None,
+                    session_layout: None,
                     compositor: compositor.clone(),
                 };
             }
@@ -815,12 +1013,15 @@ impl DesktopFrame {
             lifecycle: Default::default(),
             rail_layout: None,
             drawers: DrawerState::new(desktop.motion.clone()),
-            // Boot at the pinned one-card measurement; every draw
+            // Boot at the pinned reference boxes; every draw
             // re-measures from the output's content.
-            drawer_sizes: measured_sizes(1),
+            drawer_sizes: DrawerSizes::reference(),
             pointer_hit: None,
             dash_tab: DashTab::Dashboard,
             dash_layout: None,
+            controls_layout: None,
+            notes_layout: None,
+            session_layout: None,
             compositor: compositor.clone(),
         };
         for index in 0..EDGES.len() {
@@ -1001,8 +1202,39 @@ impl DesktopFrame {
             .map(|_| DashSlot::Slider)
     }
 
-    /// Replaces the measured drawer boxes (the shell may override the
-    /// content measurement; T7/T8 feed real panel sizes through here).
+    /// F15 T7: the panel slot a pointer press on this frame's strips
+    /// resolves to: a routable item or a level slider off the PUBLISHED
+    /// page layout, fail-closed like the dashboard — only a committed
+    /// page draw routes, and a strip whose page never paints (a closed
+    /// drawer) has no published layout to hit. The left strip answers
+    /// the controls page, the right the session page, the top the
+    /// notification corner (the dashboard's own route stays separate);
+    /// the bottom strip carries no page. The published layouts are
+    /// strip-local logical px, the surface-local pointer position's own
+    /// space.
+    pub fn panel_slot_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<PanelSlot> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        let layout = match strip.edge {
+            Edge::Left => self.controls_layout.as_ref()?,
+            Edge::Right => self.session_layout.as_ref()?,
+            Edge::Top => self.notes_layout.as_ref()?,
+            Edge::Bottom => return None,
+        };
+        panel_slot_in(layout, x as f32, y as f32)
+    }
+
+    /// Replaces the measured drawer boxes (an explicit override seam;
+    /// since T7 the draw re-measures the real panels itself, so the
+    /// shell never needs this today — T8's launcher may).
     pub fn set_drawer_sizes(&mut self, sizes: DrawerSizes) {
         self.drawer_sizes = sizes;
     }
@@ -1256,9 +1488,16 @@ impl DesktopFrame {
                     strip.layer.commit();
                 }
                 self.lifecycle[index] = StripLifecycle::new();
-                if edge == Edge::Top {
-                    // The page's surface is gone: no routable dashboard.
-                    self.dash_layout = None;
+                // The page surfaces are gone: no routable pages on a
+                // retired edge.
+                match edge {
+                    Edge::Left => self.controls_layout = None,
+                    Edge::Top => {
+                        self.dash_layout = None;
+                        self.notes_layout = None;
+                    }
+                    Edge::Right => self.session_layout = None,
+                    Edge::Bottom => {}
                 }
                 continue;
             }
@@ -1351,52 +1590,58 @@ impl DesktopFrame {
         }
         // No live rail surface, no routable hits.
         self.rail_layout = rail_hits_after(RailHitsEvent::Unmapped, self.rail_layout.take());
-        // No live page surface either: no routable dashboard.
+        // No live page surface either: no routable pages anywhere.
         self.dash_layout = None;
+        self.controls_layout = None;
+        self.notes_layout = None;
+        self.session_layout = None;
         // No routable pointer either: the strips it rode are gone.
         self.pointer_hit = None;
     }
 
     /// Draws every ready strip: `paint_strip` (plus `paint_rail` on the
-    /// rail and, since T6, the chosen tab's dashboard page over the top
-    /// strip's carved paper) into the strip's pool, then damage + input
-    /// region + commit. The rail's hit-test layout publishes ONLY
-    /// through [`rail_hits_after`]: a committed left draw publishes what
-    /// it painted, any failed step of a left draw invalidates (fail-closed
-    /// — the input region may already carry the new plan), and every
-    /// other strip's outcome leaves the published value untouched. The
-    /// dashboard page's published hits follow the same rule through
-    /// [`dash_hits_after`], fed by the top strip's own draw truth.
-    /// Returns whether anything was drawn.
+    /// rail, since T6 the chosen tab's dashboard page over the top
+    /// strip's carved paper, and since T7 the three panels' pages over
+    /// their own strips' carved paper) into the strip's pool, then
+    /// damage + input region + commit. The rail's hit-test layout
+    /// publishes ONLY through [`rail_hits_after`]: a committed left draw
+    /// publishes what it painted, any failed step of a left draw
+    /// invalidates (fail-closed — the input region may already carry the
+    /// new plan), and every other strip's outcome leaves the published
+    /// value untouched. Every page's published hits follow the same rule
+    /// through [`page_hits_after`], fed by that page's own strip's draw
+    /// truth. Returns whether anything was drawn.
     pub fn draw(&mut self, engine: &mut TextEngine, model: &BarModel, config: &BarConfig) -> bool {
         let paper = config.theme.bg;
-        // Sizes ride the content (F15 T5 S3): the notification drawer's
-        // height measures its cards — today the unseen count stands in
-        // for the card list, and T7's panel replaces the proxy. Stored
-        // per output; the next `apply_drawers` re-plans the strips over
-        // the measured boxes, so an open drawer resizes at its next
-        // driven instant instead of mid-frame.
-        let sizes = measured_sizes(model.notif_unseen);
+        // Sizes ride the content (F15 T5 S3): since T7 the REAL panels
+        // measure — the controls page's level rows and the notification
+        // corner's center model (T5's unseen-count proxy is gone).
+        // Stored per output; the next `apply_drawers` re-plans the
+        // strips over the measured boxes, so an open drawer resizes at
+        // its next driven instant instead of mid-frame.
+        let sizes = measured_sizes(model);
         if sizes != self.drawer_sizes {
             self.drawer_sizes = sizes;
         }
-        // F15 T6: the page paints only while the top span (the dashboard
-        // drawer's box) shows; read once per draw from the same spans
-        // the geometry carries. `None` — closed drawer, or the corner
-        // having swallowed the top edge — paints nothing.
-        let dash_hole = drawer::frame_spans(
+        // F15 T6/T7: the pages paint only while their drawer spans show;
+        // read once per draw from the same spans the geometry carries.
+        // `None` — an off desktop, or every drawer closed — paints
+        // nothing.
+        let spans = drawer::frame_spans(
             &config.document.desktop,
             self.screen,
             &self.drawer_sizes,
             &self.drawers,
-        )
-        .as_ref()
-        .and_then(dashboard::dashboard_hole);
+        );
+        let dash_hole = spans.as_ref().and_then(dashboard::dashboard_hole);
         let dash_scale = self.scale as f32;
         let mut drew = false;
         for index in 0..EDGES.len() {
             let edge = EDGES[index];
             let mut painted_dash = None;
+            let mut painted_controls = None;
+            let mut painted_notes = None;
+            let mut painted_session = None;
             let mut strip_draw = StripDrawOutcome::Skipped;
             let outcome = 'draw: {
                 let Some(strip) = self.strips[index].as_mut() else {
@@ -1441,6 +1686,82 @@ impl DesktopFrame {
                             dash_scale,
                         )
                     });
+                    // F15 T7: the notification corner over the carved
+                    // top-right — the dashboard's exact convention, the
+                    // hole in this strip's coordinates painted directly
+                    // (the strip's y origin is the screen's top row, so
+                    // the page's top row IS the corner's). A corner that
+                    // does not show paints nothing.
+                    painted_notes = spans.as_ref().and_then(|spans| {
+                        let (corner_w, corner_d) = spans.corner;
+                        if corner_w <= 0.0 || corner_d <= 0.0 {
+                            return None;
+                        }
+                        let strip_x = plan_edge(&self.plan, edge).buffer.x as f32;
+                        let width = self.screen.0 as f32;
+                        Some(controls::paint_controls(
+                            &mut pixmap,
+                            engine,
+                            model,
+                            config,
+                            Panel::Notifications,
+                            notes_hole_strip_local((corner_w, corner_d), strip_x, width),
+                            dash_scale,
+                        ))
+                    });
+                }
+                // F15 T7: the controls page beside the bar and the
+                // session page on the right edge. Their boxes ride
+                // mid-edge, so the page lands on a scratch at its full
+                // measured box and composites masked to the eased shown
+                // box ([`paint_edge_page`]); the published layout comes
+                // back already strip-local.
+                if edge == Edge::Left {
+                    painted_controls = spans.as_ref().and_then(|spans| {
+                        if spans.left == frame::Span::CLOSED {
+                            return None;
+                        }
+                        let (origin, shown) =
+                            controls_page_placement(spans.left, self.logical.rail);
+                        let page_size = controls::panel_size(model, Panel::Controls);
+                        paint_edge_page(
+                            &mut pixmap,
+                            engine,
+                            model,
+                            config,
+                            Panel::Controls,
+                            origin,
+                            shown,
+                            page_size,
+                            dash_scale,
+                        )
+                    });
+                }
+                if edge == Edge::Right {
+                    painted_session = spans.as_ref().and_then(|spans| {
+                        if spans.right == frame::Span::CLOSED {
+                            return None;
+                        }
+                        let buffer = plan_edge(&self.plan, Edge::Right).buffer;
+                        let (origin, shown) = session_page_placement(
+                            spans.right,
+                            (buffer.x, buffer.y),
+                            self.screen.0 as f32,
+                            self.scale,
+                        );
+                        let page_size = controls::panel_size(model, Panel::Session);
+                        paint_edge_page(
+                            &mut pixmap,
+                            engine,
+                            model,
+                            config,
+                            Panel::Session,
+                            origin,
+                            shown,
+                            page_size,
+                            dash_scale,
+                        )
+                    });
                 }
                 let stride = (width * 4) as i32;
                 let (buffer, canvas) = match strip.pool.create_buffer(
@@ -1482,13 +1803,28 @@ impl DesktopFrame {
                 };
             };
             self.rail_layout = rail_hits_after(outcome, self.rail_layout.take());
-            // F15 T6: the page's published hits follow the TOP strip's
-            // own draw truth — another edge's draw (or failure) is no
+            // F15 T6/T7: every page's published hits follow its OWN
+            // strip's draw truth — another edge's draw (or failure) is no
             // evidence about the page (the rail's rail_event_for rule,
-            // mirrored).
-            let dash_outcome =
-                if edge == Edge::Top { strip_draw } else { StripDrawOutcome::Skipped };
-            self.dash_layout = dash_hits_after(dash_outcome, painted_dash, self.dash_layout.take());
+            // mirrored): a committed draw publishes exactly what was
+            // painted, a failed draw blinds, a skipped draw holds.
+            match edge {
+                Edge::Left => {
+                    self.controls_layout =
+                        page_hits_after(strip_draw, painted_controls, self.controls_layout.take());
+                }
+                Edge::Top => {
+                    self.dash_layout =
+                        page_hits_after(strip_draw, painted_dash, self.dash_layout.take());
+                    self.notes_layout =
+                        page_hits_after(strip_draw, painted_notes, self.notes_layout.take());
+                }
+                Edge::Right => {
+                    self.session_layout =
+                        page_hits_after(strip_draw, painted_session, self.session_layout.take());
+                }
+                Edge::Bottom => {}
+            }
         }
         drew
     }
@@ -1871,7 +2207,7 @@ mod policy_tests {
         // a guess, the same fail-closed rule the rail's hits follow.
         let painted = Some(DashLayout::default());
         assert_eq!(
-            dash_hits_after(StripDrawOutcome::Committed, painted.clone(), None),
+            page_hits_after(StripDrawOutcome::Committed, painted.clone(), None),
             painted,
             "a committed draw publishes what it painted"
         );
@@ -1879,7 +2215,7 @@ mod policy_tests {
         // a closed drawer has no routable dashboard.
         let stale = Some(DashLayout::default());
         assert_eq!(
-            dash_hits_after(StripDrawOutcome::Committed, None, stale.clone()),
+            page_hits_after(StripDrawOutcome::Committed, None, stale.clone()),
             None,
             "a closed drawer's commit blinds the page"
         );
@@ -1887,17 +2223,342 @@ mod policy_tests {
         // did not commit while the input region may already carry the
         // new plan, so a stale page must never route clicks.
         assert_eq!(
-            dash_hits_after(StripDrawOutcome::Failed, painted.clone(), stale.clone()),
+            page_hits_after(StripDrawOutcome::Failed, painted.clone(), stale.clone()),
             None
         );
-        assert_eq!(dash_hits_after(StripDrawOutcome::Failed, None, stale.clone()), None);
+        assert_eq!(page_hits_after(StripDrawOutcome::Failed, None, stale.clone()), None);
         // A skipped draw holds: the strip still shows its last committed
         // pixels, so its published page stays routable (no churn).
         assert_eq!(
-            dash_hits_after(StripDrawOutcome::Skipped, None, stale.clone()),
+            page_hits_after(StripDrawOutcome::Skipped, None, stale.clone()),
             stale
         );
-        assert_eq!(dash_hits_after(StripDrawOutcome::Skipped, painted, None), None);
+        assert_eq!(page_hits_after(StripDrawOutcome::Skipped, painted, None), None);
+    }
+
+    #[test]
+    fn panel_hits_follow_their_own_strip_draw_truth() {
+        // F15 T7: the panels' pages share the dashboard's exact publish
+        // rule (one generic rule, every layout type) — a committed draw
+        // publishes what it painted, a failed draw blinds, a skipped
+        // draw holds.
+        let painted = Some(ControlsLayout::default());
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Committed, painted.clone(), None),
+            painted,
+            "a committed page publishes what it painted"
+        );
+        let stale = Some(ControlsLayout::default());
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Failed, Some(ControlsLayout::default()), stale),
+            None,
+            "a failed page draw blinds its published hits"
+        );
+        let held = Some(ControlsLayout::default());
+        assert_eq!(
+            page_hits_after(StripDrawOutcome::Skipped, None, held.clone()),
+            held,
+            "a skipped draw holds the last committed page"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // F15 T7: the panels' pages — placements, slots, offline rehearsals
+    // -----------------------------------------------------------------
+
+    use crate::render::{CenterRow, NotifCenterModel};
+
+    /// A model with the full center (two rows), a live sink and mic,
+    /// 60% brightness — everything the panels can show.
+    fn panels_model() -> BarModel {
+        let mut model = dash_model();
+        model.brightness = 60.0;
+        model.notif_center = Some(NotifCenterModel {
+            dnd: false,
+            rows: vec![
+                CenterRow {
+                    summary: "Calendar".into(),
+                    detail: "calendar · Ink study".into(),
+                    when: "ahora".into(),
+                },
+                CenterRow {
+                    summary: "Music".into(),
+                    detail: "music · Rain".into(),
+                    when: "hace 5 min".into(),
+                },
+            ],
+        });
+        model
+    }
+
+    /// Opens one drawer settled at full depth on the preset profile.
+    fn settled_spans(drawer: drawer::Drawer) -> DrawerSpans {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.open_direct(drawer, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        drawer::frame_spans(&desktop, screen, &measured_sizes(&panels_model()), &drawers)
+            .expect("an open drawer plans")
+    }
+
+    #[test]
+    fn the_controls_page_sits_at_the_rail_and_grows_past_it() {
+        let spans = settled_spans(drawer::Drawer::Controls);
+        let (origin, shown) = controls_page_placement(spans.left, 60.0);
+        // The page origin at the rail (the box's fixed edge), y at the
+        // span's start; the shown box is the eased wall minus the band.
+        assert_eq!(origin, (60.0, spans.left.from));
+        assert_eq!(shown, (spans.left.depth - 60.0, spans.left.to - spans.left.from));
+        // Fully open: exactly the reference BODY wide.
+        assert_eq!(shown.0, crate::render::controls::BODY);
+    }
+
+    #[test]
+    fn the_session_page_rides_the_wall_in_strip_coordinates() {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let spans = settled_spans(drawer::Drawer::Session);
+        let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
+        let mut device = logical.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, 1);
+        let plan = logical.plan();
+        let buffer = plan_edge(&plan, Edge::Right).buffer;
+        let (origin, shown) =
+            session_page_placement(spans.right, (buffer.x, buffer.y), 1920.0, 1);
+        // The page origin at the moving inner wall, y at the span's
+        // start; the strip buffer's own origin subtracted on both axes.
+        assert_eq!(origin, (1920.0 - spans.right.depth - buffer.x as f32, spans.right.from - buffer.y as f32));
+        assert_eq!(shown, (spans.right.depth, spans.right.to - spans.right.from));
+        // The shown box stays inside the strip's pixmap.
+        assert!(origin.0 >= 0.0);
+        assert!(origin.0 + shown.0 <= buffer.width as f32);
+    }
+
+    #[test]
+    fn the_corner_hole_shifts_into_the_top_strip_coordinates() {
+        // The corner pinned to the screen's top-right; the top strip's
+        // buffer starts at the rail width (60), so the hole's left edge
+        // shifts left by exactly that and the depth rides verbatim.
+        let hole = notes_hole_strip_local((372.0, 200.0), 60.0, 1920.0);
+        assert_eq!(hole.from, 1920.0 - 372.0 - 60.0);
+        assert_eq!(hole.to, 1920.0 - 60.0);
+        assert_eq!(hole.depth, 200.0);
+    }
+
+    #[test]
+    fn panel_slots_resolve_items_before_sliders_and_clamp_fractions() {
+        let config = dash_config();
+        let model = panels_model();
+        let layout = controls::layout_controls(&config, &model, Panel::Controls);
+        // The volume icon's center: a mute hit, even though it rides
+        // inside the row's slider band.
+        let mute = layout
+            .items
+            .iter()
+            .find(|item| matches!(item.target, ControlTarget::Mute { device: crate::audio::Device::Output }))
+            .expect("the live sink draws a mute hit");
+        let (cx, cy) = (mute.rect.0 + mute.rect.2 / 2.0, mute.rect.1 + mute.rect.3 / 2.0);
+        assert_eq!(
+            panel_slot_in(&layout, cx, cy),
+            Some(PanelSlot::Item(ControlTarget::Mute { device: crate::audio::Device::Output }))
+        );
+        // The band beside the icon (over the groove's start): the row
+        // slider with the groove fraction under the pointer.
+        let slider = layout.sliders.iter().find(|s| s.kind == SliderKind::Volume).expect("volume row");
+        let (bx, by) = (slider.groove.0 + slider.groove.2 * 0.25, slider.band.1 + 18.0);
+        assert_eq!(
+            panel_slot_in(&layout, bx, by),
+            Some(PanelSlot::Slider(SliderKind::Volume, 0.25))
+        );
+        // A point off every row: no slot at all.
+        assert_eq!(panel_slot_in(&layout, 5.0, 5.0), None);
+    }
+
+    /// One offline rehearsal for an EDGE page: plan the spans, lift the
+    /// geometry, paint the strip's paper (kept as the page-less
+    /// reference), paint the page over it, and answer strip-local
+    /// presses from the returned layout — the full draw path without
+    /// Wayland. The reference lets proofs assert "only the shown box
+    /// changed" against the strip's own scrim, byte for byte.
+    fn rehearse_edge_page(
+        drawer: drawer::Drawer,
+        panel: Panel,
+    ) -> (
+        tiny_skia::Pixmap,
+        tiny_skia::Pixmap,
+        ControlsLayout,
+        (f32, f32),
+        [u8; 4],
+    ) {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let spans = settled_spans(drawer);
+        let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
+        let mut device = logical.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, 1);
+        let plan = logical.plan();
+        let device_plan = device.plan();
+        let edge = match drawer {
+            drawer::Drawer::Controls => Edge::Left,
+            drawer::Drawer::Session => Edge::Right,
+            _ => unreachable!("edge pages are the controls and session only"),
+        };
+        let strip = plan_edge(&plan, edge);
+        let mut pixmap =
+            tiny_skia::Pixmap::new(strip.buffer.width, strip.buffer.height).expect("strip canvas");
+        let config = dash_config();
+        assert!(frame::paint_strip(
+            &mut pixmap,
+            &device,
+            plan_edge(&device_plan, edge),
+            config.theme.bg
+        ));
+        let reference = pixmap.clone();
+        let model = panels_model();
+        let (origin, shown) = match edge {
+            Edge::Left => controls_page_placement(spans.left, logical.rail),
+            _ => {
+                let buffer = strip.buffer;
+                session_page_placement(spans.right, (buffer.x, buffer.y), screen.0 as f32, 1)
+            }
+        };
+        let page_size = controls::panel_size(&model, panel);
+        let mut engine = TextEngine::new();
+        let layout = paint_edge_page(
+            &mut pixmap,
+            &mut engine,
+            &model,
+            &config,
+            panel,
+            origin,
+            shown,
+            page_size,
+            1.0,
+        )
+        .expect("the shown page paints and publishes");
+        let paper_rgba = config.theme.bg;
+        let paper = [paper_rgba.r, paper_rgba.g, paper_rgba.b, paper_rgba.a];
+        (pixmap, reference, layout, origin, paper)
+    }
+
+    fn pixel(pixmap: &tiny_skia::Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let c = pixmap.pixel(x, y).expect("in bounds").demultiply();
+        [c.red(), c.green(), c.blue(), c.alpha()]
+    }
+
+    #[test]
+    fn the_session_page_paints_into_the_right_strip_and_routes_presses() {
+        let (pixmap, _reference, layout, origin, paper) =
+            rehearse_edge_page(drawer::Drawer::Session, Panel::Session);
+        // Every page item lands exactly `origin` off its page position.
+        let config = dash_config();
+        let page = controls::layout_controls(&config, &panels_model(), Panel::Session);
+        for (page_item, strip_item) in page.items.iter().zip(&layout.items) {
+            assert_eq!(
+                strip_item.rect,
+                (page_item.rect.0 + origin.0, page_item.rect.1 + origin.1, page_item.rect.2, page_item.rect.3)
+            );
+            assert_eq!(strip_item.target, page_item.target);
+        }
+        // A press at the drawn Log out button's center resolves to it.
+        let logout = page
+            .items
+            .iter()
+            .find(|item| matches!(item.target, ControlTarget::Session(crate::render::controls::SessionAction::Logout)))
+            .expect("the menu draws Log out");
+        let (cx, cy) = (
+            logout.rect.0 + logout.rect.2 / 2.0 + origin.0,
+            logout.rect.1 + logout.rect.3 / 2.0 + origin.1,
+        );
+        assert_eq!(
+            panel_slot_in(&layout, cx, cy),
+            Some(PanelSlot::Item(ControlTarget::Session(
+                crate::render::controls::SessionAction::Logout
+            )))
+        );
+        // The page really painted over the paper, and nothing painted
+        // past the wall (the strip side beyond the shown box).
+        let mut differing = 0u32;
+        for dy in 0..logout.rect.3 as u32 {
+            for dx in 0..logout.rect.2 as u32 {
+                let px = pixel(
+                    &pixmap,
+                    (logout.rect.0 + origin.0 + dx as f32) as u32,
+                    (logout.rect.1 + origin.1 + dy as f32) as u32,
+                );
+                if px != paper {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 50, "the buttons painted over the paper, got {differing}");
+    }
+
+    #[test]
+
+    #[test]
+    fn the_controls_page_paints_beside_the_bar_and_never_off_its_box() {
+        let (pixmap, reference, layout, origin, paper) =
+            rehearse_edge_page(drawer::Drawer::Controls, Panel::Controls);
+        // The published layout is strip-local: items exactly `origin` off
+        // their page positions, sliders along.
+        let config = dash_config();
+        let model = panels_model();
+        let page = controls::layout_controls(&config, &model, Panel::Controls);
+        for (page_slider, strip_slider) in page.sliders.iter().zip(&layout.sliders) {
+            assert_eq!(
+                strip_slider.band,
+                (page_slider.band.0 + origin.0, page_slider.band.1 + origin.1, page_slider.band.2, page_slider.band.3)
+            );
+            assert_eq!(strip_slider.kind, page_slider.kind);
+        }
+        // A press over the brightness groove resolves its fraction.
+        let bright = layout.sliders.iter().find(|s| s.kind == SliderKind::Brightness).expect("brightness row");
+        let (bx, by) = (bright.groove.0 + bright.groove.2 * 0.5, bright.band.1 + 18.0);
+        assert_eq!(
+            panel_slot_in(&layout, bx, by),
+            Some(PanelSlot::Slider(SliderKind::Brightness, 0.5))
+        );
+        // The page painted inside the shown box…
+        let volume = layout.sliders.iter().find(|s| s.kind == SliderKind::Volume).expect("volume row");
+        let mut differing = 0u32;
+        for dy in 0..volume.band.3 as u32 {
+            for dx in 0..volume.band.2 as u32 {
+                let px = pixel(&pixmap, (volume.band.0 + dx as f32) as u32, (volume.band.1 + dy as f32) as u32);
+                if px != paper {
+                    differing += 1;
+                }
+            }
+        }
+        assert!(differing > 100, "the level rows painted over the paper, got {differing}");
+        // …and nothing painted off the box: above the shown extent the
+        // strip stays byte-identical to the page-less reference (its own
+        // scrim, untouched) — the mask kept every page pixel inside the
+        // shown box.
+        for dx in 0u32..340 {
+            for dy in 0u32..40 {
+                let x = origin.0 as u32 + dx;
+                let y = (origin.1 - 60.0) as u32 + dy;
+                assert_eq!(
+                    pixel(&pixmap, x, y),
+                    pixel(&reference, x, y),
+                    "no page pixels off the box at {x},{y}"
+                );
+            }
+        }
+        // Below the box too.
+        for dx in 0u32..340 {
+            for dy in 0u32..20 {
+                let x = origin.0 as u32 + dx;
+                let y = (origin.1 + 160.0) as u32 + dy;
+                assert_eq!(
+                    pixel(&pixmap, x, y),
+                    pixel(&reference, x, y),
+                    "no page pixels below the box at {x},{y}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1923,7 +2584,7 @@ mod policy_tests {
         let mut drawers = DrawerState::new(desktop.motion.clone());
         drawers.open_direct(drawer::Drawer::Dashboard, Duration::from_secs(0));
         drawers.tick(Duration::from_secs(10));
-        let spans = drawer::frame_spans(&desktop, screen, &measured_sizes(1), &drawers)
+        let spans = drawer::frame_spans(&desktop, screen, &DrawerSizes::reference(), &drawers)
             .expect("an open drawer plans");
         let hole = dashboard::dashboard_hole(&spans).expect("the open dashboard shows a hole");
         let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
@@ -2478,6 +3139,7 @@ mod policy_tests {
             right: frame::Span { from: 296.0, to: 784.0, depth: 88.0, radius: 0.0 },
             bottom: frame::Span::CLOSED,
             bottom_radius: 0.0,
+            left: frame::Span::CLOSED,
         }
     }
 
@@ -2489,19 +3151,35 @@ mod policy_tests {
     }
 
     #[test]
-    fn drawer_sizes_measure_from_content() {
-        // The pinned reference content — one notification card, the
-        // launcher's four in-view rows, the fixed session actions —
-        // measures to the pinned reference boxes exactly.
-        assert_eq!(measured_sizes(1), DrawerSizes::reference());
-        // Each further card adds its row pitch (the 184 px card + its
-        // 16 px of list padding).
-        assert_eq!(measured_sizes(4).notes_height, 4.0 * NOTES_ROW_PITCH);
-        // An empty history still fits one card row: the drawer never
-        // collapses below its own backdrop.
-        assert_eq!(measured_sizes(0), measured_sizes(1));
+    fn drawer_sizes_measure_from_the_real_panels() {
+        // F15 T7: the controls drawer measures its level rows — all
+        // three rows with a source available (14 + 3×36 + 2×12 + 14),
+        // two without a mic (the row hides entirely).
+        let mut model = dash_model();
+        assert_eq!(measured_sizes(&model).controls_height, 160.0);
+        model.audio.mic = DeviceState::default();
+        assert_eq!(measured_sizes(&model).controls_height, 112.0);
+        // The corner measures its center model: nothing at all without a
+        // shown center (a closed corner has no drawer), the open header
+        // plus the empty card with one and no rows, and the capped card
+        // stack with rows.
+        use crate::render::{CenterRow, NotifCenterModel};
+        let mut bare = dash_model();
+        bare.notif_center = None;
+        assert_eq!(measured_sizes(&bare).notes_height, 0.0);
+        bare.notif_center = Some(NotifCenterModel { dnd: false, rows: Vec::new() });
+        assert_eq!(measured_sizes(&bare).notes_height, 18.0 + 32.0 + 8.0 + 48.0 + 16.0);
+        let row = |summary: &str| CenterRow {
+            summary: summary.into(),
+            detail: "app · snippet".into(),
+            when: "ahora".into(),
+        };
+        bare.notif_center =
+            Some(NotifCenterModel { dnd: false, rows: vec![row("a"), row("b")] });
+        // Two 58 px cards + one 8 px gap over the open header block.
+        assert_eq!(measured_sizes(&bare).notes_height, 18.0 + 40.0 + 58.0 * 2.0 + 8.0 + 16.0);
         // Fixed contents keep their measured boxes.
-        let sizes = measured_sizes(2);
+        let sizes = measured_sizes(&model);
         assert_eq!(sizes.launcher_height, LAUNCHER_HEIGHT);
         assert_eq!(sizes.dashboard, drawer::DASHBOARD_SIZE);
     }

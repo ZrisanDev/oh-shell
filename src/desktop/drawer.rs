@@ -48,6 +48,10 @@ use std::time::Duration;
 
 use crate::desktop::frame;
 use crate::desktop::{DesktopConfig, MotionConfig};
+/// The controls drawer's width beside the bar — the render page's own
+/// pinned `control::BODY`, imported verbatim so the geometry and the
+/// pixels can never disagree about the drawer's size.
+use crate::render::controls::BODY as CONTROLS_WIDTH;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -61,15 +65,21 @@ pub enum Drawer {
     Launcher,
     Session,
     Notifications,
+    /// The control center beside the bar (reference `control.rs`): the
+    /// level rows the status pill opens — no hot edge of its own, the
+    /// rail carries that edge.
+    Controls,
 }
 
 impl Drawer {
-    /// Every drawer, in reference `Menu` order.
-    pub const ALL: [Drawer; 4] = [
+    /// Every drawer, in reference `Menu` order, the bar-side controls
+    /// appended last.
+    pub const ALL: [Drawer; 5] = [
         Drawer::Dashboard,
         Drawer::Launcher,
         Drawer::Session,
         Drawer::Notifications,
+        Drawer::Controls,
     ];
 
     /// Index into the per-drawer state arrays.
@@ -79,6 +89,7 @@ impl Drawer {
             Drawer::Launcher => 1,
             Drawer::Session => 2,
             Drawer::Notifications => 3,
+            Drawer::Controls => 4,
         }
     }
 }
@@ -126,12 +137,12 @@ impl DrawerState {
     pub fn new(motion: MotionConfig) -> Self {
         Self {
             motion,
-            open: [false; 4],
-            progress: [0.0; 4],
-            hovered: [false; 4],
+            open: [false; Drawer::ALL.len()],
+            progress: [0.0; Drawer::ALL.len()],
+            hovered: [false; Drawer::ALL.len()],
             peek: None,
             leave: None,
-            legs: [None; 4],
+            legs: [None; Drawer::ALL.len()],
         }
     }
 
@@ -414,11 +425,17 @@ pub const NOTES_WIDTH: f32 = 372.0;
 impl DrawerSizes {
     /// The pinned reference's measured boxes (the Ink preset): the
     /// Dashboard tab, the launcher's four in-view rows with its border
-    /// band, and one notification row (card height + 16). The shell
-    /// measures the real panels later; until then these keep per-output
-    /// replans stable at the reference's own values.
+    /// band, one notification row (card height + 16), and the controls
+    /// page's all-rows height (14 + 3×36 + 2×12 + 14). The shell
+    /// re-measures from the output's content on every draw; these keep
+    /// the boot replans stable at the reference's own values.
     pub fn reference() -> Self {
-        Self { dashboard: DASHBOARD_SIZE, launcher_height: 325.0, notes_height: 200.0 }
+        Self {
+            dashboard: DASHBOARD_SIZE,
+            launcher_height: 325.0,
+            notes_height: 200.0,
+            controls_height: 160.0,
+        }
     }
 }
 
@@ -459,19 +476,24 @@ fn bezier_at(x: f32, (x1, y1, x2, y2): (f32, f32, f32, f32)) -> f32 {
 /// page's size (the pinned Dashboard tab is [`DASHBOARD_SIZE`]), the
 /// launcher's content height (reference `launcher::height` — with its
 /// four in-view rows and the border band the pinned value is 325.0),
-/// and the notification center's height (reference `notes_height` —
-/// card height + 16). Nothing is defaulted: the caller measures.
+/// the notification center's height (reference `notes_height` —
+/// card height + 16), and the controls page's height beside the bar
+/// (reference `control::height` — the level rows' padding + rows +
+/// gaps + padding, 160 with all three rows). Nothing is defaulted: the
+/// caller measures.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawerSizes {
     pub dashboard: (f32, f32),
     pub launcher_height: f32,
     pub notes_height: f32,
+    pub controls_height: f32,
 }
 
 /// One drawer's measured spans for the frame and the strips: what
 /// [`crate::desktop::frame::FrameGeometry`] consumes per edge, plus the
 /// notification corner (a `(width, depth)` pair pinned to the top-right
-/// corner — the reference `Frame::corner`) and the bottom drawer's own
+/// corner — the reference `Frame::corner`), the controls drawer beside
+/// the bar (F15 T7), and the bottom drawer's own
 /// radius (the launcher draws at the reference's 21/16 scale; every
 /// other span leaves `radius` 0 for the profile's fallback).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -481,6 +503,10 @@ pub struct DrawerSpans {
     pub right: frame::Span,
     pub bottom: frame::Span,
     pub bottom_radius: f32,
+    /// The controls drawer: `from..to` down the left edge, `depth` the
+    /// wall's distance from the SCREEN's left edge (the frame's left
+    /// carve runs rail..depth and only opens past the rail band).
+    pub left: frame::Span,
 }
 
 /// Maps drawer progress and the configured profile to the measured
@@ -489,7 +515,9 @@ pub struct DrawerSpans {
 /// the eased progress; the reference's cross-drawer rules hold at every
 /// instant, mid-flight included: the top corner owns the top-right
 /// (the dashboard clamps before it), the corner owns the right edge down
-/// to its depth (the session clamps below it), and the bottom-right
+/// to its depth (the session clamps below it), the controls drawer owns
+/// the band beside the bar (the top and bottom boxes clamp to its
+/// wall), and the bottom-right
 /// seam goes to the deeper drawer.
 pub fn frame_spans(
     config: &DesktopConfig,
@@ -523,9 +551,27 @@ pub fn frame_spans(
         corner_d = 0.0;
     }
 
+    // Left (controls, F15 T7 — the reference drawer beside the bar):
+    // centered on the screen height, its wall measured from the SCREEN's
+    // left edge so the eased width grows from the rail band outward (the
+    // frame's left carve runs rail..depth and only opens past the rail).
+    // Inert below the rail + half a pixel, exactly like every edge.
+    let left = centered_span(
+        side_run,
+        h / 2.0,
+        sizes.controls_height,
+        rail + depth(Drawer::Controls) * CONTROLS_WIDTH,
+        0.0,
+        w - rail,
+        rail,
+    );
+    let controls_shows = left != frame::Span::CLOSED;
+
     // Top (dashboard, reference `Motion::top()`): centered on the frame
     // mid, depth eased. The corner owns the top-right band at every
-    // instant, so the dashboard never runs under it, mid-switch included.
+    // instant, so the dashboard never runs under it, mid-switch included;
+    // the controls drawer likewise owns the band beside the bar, so the
+    // top and bottom boxes start at its wall.
     let mut top = centered_span(
         top_run,
         mid,
@@ -537,6 +583,12 @@ pub fn frame_spans(
     );
     if corner_shows {
         top.to = top.to.min(w - corner_w);
+        if top.to <= top.from {
+            top = frame::Span::CLOSED;
+        }
+    }
+    if controls_shows {
+        top.from = top.from.max(left.depth);
         if top.to <= top.from {
             top = frame::Span::CLOSED;
         }
@@ -571,6 +623,12 @@ pub fn frame_spans(
         h - border,
         border,
     );
+    if controls_shows {
+        bottom.from = bottom.from.max(left.depth);
+        if bottom.to <= bottom.from {
+            bottom = frame::Span::CLOSED;
+        }
+    }
 
     // The bottom-right seam (launcher × session): the deeper drawer
     // keeps its extent, the shallower clips before it — the session
@@ -602,6 +660,7 @@ pub fn frame_spans(
         right,
         bottom,
         bottom_radius: LAUNCHER_RADIUS,
+        left,
     })
 }
 
@@ -719,7 +778,8 @@ pub fn edge_drawer_at(
 
 /// The drawer whose shown box contains an output-space `point` (logical
 /// px): the eased spans as actually drawn, the corner first (it owns the
-/// top-right at every instant), then top, right and bottom. `None` means
+/// top-right at every instant), then top, right, bottom and the
+/// controls box beside the bar. `None` means
 /// plain frame or wallpaper — a peeked drawer must not hover from there.
 pub fn drawer_at(spans: &DrawerSpans, screen: (u32, u32), point: (f32, f32)) -> Option<Drawer> {
     let (w, h) = (screen.0.max(1) as f32, screen.1.max(1) as f32);
@@ -748,6 +808,13 @@ pub fn drawer_at(spans: &DrawerSpans, screen: (u32, u32), point: (f32, f32)) -> 
         && y >= h - spans.bottom.depth
     {
         return Some(Drawer::Launcher);
+    }
+    if spans.left != frame::Span::CLOSED
+        && x <= spans.left.depth
+        && y >= spans.left.from
+        && y <= spans.left.to
+    {
+        return Some(Drawer::Controls);
     }
     None
 }
@@ -1035,13 +1102,15 @@ mod tests {
     }
 
     /// Reference-measured sizes: the pinned Dashboard tab, the launcher
-    /// with its four in-view rows, and a notification center of one
-    /// 184 px card row (184 + 16 = 200).
+    /// with its four in-view rows, a notification center of one
+    /// 184 px card row (184 + 16 = 200), and the controls page's
+    /// all-rows height (160).
     fn sizes() -> DrawerSizes {
         DrawerSizes {
             dashboard: DASHBOARD_SIZE,
             launcher_height: 325.0,
             notes_height: 200.0,
+            controls_height: 160.0,
         }
     }
 
@@ -1094,6 +1163,7 @@ mod tests {
         assert_eq!(spans.top, frame::Span::CLOSED);
         assert_eq!(spans.right, frame::Span::CLOSED);
         assert_eq!(spans.bottom, frame::Span::CLOSED);
+        assert_eq!(spans.left, frame::Span::CLOSED);
         assert_eq!(spans.corner, (0.0, 0.0));
     }
 
@@ -1280,6 +1350,71 @@ mod tests {
         assert_eq!(drawer_at(&dashboard, screen(), (987.0, 100.0)), Some(Drawer::Dashboard));
         assert_eq!(drawer_at(&dashboard, screen(), (1917.0, 900.0)), None, "plain band, no drawer");
         assert_eq!(drawer_at(&spans_on(&state()), screen(), (987.0, 3.0)), None, "idle contains nothing");
+    }
+
+    // -- F15 T7: the controls drawer beside the bar -----------------------
+
+    #[test]
+    fn a_settled_controls_drawer_matches_the_reference_left_span() {
+        let spans = spans_on(&open_settled(Drawer::Controls));
+        // 160 px of level rows centered on the screen height: 460..620.
+        // The wall counts from the screen's left edge — rail + BODY.
+        assert_eq!(spans.left.from, (1080.0 - sizes().controls_height) / 2.0);
+        assert_eq!(spans.left.to, (1080.0 + sizes().controls_height) / 2.0);
+        assert_eq!(spans.left.depth, 60.0 + CONTROLS_WIDTH);
+        assert_eq!(spans.left.radius, 0.0);
+        // The other edges stay closed: drawers are exclusive.
+        assert_eq!(spans.top, frame::Span::CLOSED);
+        assert_eq!(spans.right, frame::Span::CLOSED);
+    }
+
+    #[test]
+    fn a_half_open_controls_drawer_grows_from_the_rail_band() {
+        let mut s = state();
+        s.open_direct(Drawer::Controls, ms(0));
+        s.tick(ms(210)); // half the open time, eased past halfway
+        let spans = spans_on(&s);
+        let eased = CONTROLS_WIDTH * s.eased_depth(Drawer::Controls);
+        // The wall is past the rail (the drawer opens beside the bar,
+        // never over it) and exactly eased*past it.
+        assert!(spans.left.depth > 60.0 + 1.0);
+        assert!((spans.left.depth - (60.0 + eased)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_top_and_bottom_notches_clip_before_a_showing_controls_wall() {
+        // On a small screen the clamped dashboard's box would reach the
+        // controls wall: mid-switch, the top and bottom boxes start at
+        // the wall (or close), so the hole polygons never overlap.
+        let small = (720_u32, 600_u32);
+        let mut s = state();
+        s.open_direct(Drawer::Controls, ms(0));
+        s.tick(ms(1_000)); // controls settled open
+        s.toggle(Drawer::Dashboard, ms(1_000)); // controls leaving, dashboard entering
+        for step in [15_u64, 60, 120, 200] {
+            let mut mid = s.clone();
+            mid.tick(ms(1_000 + step));
+            let spans = frame_spans(&ink_profile(), small, &sizes(), &mid).expect("spans");
+            if spans.left != frame::Span::CLOSED {
+                assert!(
+                    spans.top == frame::Span::CLOSED || spans.top.from >= spans.left.depth - 1e-3,
+                    "step {step}: the top box runs into the controls wall"
+                );
+                assert!(
+                    spans.bottom == frame::Span::CLOSED
+                        || spans.bottom.from >= spans.left.depth - 1e-3,
+                    "step {step}: the bottom box runs into the controls wall"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drawer_containment_covers_the_controls_box() {
+        let spans = spans_on(&open_settled(Drawer::Controls));
+        assert_eq!(drawer_at(&spans, screen(), (200.0, 540.0)), Some(Drawer::Controls));
+        assert_eq!(drawer_at(&spans, screen(), (500.0, 540.0)), None, "past the wall");
+        assert_eq!(drawer_at(&spans, screen(), (200.0, 100.0)), None, "off the extent");
     }
 
     #[test]
