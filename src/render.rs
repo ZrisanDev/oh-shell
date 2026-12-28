@@ -297,14 +297,84 @@ pub struct TextEngine {
     swash: SwashCache,
     db: cosmic_text::fontdb::Database,
     raster: Option<HintedRaster>,
+    /// F15 T10 S4: what the CJK curation decided at construction.
+    cjk_curation: CjkCuration,
+}
+
+/// The only CJK family the shell's own text references: the name seal's
+/// 音 (U+97F3) that the dashboard and controls pages stamp (see
+/// `draw_seal` in `render/dashboard.rs` and `render/controls.rs`). Every
+/// other CJK family only ever enters through shaping *fallback* for
+/// arbitrary user content, and a fallback match pins the whole 16–26 MB
+/// TTC mapping resident (~1.47 MiB of touched pages at idle).
+const SEAL_CJK_FAMILY: &str = "Noto Serif CJK JP";
+
+/// F15 T10 S4: what the CJK curation decided, in face counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CjkCuration {
+    /// CJK-family faces present before curation.
+    pub cjk_faces: usize,
+    /// Faces of [`SEAL_CJK_FAMILY`] found (the subset the theme uses).
+    pub seal_faces: usize,
+    /// CJK-family faces still loadable after curation.
+    pub kept_faces: usize,
+}
+
+/// F15 T10 S4: limits the font database's CJK faces to the glyph pages
+/// the theme's own text actually uses — the seal subset
+/// ([`SEAL_CJK_FAMILY`], the U+97F3 page). Any other CJK face leaves the
+/// database, so its font bytes are never mapped: the pages stay out of
+/// PSS and the fallback query can no longer pin a Sans CJK TTC for user
+/// content that happens to carry a Han character. If the seal subset is
+/// unavailable on this system, the curation degrades to fallback: every
+/// CJK face stays, so the page remains renderable through whichever CJK
+/// family exists instead of going tofu.
+fn limit_cjk_to_theme_pages(db: &mut cosmic_text::fontdb::Database) -> CjkCuration {
+    let mut cjk: Vec<cosmic_text::fontdb::ID> = Vec::new();
+    let mut seal: Vec<cosmic_text::fontdb::ID> = Vec::new();
+    for face in db.faces() {
+        let is_cjk = face.families.iter().any(|(name, _)| name.contains("CJK"));
+        if !is_cjk {
+            continue;
+        }
+        cjk.push(face.id);
+        if face.families.iter().any(|(name, _)| name == SEAL_CJK_FAMILY) {
+            seal.push(face.id);
+        }
+    }
+    if seal.is_empty() {
+        // The seal subset is unavailable: degrade to fallback. Every CJK
+        // face stays so the seal's glyph page (U+97F3) remains renderable
+        // through whichever CJK family exists.
+        return CjkCuration { cjk_faces: cjk.len(), seal_faces: 0, kept_faces: cjk.len() };
+    }
+    for id in &cjk {
+        if !seal.contains(id) {
+            db.remove_face(*id);
+        }
+    }
+    CjkCuration { cjk_faces: cjk.len(), seal_faces: seal.len(), kept_faces: seal.len() }
 }
 
 impl TextEngine {
     pub fn new() -> Self {
-        let font_system = FontSystem::new();
+        let mut font_system = FontSystem::new();
+        let cjk_curation = limit_cjk_to_theme_pages(font_system.db_mut());
         let db = font_system.db().clone();
         let raster = HintedRaster::new().ok();
-        Self { font_system, swash: SwashCache::new(), db, raster }
+        Self { font_system, swash: SwashCache::new(), db, raster, cjk_curation }
+    }
+
+    /// F15 T10 S4: the CJK curation report (tests pin the policy).
+    #[cfg(test)]
+    pub(crate) fn cjk_curation(&self) -> CjkCuration {
+        self.cjk_curation
+    }
+
+    /// The curated database (tests inspect which faces stay loadable).
+    #[cfg(test)]
+    pub(crate) fn db(&self) -> &cosmic_text::fontdb::Database {
+        &self.db
     }
 
     /// Width of `text` laid out with `spec` at `scale` in buffer pixels.
@@ -5888,6 +5958,135 @@ mod tests {
         let on = layout.toggles[1].switch;
         let px = pixmap.pixel((on.0 + 4.0) as u32, (on.1 + on.3 / 2.0) as u32).expect("pixel");
         assert_eq!([px.red(), px.green(), px.blue()], [theme.accent.r, theme.accent.g, theme.accent.b]);
+    }
+
+    // --- F15 T10 S4: the font database limits CJK loading to the glyph
+    // pages the theme's own text uses (the name seal's 音 U+97F3, drawn
+    // with "Noto Serif CJK JP"), degrading to the remaining CJK faces as
+    // fallback when the seal subset is unavailable.
+
+    use cosmic_text::fontdb::{Database, FaceInfo, Language, Stretch, Style, Weight};
+
+    /// One synthetic database face: real enough for the family policy,
+    /// with no font bytes behind it.
+    fn face_info(families: &[&str]) -> FaceInfo {
+        FaceInfo {
+            id: cosmic_text::fontdb::ID::dummy(),
+            source: cosmic_text::fontdb::Source::File(std::path::PathBuf::from("/synthetic")),
+            index: 0,
+            families: families
+                .iter()
+                .map(|f| (f.to_string(), Language::English_UnitedStates))
+                .collect(),
+            post_script_name: families[0].to_string(),
+            style: Style::Normal,
+            weight: Weight::NORMAL,
+            stretch: Stretch::Normal,
+            monospaced: false,
+        }
+    }
+
+    fn db_families(db: &Database) -> Vec<String> {
+        let mut names: Vec<String> = db
+            .faces()
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn cjk_curation_keeps_only_the_seal_subset_and_drops_other_cjk_faces() {
+        let mut db = Database::new();
+        db.push_face_info(face_info(&["Noto Sans"]));
+        db.push_face_info(face_info(&["Noto Sans Mono"]));
+        db.push_face_info(face_info(&["Noto Sans CJK SC"]));
+        db.push_face_info(face_info(&["Noto Sans CJK JP"]));
+        let seal_regular = db.push_face_info(face_info(&["Noto Serif CJK JP"]));
+        let seal_light = db.push_face_info(face_info(&["Noto Serif CJK JP", "Noto Serif CJK JP Light"]));
+        db.push_face_info(face_info(&["Noto Serif CJK TC"]));
+
+        let report = limit_cjk_to_theme_pages(&mut db);
+
+        assert_eq!(report.cjk_faces, 5, "every CJK face counts before curation");
+        assert_eq!(report.seal_faces, 2, "both seal-family faces are the used subset");
+        assert_eq!(report.kept_faces, 2, "only the seal subset stays loadable");
+
+        let families = db_families(&db);
+        assert!(
+            families.iter().all(|f| !f.contains("Sans CJK")),
+            "sans CJK bytes never load again: {families:?}"
+        );
+        assert!(
+            families.iter().all(|f| !f.contains("Serif CJK TC")),
+            "other serif variants dropped: {families:?}"
+        );
+        assert_eq!(
+            families.iter().filter(|f| f.contains("Serif CJK")).count(),
+            2,
+            "the seal subset remains (JP + JP Light names, deduped): {families:?}"
+        );
+        // The theme's non-CJK faces are untouched.
+        assert!(families.contains(&"Noto Sans".to_string()));
+        assert!(families.contains(&"Noto Sans Mono".to_string()));
+        // The kept seal faces stay addressable by id.
+        assert_eq!(
+            db.face(seal_regular).map(|f| f.families[0].0.clone()).as_deref(),
+            Some("Noto Serif CJK JP")
+        );
+        assert_eq!(
+            db.face(seal_light).map(|f| f.families[0].0.clone()).as_deref(),
+            Some("Noto Serif CJK JP")
+        );
+    }
+
+    #[test]
+    fn cjk_curation_degrades_to_fallback_when_the_seal_subset_is_unavailable() {
+        // No "Noto Serif CJK JP" on this system: curation keeps every CJK
+        // face so the seal's glyph page stays renderable through the
+        // fallback query instead of losing the page entirely.
+        let mut db = Database::new();
+        db.push_face_info(face_info(&["Noto Sans"]));
+        db.push_face_info(face_info(&["Noto Sans CJK SC"]));
+        db.push_face_info(face_info(&["Noto Serif CJK TC"]));
+
+        let report = limit_cjk_to_theme_pages(&mut db);
+
+        assert_eq!(report.cjk_faces, 2);
+        assert_eq!(report.seal_faces, 0, "the preferred subset is absent");
+        assert_eq!(report.kept_faces, 2, "degrade: keep the CJK faces as fallback");
+        let families = db_families(&db);
+        assert!(families.contains(&"Noto Sans CJK SC".to_string()));
+        assert!(families.contains(&"Noto Serif CJK TC".to_string()));
+    }
+
+    #[test]
+    fn engine_curates_its_database_and_the_seal_page_still_renders() {
+        // The integration pin on the real system database. This desktop
+        // ships the Noto CJK set (the same machines the pixel suite needs
+        // Noto Sans on), so the seal subset must be found and everything
+        // else dropped; the seal glyph must still render through the real
+        // font bytes.
+        let mut engine = TextEngine::new();
+        let report = engine.cjk_curation();
+        assert!(report.seal_faces > 0, "the system's Noto CJK set provides the seal subset: {report:?}");
+        assert!(report.cjk_faces > report.seal_faces, "the system also ships non-seal CJK faces: {report:?}");
+        assert_eq!(report.kept_faces, report.seal_faces, "only the seal subset stays loadable: {report:?}");
+
+        let families = db_families(engine.db());
+        assert!(
+            families.iter().all(|f| !f.contains("Sans CJK")),
+            "sans CJK bytes never load again: {families:?}"
+        );
+
+        // The theme's page still renders: the seal glyph shapes and lands
+        // ink on the canvas.
+        let mut pixmap = Pixmap::new(64, 64).expect("pixmap");
+        let spec = TextSpec { family: SEAL_CJK_FAMILY, size: 40.0, line_height: 48.0 };
+        engine.draw_text(&mut pixmap, "\u{97f3}", 4.0, 4.0, spec, 1.0, [10, 10, 10, 255]);
+        let ink = pixmap.data().iter().filter(|&&a| a > 0).count();
+        assert!(ink > 50, "the seal glyph page renders after curation (ink px {ink})");
     }
 }
 
