@@ -46,7 +46,8 @@
 
 use std::time::Duration;
 
-use crate::desktop::MotionConfig;
+use crate::desktop::frame;
+use crate::desktop::{DesktopConfig, MotionConfig};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -167,6 +168,23 @@ impl DrawerState {
     /// drawer is (still) showing.
     pub fn any_active(&self) -> bool {
         self.progress.iter().any(|depth| *depth > Self::EPSILON)
+    }
+
+    /// The drawer's depth as the reference renders it: the active leg's
+    /// timeline run through the pinned OPEN/CLOSE curve — the reference's
+    /// `cx.animate` interpolating `from + (to - from) * curve(q)` — with
+    /// settled targets exact. The linear time fraction of the leg is
+    /// recovered from the stored progress; no clock is owned.
+    pub fn eased_depth(&self, drawer: Drawer) -> f32 {
+        let index = drawer.index();
+        match self.legs[index] {
+            Some(leg) if leg.to != leg.from => {
+                let q = ((self.progress[index] - leg.from) / (leg.to - leg.from)).clamp(0.0, 1.0);
+                let curve = if leg.to > leg.from { OPEN_BEZIER } else { CLOSE_BEZIER };
+                leg.from + (leg.to - leg.from) * bezier_at(q, curve)
+            }
+            _ => self.progress[index],
+        }
     }
 
     /// The next instant the state must be driven again: the earliest
@@ -333,6 +351,303 @@ impl DrawerState {
         let ms = if open { self.motion.open_ms } else { self.motion.close_ms } as u64;
         self.legs[index] = Some(Leg { from, to, start: now, duration: Duration::from_millis(ms) });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry bridge: progress + config -> measured reference spans (T5 S1-S2)
+// ---------------------------------------------------------------------------
+
+/// The pinned theme's OPEN transition, verbatim: a CSS `cubic-bezier`
+/// through `(0.05, 0.7)` and `(0.1, 1.0)` — it leaves fast and settles
+/// gently (`theme.rs`, over the library's OutCubic default).
+pub const OPEN_BEZIER: (f32, f32, f32, f32) = (0.05, 0.7, 0.1, 1.0);
+
+/// The pinned theme's CLOSE transition, verbatim: it gathers pace and
+/// thins out on the way back.
+pub const CLOSE_BEZIER: (f32, f32, f32, f32) = (0.3, 0.0, 0.8, 0.15);
+
+/// The dashboard drawer's full size, border band included (reference
+/// `Tab::Dashboard::size()`).
+pub const DASHBOARD_SIZE: (f32, f32) = (800.0, 446.0);
+
+/// The launcher drawer's width (reference `launcher::WIDTH`, `px(520)`
+/// at its 21/16 scale).
+pub const LAUNCHER_WIDTH: f32 = 683.0;
+
+/// The launcher drawer's corners and fillets (reference `launcher::RADIUS`).
+pub const LAUNCHER_RADIUS: f32 = 32.8125;
+
+/// The session drawer's `(depth, height)` (reference `side::SESSION`).
+pub const SESSION_SIZE: (f32, f32) = (88.0, 488.0);
+
+/// The notification drawer's width in the top-right corner (reference
+/// `side::NOTES_W`).
+pub const NOTES_WIDTH: f32 = 372.0;
+
+/// The eased drawer depth at `progress` — a leg's linear time fraction
+/// — exactly as the reference renders it: the OPEN or CLOSE cubic-bezier
+/// (`opening`) evaluated there, endpoints exact.
+pub fn eased(progress: f32, opening: bool) -> f32 {
+    bezier_at(progress, if opening { OPEN_BEZIER } else { CLOSE_BEZIER })
+}
+
+/// The CSS `cubic-bezier` through `(x1, y1)` and `(x2, y2)`, evaluated at
+/// `x` — a faithful port of the reference solver: the x controls clamp
+/// into 0..=1, the curve parameter is found by 32 bisection steps on the
+/// x curve, and the endpoints return exactly.
+fn bezier_at(x: f32, (x1, y1, x2, y2): (f32, f32, f32, f32)) -> f32 {
+    let x = if x.is_nan() { 1.0 } else { x.clamp(0.0, 1.0) };
+    if x == 0.0 || x == 1.0 {
+        return x;
+    }
+    let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
+    let at = |p0: f32, p1: f32, p2: f32, p3: f32, s: f32| {
+        let r = 1.0 - s;
+        r * r * r * p0 + 3.0 * r * r * s * p1 + 3.0 * r * s * s * p2 + s * s * s * p3
+    };
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..32 {
+        let middle = (low + high) / 2.0;
+        if at(0.0, x1, x2, 1.0, middle) < x {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    at(0.0, y1, y2, 1.0, (low + high) / 2.0)
+}
+
+/// The drawer boxes the reference measures at runtime: the dashboard
+/// page's size (the pinned Dashboard tab is [`DASHBOARD_SIZE`]), the
+/// launcher's content height (reference `launcher::height` — with its
+/// four in-view rows and the border band the pinned value is 325.0),
+/// and the notification center's height (reference `notes_height` —
+/// card height + 16). Nothing is defaulted: the caller measures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawerSizes {
+    pub dashboard: (f32, f32),
+    pub launcher_height: f32,
+    pub notes_height: f32,
+}
+
+/// One drawer's measured spans for the frame and the strips: what
+/// [`crate::desktop::frame::FrameGeometry`] consumes per edge, plus the
+/// notification corner (a `(width, depth)` pair pinned to the top-right
+/// corner — the reference `Frame::corner`) and the bottom drawer's own
+/// radius (the launcher draws at the reference's 21/16 scale; every
+/// other span leaves `radius` 0 for the profile's fallback).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawerSpans {
+    pub top: frame::Span,
+    pub corner: (f32, f32),
+    pub right: frame::Span,
+    pub bottom: frame::Span,
+    pub bottom_radius: f32,
+}
+
+/// Maps drawer progress and the configured profile to the measured
+/// reference frame spans for one output on a `screen`. `None` when the
+/// profile is disabled — an off desktop never grows spans. Depths follow
+/// the eased progress; the reference's cross-drawer rules hold at every
+/// instant, mid-flight included: the top corner owns the top-right
+/// (the dashboard clamps before it), the corner owns the right edge down
+/// to its depth (the session clamps below it), and the bottom-right
+/// seam goes to the deeper drawer.
+pub fn frame_spans(
+    config: &DesktopConfig,
+    screen: (u32, u32),
+    sizes: &DrawerSizes,
+    state: &DrawerState,
+) -> Option<DrawerSpans> {
+    if !config.enabled {
+        return None;
+    }
+    let (w, h) = (screen.0.max(1) as f32, screen.1.max(1) as f32);
+    let (rail, border) = (config.rail.width as f32, config.frame.border as f32);
+    let (top_run, side_run) = ((rail, w - border), (border, h - border));
+    let mid = (w + rail - border) / 2.0;
+    let depth = |drawer| state.eased_depth(drawer).max(0.0);
+
+    // The notification corner (reference `Motion::frame_corner()`): the
+    // width grows with the square root of the ease, the depth with the
+    // ease itself, then clamped into the small-output envelope.
+    let n = depth(Drawer::Notifications);
+    let mut corner_w = (NOTES_WIDTH * n.min(1.0).sqrt())
+        .min(w - rail)
+        .min(top_run.1 - top_run.0)
+        .max(0.0);
+    let mut corner_d = (n * sizes.notes_height).min(h - border).max(0.0);
+    // The reference hole only cuts a corner past half a pixel over the
+    // band; below that it does not exist, clamps included.
+    let corner_shows = corner_w > border + 0.5 && corner_d > border + 0.5;
+    if !corner_shows {
+        corner_w = 0.0;
+        corner_d = 0.0;
+    }
+
+    // Top (dashboard, reference `Motion::top()`): centered on the frame
+    // mid, depth eased. The corner owns the top-right band at every
+    // instant, so the dashboard never runs under it, mid-switch included.
+    let mut top = centered_span(
+        top_run,
+        mid,
+        sizes.dashboard.0,
+        depth(Drawer::Dashboard) * sizes.dashboard.1,
+        0.0,
+        h - border,
+        border,
+    );
+    if corner_shows {
+        top.to = top.to.min(w - corner_w);
+        if top.to <= top.from {
+            top = frame::Span::CLOSED;
+        }
+    }
+
+    // Right (session, reference `Motion::right()`): centered on the
+    // screen height; below a showing corner's reach.
+    let mut right = centered_span(
+        side_run,
+        h / 2.0,
+        SESSION_SIZE.1,
+        depth(Drawer::Session) * SESSION_SIZE.0,
+        0.0,
+        w - rail,
+        border,
+    );
+    if corner_shows {
+        right.from = right.from.max(corner_d);
+        if right.to <= right.from {
+            right = frame::Span::CLOSED;
+        }
+    }
+
+    // Bottom (launcher, reference `Motion::bottom()`): centered on the
+    // frame mid at its own 21/16 radius.
+    let mut bottom = centered_span(
+        top_run,
+        mid,
+        LAUNCHER_WIDTH,
+        depth(Drawer::Launcher) * sizes.launcher_height,
+        LAUNCHER_RADIUS,
+        h - border,
+        border,
+    );
+
+    // The bottom-right seam (launcher × session): the deeper drawer
+    // keeps its extent, the shallower clips before it — the session
+    // ends above the launcher's bottom band, the launcher stops short
+    // of the session's right band. Tie: launcher yields. One clamp,
+    // decided once — never a feedback loop.
+    let bottom_shows = bottom != frame::Span::CLOSED;
+    let right_shows = right != frame::Span::CLOSED;
+    if bottom_shows && right_shows
+        && bottom.to > w - right.depth
+        && right.to > h - bottom.depth
+    {
+        if bottom.depth >= right.depth {
+            right.to = right.to.min(h - bottom.depth);
+            if right.to <= right.from {
+                right = frame::Span::CLOSED;
+            }
+        } else {
+            bottom.to = bottom.to.min(w - right.depth);
+            if bottom.to <= bottom.from {
+                bottom = frame::Span::CLOSED;
+            }
+        }
+    }
+
+    Some(DrawerSpans {
+        top,
+        corner: (corner_w, corner_d),
+        right,
+        bottom,
+        bottom_radius: LAUNCHER_RADIUS,
+    })
+}
+
+/// One drawer box: `extent` centered on `center` within the edge's
+/// `run` (shrunk, centered, when the run is shorter — the small-output
+/// clamp), `depth` inward capped at `depth_max`. Inert below the
+/// reference threshold (half a pixel over the edge thickness), so an
+/// idle bridge adds exactly nothing.
+fn centered_span(
+    run: (f32, f32),
+    center: f32,
+    extent: f32,
+    depth: f32,
+    radius: f32,
+    depth_max: f32,
+    thickness: f32,
+) -> frame::Span {
+    let depth = depth.max(0.0).min(depth_max.max(0.0));
+    if depth <= thickness + 0.5 {
+        return frame::Span::CLOSED;
+    }
+    let extent = extent.min((run.1 - run.0).max(0.0));
+    let from = (center - extent / 2.0).max(run.0);
+    let to = (center + extent / 2.0).min(run.1);
+    if to <= from {
+        return frame::Span::CLOSED;
+    }
+    frame::Span { from, to, depth, radius }
+}
+
+/// A hot-edge hover zone: `offset` along `edge` from its start (x for
+/// the top/bottom edges, y for the right edge), `extent` wide, opening
+/// `drawer` (the reference's `hot_edge` spans, measured, uneased).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeTrigger {
+    pub edge: frame::Edge,
+    pub drawer: Drawer,
+    pub offset: u32,
+    pub extent: u32,
+}
+
+/// The hot-edge zones for one output, in reference order. Empty unless
+/// the profile is enabled AND `desktop.hot_edges` is on — the edges are
+/// the only things the flag gates; drawers still open directly.
+pub fn hot_edge_triggers(
+    config: &DesktopConfig,
+    screen: (u32, u32),
+    sizes: &DrawerSizes,
+) -> Vec<EdgeTrigger> {
+    if !config.enabled || !config.hot_edges {
+        return Vec::new();
+    }
+    // Reference `overlay()` hot-edge spans: measured, uneased, in the
+    // same order. The reference's fifth edge (the top-left corner over
+    // the bar, a Media-tab shortcut) belongs with the T6 dashboard tabs.
+    let (w, h) = (screen.0.max(1) as f32, screen.1.max(1) as f32);
+    let mid =
+        |width: f32| ((w + config.rail.width as f32 - config.frame.border as f32 - width) / 2.0) as u32;
+    vec![
+        EdgeTrigger {
+            edge: frame::Edge::Top,
+            drawer: Drawer::Dashboard,
+            offset: mid(sizes.dashboard.0),
+            extent: sizes.dashboard.0 as u32,
+        },
+        EdgeTrigger {
+            edge: frame::Edge::Top,
+            drawer: Drawer::Notifications,
+            offset: (w - NOTES_WIDTH) as u32,
+            extent: NOTES_WIDTH as u32,
+        },
+        EdgeTrigger {
+            edge: frame::Edge::Bottom,
+            drawer: Drawer::Launcher,
+            offset: mid(LAUNCHER_WIDTH),
+            extent: LAUNCHER_WIDTH as u32,
+        },
+        EdgeTrigger {
+            edge: frame::Edge::Right,
+            drawer: Drawer::Session,
+            offset: ((h - SESSION_SIZE.1) / 2.0) as u32,
+            extent: SESSION_SIZE.1 as u32,
+        },
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -560,5 +875,270 @@ mod tests {
         s.close_direct(Drawer::Dashboard, ms(420));
         s.tick(ms(420 + 240));
         assert!(!s.any_active());
+    }
+
+    // -- Geometry bridge (T5 second slice) --------------------------------
+
+    use crate::desktop::drawer::{
+        CLOSE_BEZIER, DASHBOARD_SIZE, LAUNCHER_RADIUS, NOTES_WIDTH, OPEN_BEZIER,
+        SESSION_SIZE, DrawerSizes, EdgeTrigger,
+    };
+    use crate::desktop::frame::{self, FrameGeometry};
+
+    /// The Ink preset profile on a 1920×1080 screen.
+    fn ink_profile() -> DesktopConfig {
+        let mut config = DesktopConfig::default();
+        config.enabled = true;
+        config
+    }
+
+    fn screen() -> (u32, u32) {
+        (1920, 1080)
+    }
+
+    /// Reference-measured sizes: the pinned Dashboard tab, the launcher
+    /// with its four in-view rows, and a notification center of one
+    /// 184 px card row (184 + 16 = 200).
+    fn sizes() -> DrawerSizes {
+        DrawerSizes {
+            dashboard: DASHBOARD_SIZE,
+            launcher_height: 325.0,
+            notes_height: 200.0,
+        }
+    }
+
+    fn spans_on(state: &DrawerState) -> DrawerSpans {
+        frame_spans(&ink_profile(), screen(), &sizes(), state).expect("enabled profile spans")
+    }
+
+    fn open_settled(drawer: Drawer) -> DrawerState {
+        let mut s = state();
+        s.open_direct(drawer, ms(0));
+        s.tick(ms(1_000));
+        s
+    }
+
+    #[test]
+    fn the_pinned_transitions_carry_the_reference_bezier_curves() {
+        assert_eq!(OPEN_BEZIER, (0.05, 0.7, 0.1, 1.0));
+        assert_eq!(CLOSE_BEZIER, (0.3, 0.0, 0.8, 0.15));
+    }
+
+    #[test]
+    fn easing_is_exact_at_the_ends_and_directional_in_between() {
+        for opening in [true, false] {
+            assert_eq!(eased(0.0, opening), 0.0, "open starts at zero exactly");
+            assert_eq!(eased(1.0, opening), 1.0, "open lands exactly");
+            assert_eq!(eased(1.5, opening), 1.0, "overshoot clamps");
+        }
+        // The pinned OPEN curve leaves fast; the pinned CLOSE curve
+        // gathers pace before letting go — the halves are on either
+        // side of a linear run.
+        assert!(eased(0.5, true) > 0.5);
+        assert!(eased(0.5, false) < 0.5);
+    }
+
+    #[test]
+    fn drawer_depths_follow_the_eased_progress_not_the_raw_timeline() {
+        let mut s = state();
+        s.edge_enter(Drawer::Dashboard, ms(0));
+        s.tick(ms(210)); // half the open time
+        let spans = spans_on(&s);
+        // Out-in bezier at half time is past halfway; the raw timeline
+        // value 0.5 must not appear.
+        assert!(spans.top.depth > 0.5 * DASHBOARD_SIZE.1);
+        assert!((spans.top.depth - DASHBOARD_SIZE.1).abs() > 1.0);
+    }
+
+    #[test]
+    fn an_idle_state_yields_no_extra_spans_at_all() {
+        let spans = spans_on(&state());
+        assert_eq!(spans.top, frame::Span::CLOSED);
+        assert_eq!(spans.right, frame::Span::CLOSED);
+        assert_eq!(spans.bottom, frame::Span::CLOSED);
+        assert_eq!(spans.corner, (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_settled_dashboard_matches_the_reference_top_span() {
+        let spans = spans_on(&open_settled(Drawer::Dashboard));
+        // mid() = (1920 + 60 - 6) / 2 = 987, so the 800 px drawer sits
+        // at 587..1387, 446 px deep. Radius 0: the profile's fallback.
+        assert_eq!(spans.top.from, 587.0);
+        assert_eq!(spans.top.to, 1387.0);
+        assert_eq!(spans.top.depth, DASHBOARD_SIZE.1);
+        assert_eq!(spans.top.radius, 0.0);
+        assert_eq!(spans.corner, (0.0, 0.0), "no notifications, no corner");
+    }
+
+    #[test]
+    fn settled_notifications_meet_the_reference_corner_math() {
+        let spans = spans_on(&open_settled(Drawer::Notifications));
+        assert_eq!(spans.corner, (NOTES_WIDTH, 200.0));
+        assert_eq!(spans.top, frame::Span::CLOSED, "no dashboard, no top span");
+        // The corner's width grows with the square root of its ease.
+        let mut s = state();
+        s.open_direct(Drawer::Notifications, ms(0));
+        s.tick(ms(60)); // a sixth of the open time, eased further along
+        let opening = spans_on(&s).corner;
+        let n = s.eased_depth(Drawer::Notifications).min(1.0);
+        assert!((opening.0 - NOTES_WIDTH * n.sqrt()).abs() < 1e-4);
+        assert!((opening.1 - n * 200.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_settled_session_matches_the_reference_right_span() {
+        let spans = spans_on(&open_settled(Drawer::Session));
+        assert_eq!(spans.right.from, (1080.0 - SESSION_SIZE.1) / 2.0);
+        assert_eq!(spans.right.to, (1080.0 + SESSION_SIZE.1) / 2.0);
+        assert_eq!(spans.right.depth, SESSION_SIZE.0);
+    }
+
+    #[test]
+    fn a_settled_launcher_keeps_its_own_radius_and_reference_span() {
+        let spans = spans_on(&open_settled(Drawer::Launcher));
+        // mid(683) on the 1974 effective width: 645.5..1328.5.
+        assert_eq!(spans.bottom.from, 645.5);
+        assert_eq!(spans.bottom.to, 1328.5);
+        assert_eq!(spans.bottom.depth, 325.0);
+        assert_eq!(spans.bottom_radius, LAUNCHER_RADIUS);
+        assert_eq!(spans.bottom.radius, LAUNCHER_RADIUS);
+    }
+
+    #[test]
+    fn a_disabled_profile_yields_nothing_at_all() {
+        let mut off = ink_profile();
+        off.enabled = false;
+        assert_eq!(frame_spans(&off, screen(), &sizes(), &open_settled(Drawer::Dashboard)), None);
+        let mut no_edges = ink_profile();
+        no_edges.hot_edges = false;
+        assert!(hot_edge_triggers(&no_edges, screen(), &sizes()).is_empty());
+    }
+
+    #[test]
+    fn hot_edges_map_to_the_reference_zones_in_reference_order() {
+        let triggers = hot_edge_triggers(&ink_profile(), screen(), &sizes());
+        assert_eq!(triggers.len(), 4);
+        // Dashboard: mid(800) on the top edge.
+        assert_eq!(triggers[0], EdgeTrigger { edge: frame::Edge::Top, drawer: Drawer::Dashboard, offset: 587, extent: 800 });
+        // Notifications: the top-right corner band.
+        assert_eq!(triggers[1], EdgeTrigger { edge: frame::Edge::Top, drawer: Drawer::Notifications, offset: (1920 - 372) as u32, extent: 372 });
+        // Launcher: mid(683) on the bottom edge.
+        assert_eq!(triggers[2], EdgeTrigger { edge: frame::Edge::Bottom, drawer: Drawer::Launcher, offset: 645, extent: 683 });
+        // Session: centered on the right edge.
+        assert_eq!(triggers[3], EdgeTrigger { edge: frame::Edge::Right, drawer: Drawer::Session, offset: ((1080.0 - 488.0) / 2.0) as u32, extent: 488 });
+    }
+
+    #[test]
+    fn the_dashboard_yields_to_a_mid_switch_notification_corner() {
+        // Notifications open, then the dashboard is toggled on: the
+        // corner closes while the dashboard opens — the one reachable
+        // mid-switch for this pair. On a narrow screen the corner band
+        // must stay dashboard-free at every instant of the switch.
+        let mut s = state();
+        s.open_direct(Drawer::Notifications, ms(0));
+        s.tick(ms(1_000));
+        s.toggle(Drawer::Dashboard, ms(1_000)); // corner leaving, dashboard entering
+        let (w, h) = (900_u32, 600_u32);
+        for step in [15_u64, 60, 120, 200] {
+            let mut mid = s.clone();
+            mid.tick(ms(1_000 + step));
+            let spans = frame_spans(&ink_profile(), (w, h), &sizes(), &mid).expect("spans");
+            let corner_width = spans.corner.0;
+            assert!(corner_width > 0.0, "step {step}: the corner is still leaving");
+            assert!(
+                spans.top.to <= w as f32 - corner_width + 1e-3,
+                "step {step}: dashboard runs into the corner band"
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_yields_below_a_showing_notification_corner() {
+        let corner = spans_on(&open_settled(Drawer::Notifications)).corner;
+        let session = spans_on(&open_settled(Drawer::Session));
+        assert!(session.right.from >= corner.1 - 1e-3);
+    }
+
+    #[test]
+    fn bottom_right_drawers_never_intersect_even_mid_switch() {
+        let small = (900_u32, 500_u32);
+        // Both toggle orders, sampled across the whole switch: launcher
+        // and session boxes may never overlap, whoever is deeper.
+        for (first, second) in [(Drawer::Launcher, Drawer::Session), (Drawer::Session, Drawer::Launcher)]
+        {
+            let mut s = state();
+            s.open_direct(first, ms(0));
+            s.tick(ms(1_000));
+            s.toggle(second, ms(1_000));
+            for step in [1_u64, 15, 60, 120, 200, 300, 500] {
+                let mut mid = s.clone();
+                mid.tick(ms(1_000 + step));
+                let spans = frame_spans(&ink_profile(), small, &sizes(), &mid)
+                    .expect("spans");
+                // Launcher box: bottom.from..to × h-depth..h. Session box:
+                // w-right.depth..w × right.from..to.
+                let horizontal = spans.bottom.to > small.0 as f32 - spans.right.depth + 1e-3;
+                let vertical = spans.right.to > small.1 as f32 - spans.bottom.depth + 1e-3;
+                assert!(
+                    !(horizontal && vertical),
+                    "{first:?}→{second:?} at {step} ms: {spans:?} intersect"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_outputs_clamp_extents_depths_and_runs() {
+        let tiny = (720_u32, 400_u32);
+        let spans = frame_spans(&ink_profile(), tiny, &sizes(), &open_settled(Drawer::Dashboard))
+            .expect("spans");
+        // The 800 px dashboard cannot span past the edge run 60..714;
+        // it shrinks, centered, and its depth caps at the height.
+        assert!(spans.top.from >= 60.0);
+        assert!(spans.top.to <= 714.0);
+        assert!(spans.top.depth <= 394.0);
+        assert!(spans.top.to > spans.top.from, "a drawer still shows");
+        // The session shrinks into the run too.
+        let spans = frame_spans(&ink_profile(), tiny, &sizes(), &open_settled(Drawer::Session))
+            .expect("spans");
+        assert!(spans.right.from >= 6.0);
+        assert!(spans.right.to <= 394.0);
+        assert!(spans.right.to > spans.right.from);
+    }
+
+    #[test]
+    fn bridged_spans_drive_actual_frame_plans_and_an_idle_plan_is_untouched() {
+        let idle_geometry = FrameGeometry::from_config(&ink_profile(), 1920, 1080)
+            .expect("enabled profile");
+        let mut open_geometry = FrameGeometry::from_config(&ink_profile(), 1920, 1080)
+            .expect("enabled profile");
+        let spans = spans_on(&open_settled(Drawer::Session));
+        open_geometry.top = spans.top;
+        open_geometry.right = spans.right;
+        open_geometry.bottom = spans.bottom;
+        // Idle: the bridge adds nothing, so the plans are identical.
+        let idle = idle_geometry.plan();
+        let idle_bridge = {
+            let mut g = FrameGeometry::from_config(&ink_profile(), 1920, 1080).expect("enabled");
+            let closed = spans_on(&state());
+            g.top = closed.top;
+            g.right = closed.right;
+            g.bottom = closed.bottom;
+            g.plan()
+        };
+        assert_eq!(idle, idle_bridge, "an idle bridge adds no strips");
+        // Open: the right strip's buffer and input carry the drawer.
+        let open = open_geometry.plan();
+        assert!(open.right.buffer.width > idle.right.buffer.width, "session deepens the right strip");
+        assert!(
+            open.right.input.iter().any(|rect| {
+                rect.y >= spans.right.from as i32 - 1 && rect.height > 0
+            }),
+            "the session notch lands in the right strip's input"
+        );
+        // And the hole gains the session notch (its four corners).
+        let idle_hole = idle_geometry.hole().len();
+        assert_eq!(open_geometry.hole().len(), idle_hole + 4);
     }
 }
