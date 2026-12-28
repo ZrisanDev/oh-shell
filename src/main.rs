@@ -396,6 +396,8 @@ fn main() -> Result<()> {
         // acquired lazily on the first user change.
         gamma: brightness::GammaRig::new(),
         gamma_pace: None,
+        drawer_pace: None,
+        drawer_clock: Instant::now(),
         loop_handle: None,
     };
 
@@ -1861,6 +1863,37 @@ fn create_desktop_frame(
     Ok(())
 }
 
+/// F15 T5: drawer render cadence while a leg animates — the reference's
+/// per-frame `cx.animate` rendered as a bounded event-loop deadline.
+/// Idle frames arm nothing.
+const DRAWER_PACE: Duration = Duration::from_millis(16);
+
+/// F15 T5: the delay until the next drawer drive for one frame's state,
+/// pure so tests pin the cadence: an in-flight leg paces at
+/// [`DRAWER_PACE`]; a lone armed grace waits for its exact deadline;
+/// an idle state delays nothing. `None` = do not wake.
+fn drawer_frame_delay(now: Duration, drawers: &desktop::drawer::DrawerState) -> Option<Duration> {
+    let wakeup = drawers.next_wakeup()?;
+    let remaining = wakeup.saturating_sub(now);
+    Some(if drawers.is_animating() { remaining.min(DRAWER_PACE) } else { remaining })
+}
+
+/// F15 T5: the drawer one rail target's press opens — the reference
+/// bindings (the clock and the dashboard button open the dashboard, the
+/// power button opens the session, the bell opens the notifications).
+/// `None` = still reserved until its desktop surfaces land (Layout's
+/// compositor state, Status's T7 control center).
+fn rail_drawer_target(target: &render::rail::RailTarget) -> Option<desktop::drawer::Drawer> {
+    match target {
+        render::rail::RailTarget::Clock | render::rail::RailTarget::Dashboard => {
+            Some(desktop::drawer::Drawer::Dashboard)
+        }
+        render::rail::RailTarget::Session => Some(desktop::drawer::Drawer::Session),
+        render::rail::RailTarget::Notifications => Some(desktop::drawer::Drawer::Notifications),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Deserialize)]
 struct NiriWorkspace {
     #[serde(default)]
@@ -2774,6 +2807,11 @@ struct Shell {
     gamma: brightness::GammaRig,
     /// Registration of the 16ms pace timer; `None` when idle (dropped).
     gamma_pace: Option<calloop::RegistrationToken>,
+    /// F15 T5: registration of the drawer pace timer; `None` when every
+    /// frame is settled and no grace is armed (dropped — no idle wakes).
+    drawer_pace: Option<calloop::RegistrationToken>,
+    /// F15 T5: the monotonic base the drawer states' Durations run on.
+    drawer_clock: Instant,
     /// Set once after the event loop exists: dynamic timer registration.
     loop_handle: Option<calloop::LoopHandle<'static, Shell>>,
 }
@@ -4049,23 +4087,26 @@ impl Shell {
     }
 
     /// F15 T4: the rail target under a pointer press on a desktop strip,
-    /// with the frame's output name. The frame is resolved BY SURFACE
-    /// IDENTITY per event — frames vanish (closed, output death) and are
-    /// re-created between events, so a cached index could route a stale
-    /// click into a retired surface or charge the wrong output. Only the
-    /// rail strip routes (the paper strips carry no items); a failed
-    /// strip still routes what its last drawn frame shows. `None` when no
-    /// live frame owns the surface, the rail has not drawn yet, or the
-    /// point misses every item (frame-border pixels stay inert).
+    /// with the owning frame's index (T5 drawer presses drive that
+    /// frame's state) and the frame's output name. The frame is resolved
+    /// BY SURFACE IDENTITY per event — frames vanish (closed, output
+    /// death) and are re-created between events, so a cached index could
+    /// route a stale click into a retired surface or charge the wrong
+    /// output. Only the rail strip routes (the paper strips carry no
+    /// items); a failed strip still routes what its last drawn frame
+    /// shows. `None` when no live frame owns the surface, the rail has
+    /// not drawn yet, or the point misses every item (frame-border
+    /// pixels stay inert).
     fn desktop_hit(
         &self,
         surface: &wl_surface::WlSurface,
         position: (f64, f64),
-    ) -> Option<(Option<String>, render::rail::RailTarget)> {
-        let frame = self
+    ) -> Option<(usize, Option<String>, render::rail::RailTarget)> {
+        let (index, frame) = self
             .desktop_frames
             .iter()
-            .find(|frame| frame.owns_surface(surface))?;
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
         if frame.surface_edge(surface) != Some(desktop::frame::Edge::Left) {
             return None;
         }
@@ -4077,7 +4118,7 @@ impl Shell {
             .hit_at(position.0 as f32, position.1 as f32)?
             .target
             .clone();
-        Some((frame.output_name().map(str::to_string), target))
+        Some((index, frame.output_name().map(str::to_string), target))
     }
 
     /// F15 T4: one rail press's real actions — the same ones the
@@ -4086,7 +4127,12 @@ impl Shell {
     /// targets stay reserved until their desktop surfaces land: Clock/
     /// Dashboard for T6, Status/Session and the desktop notification
     /// surface for T7, Layout once compositor layout state exists.
-    fn desktop_press(&mut self, output_name: Option<String>, target: render::rail::RailTarget) {
+    fn desktop_press(
+        &mut self,
+        index: usize,
+        output_name: Option<String>,
+        target: render::rail::RailTarget,
+    ) {
         match target {
             render::rail::RailTarget::Workspace { index } => {
                 // F7 S2's gate: the knob exists to disable click-switch.
@@ -4128,8 +4174,183 @@ impl Shell {
             | render::rail::RailTarget::Layout
             | render::rail::RailTarget::Status
             | render::rail::RailTarget::Session
-            | render::rail::RailTarget::Notifications => {}
+            | render::rail::RailTarget::Notifications => {
+                // F15 T5: the drawer-bound targets open (or dismiss)
+                // their drawer now — no panel content yet, the drawer
+                // frames and transitions are the T5 deliverable; the
+                // rest stay reserved (Layout for T6's compositor state,
+                // Status for T7's control center).
+                if let Some(drawer) = rail_drawer_target(&target) {
+                    self.desktop_drawer_press(index, drawer);
+                }
+            }
         }
+    }
+
+    /// F15 T5: one rail press on a drawer-opening target: an open drawer
+    /// toggles closed (the dismissal), a closed one opens directly —
+    /// modal, so hot edges stand down until it closes (the reference's
+    /// `only()` through `open_direct`).
+    fn desktop_drawer_press(&mut self, index: usize, drawer: desktop::drawer::Drawer) {
+        let now = self.desktop_now();
+        {
+            let Some(frame) = self.desktop_frames.get_mut(index) else {
+                return;
+            };
+            let drawers = frame.drawers_mut();
+            if drawers.is_open(drawer) {
+                drawers.toggle(drawer, now);
+            } else {
+                drawers.open_direct(drawer, now);
+            }
+        }
+        self.apply_desktop_drawers();
+    }
+
+    /// F15 T5: pointer enter/motion on a desktop strip. The surface
+    /// maps to its frame and the output-space point to a drawer hit
+    /// (shown contents first, then the hot-edge band); the frame's
+    /// routed memory decides the transitions — an identical re-hit
+    /// decides nothing, so repeated motion never resets a grace — and
+    /// the state re-plans the strips.
+    fn desktop_drawer_motion(&mut self, surface: &wl_surface::WlSurface, position: (f64, f64)) {
+        let index = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(surface));
+        let Some(index) = index else {
+            return;
+        };
+        let hit = self.desktop_frames[index]
+            .surface_point(surface, position.0, position.1)
+            .and_then(|(_, point)| {
+                self.desktop_frames[index].drawer_hit_at(&self.bar_config.document.desktop, point)
+            });
+        let events = self.desktop_frames[index].route_drawer_hit(hit);
+        self.apply_desktop_drawer_events(index, events);
+    }
+
+    /// F15 T5: the pointer left a desktop strip. Only the frame's routed
+    /// memory decides (a leave carries no coordinates): the grace arms
+    /// once and a redundant Leave — one that followed the pointer out of
+    /// every zone already — never resets it.
+    fn desktop_drawer_leave(&mut self, surface: &wl_surface::WlSurface) {
+        let index = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(surface));
+        let Some(index) = index else {
+            return;
+        };
+        let events = self.desktop_frames[index].route_drawer_leave();
+        self.apply_desktop_drawer_events(index, events);
+    }
+
+    /// F15 T5: applies the routed drawer events at the routing instant,
+    /// then bridges and redraws. An empty decision draws nothing.
+    fn apply_desktop_drawer_events(
+        &mut self,
+        index: usize,
+        events: Vec<desktop::window::DrawerPointerEvent>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let now = self.desktop_now();
+        {
+            let Some(frame) = self.desktop_frames.get_mut(index) else {
+                return;
+            };
+            for event in events {
+                match event {
+                    desktop::window::DrawerPointerEvent::EdgeEnter(drawer) => {
+                        frame.drawers_mut().edge_enter(drawer, now);
+                    }
+                    desktop::window::DrawerPointerEvent::KeepPeek(drawer) => {
+                        frame.drawers_mut().keep_peek(drawer);
+                    }
+                    desktop::window::DrawerPointerEvent::EdgeLeave(drawer) => {
+                        frame.drawers_mut().edge_leave(drawer, now);
+                    }
+                    desktop::window::DrawerPointerEvent::Hover(drawer, hovering) => {
+                        frame.drawers_mut().set_hover(drawer, hovering, now);
+                    }
+                }
+            }
+        }
+        self.apply_desktop_drawers();
+    }
+
+    /// F15 T5: bridges every frame's drawer state into its geometry and
+    /// redraws the strips that re-planned, then arms the pace timer
+    /// while any frame still owes a wakeup. An idle bridge re-plans
+    /// nothing and the timer stays dropped — no idle wakes.
+    fn apply_desktop_drawers(&mut self) {
+        let layer_shell = self.layer_shell.as_ref();
+        for index in 0..self.desktop_frames.len() {
+            self.desktop_frames[index]
+                .apply_drawers(&self.bar_config, layer_shell, &self.shm, &self.qh);
+        }
+        self.draw_desktop();
+        self.arm_drawer_pace();
+    }
+
+    /// F15 T5: the soonest any frame must be driven again, as a delay
+    /// from now. `None` = every frame settled and no grace armed.
+    fn next_drawer_delay(&self) -> Option<Duration> {
+        let now = self.desktop_now();
+        self.desktop_frames
+            .iter()
+            .filter_map(|frame| drawer_frame_delay(now, frame.drawers()))
+            .min()
+    }
+
+    /// F15 T5: one bounded-deadline timer while any frame animates or
+    /// holds an armed grace (the gamma pace's rule). Re-arming replaces
+    /// the registration so a nearer deadline is honored at once; the
+    /// timer drops itself at the first idle tick.
+    fn arm_drawer_pace(&mut self) {
+        let Some(handle) = &self.loop_handle else {
+            return;
+        };
+        if let Some(token) = self.drawer_pace.take() {
+            handle.remove(token);
+        }
+        let Some(delay) = self.next_drawer_delay() else {
+            return; // idle everywhere: stay dropped
+        };
+        let pace = handle.insert_source(
+            Timer::from_duration(delay),
+            |_, (), state: &mut Shell| {
+                state.drawer_pace = None;
+                state.drawer_pace_tick();
+                // One-shot: the tick re-arms a fresh registration while
+                // wakeups remain.
+                TimeoutAction::Drop
+            },
+        );
+        self.drawer_pace = pace.ok();
+    }
+
+    /// F15 T5: the pace tick — advances every due frame's legs, fires
+    /// due graces, re-plans, redraws what moved, and re-arms while some
+    /// frame still owes a wakeup.
+    fn drawer_pace_tick(&mut self) {
+        let now = self.desktop_now();
+        for index in 0..self.desktop_frames.len() {
+            if self.desktop_frames[index].drawers().next_wakeup().is_none() {
+                continue; // settled frames never wake the timer
+            }
+            let drawers = self.desktop_frames[index].drawers_mut();
+            drawers.tick(now);
+            drawers.expire_due_leave(now);
+        }
+        self.apply_desktop_drawers();
+    }
+
+    /// F15 T5: the monotonic instant the drawer states' Durations run on.
+    fn desktop_now(&self) -> Duration {
+        self.drawer_clock.elapsed()
     }
 
     fn handle_move(&mut self, x: f32, y: f32) {
@@ -5555,16 +5776,26 @@ impl PointerHandler for Shell {
             // are not bars — under an enabled profile every remaining
             // surface here belongs to a frame, and the bar path below is
             // unreachable (a disabled profile never enters this branch,
-            // so the horizontal paths are untouched).
+            // so the horizontal paths are untouched). T5: enter/motion
+            // and leave drive the drawers (hot edges, containment,
+            // leave grace); presses keep the rail's real actions and
+            // open the drawer-bound targets.
             if self.desktop_enabled() {
-                if let PointerEventKind::Press { button, .. } = event.kind {
-                    if button == BTN_LEFT {
-                        if let Some((output_name, target)) =
+                match event.kind {
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        if let Some((index, output_name, target)) =
                             self.desktop_hit(&event.surface, event.position)
                         {
-                            self.desktop_press(output_name, target);
+                            self.desktop_press(index, output_name, target);
                         }
                     }
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        self.desktop_drawer_motion(&event.surface, event.position);
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        self.desktop_drawer_leave(&event.surface);
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -5919,6 +6150,75 @@ mod tests {
 
     // The rail routes its hits through the same decision helpers the bar
     // uses — resolved at PRESS time, never from a stale snapshot.
+
+    // -- F15 T5: drawer routing bindings + pace cadence ------------------
+
+    #[test]
+    fn rail_drawer_targets_bind_the_reference_drawers() {
+        use desktop::drawer::Drawer;
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Clock),
+            Some(Drawer::Dashboard),
+            "the clock opens the dashboard (the reference binding)"
+        );
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Dashboard),
+            Some(Drawer::Dashboard)
+        );
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Session),
+            Some(Drawer::Session)
+        );
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Notifications),
+            Some(Drawer::Notifications)
+        );
+        // Still reserved until their desktop surfaces land.
+        assert_eq!(rail_drawer_target(&render::rail::RailTarget::Layout), None);
+        assert_eq!(rail_drawer_target(&render::rail::RailTarget::Status), None);
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Workspace { index: 0 }),
+            None
+        );
+    }
+
+    #[test]
+    fn drawer_pace_cadence_is_bounded_during_animation_and_exact_at_grace() {
+        let motion = desktop::MotionConfig { open_ms: 420, close_ms: 240, leave_ms: 220 };
+        // Idle: no wake at all.
+        let idle = desktop::drawer::DrawerState::new(motion.clone());
+        assert_eq!(drawer_frame_delay(Duration::from_millis(0), &idle), None);
+        // Animating: bounded at the 16ms cadence even far from the leg end.
+        let mut animating = desktop::drawer::DrawerState::new(motion.clone());
+        animating.open_direct(desktop::drawer::Drawer::Dashboard, Duration::from_millis(0));
+        assert_eq!(
+            drawer_frame_delay(Duration::from_millis(0), &animating),
+            Some(Duration::from_millis(16)),
+            "the animation paces"
+        );
+        // Nearer than the cadence: the exact remainder.
+        assert_eq!(
+            drawer_frame_delay(Duration::from_millis(418), &animating),
+            Some(Duration::from_millis(2)),
+            "the leg end lands exactly"
+        );
+        // Overdue: immediate.
+        assert_eq!(
+            drawer_frame_delay(Duration::from_millis(500), &animating),
+            Some(Duration::from_millis(0))
+        );
+        // Grace-only: no animation, so the exact deadline — never paced.
+        // (The peek comes from the edge: only a peeked drawer arms it.)
+        let mut grace = desktop::drawer::DrawerState::new(motion);
+        grace.edge_enter(desktop::drawer::Drawer::Dashboard, Duration::from_millis(0));
+        grace.tick(Duration::from_millis(420));
+        grace.edge_leave(desktop::drawer::Drawer::Dashboard, Duration::from_millis(420));
+        assert_eq!(
+            drawer_frame_delay(Duration::from_millis(420), &grace),
+            Some(Duration::from_millis(220)),
+            "a lone grace waits for its exact deadline"
+        );
+    }
 
     fn ws(output: &str, idx: u32, id: u64) -> NiriWorkspace {
         NiriWorkspace {

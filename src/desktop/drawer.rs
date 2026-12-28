@@ -206,6 +206,13 @@ impl DrawerState {
         earliest
     }
 
+    /// Whether an open/close leg is in flight. The shell's pace timer
+    /// renders at its bounded cadence only while this is true; a settled
+    /// state — an armed grace included — waits for its exact deadline.
+    pub fn is_animating(&self) -> bool {
+        self.legs.iter().any(|leg| leg.is_some())
+    }
+
     // -- Events ----------------------------------------------------------
 
     /// A hot edge was entered (the reference's `peek().0`): opens `drawer`
@@ -264,6 +271,17 @@ impl DrawerState {
                     self.set_target(drawer, false, now);
                 }
             }
+        }
+    }
+
+    /// The pointer is back on a still-peeked drawer's hot edge (the
+    /// reference's `peek()` re-firing on edge re-entry): an armed leave
+    /// deadline cancels — a pointer resting on the edge keeps the peek
+    /// open — and nothing else moves. Re-fires for a drawer that is not
+    /// the peek (or with nothing armed) are no-ops.
+    pub fn keep_peek(&mut self, drawer: Drawer) {
+        if self.peek == Some(drawer) {
+            self.leave = None;
         }
     }
 
@@ -861,6 +879,43 @@ mod tests {
         assert_eq!(s.next_wakeup(), None, "settled peek arms nothing");
         s.expire_due_leave(ms(1_000));
         assert!(s.is_open(Drawer::Dashboard));
+    }
+
+    #[test]
+    fn is_animating_tracks_only_in_flight_legs() {
+        let mut s = state();
+        assert!(!s.is_animating(), "idle: nothing in flight");
+        s.edge_enter(Drawer::Dashboard, ms(0));
+        assert!(s.is_animating(), "the open leg runs");
+        s.tick(ms(420));
+        assert!(!s.is_animating(), "settled open");
+        s.edge_leave(Drawer::Dashboard, ms(420));
+        assert!(!s.is_animating(), "an armed grace is not an animation");
+        assert_eq!(s.next_wakeup(), Some(ms(640)), "the grace keeps its deadline");
+        s.expire_due_leave(ms(640));
+        assert!(s.is_animating(), "the close leg runs");
+        s.tick(ms(640 + 240));
+        assert!(!s.is_animating());
+        assert_eq!(s.next_wakeup(), None);
+    }
+
+    #[test]
+    fn keep_peek_cancels_only_a_still_peeked_drawer_s_deadline() {
+        let mut s = state();
+        s.edge_enter(Drawer::Launcher, ms(0));
+        s.tick(ms(1_000));
+        s.edge_leave(Drawer::Launcher, ms(1_000));
+        s.keep_peek(Drawer::Launcher);
+        assert_eq!(s.next_wakeup(), None, "armed grace canceled");
+        assert_eq!(s.peeked(), Some(Drawer::Launcher));
+        assert!(s.is_open(Drawer::Launcher));
+        // Re-fires with nothing armed stay harmless.
+        s.keep_peek(Drawer::Launcher);
+        assert_eq!(s.next_wakeup(), None);
+        // Another drawer's name cannot cancel a fresh deadline.
+        s.edge_leave(Drawer::Launcher, ms(2_000));
+        s.keep_peek(Drawer::Dashboard);
+        assert_eq!(s.next_wakeup(), Some(ms(2_220)), "wrong drawer cannot cancel");
     }
 
     #[test]

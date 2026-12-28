@@ -655,6 +655,9 @@ pub struct DesktopFrame {
     /// The measured drawer boxes the spans are computed from (the pinned
     /// reference values until the shell measures the real panels).
     drawer_sizes: DrawerSizes,
+    /// The drawer hit the pointer last routed on this frame (T5) — the
+    /// routing memory the next enter/motion/leave decides against.
+    pointer_hit: Option<DrawerHit>,
     /// Cloned handle so surfaces and input regions can be (re)built on
     /// demand, like the shell keeps one for the tray menu popup.
     compositor: CompositorState,
@@ -705,6 +708,7 @@ impl DesktopFrame {
                     rail_layout: None,
                     drawers: DrawerState::new(desktop.motion.clone()),
                     drawer_sizes: DrawerSizes::reference(),
+                    pointer_hit: None,
                     compositor: compositor.clone(),
                 };
             }
@@ -727,6 +731,7 @@ impl DesktopFrame {
             rail_layout: None,
             drawers: DrawerState::new(desktop.motion.clone()),
             drawer_sizes: DrawerSizes::reference(),
+            pointer_hit: None,
             compositor: compositor.clone(),
         };
         for index in 0..EDGES.len() {
@@ -918,6 +923,33 @@ impl DesktopFrame {
             .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
         let buffer = plan_edge(&self.plan, strip.edge).buffer;
         Some((strip.edge, (buffer.x as f32 + x as f32, buffer.y as f32 + y as f32)))
+    }
+
+    /// The drawer the pointer is over at this frame's output-space
+    /// `point` (logical px): shown contents first, then the hot-edge
+    /// band — [`drawer::drawer_at`] and [`drawer::edge_drawer_at`] over
+    /// this output's live spans. `None` is plain frame or wallpaper.
+    pub fn drawer_hit_at(&self, desktop: &DesktopConfig, point: (f32, f32)) -> Option<DrawerHit> {
+        drawer_hit_at(desktop, self.screen, &self.drawer_sizes, &self.drawers, point)
+    }
+
+    /// Routes one pointer position: the frame's routed memory decides
+    /// the transitions against `hit` — an identical re-hit decides
+    /// nothing — and returns them for the caller to apply at its own
+    /// instant.
+    pub fn route_drawer_hit(&mut self, hit: Option<DrawerHit>) -> Vec<DrawerPointerEvent> {
+        let events = drawer_pointer_events(&self.drawers, self.pointer_hit, hit);
+        self.pointer_hit = hit;
+        events
+    }
+
+    /// The pointer left this frame's surfaces: the routed memory alone
+    /// decides the leave transitions (the leave coordinates nothing) and
+    /// the hit is forgotten.
+    pub fn route_drawer_leave(&mut self) -> Vec<DrawerPointerEvent> {
+        let events = drawer_pointer_events(&self.drawers, self.pointer_hit, None);
+        self.pointer_hit = None;
+        events
     }
 
     /// Whether any strip owes a redraw.
@@ -1173,6 +1205,8 @@ impl DesktopFrame {
         }
         // No live rail surface, no routable hits.
         self.rail_layout = rail_hits_after(RailHitsEvent::Unmapped, self.rail_layout.take());
+        // No routable pointer either: the strips it rode are gone.
+        self.pointer_hit = None;
     }
 
     /// Draws every ready strip: `paint_strip` (plus `paint_rail` on the
@@ -1315,6 +1349,127 @@ fn inert_plan() -> FramePlan {
 }
 
 // ---------------------------------------------------------------------------
+// Drawer pointer routing (F15 T5): the pure decision layer
+// ---------------------------------------------------------------------------
+
+/// What the pointer last rode on a frame's strips: a hot-edge band
+/// (resting on the frame, no drawer under it) or shown drawer contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawerHit {
+    Edge(drawer::Drawer),
+    Contents(drawer::Drawer),
+}
+
+impl DrawerHit {
+    /// The drawer this hit concerns.
+    fn drawer(self) -> drawer::Drawer {
+        match self {
+            DrawerHit::Edge(d) | DrawerHit::Contents(d) => d,
+        }
+    }
+}
+
+/// One decided pointer transition; the caller applies it onto
+/// [`DrawerState`] at its own instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawerPointerEvent {
+    /// Peek the drawer (the reference's hot-edge `peek()`).
+    EdgeEnter(drawer::Drawer),
+    /// Cancel a still-peeked drawer's armed leave (the pointer is back
+    /// on its edge; the reference's re-peek, minus the close/reopen
+    /// churn).
+    KeepPeek(drawer::Drawer),
+    /// Arm the leave grace (the pointer left a peeked edge or drawer).
+    EdgeLeave(drawer::Drawer),
+    /// Set the drawer's contents hover (the reference's `hovered`).
+    Hover(drawer::Drawer, bool),
+}
+
+/// The drawer the pointer is over at an output-space `point` (logical
+/// px): shown contents first — containment owns the pointer wherever
+/// they show, the frame band included — then the hot-edge band. `None`
+/// is plain frame or wallpaper. With `hot_edges` off the zones vanish;
+/// drawers still hover. Pure so the routing tests run without Wayland.
+fn drawer_hit_at(
+    desktop: &DesktopConfig,
+    screen: (u32, u32),
+    sizes: &DrawerSizes,
+    state: &DrawerState,
+    point: (f32, f32),
+) -> Option<DrawerHit> {
+    let spans = drawer::frame_spans(desktop, screen, sizes, state)?;
+    if let Some(d) = drawer::drawer_at(&spans, screen, point) {
+        return Some(DrawerHit::Contents(d));
+    }
+    let triggers = drawer::hot_edge_triggers(desktop, screen, sizes);
+    drawer::edge_drawer_at(&triggers, screen, desktop.frame.border, point).map(DrawerHit::Edge)
+}
+
+/// The routing decision, pure so tests pin it without Wayland: `prev`
+/// is the hit this frame last routed, `next` the hit under the fresh
+/// pointer position (`None` = gone). Events apply in order. The rules:
+///
+/// - an identical re-hit decides nothing — a resting pointer or a
+///   wiggle never re-fires, re-arms or resets a grace;
+/// - arriving on a hot edge peeks it (the model refuses while a modal
+///   drawer holds the screen) or, when that drawer already is the peek,
+///   only cancels an armed leave — the reference's re-peek without the
+///   close/reopen churn;
+/// - arriving on shown contents hovers it (cancels the grace);
+/// - leaving arms the grace once: the edge decision first (it is
+///   conditional on the hover memory), then the hover clears — a stale
+///   hover from an earlier route never survives, so a later edge leave
+///   is never blocked by it and never re-arms over an armed deadline.
+fn drawer_pointer_events(
+    state: &DrawerState,
+    prev: Option<DrawerHit>,
+    next: Option<DrawerHit>,
+) -> Vec<DrawerPointerEvent> {
+    if prev.is_some() && prev == next {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    match next {
+        Some(hit) => {
+            let drawer = hit.drawer();
+            match hit {
+                DrawerHit::Edge(d) => {
+                    if state.peeked() == Some(d) {
+                        events.push(DrawerPointerEvent::KeepPeek(d));
+                    } else {
+                        events.push(DrawerPointerEvent::EdgeEnter(d));
+                    }
+                }
+                DrawerHit::Contents(d) => {
+                    if !state.hovered(d) {
+                        events.push(DrawerPointerEvent::Hover(d, true));
+                    }
+                }
+            }
+            // Only the hit drawer may keep a hover.
+            for other in drawer::Drawer::ALL {
+                if other != drawer && state.hovered(other) {
+                    events.push(DrawerPointerEvent::Hover(other, false));
+                }
+            }
+        }
+        None => {
+            if let Some(DrawerHit::Edge(d)) = prev {
+                if !state.hovered(d) {
+                    events.push(DrawerPointerEvent::EdgeLeave(d));
+                }
+            }
+            for other in drawer::Drawer::ALL {
+                if state.hovered(other) {
+                    events.push(DrawerPointerEvent::Hover(other, false));
+                }
+            }
+        }
+    }
+    events
+}
+
+// ---------------------------------------------------------------------------
 // Tests: the policies this unit's surfaces are built from (written first;
 // the implementations above start as stubs so the RED run shows the
 // intended failures, not compile noise).
@@ -1323,6 +1478,7 @@ fn inert_plan() -> FramePlan {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    use std::time::Duration;
 
     /// The Ink preset's frame geometry for a 1920×1080 logical screen.
     fn preset_geometry() -> FrameGeometry {
@@ -1971,6 +2127,339 @@ mod policy_tests {
         apply_drawer_spans(&mut back_geometry, &mut back_device, &shut, 1);
         assert_eq!(back_geometry.plan(), idle, "closing returns the exact idle plan");
         assert_eq!(pool_bytes(&back_geometry.plan()), idle_bytes, "no shrink, no drift");
+    }
+
+    // -- T5: pointer routing (hit decision + state transitions) ----------
+
+    fn router_state() -> DrawerState {
+        DrawerState::new(crate::desktop::MotionConfig {
+            open_ms: 420,
+            close_ms: 240,
+            leave_ms: 220,
+        })
+    }
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    /// Applies the decided events — the shell's apply loop, minus the
+    /// Wayland.
+    fn apply(state: &mut DrawerState, events: &[DrawerPointerEvent], now: Duration) {
+        for event in events.iter().copied() {
+            match event {
+                DrawerPointerEvent::EdgeEnter(d) => state.edge_enter(d, now),
+                DrawerPointerEvent::KeepPeek(d) => state.keep_peek(d),
+                DrawerPointerEvent::EdgeLeave(d) => state.edge_leave(d, now),
+                DrawerPointerEvent::Hover(d, hovering) => state.set_hover(d, hovering, now),
+            }
+        }
+    }
+
+    #[test]
+    fn the_hit_decision_rides_contents_first_then_hot_edges() {
+        let desktop = scale_one_config();
+        let sizes = drawer::DrawerSizes::reference();
+        let screen = (1920u32, 1080u32);
+        let state = router_state();
+        // Closed: the band hit is the hot edge, the wallpaper is nothing.
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 3.0)),
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard))
+        );
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 1077.0)),
+            Some(DrawerHit::Edge(drawer::Drawer::Launcher))
+        );
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (1917.0, 540.0)),
+            Some(DrawerHit::Edge(drawer::Drawer::Session))
+        );
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 540.0)),
+            None,
+            "wallpaper matches nothing"
+        );
+        // Between the dashboard and notes zones: plain band, no edge.
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (1450.0, 3.0)),
+            None,
+            "the gap between zones is plain frame"
+        );
+    }
+
+    #[test]
+    fn shown_contents_own_the_pointer_wherever_they_show() {
+        let desktop = scale_one_config();
+        let sizes = drawer::DrawerSizes::reference();
+        let screen = (1920u32, 1080u32);
+        let mut state = router_state();
+        state.open_direct(drawer::Drawer::Dashboard, ms(0));
+        state.tick(ms(1_000));
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 100.0)),
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard))
+        );
+        // In-band pixels over shown contents hover, they do not re-peek.
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 3.0)),
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard))
+        );
+        // The notification corner is contents too.
+        let mut notes = router_state();
+        notes.open_direct(drawer::Drawer::Notifications, ms(0));
+        notes.tick(ms(1_000));
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &notes, (1900.0, 100.0)),
+            Some(DrawerHit::Contents(drawer::Drawer::Notifications))
+        );
+    }
+
+    #[test]
+    fn hot_edges_off_lose_only_the_zones_not_the_contents() {
+        let desktop = scale_one_config();
+        let sizes = drawer::DrawerSizes::reference();
+        let screen = (1920u32, 1080u32);
+        let mut no_edges = desktop.clone();
+        no_edges.hot_edges = false;
+        let closed = router_state();
+        assert_eq!(
+            drawer_hit_at(&no_edges, screen, &sizes, &closed, (987.0, 3.0)),
+            None,
+            "hot_edges off closes the edge zones"
+        );
+        let mut open = router_state();
+        open.open_direct(drawer::Drawer::Dashboard, ms(0));
+        open.tick(ms(1_000));
+        assert_eq!(
+            drawer_hit_at(&no_edges, screen, &sizes, &open, (987.0, 100.0)),
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard)),
+            "drawers still hover when the edges are off"
+        );
+    }
+
+    #[test]
+    fn entering_a_hot_edge_peeks_and_repeated_motion_redecides_nothing() {
+        let mut state = router_state();
+        let enter = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+        );
+        assert_eq!(
+            enter,
+            vec![DrawerPointerEvent::EdgeEnter(drawer::Drawer::Dashboard)]
+        );
+        apply(&mut state, &enter, ms(0));
+        let resting = Some(DrawerHit::Edge(drawer::Drawer::Dashboard));
+        // Wiggle on the edge: identical hits decide nothing, so the
+        // peek's settled state cannot churn or arm anything.
+        for _ in 0..3 {
+            let again = drawer_pointer_events(&state, resting, resting);
+            assert!(again.is_empty(), "repeated motion must not re-fire: {again:?}");
+            apply(&mut state, &again, ms(1_000));
+        }
+        state.tick(ms(2_000));
+        assert!(state.is_open(drawer::Drawer::Dashboard));
+        assert_eq!(state.next_wakeup(), None, "a resting pointer arms nothing");
+    }
+
+    #[test]
+    fn sliding_from_the_contents_to_the_edge_never_reopens_or_reverses() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Session)));
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let hover = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Edge(drawer::Drawer::Session)),
+            Some(DrawerHit::Contents(drawer::Drawer::Session)),
+        );
+        assert_eq!(hover, vec![DrawerPointerEvent::Hover(drawer::Drawer::Session, true)]);
+        apply(&mut state, &hover, ms(1_000));
+        // The pointer slides back onto the edge band: the still-peeked
+        // drawer only cancels a (nonexistent) deadline — never a close.
+        let back = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Contents(drawer::Drawer::Session)),
+            Some(DrawerHit::Edge(drawer::Drawer::Session)),
+        );
+        assert_eq!(back, vec![DrawerPointerEvent::KeepPeek(drawer::Drawer::Session)]);
+        apply(&mut state, &back, ms(1_000));
+        state.tick(ms(2_000));
+        assert_eq!(state.progress(drawer::Drawer::Session), 1.0, "no reverse churn");
+        assert!(state.is_open(drawer::Drawer::Session));
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Session));
+        // Leaving from the edge (stale contents hover intact) still arms
+        // the grace exactly once — the stale hover must not block it.
+        let gone = drawer_pointer_events(&state, Some(DrawerHit::Edge(drawer::Drawer::Session)), None);
+        apply(&mut state, &gone, ms(2_000));
+        assert_eq!(state.next_wakeup(), Some(ms(2_220)));
+    }
+
+    #[test]
+    fn entering_the_contents_cancels_an_armed_grace() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+        );
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let gone = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+            None,
+        );
+        assert_eq!(gone, vec![DrawerPointerEvent::EdgeLeave(drawer::Drawer::Dashboard)]);
+        apply(&mut state, &gone, ms(1_000));
+        assert_eq!(state.next_wakeup(), Some(ms(1_220)), "the grace armed");
+        // The pointer reaches the contents before the deadline.
+        let back = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard)),
+        );
+        assert_eq!(back, vec![DrawerPointerEvent::Hover(drawer::Drawer::Dashboard, true)]);
+        apply(&mut state, &back, ms(1_100));
+        assert_eq!(state.next_wakeup(), None, "hover cancelled the grace");
+        state.tick(ms(5_000));
+        state.expire_due_leave(ms(5_000));
+        assert!(state.is_open(drawer::Drawer::Dashboard));
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Dashboard));
+    }
+
+    #[test]
+    fn leaving_arms_the_grace_once_and_redundant_leaves_never_reset_it() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Session)));
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let gone = drawer_pointer_events(&state, Some(DrawerHit::Edge(drawer::Drawer::Session)), None);
+        assert_eq!(gone, vec![DrawerPointerEvent::EdgeLeave(drawer::Drawer::Session)]);
+        apply(&mut state, &gone, ms(1_000));
+        assert_eq!(state.next_wakeup(), Some(ms(1_220)));
+        // A second Leave — the pointer was already routed out of every
+        // zone — decides nothing: the deadline is never restarted.
+        let again = drawer_pointer_events(&state, None, None);
+        assert!(again.is_empty(), "redundant leave must not re-arm: {again:?}");
+        apply(&mut state, &again, ms(1_100));
+        assert_eq!(state.next_wakeup(), Some(ms(1_220)), "no reset");
+        state.expire_due_leave(ms(1_219));
+        assert!(state.is_open(drawer::Drawer::Session), "one millisecond early");
+        state.expire_due_leave(ms(1_220));
+        assert!(!state.is_open(drawer::Drawer::Session));
+    }
+
+    #[test]
+    fn leaving_modal_contents_arms_nothing() {
+        let mut state = router_state();
+        state.open_direct(drawer::Drawer::Dashboard, ms(0));
+        let hover = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard)),
+        );
+        apply(&mut state, &hover, ms(0));
+        let out = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Contents(drawer::Drawer::Dashboard)),
+            None,
+        );
+        assert_eq!(out, vec![DrawerPointerEvent::Hover(drawer::Drawer::Dashboard, false)]);
+        apply(&mut state, &out, ms(1_000));
+        state.tick(ms(1_000)); // retire the long-finished open leg
+        assert_eq!(state.next_wakeup(), None, "a modal drawer never auto-closes");
+        assert!(state.is_open(drawer::Drawer::Dashboard));
+    }
+
+    #[test]
+    fn returning_to_the_edge_cancels_the_armed_grace() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Launcher)));
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let gone = drawer_pointer_events(&state, Some(DrawerHit::Edge(drawer::Drawer::Launcher)), None);
+        apply(&mut state, &gone, ms(1_000));
+        assert_eq!(state.next_wakeup(), Some(ms(1_220)));
+        // The pointer re-enters the edge band: the reference's re-peek —
+        // the deadline cancels, the peek stays, nothing re-animates.
+        let back = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Launcher)));
+        assert_eq!(back, vec![DrawerPointerEvent::KeepPeek(drawer::Drawer::Launcher)]);
+        apply(&mut state, &back, ms(1_100));
+        assert_eq!(state.next_wakeup(), None, "the grace cancelled");
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Launcher));
+        state.tick(ms(5_000));
+        assert!(state.is_open(drawer::Drawer::Launcher));
+    }
+
+    #[test]
+    fn crossing_zones_switches_the_peek_and_a_modal_refuses_edges() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+        );
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let cross = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+            Some(DrawerHit::Edge(drawer::Drawer::Session)),
+        );
+        assert_eq!(cross, vec![DrawerPointerEvent::EdgeEnter(drawer::Drawer::Session)]);
+        apply(&mut state, &cross, ms(1_000));
+        assert!(!state.is_open(drawer::Drawer::Dashboard), "other peek closed");
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Session));
+        // A modal drawer refuses the edge arrival inside the model — the
+        // event is emitted but the state ignores it.
+        let mut modal = router_state();
+        modal.open_direct(drawer::Drawer::Dashboard, ms(0));
+        let refused = drawer_pointer_events(&modal, None, Some(DrawerHit::Edge(drawer::Drawer::Session)));
+        assert_eq!(refused, vec![DrawerPointerEvent::EdgeEnter(drawer::Drawer::Session)]);
+        apply(&mut modal, &refused, ms(1_000));
+        assert_eq!(modal.peeked(), None, "modal blocks the peek");
+        assert!(!modal.is_open(drawer::Drawer::Session));
+        assert!(modal.is_open(drawer::Drawer::Dashboard));
+    }
+
+    #[test]
+    fn a_stale_hover_never_survives_a_reroute() {
+        let mut state = router_state();
+        let peek = drawer_pointer_events(
+            &state,
+            None,
+            Some(DrawerHit::Edge(drawer::Drawer::Notifications)),
+        );
+        apply(&mut state, &peek, ms(0));
+        state.tick(ms(1_000));
+        let hover = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Edge(drawer::Drawer::Notifications)),
+            Some(DrawerHit::Contents(drawer::Drawer::Notifications)),
+        );
+        apply(&mut state, &hover, ms(1_000));
+        assert!(state.hovered(drawer::Drawer::Notifications));
+        // The pointer slides along the band into the dashboard zone: the
+        // notes hover must clear with the reroute — a stale hover could
+        // block a later leave arm forever.
+        let slide = drawer_pointer_events(
+            &state,
+            Some(DrawerHit::Contents(drawer::Drawer::Notifications)),
+            Some(DrawerHit::Edge(drawer::Drawer::Dashboard)),
+        );
+        assert_eq!(
+            slide,
+            vec![
+                DrawerPointerEvent::EdgeEnter(drawer::Drawer::Dashboard),
+                DrawerPointerEvent::Hover(drawer::Drawer::Notifications, false),
+            ]
+        );
+        apply(&mut state, &slide, ms(1_000));
+        assert!(!state.hovered(drawer::Drawer::Notifications));
+        assert_eq!(state.peeked(), Some(drawer::Drawer::Dashboard));
     }
 
     #[test]
