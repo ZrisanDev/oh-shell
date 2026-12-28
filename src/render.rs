@@ -299,6 +299,9 @@ pub struct TextEngine {
     raster: Option<HintedRaster>,
     /// F15 T10 S4: what the CJK curation decided at construction.
     cjk_curation: CjkCuration,
+    /// F15 T10 S5: the pooled text buffer `measure`/`draw_text` reset
+    /// per call instead of rebuilding a Buffer every time.
+    scratch: Option<Buffer>,
 }
 
 /// The only CJK family the shell's own text references: the name seal's
@@ -362,7 +365,7 @@ impl TextEngine {
         let cjk_curation = limit_cjk_to_theme_pages(font_system.db_mut());
         let db = font_system.db().clone();
         let raster = HintedRaster::new().ok();
-        Self { font_system, swash: SwashCache::new(), db, raster, cjk_curation }
+        Self { font_system, swash: SwashCache::new(), db, raster, cjk_curation, scratch: None }
     }
 
     /// F15 T10 S4: the CJK curation report (tests pin the policy).
@@ -380,10 +383,13 @@ impl TextEngine {
     /// Width of `text` laid out with `spec` at `scale` in buffer pixels.
     fn measure(&mut self, text: &str, spec: TextSpec, scale: f32) -> f32 {
         let attrs = Attrs::new().family(cosmic_text::Family::Name(spec.family));
-        let mut buffer = Buffer::new(
-            &mut self.font_system,
-            Metrics::new(spec.size * scale, spec.line_height * scale),
-        );
+        let metrics = Metrics::new(spec.size * scale, spec.line_height * scale);
+        // F15 T10 S5: one pooled scratch buffer across calls — each
+        // Buffer::new cost ~3.4 KB and ~20 allocations on the hot path.
+        let buffer = self
+            .scratch
+            .get_or_insert_with(|| Buffer::new(&mut self.font_system, metrics));
+        buffer.set_metrics(metrics);
         buffer.set_text(text, &attrs, Shaping::Basic, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer.layout_runs().next().map_or(0.0, |run| run.line_w)
@@ -402,10 +408,13 @@ impl TextEngine {
         color: [u8; 4],
     ) {
         let attrs = Attrs::new().family(cosmic_text::Family::Name(spec.family));
-        let mut buffer = Buffer::new(
-            &mut self.font_system,
-            Metrics::new(spec.size * scale, spec.line_height * scale),
-        );
+        let metrics = Metrics::new(spec.size * scale, spec.line_height * scale);
+        // F15 T10 S5: the same pooled scratch buffer as `measure` — the
+        // reset below fully replaces the previous text's shaped runs.
+        let buffer = self
+            .scratch
+            .get_or_insert_with(|| Buffer::new(&mut self.font_system, metrics));
+        buffer.set_metrics(metrics);
         buffer.set_text(text, &attrs, Shaping::Basic, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -669,18 +678,23 @@ fn clock_text(model: &BarModel) -> String {
 }
 
 /// Module kinds that contributed to an island, resolved through the document
-/// (module ids are user-chosen, kinds are semantic).
-fn island_kinds(document: &Document, island: &IslandLayout) -> Vec<ModuleKind> {
-    document
-        .slots
-        .get(island.slot)
-        .map(|slot| {
+/// (module ids are user-chosen, kinds are semantic). Fills the caller's
+/// scratch vector (F15 T10 S5: the draw path used to build a fresh Vec per
+/// island per call) and returns it borrowed.
+fn island_kinds_into<'a>(
+    document: &Document,
+    island: &IslandLayout,
+    scratch: &'a mut Vec<ModuleKind>,
+) -> &'a [ModuleKind] {
+    scratch.clear();
+    if let Some(slot) = document.slots.get(island.slot) {
+        scratch.extend(
             slot.modules
                 .iter()
-                .filter_map(|id| document.modules.get(id).map(|decl| decl.kind))
-                .collect()
-        })
-        .unwrap_or_default()
+                .filter_map(|id| document.modules.get(id).map(|decl| decl.kind)),
+        );
+    }
+    scratch
 }
 
 /// Runs the config-driven layout for this frame and maps its islands back to
@@ -738,8 +752,10 @@ fn layout_frame(
     let mut bell = None;
     let mut audio = Vec::new();
     let mut media_islands = Vec::new();
+    // F15 T10 S5: one kinds scratch reused across the loop.
+    let mut kinds_scratch = Vec::new();
     for island in &islands {
-        let kinds = island_kinds(&config.document, island);
+        let kinds = island_kinds_into(&config.document, island, &mut kinds_scratch);
         let rect = rect_tuple(island.rect);
         if kinds.contains(&ModuleKind::Workspaces) && ws_pill.2 == 0.0 {
             ws_pill = rect;
@@ -1021,10 +1037,13 @@ pub fn draw_bar(
     let spec = TextSpec::from_theme(theme);
     let (islands, layout) =
         layout_frame(pixmap.width() as f32 / s, engine, model, config);
+    // F15 T10 S5: one kinds scratch reused across the island loop.
+    let mut kinds_scratch = Vec::new();
 
     for island in &islands {
         let hovered =
-            island_kinds(&config.document, island).contains(&ModuleKind::Clock)
+            island_kinds_into(&config.document, island, &mut kinds_scratch)
+                .contains(&ModuleKind::Clock)
                 && model.hover_hora;
         let border = if hovered { rgba(theme.accent) } else { rgba(island.border) };
         draw_pill(
@@ -1037,7 +1056,9 @@ pub fn draw_bar(
             border,
             island.radius * s,
         );
-        if island_kinds(&config.document, island).contains(&ModuleKind::FocusedApp) {
+        if island_kinds_into(&config.document, island, &mut kinds_scratch)
+            .contains(&ModuleKind::FocusedApp)
+        {
             if let Some(icon) = &model.focused_app_icon {
                 // F7: with text the icon sits in the reserved slot before
                 // it; icon-only pills CENTER the icon. F10: both anchors
@@ -4365,6 +4386,75 @@ mod tests {
             })
             .count();
         assert!(ink > 0, "the status line draws its text");
+    }
+
+    #[test]
+    fn text_buffer_reuse_survives_repeated_measures_and_draws() {
+        // F15 T10 S5: the hot path (every chip label, the clock, panel
+        // text) used to build a fresh cosmic-text Buffer per call — about
+        // 3.4-3.6 KB and ~20 allocations each. The engine must reuse one
+        // scratch buffer across calls.
+        let mut engine = TextEngine::new();
+        let spec = TextSpec { family: "Noto Sans", size: 12.0, line_height: 16.0 };
+        let mut pixmap = Pixmap::new(64, 24).expect("pixmap");
+
+        let before = crate::perf_alloc::snapshot();
+        for _ in 0..200 {
+            engine.measure("12", spec, 1.0);
+            engine.draw_text(&mut pixmap, "12", 2.0, 2.0, spec, 1.0, [0, 0, 0, 255]);
+        }
+        let churn = crate::perf_alloc::delta(before, crate::perf_alloc::snapshot());
+
+        // One pooled buffer: the engine's own Buffer churn is gone. The
+        // floor is cosmic-text's internal per-call allocations (the
+        // String copy + spans Vec in set_text, the line layout Vecs on
+        // every reshape) plus the glyph coverage Vec in raster.rs — both
+        // outside this unit's edit surfaces. Bounds: RED measured 9,813
+        // chunks / ~1,413,000 bytes (fresh Buffer per call); GREEN
+        // measures 6,224 / 443,435.
+        assert!(churn.count <= 7_000, "200 text calls allocated {} chunks", churn.count);
+        assert!(churn.bytes <= 1_000_000, "200 text calls allocated {} bytes", churn.bytes);
+    }
+
+    #[test]
+    fn warm_bar_frames_stop_churning_per_draw_buffers() {
+        // F15 T10 S5: a warm frame (same inputs, engine already shaped
+        // this bar) must not rebuild per-draw scratch: no fresh text
+        // Buffers, no fresh island-kind vectors.
+        let mut engine = TextEngine::new();
+        let model = test_model();
+        let config = config();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+
+        let mut pixmap2 = Pixmap::new(400, 40).expect("pixmap");
+        let warm = {
+            let before = crate::perf_alloc::snapshot();
+            draw_bar(&mut pixmap2, &mut engine, &model, &config, 1.0);
+            crate::perf_alloc::delta(before, crate::perf_alloc::snapshot())
+        };
+
+        // Bounds: RED measured 531 chunks / 214,202 bytes (fresh text
+        // Buffers and kinds vectors every frame); GREEN measures 448 /
+        // 177,960. The remainder is the draw's owned output (the fresh
+        // BarLayout main stores for hit-testing) plus layout.rs and
+        // raster.rs internals, both outside this unit's surfaces.
+        assert!(warm.count <= 480, "warm frame allocated {} chunks", warm.count);
+        assert!(warm.bytes <= 205_000, "warm frame allocated {} bytes", warm.bytes);
+    }
+
+    #[test]
+    fn warm_frames_render_identical_pixels() {
+        // No behavior change: a warm frame's pixels equal the cold
+        // frame's exactly (the pooled scratch never leaks state).
+        let mut engine = TextEngine::new();
+        let model = test_model();
+        let config = config();
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        draw_bar(&mut pixmap, &mut engine, &model, &config, 1.0);
+        let mut pixmap2 = Pixmap::new(400, 40).expect("pixmap");
+        draw_bar(&mut pixmap2, &mut engine, &model, &config, 1.0);
+        assert_eq!(pixmap.data(), pixmap2.data(), "warm frame must render identical pixels");
     }
 
     #[test]

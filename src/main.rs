@@ -377,6 +377,7 @@ fn main() -> Result<()> {
         menu_configured: None,
         banner_layer: None,
         banner_pool: None,
+        banner_scratch: None,
         banner: None,
         banner_configure: BannerConfigure::default(),
         notification_commands: None,
@@ -1758,6 +1759,7 @@ fn create_bar(
         revealed: false,
         revealed_at: None,
         layout: None,
+        scratch: None,
     });
     Ok(())
 }
@@ -2964,6 +2966,8 @@ struct BarState {
     revealed_at: Option<Instant>,
     /// Hit-test layout of the frame currently on screen.
     layout: Option<render::BarLayout>,
+    /// F15 T10 S5: this bar's pooled scratch canvas for draw_bar_surface.
+    scratch: Option<tiny_skia::Pixmap>,
 }
 
 /// One notification center history entry (F9): the notification plus
@@ -3069,6 +3073,8 @@ struct Shell {
     // Notification banner (only when `[notifications] enabled = true`).
     banner_layer: Option<LayerSurface>,
     banner_pool: Option<SlotPool>,
+    /// F15 T10 S5: the banner draw's pooled scratch canvas.
+    banner_scratch: Option<tiny_skia::Pixmap>,
     banner: Option<BannerState>,
     /// Configure lifecycle of the banner surface.
     banner_configure: BannerConfigure,
@@ -3991,6 +3997,29 @@ impl Shell {
         self.hide_banner();
     }
 
+    /// F15 T10 S5: the per-frame scratch canvas for one surface owner.
+    /// Draw paths paint into a tiny_skia pixmap, copy it into the shm
+    /// pool and drop it — pure alloc/free churn every frame. The scratch
+    /// pixmap is kept on the owner and reused instead: same size → the
+    /// same canvas comes back, cleared to transparent exactly like a
+    /// fresh allocation; a changed size reallocates.
+    fn take_scratch_pixmap(
+        scratch: &mut Option<tiny_skia::Pixmap>,
+        width: u32,
+        height: u32,
+    ) -> tiny_skia::Pixmap {
+        let reused = scratch.take().filter(|p| p.width() == width && p.height() == height);
+        match reused {
+            // Same size: clear to transparent (a fresh canvas is zeroed)
+            // and hand back the exact allocation the last frame used.
+            Some(mut p) => {
+                p.data_mut().fill(0);
+                p
+            }
+            None => tiny_skia::Pixmap::new(width, height).expect("failed to allocate pixmap"),
+        }
+    }
+
     /// Renders the current banner into its own shm pool and commits it.
     fn draw_banner(&mut self) {
         let Some(banner) = self.banner.clone() else { return };
@@ -4013,10 +4042,7 @@ impl Shell {
                 return;
             }
         };
-        let mut pixmap = match tiny_skia::Pixmap::new(width, height) {
-            Some(pixmap) => pixmap,
-            None => return,
-        };
+        let mut pixmap = Self::take_scratch_pixmap(&mut self.banner_scratch, width, height);
         render::draw_banner(
             &mut pixmap,
             &mut self.engine,
@@ -4025,6 +4051,9 @@ impl Shell {
             scale as f32,
         );
         render::rgba_to_bgra(pixmap.data(), canvas);
+        // F15 T10 S5: hand the scratch canvas back before the fallible
+        // surface ops (the painted bytes are already copied out).
+        self.banner_scratch = Some(pixmap);
 
         layer.wl_surface().set_buffer_scale(scale as i32);
         layer
@@ -4111,7 +4140,7 @@ impl Shell {
             .expect("failed to create shm buffer");
 
         let mut pixmap =
-            tiny_skia::Pixmap::new(width, height).expect("failed to allocate pixmap");
+            Self::take_scratch_pixmap(&mut bar.scratch, width, height);
         let frame_drawn;
         if bar.auto_hidden {
             // Reveal strip: a fully transparent canvas — the bar hides by
@@ -4140,6 +4169,8 @@ impl Shell {
                 std::process::exit(0);
             }
         }
+        // F15 T10 S5: hand the scratch canvas back for the next frame.
+        bar.scratch = Some(pixmap);
 
         bar.layer
             .wl_surface()
@@ -6825,6 +6856,33 @@ mod tests {
     }
 
     #[test]
+    fn scratch_pixmap_is_reused_across_frames_and_cleared() {
+        // F15 T10 S5: the bar surface paints into a scratch canvas every
+        // frame; the same canvas must come back cleared, and only a size
+        // change may allocate a new one.
+        let mut scratch: Option<tiny_skia::Pixmap> = None;
+        let first = Shell::take_scratch_pixmap(&mut scratch, 400, 40);
+        let canvas = first.data().as_ptr();
+        scratch = Some(first);
+
+        // Same size: the very same canvas, no allocation at all.
+        let before = crate::perf_alloc::snapshot();
+        let mut second = Shell::take_scratch_pixmap(&mut scratch, 400, 40);
+        let churn = crate::perf_alloc::delta(before, crate::perf_alloc::snapshot());
+        assert_eq!(churn.count, 0, "same-size reuse allocated {} chunks", churn.count);
+        assert_eq!(second.data().as_ptr(), canvas, "the same canvas must come back");
+        assert_eq!((second.width(), second.height()), (400, 40));
+        assert!(second.data().iter().all(|&b| b == 0), "the reused canvas must be cleared");
+        scratch = Some(second);
+
+        // A changed size reallocates: a correctly-sized fresh canvas.
+        let third = Shell::take_scratch_pixmap(&mut scratch, 800, 40);
+        assert_eq!((third.width(), third.height()), (800, 40));
+        assert_eq!(third.data().len(), (800 * 40 * 4) as usize);
+        assert!(third.data().iter().all(|&b| b == 0), "the fresh canvas must be cleared");
+    }
+
+    #[test]
     fn drawer_pace_cadence_is_bounded_during_animation_and_exact_at_grace() {
         let motion = desktop::MotionConfig { open_ms: 420, close_ms: 240, leave_ms: 220 };
         // Idle: no wake at all.
@@ -8657,6 +8715,67 @@ mod tests {
 /// rects → panel layout/hit → drawn surface. No backend thread runs, no
 /// real audio is touched, no Wayland objects exist. Shell itself is not
 /// constructible under test, so [`AudioView`] mirrors the Shell's audio
+/// F15 T10 S5 instrumentation: a counting allocator, active only in the
+/// test binary, that lets allocation-reuse tests read how many bytes a
+/// frame actually allocates (cold vs warm). Transparent pass-through to
+/// the system allocator; production builds never compile it.
+#[cfg(test)]
+pub mod perf_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// One reading of the counters.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Reading {
+        pub count: usize,
+        pub bytes: usize,
+    }
+
+    pub fn snapshot() -> Reading {
+        Reading {
+            count: ALLOC_COUNT.load(Ordering::Relaxed),
+            bytes: ALLOC_BYTES.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Allocations between two readings (what a code block allocated).
+    pub fn delta(start: Reading, end: Reading) -> Reading {
+        Reading { count: end.count - start.count, bytes: end.bytes - start.bytes }
+    }
+}
+
 /// fields line-by-line against the exact pure functions its methods call
 /// (`audio_event_is_current`, `mic_stale_transition`, `audio_drag_commit`,
 /// `audio_write_status`); presentation (drawing) stays a separate,
