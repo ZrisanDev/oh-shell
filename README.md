@@ -361,8 +361,12 @@ redrawn by the ordinary dirty sweep; config reloads, output hotplug and
 removal, and resolution changes (reported by the first configure) re-plan
 and repaint live. Each strip exposes its planned input area as a
 surface-local Wayland input region, so the transparent shadow and corner
-margins never intercept the pointer; idle memory stays at the four thin
-strip pools, never a full-screen canvas.
+margins never intercept the pointer. The strips stay cheap by design
+(F15 T10 rework): pools are sized to the planned strips — never a
+full-screen canvas — and a clock tick damages only the clock strip
+instead of repainting everything. Measured live on one session: idle
+PSS **43022→17973 kB (-58%)**, stable across restarts; idle CPU **2
+ticks/20 s** (was ~64); swap 0.
 
 The rail is interactive: a left press acts like the bar's chips.
 Workspace slots focus that workspace of the rail's own output — real
