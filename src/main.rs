@@ -148,6 +148,25 @@ fn config_path() -> Option<String> {
         .filter(|path| !path.is_empty())
 }
 
+/// The config the shell should LOAD at startup (L8 S3 #8):
+/// `OH_SHELL_CONFIG` when set, else the user's saved
+/// `~/.config/oh-shell/config.toml` when that file exists — the settings
+/// panel's own fallback target, so a choice made there survives a
+/// restart — else `None` (the embedded default). A broken saved file is
+/// not filtered here: `load_bar_config` degrades it to the default with
+/// one log line, never an exit.
+fn startup_config_path(
+    env_config: Option<&str>,
+    home_config: Option<&std::path::Path>,
+) -> Option<String> {
+    if let Some(path) = env_config.filter(|path| !path.is_empty()) {
+        return Some(path.to_string());
+    }
+    home_config
+        .filter(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
 /// Where the running config came from: a file that can be watched, or the
 /// embedded default (S2: no file, no watcher).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,8 +310,17 @@ fn main() -> Result<()> {
         .unwrap_or(DEFAULT_SCALE);
 
     // One parse of the config at startup; the draw path consumes the same
-    // document and theme for every frame.
-    let config_path = config_path();
+    // document and theme for every frame. Without OH_SHELL_CONFIG the
+    // saved home config loads when it exists (L8 S3 #8) — the same file
+    // the settings panel writes.
+    let config_path = {
+        let env_config = std::env::var("OH_SHELL_CONFIG").ok();
+        let home = std::env::var_os("HOME");
+        let home_config = home.as_ref().map(|home| {
+            std::path::Path::new(home).join(".config/oh-shell/config.toml")
+        });
+        startup_config_path(env_config.as_deref(), home_config.as_deref())
+    };
     let bar_config = load_bar_config(config_path.as_deref());
     let bar_height = bar_config.theme.bar_height;
     let auto_hide = bar_config.theme.behavior.auto_hide;
@@ -397,6 +425,7 @@ fn main() -> Result<()> {
         settings_pool: None,
         settings_pool_size: 0,
         settings_configured: None,
+        settings_layer_output: None,
         settings_frame_index: None,
         banner_layer: None,
         banner_pool: None,
@@ -2120,6 +2149,45 @@ fn audio_panel_host_after_removal(host: Option<usize>, removed: usize) -> Option
     }
 }
 
+/// The same positional rule for the CLASSIC settings panel's host bar
+/// (L8 S3 #11): a lower-index removal reindexes the host (the same bar
+/// keeps hosting, enlarged canvas and all), the host's own removal
+/// closes the panel, a removal after it is irrelevant.
+fn settings_host_after_removal(host: Option<usize>, removed: usize) -> Option<usize> {
+    audio_panel_host_after_removal(host, removed)
+}
+
+/// The same rule for the DESKTOP panel's host frame (L8 S3 #10): the
+/// removed frame takes the open panel with it; later frames shift the
+/// host index down.
+fn settings_host_after_frame_removal(host: Option<usize>, removed: usize) -> Option<usize> {
+    match host {
+        None => None,
+        Some(h) if h == removed => None,
+        Some(h) if h > removed => Some(h - 1),
+        Some(h) => Some(h),
+    }
+}
+
+/// The settings sheet's draw license (L8 S3 #4): only a configure
+/// matching the requested size may draw — a buffer attached before the
+/// first ack (or sized for a stale request) is a layer-shell protocol
+/// error risk.
+fn settings_draw_size(
+    configured: Option<(u32, u32)>,
+    wanted: (u32, u32),
+) -> Option<(u32, u32)> {
+    configured.filter(|size| *size == wanted)
+}
+
+/// Whether the sheet's layer surface must REBIND (L8 S3 #9): it binds on
+/// first use, keeps its bound output, and a different frame's output
+/// means a fresh surface — a closed sheet kept its old output's layer
+/// and a press on another monitor reused the wrong one.
+fn settings_layer_needs_rebind(bound: Option<&str>, wanted: Option<&str>) -> bool {
+    bound != wanted
+}
+
 /// F10: tags one backend's events with its spawn generation on the way
 /// into the shared channel. The backend sends into a fresh, never-
 /// registered calloop channel; this thread blocks on [`Channel::recv`]
@@ -3490,7 +3558,11 @@ fn focused_app_for_output(
         .find(|ws| ws.output == output_name && ws.active)?;
     let id = ws.active_window_id?;
     let win = windows.get(&id)?;
-    let app_id = win.app_id.clone()?;
+    // A leaf with no app_id (a Wayland client that never set one, some
+    // XWayland cases) is still a real window: the title stands in as the
+    // app identity so the rail shows it instead of "Desktop" (L8 S2 #1);
+    // the icon lookup then falls back to the desktop glyph.
+    let app_id = win.app_id.clone().or_else(|| win.title.clone())?;
     Some((app_id, win.title.clone()))
 }
 
@@ -3885,6 +3957,9 @@ struct Shell {
     settings_pool_size: usize,
     /// Size the settings surface last configured.
     settings_configured: Option<(u32, u32)>,
+    /// The output the sheet's layer surface is bound to (L8 S3 #9): a
+    /// different frame's gear rebinds the sheet to its own monitor.
+    settings_layer_output: Option<String>,
     /// The desktop frame whose gear opened the panel (redraw + output
     /// anchoring).
     settings_frame_index: Option<usize>,
@@ -5429,6 +5504,24 @@ impl Shell {
                 self.audio_panel_bar = host;
             }
         }
+        // The classic settings panel follows its host exactly like the
+        // audio panel (L8 S3 #11): a lower-index removal REINDEXES the
+        // host — the same physical bar keeps hosting, enlarged canvas and
+        // all — and the host's own removal closes the panel. The closing
+        // path re-asserts the surviving bars' geometry below: an enlarged
+        // input surface must never outlive the panel.
+        let mut settings_host_died = false;
+        if self.settings.open {
+            match settings_host_after_removal(Some(self.popup_bar), idx) {
+                None => {
+                    settings_host_died = true;
+                    self.settings.open = false;
+                    self.settings.drag = None;
+                    self.settings.hover_swatch = None;
+                }
+                Some(host) => self.popup_bar = host,
+            }
+        }
         self.bars.remove(idx);
         if self.active_bar >= self.bars.len() {
             self.active_bar = self.bars.len().saturating_sub(1);
@@ -5442,7 +5535,14 @@ impl Shell {
                 self.settings.open = false;
                 self.settings.drag = None;
                 self.settings.hover_swatch = None;
+                settings_host_died = true;
             }
+        }
+        if settings_host_died {
+            // The panel's enlarged canvas belongs to its host bar's own
+            // requested state: re-assert the strip height now, or the
+            // surviving surface keeps its grown input region over apps.
+            self.sync_bar_geometry(self.popup_bar);
         }
         self.target_output = self.bars.first().and_then(|bar| bar.output.clone());
         if self.bars.is_empty() && exit_on_empty {
@@ -7376,6 +7476,17 @@ impl Shell {
         if pos >= self.desktop_frames.len() {
             return;
         }
+        // The desktop-hosted settings panel follows its frame (L8 S3
+        // #10): the removed frame takes the panel with it through the
+        // REAL teardown, later frames shift the host index down.
+        match settings_host_after_frame_removal(self.settings_frame_index, pos) {
+            None => {
+                if self.settings.desktop_layout.is_some() {
+                    self.close_desktop_settings();
+                }
+            }
+            Some(host) => self.settings_frame_index = Some(host),
+        }
         // A queued scan outlives the frame that asked for it: keep the
         // request and hand it to a surviving carousel after the removal.
         let pending_scan = self
@@ -8011,22 +8122,26 @@ impl Shell {
                 }
             }
         } else {
-            if desktop_before && !self.desktop_frames.is_empty() {
-                // The desktop-hosted settings panel dies with its profile:
-                // close it through the REAL teardown (unmap, state reset)
-                // so no surface is stranded over the returning bars, and
-                // the bar path can reopen the panel from its own gear.
-                self.close_desktop_settings();
-                // The profile switched off live: unmap the strips (their
-                // proxies cannot be destroyed) and hand the screen back to
-                // the bar path — the reconciliation below recreates bars.
-                for origin in 0..self.desktop_frames.len() {
-                    self.wallpaper_worker.cancel_previews(origin);
+            if desktop_before {
+                // The desktop-hosted settings panel dies with its profile
+                // (L8 S3 #10): close it through the REAL teardown even
+                // when the frame set is already empty — a later style
+                // switch must never skip its teardown.
+                if self.settings.desktop_layout.is_some() {
+                    self.close_desktop_settings();
                 }
-                for frame in &mut self.desktop_frames {
-                    frame.hide();
+                if !self.desktop_frames.is_empty() {
+                    // The profile switched off live: unmap the strips (their
+                    // proxies cannot be destroyed) and hand the screen back to
+                    // the bar path — the reconciliation below recreates bars.
+                    for origin in 0..self.desktop_frames.len() {
+                        self.wallpaper_worker.cancel_previews(origin);
+                    }
+                    for frame in &mut self.desktop_frames {
+                        frame.hide();
+                    }
+                    self.desktop_frames.clear();
                 }
-                self.desktop_frames.clear();
                 self.launcher_owner = None;
                 self.destroy_launcher_surface();
             }
@@ -8500,6 +8615,7 @@ impl Shell {
             return;
         };
         let output = frame.output().cloned();
+        let output_name = frame.output_name().map(str::to_string);
         let bounds = self.frame_bounds(index);
         self.settings.open = true;
         self.settings.drag = None;
@@ -8508,7 +8624,12 @@ impl Shell {
         let (x, size) = (standalone.x, standalone.size);
         self.settings.desktop_layout = Some(standalone.layout);
         self.settings_frame_index = Some(index);
-        if !self.ensure_settings_surface(output.as_ref(), x, size) {
+        if !self.ensure_settings_surface(
+            output.as_ref(),
+            output_name.as_deref(),
+            x,
+            size,
+        ) {
             // No surface is possible only without compositor/layer-shell
             // or shm: leave the state consistent and closed — never a
             // phantom panel.
@@ -8544,15 +8665,32 @@ impl Shell {
     /// Creates the desktop panel's layer surface and its shm pool on first
     /// use; re-asserts anchor/margins and re-negotiates the size on every
     /// open (close_menu's rule — an unmap makes the compositor forget).
+    /// The sheet is output-bound: a different frame's gear REBINDS it
+    /// (L8 S3 #9) — the parked proxy of the old output is dropped, never
+    /// reused across monitors.
     fn ensure_settings_surface(
         &mut self,
         output: Option<&wl_output::WlOutput>,
+        output_name: Option<&str>,
         x: f32,
         size: (f32, f32),
     ) -> bool {
         let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
             return false;
         };
+        if settings_layer_needs_rebind(self.settings_layer_output.as_deref(), output_name) {
+            // Park the old sheet before dropping the proxy: the server
+            // surface survives at 1x1, invisible and handler-less (the
+            // proxy's events die with the value), while the fresh sheet
+            // binds to the pressed frame's output.
+            if let Some(old) = self.settings_layer.take() {
+                old.set_size(1, 1);
+                old.wl_surface().attach(None, 0, 0);
+                old.commit();
+            }
+            self.settings_layer_output = None;
+            self.settings_configured = None;
+        }
         if self.settings_layer.is_none() {
             let surface = compositor.create_surface(&self.qh);
             let layer = layer_shell.create_layer_surface(
@@ -8563,6 +8701,7 @@ impl Shell {
                 output,
             );
             self.settings_layer = Some(layer);
+            self.settings_layer_output = output_name.map(str::to_string);
         }
         let wanted = (size.0.ceil().max(1.0) as u32, size.1.ceil().max(1.0) as u32);
         if let Some(layer) = self.settings_layer.as_ref() {
@@ -8632,17 +8771,13 @@ impl Shell {
         };
         let scale = self.scale;
         let wanted = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
-        if self
-            .settings_configured
-            .is_some_and(|configured| configured != wanted)
-        {
-            // The surface still has the old size: a configure for the new
-            // one is on its way and will draw.
+        // L8 S3 #4: a buffer may attach only after a configure that
+        // matches the request — on the first open AND on every remap, the
+        // configure handler is the draw license.
+        let Some((logical_w, logical_h)) = settings_draw_size(self.settings_configured, wanted)
+        else {
             return;
-        }
-        // The compositor's configure is authoritative for the surface size;
-        // the layout size is the fallback before the first configure.
-        let (logical_w, logical_h) = self.settings_configured.unwrap_or(wanted);
+        };
         let width = logical_w * scale;
         let height = logical_h * scale;
         let stride = (width * 4) as i32;
@@ -11898,6 +12033,192 @@ mod tests {
         );
         assert_eq!(config_source(None), ConfigSource::Embedded);
         assert_eq!(config_source(Some("")), ConfigSource::Embedded);
+    }
+
+    // -- Verifier L8 fixes (S2/S3) -----------------------------------------
+
+    #[test]
+    fn a_window_without_app_id_feeds_its_title_to_the_rail() {
+        // Verifier S2 #1: a focused leaf with no app_id (a Wayland client
+        // that never set one) was dropped whole, so the rail showed
+        // "Desktop" although the title was known. The title IS the app
+        // identity fallback: the column shows it, and the icon falls back
+        // to the desktop glyph.
+        let workspaces = vec![NiriWorkspace {
+            urgent: false,
+            id: 3,
+            idx: 1,
+            name: None,
+            output: "DP-2".into(),
+            focused: false,
+            active: true,
+            active_window_id: Some(8),
+        }];
+        let mut windows = std::collections::HashMap::new();
+        windows.insert(
+            8,
+            niri::Window {
+                id: 8,
+                title: Some("cfg — kitty".into()),
+                app_id: None,
+                pid: Some(9),
+                workspace_id: Some(3),
+                is_focused: true,
+                is_urgent: false,
+                layout: None,
+            },
+        );
+        assert_eq!(
+            focused_app_for_output(&workspaces, &windows, "DP-2"),
+            Some(("cfg — kitty".to_string(), Some("cfg — kitty".into()))),
+            "a title-only window must surface its title, not vanish"
+        );
+        // Both absent: "Desktop" stays the honest answer.
+        windows.insert(
+            8,
+            niri::Window {
+                id: 8,
+                title: None,
+                app_id: None,
+                pid: Some(9),
+                workspace_id: Some(3),
+                is_focused: true,
+                is_urgent: false,
+                layout: None,
+            },
+        );
+        assert_eq!(focused_app_for_output(&workspaces, &windows, "DP-2"), None);
+    }
+
+    #[test]
+    fn startup_loads_the_saved_home_config_without_the_env_var() {
+        // Verifier S3 #8: the panel's fallback target
+        // (~/.config/oh-shell/config.toml) was written but never LOADED,
+        // so a choice made in the panel silently vanished on restart.
+        // Without OH_SHELL_CONFIG the saved file loads when it exists;
+        // the embedded default otherwise.
+        let dir = std::env::temp_dir().join(format!(
+            "oh-startup-cfg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let saved = dir.join("config.toml");
+        std::fs::write(&saved, "[tokens]\nbg = \"#101010\"\n").expect("seed");
+
+        // The env var wins whenever it names anything.
+        assert_eq!(
+            startup_config_path(Some("/tmp/env.toml"), Some(&saved)),
+            Some("/tmp/env.toml".to_string())
+        );
+        // No env var: the saved file loads.
+        assert_eq!(
+            startup_config_path(None, Some(&saved)),
+            Some(saved.to_string_lossy().into_owned())
+        );
+        // An empty env var counts as unset.
+        assert_eq!(
+            startup_config_path(Some(""), Some(&saved)),
+            Some(saved.to_string_lossy().into_owned())
+        );
+        // No saved file: embedded default (None = load_bar_config's
+        // built-in path).
+        let missing = dir.join("absent/config.toml");
+        assert_eq!(startup_config_path(None, Some(&missing)), None);
+        // A saved file that is a DIRECTORY is not a config.
+        std::fs::create_dir_all(&missing).expect("dir");
+        assert_eq!(startup_config_path(None, Some(&missing)), None);
+
+        // The degrade contract: a BROKEN saved file must not exit or
+        // panic — load_bar_config logs and falls back to the embedded
+        // default.
+        let broken = dir.join("broken.toml");
+        std::fs::write(&broken, "[tokens\nbg = \"#000000\"").expect("seed broken");
+        let config = load_bar_config(Some(broken.to_str().expect("utf8")));
+        assert_eq!(
+            config.document.bar.height,
+            render::BarConfig::default().document.bar.height,
+            "broken file degrades to the embedded default"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_settings_sheet_draws_only_after_its_configure() {
+        // Verifier S3 #4: the sheet attached a buffer sized from the
+        // REQUEST before the compositor's configure arrived (also on
+        // remap) — a layer-shell protocol error risk. The draw size is
+        // Some only once the configure matches the request.
+        let wanted = (360u32, 588u32);
+        assert_eq!(settings_draw_size(None, wanted), None, "never before the first configure");
+        assert_eq!(
+            settings_draw_size(Some((360, 588)), wanted),
+            Some((360, 588)),
+            "the matching configure is the draw license"
+        );
+        assert_eq!(
+            settings_draw_size(Some((360, 620)), wanted),
+            None,
+            "a stale configure for another size keeps waiting"
+        );
+    }
+
+    #[test]
+    fn the_settings_sheet_rebinds_when_the_pressed_output_differs() {
+        // Verifier S3 #9: the closed sheet kept its output-bound layer, so
+        // opening from another monitor reused the wrong surface. The
+        // decision: bind on first use, keep the bound output, rebind on a
+        // different one.
+        assert!(settings_layer_needs_rebind(None, Some("DP-2")), "first bind");
+        assert!(!settings_layer_needs_rebind(Some("DP-2"), Some("DP-2")), "same output stays");
+        assert!(
+            settings_layer_needs_rebind(Some("DP-2"), Some("HDMI-A-1")),
+            "another monitor must rebind"
+        );
+        // An unnamed output (pre-enter) differs from a named bound one.
+        assert!(settings_layer_needs_rebind(Some("DP-2"), None));
+        assert!(!settings_layer_needs_rebind(None, None), "unnamed stays while unnamed");
+    }
+
+    #[test]
+    fn the_desktop_panel_host_rebases_after_a_frame_removal() {
+        // Verifier S3 #10: removing the frame that hosts the desktop panel
+        // must close it, and later frames shift the host index down — the
+        // same positional rule as the audio panel's host.
+        assert_eq!(settings_host_after_frame_removal(None, 0), None);
+        assert_eq!(
+            settings_host_after_frame_removal(Some(2), 0),
+            Some(1),
+            "a lower-index removal shifts the host down"
+        );
+        assert_eq!(
+            settings_host_after_frame_removal(Some(1), 1),
+            None,
+            "the host's own removal closes the panel"
+        );
+        assert_eq!(
+            settings_host_after_frame_removal(Some(0), 1),
+            Some(0),
+            "a removal after the host is irrelevant"
+        );
+    }
+
+    #[test]
+    fn the_classic_panel_host_reindexes_or_closes_on_bar_removal() {
+        // Verifier S3 #11: a lower-index monitor removal used to clamp the
+        // host index and drop the panel state WITHOUT re-asserting the
+        // surviving bar's geometry — an enlarged input surface left over
+        // apps. The host follows its bar (the audio panel's rule); the
+        // host's own removal closes the panel and its enlarged surface
+        // dies with that bar.
+        assert_eq!(settings_host_after_removal(None, 0), None);
+        assert_eq!(
+            settings_host_after_removal(Some(1), 0),
+            Some(0),
+            "the last bar keeps hosting across a lower-index removal"
+        );
+        assert_eq!(settings_host_after_removal(Some(1), 1), None, "own host removed");
+        assert_eq!(settings_host_after_removal(Some(0), 1), Some(0));
     }
 
     #[test]

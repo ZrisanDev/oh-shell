@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -568,13 +568,22 @@ fn workspace_keys() -> std::sync::MutexGuard<'static, HashMap<u64, SwayWsKey>> {
 }
 
 /// Records the id → focus key of every workspace that carries one.
-/// Numbered workspaces key on their number; only-named ones on the
-/// quoted name. `chips` are ignored — the raw reply is the authority.
+/// A number shared by more than one live workspace ("1:web" and
+/// "1:mail" both carry num = 1) is ambiguous — `workspace number N`
+/// would focus the first of them — so every sharer keys on its quoted
+/// full name; unique numbers keep the positional-free number form.
+/// `chips` are ignored — the raw reply is the authority.
 pub fn record_workspace_keys(raw: &[SwayWorkspace]) {
+    let mut shared: HashMap<i32, u32> = HashMap::new();
+    for ws in raw {
+        if ws.num >= 1 {
+            *shared.entry(ws.num).or_insert(0) += 1;
+        }
+    }
     let mut keys = workspace_keys();
     for ws in raw {
         let Some(id) = ws.id else { continue };
-        let key = if ws.num >= 1 {
+        let key = if ws.num >= 1 && shared.get(&ws.num).copied().unwrap_or(0) == 1 {
             SwayWsKey::Number(ws.num as u32)
         } else {
             match ws.name.clone() {
@@ -773,6 +782,20 @@ enum SessionEnd {
     Lost,
 }
 
+/// How long a session must SURVIVE before its success resets the
+/// reconnect budget (L8 S2 #3): a server that completes subscribe +
+/// snapshot and then drops immediately is indistinguishable from a
+/// broken one and must count against the bound.
+const SESSION_SURVIVAL_MIN: Duration = Duration::from_secs(5);
+
+/// Whether one ended session's outcome resets the reconnect budget:
+/// only a session that established AND survived the minimum does — a
+/// short-lived success is a handshake with a broken server, and the
+/// accept-snapshot-close cycle must end in bounded degradation.
+fn resets_reconnect_budget(established: bool, survived: Duration) -> bool {
+    established && survived >= SESSION_SURVIVAL_MIN
+}
+
 /// One stream session: a SUBSCRIBED socket for events, fresh
 /// never-subscribed query connections for every snapshot (verifier #2),
 /// until shutdown or loss. The bool reports whether the session got
@@ -847,13 +870,17 @@ pub fn run_stream(path: &str, out: &mut dyn FnMut(StreamOut)) {
     let mut state = SwayState::default();
     let mut failures = 0u32;
     loop {
+        let started = Instant::now();
         match stream_session(path, &mut state, out) {
             (SessionEnd::Shutdown, _) => {
                 out(StreamOut::Ended);
                 return;
             }
             (SessionEnd::Lost, established) => {
-                if established {
+                // L8 S2 #3: the budget resets only after a session that
+                // established AND survived — a subscribe+snapshot-then-
+                // drop server must never keep the loop alive forever.
+                if resets_reconnect_budget(established, started.elapsed()) {
                     failures = 0;
                 } else {
                     failures += 1;
@@ -939,6 +966,19 @@ pub fn sway_send(path: &str, command: &str) -> bool {
     }
 }
 
+/// The sway command one registry key focuses with: numbers stay
+/// positional-free (`workspace number N`), names go i3-quoted — an
+/// exact-name match is the only unambiguous target when several
+/// workspaces share a number (L8 S2 #2).
+pub fn sway_workspace_focus_command(key: &SwayWsKey) -> String {
+    match key {
+        SwayWsKey::Number(number) => {
+            format!("workspace --no-auto-back-and-forth number {number}")
+        }
+        SwayWsKey::Name(name) => format!("workspace --no-auto-back-and-forth {}", quote_i3(name)),
+    }
+}
+
 /// Click-to-focus by stable chip id: resolves the registry key and sends
 /// the positional-free sway command. An unknown id (the stream never
 /// populated the registry) fails with one log line, never a panic.
@@ -946,12 +986,7 @@ pub fn focus_workspace_by_id(path: &str, id: u64) -> bool {
     // Advisory: --no-auto-back-and-forth — clicking the ACTIVE workspace
     // must stay put, never bounce back to the previous workspace.
     let command = match workspace_key(id) {
-        Some(SwayWsKey::Number(number)) => {
-            format!("workspace --no-auto-back-and-forth number {number}")
-        }
-        Some(SwayWsKey::Name(name)) => {
-            format!("workspace --no-auto-back-and-forth {}", quote_i3(&name))
-        }
+        Some(key) => sway_workspace_focus_command(&key),
         None => {
             eprintln!("oh-shell: no sway workspace known for id {id}; click dropped");
             return false;
@@ -1762,6 +1797,110 @@ mod tests {
         assert_eq!(
             windows.iter().find(|w| w.id == 11).unwrap().workspace_id,
             Some(88)
+        );
+    }
+
+    #[test]
+    fn duplicate_numbers_focus_by_their_quoted_name() {
+        // Verifier S2 #2: sway lets outputs share a workspace NUMBER under
+        // different names ("1:web" and "1:mail" both carry num = 1), so
+        // both registry entries resolved to `workspace number 1` — one
+        // chip focused the other's workspace. A number shared by more
+        // than one live workspace is ambiguous: every sharer keys on its
+        // quoted full name instead (an exact match is unambiguous), while
+        // unique numbers keep the positional-free number command.
+        let raw: Vec<SwayWorkspace> = serde_json::from_str(
+            r#"[
+            {"id":990,"num":1,"name":"1:web","output":"DP-1","visible":true,"focused":true},
+            {"id":991,"num":1,"name":"1:mail","output":"HDMI-A-1","visible":true},
+            {"id":992,"num":2,"name":"2","output":"DP-1","visible":false}
+        ]"#,
+        )
+        .unwrap();
+        record_workspace_keys(&raw);
+        assert_eq!(
+            workspace_key(990),
+            Some(SwayWsKey::Name("1:web".into())),
+            "a shared number never targets number 1"
+        );
+        assert_eq!(workspace_key(991), Some(SwayWsKey::Name("1:mail".into())));
+        assert_eq!(
+            workspace_key(992),
+            Some(SwayWsKey::Number(2)),
+            "a unique number keeps the positional-free command"
+        );
+    }
+
+    #[test]
+    fn workspace_focus_commands_stay_positional_free_and_quoted() {
+        // The command the focus worker sends: numbers positional-free,
+        // names i3-quoted (workspace names are user data).
+        assert_eq!(
+            sway_workspace_focus_command(&SwayWsKey::Number(3)),
+            "workspace --no-auto-back-and-forth number 3"
+        );
+        assert_eq!(
+            sway_workspace_focus_command(&SwayWsKey::Name("1:mail".into())),
+            "workspace --no-auto-back-and-forth \"1:mail\""
+        );
+        assert_eq!(
+            sway_workspace_focus_command(&SwayWsKey::Name("we\"ird\\path".into())),
+            "workspace --no-auto-back-and-forth \"we\\\"ird\\\\path\"",
+            "quotes and backslashes escape inside the quoted name"
+        );
+    }
+
+    #[test]
+    fn subscribe_snapshot_then_drop_cycles_stay_bounded() {
+        // Verifier S2 #3 (L8): a server that completes subscribe +
+        // snapshot and THEN closes reset the failure budget every cycle —
+        // reconnecting forever. The budget resets only after a session
+        // SURVIVED a minimum time; an immediately-closed session counts
+        // against it, so the loop ends in bounded degradation exactly
+        // like the never-established case.
+        let path = fake_socket_path("establish-drop");
+        let ok = r#"{"success": true}"#;
+        // Six full cycles of subscribe + snapshot + immediate close. With
+        // the fix only RECONNECT_ATTEMPTS (3) of them can run before the
+        // loop gives up — 9 exchanges, never all 18.
+        let mut ops = Vec::new();
+        for _ in 0..6 {
+            ops.push(FakeOp::OnConn(0));
+            ops.push(FakeOp::Reply(SUBSCRIBE, ok));
+            ops.push(FakeOp::OnConn(1));
+            ops.push(FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS));
+            ops.push(FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS));
+            ops.push(FakeOp::OnConn(0));
+            ops.push(FakeOp::Close);
+            ops.push(FakeOp::OnConn(1));
+            ops.push(FakeOp::Close);
+        }
+        let server = spawn_fake(&path, ops);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            run_stream(&path, &mut |item| {
+                let _ = tx.send(item);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut ended = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(StreamOut::Ended) => {
+                    ended = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let received = server.join().unwrap();
+        assert!(ended, "run_stream never ended: the established-drop cycle retried forever");
+        assert!(
+            received.len() <= 9,
+            "the budget must not reset on an immediately-closed session: {} exchanges",
+            received.len()
         );
     }
 

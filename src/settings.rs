@@ -282,13 +282,23 @@ pub fn set_desktop_enabled(text: &str, value: bool) -> Result<String> {
             set_item(table, "enabled", toml_edit::value(value));
             Ok(document.to_string())
         }
-        // An inline table is still an existing table: flip the key in
-        // place instead of rejecting a valid config.
+        // An inline table is still an existing table: flip the key IN
+        // PLACE (L8 S3 #6) — InlineTable::insert would drop and re-append
+        // the key, reordering the table and losing its decor.
         Some(Item::Value(item)) => {
             let Some(inline) = item.as_inline_table_mut() else {
                 return Err(SettingsError::NotATable { path: "desktop".to_string() });
             };
-            inline.insert("enabled", toml_edit::Value::from(value));
+            match inline.get_mut("enabled") {
+                Some(existing) => {
+                    let decor = existing.decor().clone();
+                    *existing = toml_edit::Value::from(value);
+                    *existing.decor_mut() = decor;
+                }
+                None => {
+                    inline.insert("enabled", toml_edit::Value::from(value));
+                }
+            }
             Ok(document.to_string())
         }
         Some(_) => Err(SettingsError::NotATable { path: "desktop".to_string() }),
@@ -347,7 +357,9 @@ fn max_table_position(document: &DocumentMut) -> isize {
 /// Declares every rail module the preset's groups reference that the
 /// document lacks, typed after the preset's own `[module.<id>]` decls.
 /// Without this the injected rail groups would reference undeclared ids
-/// and validation would reject the whole candidate.
+/// and validation would reject the whole candidate. A valid INLINE
+/// `module = { ... }` map stays inline (L8 S3 #7): the new modules join
+/// it as nested inline tables instead of forcing section headers.
 fn declare_missing_rail_modules(document: &mut DocumentMut) -> Result<()> {
     // The groups live inside the [desktop] section; the module TYPES live
     // in the full preset, so the preset is consulted for both.
@@ -367,12 +379,12 @@ fn declare_missing_rail_modules(document: &mut DocumentMut) -> Result<()> {
         .filter_map(|value| value.as_str())
         .map(str::to_string)
         .collect();
-    let mut declared: Vec<String> = Vec::new();
+    let mut needed: Vec<(String, String)> = Vec::new();
     for id in referenced {
         if document.get("module").is_some_and(|modules| modules.get(&id).is_some()) {
             continue;
         }
-        if declared.contains(&id) {
+        if needed.iter().any(|(seen, _)| seen == &id) {
             continue;
         }
         let Some(kind) = groups
@@ -385,12 +397,37 @@ fn declare_missing_rail_modules(document: &mut DocumentMut) -> Result<()> {
             // rejects the candidate loudly instead of guessing a type.
             continue;
         };
-        let leaf = table_mut(document, &format!("module.{id}"))?;
-        leaf.decor_mut().set_prefix("\n");
-        set_item(leaf, "type", toml_edit::value(kind));
-        declared.push(id);
+        needed.push((id, kind.to_string()));
     }
-    Ok(())
+    if needed.is_empty() {
+        return Ok(());
+    }
+    match document.get_mut("module") {
+        Some(Item::Value(item)) => {
+            let Some(inline) = item.as_inline_table_mut() else {
+                return Err(SettingsError::NotATable { path: "module".to_string() });
+            };
+            for (id, kind) in needed {
+                if inline.contains_key(&id) {
+                    continue;
+                }
+                let mut entry = toml_edit::InlineTable::new();
+                entry.insert("type", toml_edit::Value::from(kind));
+                inline.insert(&id, toml_edit::Value::InlineTable(entry));
+            }
+            Ok(())
+        }
+        // A sectioned table (or an absent one that table_mut creates):
+        // standard [module.<id>] sections, implicit intermediates.
+        _ => {
+            for (id, kind) in needed {
+                let leaf = table_mut(document, &format!("module.{id}"))?;
+                leaf.decor_mut().set_prefix("\n");
+                set_item(leaf, "type", toml_edit::value(kind));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Sets one v1 numeric control, preserving all comments and formatting.
@@ -1748,6 +1785,53 @@ height = 40 # bar height
             set_desktop_enabled(BAR_CONFIG_NO_DESKTOP, false).expect("off"),
             BAR_CONFIG_NO_DESKTOP
         );
+    }
+
+    #[test]
+    fn an_inline_desktop_table_keeps_its_decor_and_order() {
+        // Verifier S3 #6: an inline `[desktop]` table rewritten through
+        // InlineTable::insert dropped the old key and re-appended it,
+        // reordering the table and losing its decor. Flip the value in
+        // place instead: the line keeps its shape and comment.
+        // Non-default inner decor (extra padding, no gap before the
+        // second key): an insert-replace would reformat it wholesale.
+        let src = "desktop = {  enabled = false,hot_edges = true } # framed\n[bar]\nheight = 40\n";
+        let out = set_desktop_enabled(src, true).expect("edit applies");
+        assert!(
+            out.contains("desktop = {  enabled = true,hot_edges = true } # framed"),
+            "only the flag flips, position and comment stay:\n{out}"
+        );
+        assert!(parse(&out).desktop.enabled);
+        let off = set_desktop_enabled(&out, false).expect("edit applies");
+        assert!(
+            off.contains("desktop = {  enabled = false,hot_edges = true } # framed"),
+            "the round trip is stable:\n{off}"
+        );
+    }
+
+    #[test]
+    fn an_inline_module_map_gains_the_missing_rail_modules() {
+        // Verifier S3 #7: a valid inline `module = { ... }` map was
+        // rejected whole (NotATable) when the writer needed to declare a
+        // missing rail module. Inline maps stay inline: the new module
+        // joins the map, the user's entries keep their bytes.
+        let src = "module = { tray = { type = \"tray\" } }\n[tokens]\nbg = \"#1a1b26\"\n";
+        let out = set_desktop_enabled(src, true).expect("edit applies");
+        let doc = parse(&out);
+        assert!(doc.desktop.enabled);
+        for id in ["workspaces", "focused_app", "clock"] {
+            assert!(doc.modules.contains_key(id), "missing module {id} declared:\n{out}");
+        }
+        assert!(doc.modules.contains_key("tray"), "the user's own entry stays");
+        crate::theme::evaluate_bar_config(&out).expect("the candidate evaluates");
+        assert!(out.contains("type = \"tray\""), "the user's inline tray entry survives");
+
+        // A genuine non-table stays an error.
+        let bad = "module = 3\n[bar]\nheight = 40\n";
+        assert!(matches!(
+            set_desktop_enabled(bad, true),
+            Err(SettingsError::NotATable { .. })
+        ));
     }
 
     #[test]

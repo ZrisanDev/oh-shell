@@ -562,22 +562,34 @@ fn build(
             first.prepend_logo(rail_w, index);
         }
     }
-    if let Some(last) = groups.iter().rposition(|group| group.height > 0.0) {
-        let cluster = &mut groups[last];
+    // The bottom cluster joins the last RENDERED group; with no group at
+    // all — a bare `[desktop] enabled = true`, or defaults with an empty
+    // groups list — it still renders on its own (L8 S3 #5): the settings
+    // gear is the only way back to the panel and must exist in EVERY
+    // desktop layout.
+    let cluster_group = match groups.iter().rposition(|group| group.height > 0.0) {
+        Some(last) => last,
+        None => {
+            groups.push(GroupPlan::empty());
+            groups.len() - 1
+        }
+    };
+    {
+        let cluster = &mut groups[cluster_group];
         if state.layout_on {
-            layout_chip(cluster, rail_w, last, "layout", &config.document.desktop.rail.layout_code);
+            layout_chip(cluster, rail_w, cluster_group, "layout", &config.document.desktop.rail.layout_code);
         }
         if state.dashboard_on {
-            chip(cluster, rail_w, last, "dashboard", RailTarget::Dashboard, Block::Dashboard);
+            chip(cluster, rail_w, cluster_group, "dashboard", RailTarget::Dashboard, Block::Dashboard);
         }
         if state.status_on {
-            status(cluster, rail_w, last, "status");
+            status(cluster, rail_w, cluster_group, "status");
         }
         if state.settings_on {
-            settings_gear(cluster, rail_w, last);
+            settings_gear(cluster, rail_w, cluster_group);
         }
         if config.document.desktop.rail.power {
-            power(cluster, rail_w, last, "power");
+            power(cluster, rail_w, cluster_group, "power");
         }
     }
 
@@ -604,9 +616,11 @@ fn rebuild(
 /// title, hide the note); after that each pass drops one tray chip —
 /// one always stays — and re-offers the optional slots in order
 /// layout, dashboard, status; the logo yields only when nothing else is
-/// left, and the power button never does. Every yield stops as soon as
-/// the content fits the screen's pads again with a module gap to spare
-/// between the rendered groups.
+/// left, and the power button and the settings gear never do (the gear
+/// is the only way back to the panel — losing it would one-way the
+/// style switch, L8 S3 #5). Every yield stops as soon as the content
+/// fits the screen's pads again with a module gap to spare between the
+/// rendered groups.
 fn compact(
     config: &BarConfig,
     model: &BarModel,
@@ -684,16 +698,6 @@ fn compact(
         }
         if state.dashboard_on {
             state.dashboard_on = false;
-            rebuild(config, model, rail_w, state, groups, content);
-            yielded = true;
-            if fits(groups, *content) {
-                return;
-            }
-        }
-        // F17 T2: the gear yields before the status pill — mute state
-        // beats the settings entry; power stays anchored below.
-        if state.settings_on {
-            state.settings_on = false;
             rebuild(config, model, rail_w, state, groups, content);
             yielded = true;
             if fits(groups, *content) {
@@ -1078,7 +1082,9 @@ fn power(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str) {
 
 /// The settings gear (F17 T2): the same 40x40 pill as the power button,
 /// right above it. One hit opens the settings panel from the desktop —
-/// the discoverable entry that keeps the style switch two-way.
+/// the discoverable entry that keeps the style switch two-way. Like the
+/// power button it anchors the bottom: the compact ladder never yields
+/// it (L8 S3 #5).
 fn settings_gear(plan: &mut GroupPlan, rail_w: f32, group: usize) {
     let rect = (cx_in(rail_w, PILL_W), 0.0, PILL_W, PILL_W);
     let item = RailItem { rect, group, module: "settings".to_string(), target: RailTarget::Settings };
@@ -2178,12 +2184,23 @@ mod tests {
             .expect("the status pill renders");
         assert_eq!(status, (10.0, dashboard.1 + 24.0 + 12.0, 40.0, 66.0));
 
-        // An empty rail renders nothing and hits nothing.
+        // An empty groups list renders no GROUP content and hits nothing
+        // in the middle — but the bottom cluster still renders (L8 S3
+        // #5): the settings gear is the way back in every desktop layout.
         let mut doc = profile::document().expect("preset parses");
         doc.desktop.rail.groups.clear();
         let config = crate::render::BarConfig::new(doc).expect("resolves");
         let layout = layout_rail(&config, &quiet_model(), 1080.0);
-        assert!(layout.items.is_empty());
+        for group_module in ["workspaces", "clock", "tray", "focused_app", "media"] {
+            assert!(
+                layout.items.iter().all(|item| item.module != group_module),
+                "{group_module} must stay off an empty groups list"
+            );
+        }
+        assert!(
+            layout.items.iter().any(|item| item.module == "settings"),
+            "the gear anchors even a bare rail"
+        );
         assert_eq!(layout.hit_at(30.0, 540.0), None);
 
         // An unknown module id inside a group is skipped, not fatal (the
@@ -2277,22 +2294,25 @@ mod tests {
         assert!(app_title.is_none(), "the window title yields first");
         assert_eq!(item(&layout, "power", 0).target, RailTarget::Session, "power anchors");
 
-        // A lighter squeeze: the F17 gear is one more optional slot, so
-        // the title, one tray chip and the gear absorb it — the status
-        // pill and the anchored power button stay.
+        // A lighter squeeze: the gear STAYS (L8 S3 #5 — the only way back
+        // to settings never yields), so the title, one tray chip and the
+        // status pill absorb it; the anchored power button stays.
         let layout = layout_rail(&config, &worst, 820.0);
         let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
         assert!(bottom <= 820.0 - PAD, "content stays inside, bottom {bottom}");
         assert_eq!(
             layout.items.iter().filter(|i| i.module == "tray").count(),
             5,
-            "one tray chip sheds with the gear"
+            "one tray chip sheds, as before"
         );
         assert!(
-            layout.items.iter().all(|i| i.module != "settings"),
-            "the gear yields in a light squeeze"
+            layout.items.iter().any(|i| i.module == "settings"),
+            "the gear survives every squeeze"
         );
-        assert_eq!(rect_of(&layout, "status", 1).3, 33.0, "the pill stays");
+        assert!(
+            layout.items.iter().all(|i| i.module != "status"),
+            "the pill is the slot that yields before the gear"
+        );
         assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
 
         // The F15 composition (media column, bell, loose chips) keeps
@@ -2894,11 +2914,44 @@ mod tests {
     }
 
     #[test]
-    fn the_gear_yields_before_the_status_pill_in_the_compact_ladder() {
-        // Isolated ladder order: a minimal rail whose ONLY optional slots
-        // are the gear and the status pill, squeezed exactly one slot
-        // past fitting. The ladder's yield order decides which goes —
-        // the gear yields, the pill (mute state) stays, power anchors.
+    fn a_bare_desktop_rail_still_carries_the_gear() {
+        // Verifier S3 #5 (L8): `[desktop] enabled = true` with NO rail
+        // groups planned an empty rail — the bottom cluster (gear
+        // included) only joined "the last rendered group", and there was
+        // none. The way back to settings must exist in EVERY desktop
+        // layout: the cluster renders even with zero groups.
+        let mut doc = profile::document().expect("the Ink preset parses");
+        doc.desktop.rail.groups.clear();
+        doc.desktop.rail.logo.clear();
+        doc.desktop.rail.dashboard = false;
+        doc.desktop.rail.layout_code.clear();
+        doc.desktop.rail.status = false;
+        doc.desktop.rail.power = false;
+        doc.desktop.rail.min_workspaces = 0;
+        // settings keeps its default (on): the gear is the one way back.
+        let config = crate::render::BarConfig::new(doc).expect("resolves");
+        let layout = layout_rail(&config, &quiet_model(), 1080.0);
+        assert_eq!(
+            layout.items.iter().filter(|item| item.module == "settings").count(),
+            1,
+            "exactly the settings gear renders on a bare rail"
+        );
+        assert_eq!(item(&layout, "settings", 0).target, RailTarget::Settings);
+        let (x, y, _w, _h) = item(&layout, "settings", 0).rect;
+        assert_eq!(
+            layout.hit_at(x + 1.0, y + 1.0).map(|hit| hit.target.clone()),
+            Some(RailTarget::Settings),
+            "the gear is hittable on the bare rail"
+        );
+    }
+
+    #[test]
+    fn the_gear_survives_the_compact_ladder_while_the_pill_yields() {
+        // Verifier S3 #5 (L8): the compact ladder treated the gear as an
+        // optional slot, so a tight screen removed the ONLY way back to
+        // settings — the style switch would have become one-way. The
+        // gear joins the power button as an anchor: squeezed past
+        // fitting, the status pill yields, the gear stays.
         let mut doc = profile::document().expect("the Ink preset parses");
         doc.desktop.rail.groups = vec![crate::desktop::RailGroup {
             name: "workspaces".into(),
@@ -2917,15 +2970,17 @@ mod tests {
         // Full-fit content height (everything renders, nothing yields).
         let tall = layout_rail(&config, &model, 4000.0);
         let bottom = tall.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
-        // The gear (pill + its module gap) sheds 52px. Budget = height -
-        // 2*PAD, so a height of `bottom - 24` leaves room for the rail
-        // WITHOUT the gear but not WITH it (14px of float slack).
+        // One slot over the no-status fit: the ladder sheds the pill
+        // (the optional slot) and MUST keep the gear.
         let layout = layout_rail(&config, &model, bottom - 24.0);
         assert!(
-            layout.items.iter().all(|item| item.module != "settings"),
-            "the gear yields"
+            layout.items.iter().any(|item| item.module == "settings"),
+            "the gear anchors: it may never yield"
         );
-        assert!(layout.items.iter().any(|item| item.module == "status"), "status stays");
+        assert!(
+            layout.items.iter().all(|item| item.module != "status"),
+            "the status pill is the slot that yields"
+        );
         assert_eq!(item(&layout, "power", 0).target, RailTarget::Session, "power anchors");
     }
 }

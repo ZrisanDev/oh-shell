@@ -49,7 +49,12 @@ and the App launcher section below).
 ## Configuration
 
 oh-shell reads a TOML document: the embedded Tokyo Night default, or
-`OH_SHELL_CONFIG` (typically `~/.config/oh-shell/config.toml`). The file
+`OH_SHELL_CONFIG` (typically `~/.config/oh-shell/config.toml`). Without
+the env var, that same home config loads at startup when the file
+exists — it is the settings panel's own fallback target, so a choice
+made there survives a restart — and the embedded default applies when
+it does not. A broken file never exits the shell: it logs the error and
+degrades to the embedded default. The file
 **live-reloads**: save it and the bar redraws instantly — a broken file
 keeps the running bar and logs the parse error, no restart ever.
 Don't want to hand-edit? Click the clock to open the popout, then the
