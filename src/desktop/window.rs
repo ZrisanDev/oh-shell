@@ -69,6 +69,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState};
 use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
 use crate::desktop::launcher::{
@@ -870,6 +871,54 @@ fn osd_slot_in(layout: &ControlsLayout, x: f32, y: f32) -> Option<(SliderKind, f
     Some((slider.kind, layout.slider_value_at(slider.kind, x, y)?))
 }
 
+/// Whether an output-space `point` lies in the popout's shown box: the
+/// box occupies `rail..depth` horizontally (it hangs OFF the rail, it is
+/// never over it) and `from..to` vertically. Pure so tests pin it: a
+/// pointer on the rail column must decide the rail item, never the box
+/// (the reference `Bar.checkPopout` re-decides at every rail position).
+pub fn popout_box_contains(span: frame::Span, rail: f32, point: (f32, f32)) -> bool {
+    span != frame::Span::CLOSED
+        && point.0 >= rail
+        && point.0 <= span.depth
+        && point.1 >= span.from
+        && point.1 <= span.to
+}
+
+/// What one fetched DBusMenu layout meant for the open tray popout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayMenuAdoption {
+    /// Stored: the popout can render it.
+    Adopted,
+    /// The layout has no visible row: never show an empty box.
+    Empty,
+    /// The popout switched away (or a different menu answered): drop it.
+    Stale,
+}
+
+/// Whether a stored menu identity still matches the item's current one
+/// (`None` = nothing stored yet, so anything may fill it).
+fn tray_source_matches(stored: Option<(&str, &str)>, source: (&str, &str)) -> bool {
+    stored.is_none_or(|stored| stored == source)
+}
+
+/// The S10 rule for one arriving layout: only the open popout's own menu
+/// identity may fill it, and a layout with no visible row is never shown
+/// (no menu, no popout). Pure so tests pin it.
+fn tray_menu_adoption(
+    is_current: bool,
+    stored: Option<(&str, &str)>,
+    source: (&str, &str),
+    empty: bool,
+) -> TrayMenuAdoption {
+    if !is_current || !tray_source_matches(stored, source) {
+        TrayMenuAdoption::Stale
+    } else if empty {
+        TrayMenuAdoption::Empty
+    } else {
+        TrayMenuAdoption::Adopted
+    }
+}
+
 /// F16 T3: one popout page press's slot. `Row` carries the drawn row's
 /// own slot (device radio, menu leaf, Back); `Volume` is a slider press
 /// with the groove fraction resolved from the published groove.
@@ -1216,8 +1265,9 @@ fn paint_popout_page(
     origin: (f32, f32),
     shown: (f32, f32),
     scale: f32,
+    opacity: f32,
 ) -> Option<PopoutLayout> {
-    if shown.0 <= 0.0 || shown.1 <= 0.0 {
+    if shown.0 <= 0.0 || shown.1 <= 0.0 || opacity <= 0.0 {
         return None;
     }
     let (page_w, page_h) = render_popout::page_size(content);
@@ -1245,7 +1295,10 @@ fn paint_popout_page(
         (origin.0 * scale).round() as i32,
         (origin.1 * scale).round() as i32,
         page.as_ref(),
-        &tiny_skia::PixmapPaint::default(),
+        &tiny_skia::PixmapPaint {
+            opacity: opacity.clamp(0.0, 1.0),
+            ..Default::default()
+        },
         tiny_skia::Transform::identity(),
         Some(&mask),
     );
@@ -1634,9 +1687,21 @@ pub struct DesktopFrame {
     /// The tray item key the stored tree belongs to (a switched popout
     /// never renders the previous item's menu).
     tray_menu_key: Option<String>,
+    /// The `(service, menu path)` the stored tree came from: a tray item
+    /// that re-registers its menu under the same key must refetch, and a
+    /// late answer from the old menu is rejected (never stale rows).
+    tray_menu_source: Option<(String, String)>,
     /// The menu view path: the ids of the opened submenu levels (the
     /// reference TrayMenu's StackView, as a plain id stack).
     tray_menu_path: Vec<u32>,
+    /// F16 S9: the page currently painted and the one it replaced while
+    /// the content cross-fade runs (the reference Loaders' opacity
+    /// transitions). Both are content snapshots, not live state.
+    popout_shown: Option<render_popout::Content>,
+    popout_outgoing: Option<render_popout::Content>,
+    /// The popout identity the snapshots belong to: a real switch starts
+    /// the cross-fade, a data update of the same page never does.
+    popout_page: Option<crate::desktop::popout::Popout>,
     /// F16 T3: the popout half of the pointer-routing memory — the hit
     /// the last left-strip motion routed (the drawer router's own rule,
     /// mirrored).
@@ -1727,7 +1792,11 @@ impl DesktopFrame {
                     popout_layout: None,
                     tray_menu: None,
                     tray_menu_key: None,
+                    tray_menu_source: None,
                     tray_menu_path: Vec::new(),
+                    popout_shown: None,
+                    popout_outgoing: None,
+                    popout_page: None,
                     popout_hit: None,
                     launcher_catalog: Catalog { entries: Vec::new() },
                     launcher_input: LauncherInput::fresh(),
@@ -1771,7 +1840,11 @@ impl DesktopFrame {
             popout_layout: None,
             tray_menu: None,
             tray_menu_key: None,
+            tray_menu_source: None,
             tray_menu_path: Vec::new(),
+            popout_shown: None,
+            popout_outgoing: None,
+            popout_page: None,
             popout_hit: None,
             launcher_catalog: Catalog { entries: Vec::new() },
             launcher_input: LauncherInput::fresh(),
@@ -2107,10 +2180,15 @@ impl DesktopFrame {
         }
     }
 
-    /// F16 T3: whether the stored tray menu belongs to `key` (the
-    /// wiring checks before re-requesting a fetch).
-    pub fn has_tray_menu(&self, key: &str) -> bool {
+    /// F16 T3/S10: whether the stored tray menu belongs to `key`'s
+    /// current menu identity (the wiring checks before re-requesting a
+    /// fetch; a re-registered item under the same key refetches).
+    pub fn has_tray_menu(&self, key: &str, service: &str, path: &str) -> bool {
         self.tray_menu_key.as_deref() == Some(key)
+            && tray_source_matches(
+                self.tray_menu_source.as_ref().map(|(service, path)| (service.as_str(), path.as_str())),
+                (service, path),
+            )
     }
 
     /// F16 T3: the stored tray menu tree, cloned for the press decision
@@ -2119,21 +2197,38 @@ impl DesktopFrame {
         self.tray_menu.clone()
     }
 
-    /// F16 T3: stores the fetched menu tree for `key` (the wiring calls
-    /// this when the worker's layout event lands for an open tray-menu
-    /// popout) and marks the frame dirty. Returns whether the tree was
-    /// adopted — a popout that switched away first rejects it.
-    pub fn set_tray_menu(&mut self, key: &str, tree: crate::menu::MenuTree) -> bool {
+    /// F16 T3/S10: stores the fetched menu tree for `key`'s
+    /// `(service, path)` menu (the wiring calls this when the worker's
+    /// layout event lands for an open tray-menu popout) and marks the
+    /// frame dirty. Empty layouts are refused (never an empty box) and a
+    /// late answer from another menu identity is stale.
+    pub fn set_tray_menu(
+        &mut self,
+        key: &str,
+        source: (&str, &str),
+        tree: crate::menu::MenuTree,
+    ) -> TrayMenuAdoption {
         let matches_current =
             matches!(&self.drawers.popout().current(), Some(crate::desktop::popout::Popout::TrayMenu { key: current }) if current == key);
-        if !matches_current {
-            return false;
+        let stored = self
+            .tray_menu_source
+            .as_ref()
+            .map(|(service, path)| (service.as_str(), path.as_str()));
+        let outcome = tray_menu_adoption(
+            matches_current,
+            stored,
+            source,
+            render_popout::menu_rows(&tree, &[]).is_empty(),
+        );
+        if outcome != TrayMenuAdoption::Adopted {
+            return outcome;
         }
         self.tray_menu = Some(tree);
         self.tray_menu_key = Some(key.to_string());
+        self.tray_menu_source = Some((source.0.to_string(), source.1.to_string()));
         self.tray_menu_path = Vec::new();
         self.mark_dirty();
-        true
+        TrayMenuAdoption::Adopted
     }
 
     /// F16 T3: pushes a submenu level (a parent row's press) and marks
@@ -2166,6 +2261,7 @@ impl DesktopFrame {
     /// switched away). Marks the frame dirty when a menu was stored.
     pub fn clear_tray_menu(&mut self) {
         if self.tray_menu.take().is_some() || self.tray_menu_key.take().is_some() {
+            self.tray_menu_source = None;
             self.tray_menu_path = Vec::new();
             self.mark_dirty();
         }
@@ -2181,10 +2277,7 @@ impl DesktopFrame {
             return false;
         };
         let span = spans.popout;
-        span != frame::Span::CLOSED
-            && point.0 <= span.depth
-            && point.1 >= span.from
-            && point.1 <= span.to
+        popout_box_contains(span, desktop.rail.width as f32, point)
     }
 
     /// F16 T3: forgets the popout's routing memory (a modal drawer's
@@ -3186,7 +3279,13 @@ impl DesktopFrame {
     /// value untouched. Every page's published hits follow the same rule
     /// through [`page_hits_after`], fed by that page's own strip's draw
     /// truth. Returns whether anything was drawn.
-    pub fn draw(&mut self, engine: &mut TextEngine, model: &BarModel, config: &BarConfig) -> bool {
+    pub fn draw(
+        &mut self,
+        engine: &mut TextEngine,
+        model: &BarModel,
+        config: &BarConfig,
+        now: Duration,
+    ) -> bool {
         let paper = config.theme.bg;
         // Sizes ride the content (F15 T5 S3): since T7 the REAL panels
         // measure — the controls page's level rows and the notification
@@ -3210,15 +3309,33 @@ impl DesktopFrame {
         let launcher_snapshot = self.launcher_snapshot(desktop.frame.border);
         (sizes.launcher_width, sizes.launcher_height) = launcher_snapshot.measured();
         // F16 T3: the popout measures its live page the same way — the
-        // audio page's device rows, the menu's row count. Content that
-        // cannot render yet (a tray menu before its tree arrives) keeps
-        // the previous box, the launcher's keep-last rule.
-        if let Some(content) = self.popout_content(model) {
-            sizes.popout = render_popout::page_size(&content);
+        // audio page's device rows, the menu's row count. F16 S9: the box
+        // morphs to it (never a jump between pages); a page that cannot
+        // render yet (a tray menu before its tree arrives) is suppressed
+        // by its readiness bit instead of showing an empty rectangle.
+        let popout_content = self.popout_content(model);
+        if let Some(content) = &popout_content {
+            let (_, page_height) = render_popout::page_size(content);
+            self.drawers.set_popout_extent(page_height, now);
+            sizes.popout.1 = self.drawers.popout().height_or(page_height);
         }
         if sizes != self.drawer_sizes {
             self.drawer_sizes = sizes;
         }
+        // F16 S9: the content cross-fade snapshots. A switch (a new popout
+        // identity) keeps the outgoing page until the fade settles; a data
+        // update of the same page repaints in place.
+        let fade = self.drawers.popout().fade();
+        let page = self.drawers.popout().current().cloned();
+        if self.popout_page != page {
+            self.popout_page = page;
+            self.popout_outgoing = self.popout_shown.take();
+        }
+        self.popout_shown = popout_content.clone();
+        if fade >= 1.0 {
+            self.popout_outgoing = None;
+        }
+        let popout_outgoing = self.popout_outgoing.clone();
         // F15 T6/T7: the pages paint only while their drawer spans show;
         // read once per draw from the same spans the geometry carries.
         // `None` — an off desktop, or every drawer closed — paints
@@ -3231,9 +3348,6 @@ impl DesktopFrame {
         );
         let dash_hole = spans.as_ref().and_then(dashboard::dashboard_hole);
         let dash_scale = self.scale as f32;
-        // F16 T3: the popout's page content, decided once before the
-        // strip loop (the strip's mutable borrow lives through it).
-        let popout_content = self.popout_content(model);
         let mut drew = false;
         for index in 0..EDGES.len() {
             let edge = EDGES[index];
@@ -3348,6 +3462,20 @@ impl DesktopFrame {
                         let content = popout_content.as_ref()?;
                         let (origin, shown) =
                             controls_page_placement(spans.popout, self.logical.rail);
+                        // The outgoing page fades out under the arriving one
+                        // (the reference Loaders' cross-fade).
+                        if let Some(outgoing) = &popout_outgoing {
+                            let _ = paint_popout_page(
+                                &mut pixmap,
+                                engine,
+                                outgoing,
+                                config,
+                                origin,
+                                shown,
+                                dash_scale,
+                                1.0 - fade,
+                            );
+                        }
                         paint_popout_page(
                             &mut pixmap,
                             engine,
@@ -3356,6 +3484,7 @@ impl DesktopFrame {
                             origin,
                             shown,
                             dash_scale,
+                            fade,
                         )
                     });
                 }
@@ -6138,6 +6267,7 @@ mod policy_tests {
             origin,
             shown,
             1.0,
+            1.0,
         )
         .expect("the shown popout paints and publishes");
         // The published rows are page rows translated by the origin —
@@ -6204,5 +6334,46 @@ mod policy_tests {
         drawers.popout_hover(false, Duration::from_secs(10));
         assert_eq!(drawers.next_wakeup(), Some(Duration::from_secs(10) + Duration::from_millis(220)));
     }
+
+    #[test]
+    fn a_registered_menu_identity_rejects_late_and_empty_answers() {
+        use TrayMenuAdoption::{Adopted, Empty, Stale};
+        let source = (":1.42", "/MenuBar");
+        assert_eq!(tray_menu_adoption(true, None, source, false), Adopted);
+        assert_eq!(tray_menu_adoption(true, Some(source), source, false), Adopted);
+        // A late answer from the menu the item used to own is dropped.
+        assert_eq!(
+            tray_menu_adoption(true, Some((":1.42", "/OldMenu")), source, false),
+            Stale
+        );
+        // The popout switched away first.
+        assert_eq!(tray_menu_adoption(false, None, source, false), Stale);
+        // No visible row: never an empty box.
+        assert_eq!(tray_menu_adoption(true, None, source, true), Empty);
+        assert!(tray_source_matches(None, source));
+        assert!(!tray_source_matches(Some(source), (":1.43", "/MenuBar")));
+    }
+
+    #[test]
+    fn the_popout_box_never_extends_its_hover_over_the_rail() {
+        // S13: the box hangs off the rail (rail..depth). A pointer on the
+        // rail column decides the rail item at every height, even inside
+        // the box's vertical range — the reference re-runs checkPopout.
+        let span = frame::Span { from: 400.0, to: 700.0, depth: 340.0, radius: 25.0 };
+        for y in [400.0, 540.0, 700.0] {
+            assert!(
+                !popout_box_contains(span, 60.0, (30.0, y)),
+                "rail point y={y} is not the box"
+            );
+        }
+        assert!(!popout_box_contains(span, 60.0, (59.9, 540.0)));
+        assert!(popout_box_contains(span, 60.0, (60.0, 540.0)));
+        assert!(popout_box_contains(span, 60.0, (200.0, 540.0)));
+        assert!(!popout_box_contains(span, 60.0, (341.0, 540.0)), "past the depth");
+        assert!(!popout_box_contains(span, 60.0, (200.0, 399.0)));
+        // A closed box contains nothing.
+        assert!(!popout_box_contains(frame::Span::CLOSED, 60.0, (60.0, 540.0)));
+    }
+
 
 }

@@ -2296,6 +2296,17 @@ fn rail_drawer_target(target: &render::rail::RailTarget) -> Option<desktop::draw
     }
 }
 
+/// F16 S10: the menu identity `(service, object path)` of the tray item
+/// `key`, or `None` when the item vanished or carries no menu. A popout
+/// is bound to this identity: membership changes re-decide it.
+fn tray_menu_identity(items: &[tray::TrayItem], key: &str) -> Option<(String, String)> {
+    items.iter().find(|item| item.key == key).and_then(|item| {
+        item.menu
+            .clone()
+            .map(|path| (item.service.clone(), path))
+    })
+}
+
 /// F16 T3 (S1): the popout one rail item's HOVER opens — the reference
 /// `checkPopout`'s rules: speaker/mic open the audio popout, the active
 /// window opens its popout (a "Desktop" rail opens nothing), a tray item
@@ -3582,9 +3593,11 @@ struct Shell {
     osd_drag: Option<OsdDrag>,
     /// F16 T3: the popout's live volume drag in flight, if any.
     popout_drag: Option<PopoutDrag>,
-    /// F16 T3: the frame index + tray key the menu worker is fetching
-    /// for (the popout's menu, not the floating popup).
-    popout_menu_target: Option<(usize, String)>,
+    /// F16 T3/S10: the frame index, tray key and `(service, menu path)`
+    /// the menu worker is fetching for (the popout's menu, not the
+    /// floating popup). The identity pins late answers to the menu that
+    /// asked.
+    popout_menu_target: Option<(usize, String, String, String)>,
     /// F16 S7: the last desktop pointer position, per surface — the
     /// wheel has no coordinates of its own, so it aims with this.
     desktop_pointer: Option<(wl_surface::WlSurface, (f64, f64))>,
@@ -3906,10 +3919,67 @@ impl Shell {
             }
             tray::TrayEvent::Removed(key) => self.tray_items.retain(|item| item.key != key),
         }
+        let changed = self.sync_tray_popouts();
         self.dirty_all();
-        if !self.any_frame_pending() {
+        if changed {
+            self.apply_desktop_drawers();
+        } else if !self.any_frame_pending() {
             self.draw();
         }
+    }
+
+    /// F16 S10: the open tray-menu popout follows tray membership. An item
+    /// that vanished (or lost its menu) closes the popout and clears the
+    /// cached layout; an item that re-registered its menu under the same
+    /// key clears it and refetches. Returns whether anything changed (the
+    /// caller re-plans and redraws).
+    fn sync_tray_popouts(&mut self) -> bool {
+        let now = self.desktop_now();
+        let items = self.tray_items.clone();
+        let mut requests: Vec<(usize, String, String, String)> = Vec::new();
+        let mut changed = false;
+        for index in 0..self.desktop_frames.len() {
+            if !self.desktop_frames[index].drawers().popout().wants_content() {
+                continue; // a closed popout keeps its identity but no watch
+            }
+            let current = self.desktop_frames[index].drawers().popout().current().cloned();
+            let Some(desktop::popout::Popout::TrayMenu { key }) = current else {
+                continue;
+            };
+            let identity = tray_menu_identity(&items, &key);
+            match identity {
+                Some((service, path)) => {
+                    let fetching = self.popout_menu_target.as_ref().is_some_and(
+                        |(target_index, target_key, target_service, target_path)| {
+                            *target_index == index
+                                && target_key == &key
+                                && target_service == &service
+                                && target_path == &path
+                        },
+                    );
+                    if fetching
+                        || self.desktop_frames[index].has_tray_menu(&key, &service, &path)
+                    {
+                        continue;
+                    }
+                    self.desktop_frames[index].clear_tray_menu();
+                    self.desktop_frames[index].drawers_mut().set_popout_ready(false, now);
+                    requests.push((index, key, service, path));
+                    changed = true;
+                }
+                None => {
+                    self.desktop_frames[index].clear_tray_menu();
+                    self.desktop_frames[index].drawers_mut().dismiss_popout();
+                    self.desktop_frames[index].reset_popout_routing();
+                    changed = true;
+                }
+            }
+        }
+        for (index, key, service, path) in requests {
+            self.popout_menu_target = Some((index, key, service.clone(), path.clone()));
+            self.menu_worker.open(service, path);
+        }
+        changed
     }
 
     /// F9 S4: reconfigures the host bar to the center's height.
@@ -4709,7 +4779,8 @@ impl Shell {
             }
             let name = self.desktop_frames[idx].output_name().map(str::to_string);
             let model = self.model_for_output(name.as_deref());
-            self.desktop_frames[idx].draw(&mut self.engine, &model, &self.bar_config);
+            let now = self.desktop_now();
+            self.desktop_frames[idx].draw(&mut self.engine, &model, &self.bar_config, now);
         }
     }
 
@@ -6338,10 +6409,16 @@ impl Shell {
             let wanted = self.desktop_frames.get(index).is_some_and(|frame| {
                 frame.drawers().popout().current()
                     == Some(&desktop::popout::Popout::TrayMenu { key: key.clone() })
-                    && !frame.has_tray_menu(&key)
+                    && !frame.has_tray_menu(&key, &service, &path)
             });
             if wanted {
-                self.popout_menu_target = Some((index, key));
+                // No empty box while the layout loads: the box stays
+                // suppressed until the answer is adopted.
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.drawers_mut().set_popout_ready(false, now);
+                }
+                self.popout_menu_target =
+                    Some((index, key, service.clone(), path.clone()));
                 self.menu_worker.open(service, path);
             }
         }
@@ -6356,20 +6433,24 @@ impl Shell {
     /// whether state was cleaned (the caller's draw covers the repaint).
     fn sync_popout_menu_state(&mut self) -> bool {
         let live = self.desktop_frames.iter().enumerate().find_map(|(index, frame)| {
-            frame.drawers().popout().current().and_then(|popout| match popout {
+            let state = frame.drawers().popout();
+            if !state.wants_content() {
+                return None;
+            }
+            state.current().and_then(|popout| match popout {
                 desktop::popout::Popout::TrayMenu { key } => Some((index, key.clone())),
                 _ => None,
             })
         });
         match (self.popout_menu_target.take(), live) {
-            (Some((old_index, old_key)), Some((index, key)))
+            (Some((old_index, old_key, service, path)), Some((index, key)))
                 if old_index == index && old_key == key =>
             {
                 // Still live: keep the target.
-                self.popout_menu_target = Some((old_index, old_key));
+                self.popout_menu_target = Some((old_index, old_key, service, path));
                 false
             }
-            (Some((old_index, _)), _) => {
+            (Some((old_index, ..)), _) => {
                 self.menu_worker.close();
                 if let Some(frame) = self.desktop_frames.get_mut(old_index) {
                     frame.clear_tray_menu();
@@ -7396,21 +7477,32 @@ impl Shell {
 
     /// Applies one DBusMenu event (push-driven from the menu worker).
     fn handle_menu_event(&mut self, event: menu::MenuEvent) {
-        // F16 T3: a tray-menu popout's fetch lands in its frame's page,
+        // F16 T3/S10: a tray-menu popout's fetch lands in its frame's page,
         // never in the floating popup. The target routes only while its
-        // popout is still the one that asked (a switched-away fetch is
-        // dropped by set_tray_menu's key check).
-        if let (Some((index, key)), menu::MenuEvent::Updated(tree)) =
+        // popout is still the one that asked and the answer comes from the
+        // menu identity that asked (a switched-away or re-registered
+        // fetch is dropped).
+        if let (Some((index, key, service, path)), menu::MenuEvent::Updated(tree)) =
             (self.popout_menu_target.clone(), &event)
         {
-            let adopted = self
-                .desktop_frames
-                .get_mut(index)
-                .is_some_and(|frame| frame.set_tray_menu(&key, tree.clone()));
-            if adopted {
-                self.draw_desktop();
+            let now = self.desktop_now();
+            let Some(frame) = self.desktop_frames.get_mut(index) else {
                 return;
+            };
+            let outcome = frame.set_tray_menu(&key, (&service, &path), tree.clone());
+            if outcome == crate::desktop::window::TrayMenuAdoption::Adopted {
+                frame.drawers_mut().set_popout_ready(true, now);
+            } else if outcome == crate::desktop::window::TrayMenuAdoption::Empty {
+                // No menu, no popout: never an empty box. The watch stays
+                // alive for a late answer (many menus fill on LayoutUpdated
+                // after AboutToShow); leaving the item closes it.
+                frame.reset_popout_routing();
             }
+            if outcome == crate::desktop::window::TrayMenuAdoption::Adopted {
+                // Re-plan and arm the pace: the box opens from zero now.
+                self.apply_desktop_drawers();
+            }
+            return;
         }
         if !self.menu_requested {
             return; // a closed menu's watch may still emit
@@ -9048,6 +9140,45 @@ mod tests {
                 "{target:?} is a click-only target"
             );
         }
+    }
+
+    #[test]
+    fn a_tray_popout_identity_follows_membership_and_menu() {
+        // S10: the popout is bound to the item's stable key + menu
+        // identity, never an index: after another app closes the updater
+        // still resolves its own menu.
+        let item = |key: &str, menu: Option<&str>| tray::TrayItem {
+            key: key.into(),
+            service: ":1.42".into(),
+            owner: ":1.42".into(),
+            path: "/StatusNotifierItem".into(),
+            id: key.into(),
+            title: String::new(),
+            status: tray::TrayStatus::Active,
+            icon_pixmap: Vec::new(),
+            icon_name: String::new(),
+            menu: menu.map(str::to_string),
+        };
+        let mut items = vec![item("updater", Some("/MenuBar"))];
+        assert_eq!(
+            tray_menu_identity(&items, "updater"),
+            Some((":1.42".into(), "/MenuBar".into()))
+        );
+        items.push(item("artcraft", Some("/Menu")));
+        assert_eq!(tray_menu_identity(&items, "artcraft").unwrap().1, "/Menu");
+        items.retain(|item| item.key != "artcraft");
+        assert_eq!(
+            tray_menu_identity(&items, "artcraft"),
+            None,
+            "a closed app has no popout"
+        );
+        assert_eq!(
+            tray_menu_identity(&items, "updater").unwrap().1,
+            "/MenuBar",
+            "the remaining item keeps its own menu after the removal"
+        );
+        items[0].menu = None;
+        assert_eq!(tray_menu_identity(&items, "updater"), None, "no menu, no popout");
     }
 
     #[test]

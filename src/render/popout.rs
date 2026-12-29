@@ -266,11 +266,7 @@ pub fn paint_popout(
     let pill = token("pill").unwrap_or(theme.card);
     let accent_deep = token("accent_deep").unwrap_or(theme.accent);
     let umber = token("umber").unwrap_or(theme.muted);
-    let sans = TextSpec {
-        family: &config.document.desktop.fonts.sans,
-        size: 13.0,
-        line_height: 13.0 * 1.45,
-    };
+    let sans = row_spec(config);
     let layout = layout_popout(content);
 
     match content {
@@ -280,7 +276,19 @@ pub fn paint_popout(
             y += TITLE_H;
             for (index, entry) in sinks.iter().enumerate() {
                 let selected = default_sink.as_deref() == Some(entry.name.as_str());
-                draw_device_row(pixmap, engine, &sans, scale, theme, pill, accent_deep, entry, selected, layout.rows[index].rect);
+                draw_device_row(
+                    pixmap,
+                    engine,
+                    &sans,
+                    scale,
+                    theme,
+                    pill,
+                    accent_deep,
+                    entry,
+                    selected,
+                    layout.rows[index].rect,
+                    device_text_max(),
+                );
                 y += ROW_H;
             }
             y += GAP;
@@ -288,7 +296,19 @@ pub fn paint_popout(
             y += TITLE_H;
             for (index, entry) in sources.iter().enumerate() {
                 let selected = default_source.as_deref() == Some(entry.name.as_str());
-                draw_device_row(pixmap, engine, &sans, scale, theme, pill, accent_deep, entry, selected, layout.rows[sinks.len() + index].rect);
+                draw_device_row(
+                    pixmap,
+                    engine,
+                    &sans,
+                    scale,
+                    theme,
+                    pill,
+                    accent_deep,
+                    entry,
+                    selected,
+                    layout.rows[sinks.len() + index].rect,
+                    device_text_max(),
+                );
                 y += ROW_H;
             }
             y += GAP;
@@ -398,7 +418,11 @@ pub fn paint_popout(
             for row in &rows {
                 let label_color = if row.enabled { rgba(theme.fg) } else { dimmed(theme.muted) };
                 let baseline = (y + (ROW_H - sans.line_height) / 2.0) * scale;
-                draw_text(pixmap, engine, &row.label, PAD * scale, baseline, &sans, scale, label_color);
+                // Rows never run past the page: the chevron keeps its own
+                // band, the reference's TextMetrics elide.
+                let max_label = MENU_WIDTH - 2.0 * PAD - if row.submenu { 16.0 } else { 0.0 };
+                let label = elide(engine, &row.label, &sans, scale, max_label);
+                draw_text(pixmap, engine, &label, PAD * scale, baseline, &sans, scale, label_color);
                 if row.submenu {
                     // The right chevron (the reference's expand affordance).
                     let cx = (MENU_WIDTH - PAD - 8.0) * scale;
@@ -450,6 +474,7 @@ fn draw_device_row(
     entry: &DeviceEntry,
     selected: bool,
     rect: Rect,
+    max_text: f32,
 ) {
     let (_, ry, _, rh) = rect;
     let cy = (ry + rh / 2.0) * scale;
@@ -461,7 +486,23 @@ fn draw_device_row(
     }
     let text_x = (PAD + RADIO + 10.0) * scale;
     let text_y = (ry + (rh - sans.line_height) / 2.0) * scale;
-    draw_text(pixmap, engine, &entry.description, text_x, text_y, sans, scale, rgba(theme.fg));
+    // Long real-world device descriptions elide to the page, never past it.
+    let label = elide(engine, &entry.description, sans, scale, max_text);
+    draw_text(pixmap, engine, &label, text_x, text_y, sans, scale, rgba(theme.fg));
+}
+
+/// The text style every popout row shares.
+fn row_spec<'a>(config: &'a BarConfig) -> TextSpec<'a> {
+    TextSpec {
+        family: &config.document.desktop.fonts.sans,
+        size: 13.0,
+        line_height: 13.0 * 1.45,
+    }
+}
+
+/// A device row's text budget: the page minus its radio dot, gap and pad.
+fn device_text_max() -> f32 {
+    WIDTH - (PAD + RADIO + 10.0) - PAD
 }
 
 /// Elides `text` to fit `max` logical px at `scale` (the rotated title's
@@ -520,6 +561,108 @@ mod tests {
         // Nothing trustworthy: a plain title, never an invented number.
         assert_eq!(volume_title(None, false, true), "Volume");
         assert_eq!(volume_title(Some(0.5), false, false), "Volume");
+    }
+
+    #[test]
+    fn long_device_and_menu_labels_elide_to_the_page() {
+        // S11: real-world device descriptions and tray labels are longer
+        // than the popout; every row elides to its text budget instead of
+        // running past the page.
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        let config = BarConfig::new(doc).expect("the preset resolves");
+        let mut engine = TextEngine::new();
+        let sans = row_spec(&config);
+        let device_max = device_text_max();
+        for text in [
+            "Built-in Audio Analog Stereo Output (Corsair Virtuoso RGB Wireless XT High Fidelity)",
+            "Yeti Stereo Microphone Analog Stereo Input (Blue Microphones)",
+        ] {
+            let fitted = elide(&mut engine, text, &sans, 1.0, device_max);
+            assert!(fitted.ends_with('…'), "elided: {fitted}");
+            assert!(
+                engine.measure(&fitted, sans, 1.0) <= device_max,
+                "{fitted} fits {device_max}"
+            );
+        }
+        let menu_max = MENU_WIDTH - 2.0 * PAD - 16.0;
+        let fitted = elide(
+            &mut engine,
+            "12 actualizaciones disponibles (linux, rust, firefox, mesa, cachy-update)",
+            &sans,
+            1.0,
+            menu_max,
+        );
+        assert!(fitted.ends_with('…'));
+        assert!(engine.measure(&fitted, sans, 1.0) <= menu_max);
+        // A short label is untouched.
+        assert_eq!(elide(&mut engine, "Headset", &sans, 1.0, device_max), "Headset");
+
+        // The painted rows respect the same budget: no ink past the text
+        // area's right edge (the overflow S11 reported).
+        let ink_after = |pixmap: &tiny_skia::Pixmap, row: Rect, from_x: f32| {
+            let mut ink = 0;
+            for y in row.1 as u32..(row.1 + row.3) as u32 {
+                for x in from_x as u32..pixmap.width() {
+                    if pixmap.pixel(x, y).is_some_and(|pixel| pixel.alpha() > 0) {
+                        ink += 1;
+                    }
+                }
+            }
+            ink
+        };
+        let long_audio = Content::Audio {
+            sinks: vec![entry(
+                "sink.long",
+                "Built-in Audio Analog Stereo Output (Corsair Virtuoso RGB Wireless XT High Fidelity)",
+            )],
+            sources: vec![entry(
+                "src.long",
+                "Yeti Stereo Microphone Analog Stereo Input (Blue Microphones)",
+            )],
+            default_sink: None,
+            default_source: None,
+            volume: Some(0.5),
+            muted: false,
+            available: true,
+        };
+        let (w, h) = page_size(&long_audio);
+        let mut pixmap = tiny_skia::Pixmap::new(w as u32, h as u32).expect("audio canvas");
+        let layout = paint_popout(&mut pixmap, &mut engine, &long_audio, &config, 1.0);
+        for row in &layout.rows {
+            assert_eq!(
+                ink_after(&pixmap, row.rect, PAD + RADIO + 10.0 + device_max + 3.0),
+                0,
+                "the device label never runs past its budget"
+            );
+        }
+        let long_menu = Content::Menu {
+            tree: MenuTree {
+                id: 0,
+                children: vec![MenuTree {
+                    id: 1,
+                    label: "12 actualizaciones disponibles (linux, rust, firefox, mesa, cachy-update)"
+                        .into(),
+                    enabled: true,
+                    submenu: false,
+                    children: Vec::new(),
+                }],
+                ..Default::default()
+            },
+            path: Vec::new(),
+        };
+        let (w, h) = page_size(&long_menu);
+        let mut pixmap = tiny_skia::Pixmap::new(w as u32, h as u32).expect("menu canvas");
+        let layout = paint_popout(&mut pixmap, &mut engine, &long_menu, &config, 1.0);
+        // A plain row's budget is the page minus its pads (no chevron).
+        assert_eq!(
+            ink_after(
+                &pixmap,
+                layout.rows[0].rect,
+                PAD + (MENU_WIDTH - 2.0 * PAD) + 3.0
+            ),
+            0,
+            "the menu label never runs past its budget"
+        );
     }
 
     #[test]

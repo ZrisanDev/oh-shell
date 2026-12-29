@@ -260,6 +260,12 @@ impl DrawerState {
         self.popout.close(now);
     }
 
+    /// F16 S10: drops the popout at once (an empty or vanished tray
+    /// menu) so no late answer can bring it back.
+    pub fn dismiss_popout(&mut self) {
+        self.popout.dismiss();
+    }
+
     /// Whether the pointer is over the drawer's contents.
     pub fn hovered(&self, drawer: Drawer) -> bool {
         self.hovered[drawer.index()]

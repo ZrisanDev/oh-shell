@@ -235,6 +235,14 @@ pub fn watch(client: MenuClient, events: Sender<MenuEvent>) -> Result<()> {
     let mut signals = MessageIterator::for_match_rule(rule, &client.connection, Some(64))
         .context("subscribe to DBusMenu signals")?;
 
+    // The rule is installed first: tell the app the menu is about to show,
+    // then fetch. Many menus only fill their rows here (the layout is empty
+    // otherwise), and a `needUpdate` answer arrives as LayoutUpdated, which
+    // this loop turns into a refetch.
+    if let Err(err) = client.about_to_show(ROOT_ID) {
+        eprintln!("oh-shell menu: AboutToShow failed: {err:#}");
+    }
+
     match client.fetch_layout() {
         Ok(tree) => {
             if events.send(MenuEvent::Updated(tree)).is_err() {

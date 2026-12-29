@@ -163,6 +163,13 @@ impl PopoutState {
         self.showing() || self.leg.is_some_and(|leg| leg.to > Self::EPSILON)
     }
 
+    /// Whether the page still wants its backing content: open, opening,
+    /// or waiting for a not-ready answer. A closed popout keeps its
+    /// identity for reopen but no longer owns the tray menu watch.
+    pub fn wants_content(&self) -> bool {
+        self.target_open || self.active() || (!self.ready && self.current.is_some())
+    }
+
     /// The box's eased depth in `0.0..=1.0` — the drawers' own rule: the
     /// active leg's timeline through the pinned OPEN/CLOSE curve,
     /// settled targets exact.
@@ -209,6 +216,9 @@ impl PopoutState {
         self.leave = None;
         if self.current.as_ref() != Some(&popout) {
             self.current = Some(popout);
+            // A different page is ready by default; the wiring marks a
+            // tray menu not-ready while its layout loads.
+            self.ready = true;
             // A box already opening (or open) keeps its leg: hopping
             // between rail items switches the content and the center,
             // never restarts the growth. A closing box reverses from
@@ -275,6 +285,23 @@ impl PopoutState {
         }
     }
 
+    /// Drops the popout at once (a tray menu that turned out empty or
+    /// vanished): no identity survives, so a later answer cannot reopen
+    /// it and the next focus starts fresh.
+    pub fn dismiss(&mut self) {
+        self.current = None;
+        self.progress = 0.0;
+        self.leg = None;
+        self.center_leg = None;
+        self.height = None;
+        self.height_leg = None;
+        self.fade = 1.0;
+        self.fade_leg = None;
+        self.leave = None;
+        self.ready = true;
+        self.target_open = false;
+    }
+
     /// Fires the grace deadline when it has come due. A not-yet-ready page
     /// (a tray menu still fetching) drops its identity instead of waiting
     /// forever: a late answer must never reopen a popout the pointer left.
@@ -314,7 +341,11 @@ impl PopoutState {
             self.leg = None;
             self.height = None;
             self.height_leg = None;
-            self.center_leg = None;
+            // Keep the item the box was heading for (the morph is dropped,
+            // its destination is not): the ready box opens on that item.
+            if let Some(leg) = self.center_leg.take() {
+                self.center = leg.to;
+            }
             self.fade = 1.0;
             self.fade_leg = None;
         }
@@ -429,7 +460,9 @@ fn eased_scalar(value: f32, leg: Option<Leg>) -> f32 {
     match leg {
         Some(leg) if leg.to != leg.from => {
             let q = ((value - leg.from) / (leg.to - leg.from)).clamp(0.0, 1.0);
-            leg.from + (leg.to - leg.from) * drawer::eased(q, true)
+            // Grow on the open curve, collapse on the close one (the
+            // drawers' own directional rule).
+            leg.from + (leg.to - leg.from) * drawer::eased(q, leg.to > leg.from)
         }
         _ => value,
     }
@@ -686,6 +719,7 @@ mod tests {
         s.tick(ms(420));
         assert!(!s.ready());
         assert!(!s.showing(), "no empty box while the menu loads");
+        assert_eq!(s.center(), 600.0, "the ready box opens on its item");
         s.set_ready(true, ms(420));
         assert!(s.ready());
         s.tick(ms(630));
@@ -693,6 +727,20 @@ mod tests {
         assert!(mid > 0.0 && mid < 1.0, "the box opens from zero, got {mid}");
         s.tick(ms(840));
         close_to(s.progress, 1.0);
+    }
+
+    #[test]
+    fn switching_away_from_a_loading_tray_menu_shows_the_new_page() {
+        let mut s = state();
+        s.focus(Popout::TrayMenu { key: "updater".into() }, 600.0, ms(0));
+        s.set_ready(false, ms(0));
+        // The pointer moves to the speaker while the menu still loads: the
+        // audio page is renderable and opens normally.
+        s.focus(audio(), 300.0, ms(10));
+        assert!(s.ready(), "a non-tray page needs no tray layout");
+        s.tick(ms(430));
+        close_to(s.progress, 1.0);
+        assert!(s.showing());
     }
 
     #[test]
