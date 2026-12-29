@@ -431,6 +431,7 @@ fn main() -> Result<()> {
         keyboard: None,
         keyboard_pending: None,
         launcher_owner: None,
+        launcher_surface: None,
     };
 
     // Discover outputs first: one bar per connected output (F5 S2).
@@ -2416,15 +2417,6 @@ fn launcher_press_decision(
     }
 }
 
-/// F16 T4: the click-outside decision, pure so tests pin the inside/
-/// outside split: a press that missed every route dismisses the launcher
-/// only when the point lands OUTSIDE the page's drawn box AND the drawer
-/// is open — a press the page routes nowhere but inside the box (the
-/// field, the page background) aims at the drawer and changes nothing.
-fn outside_press_dismisses(inside_box: bool, launcher_open: bool) -> bool {
-    !inside_box && launcher_open
-}
-
 /// F16 T4 (S5): what a keyboard capability report needs from the shell.
 /// The repeat source requires the event loop's handle, so an early
 /// capability is REMEMBERED (never dropped) and registered once the loop
@@ -2462,30 +2454,15 @@ fn repeat_belongs_to_held_key(held: Option<u32>, event: u32) -> bool {
     held == Some(event)
 }
 
-/// F16 T4 (S5): the one output that may hold the launcher's keyboard grab.
-/// The recorded owner wins while its launcher is still open; a stale record
-/// falls back to the first open frame, and every other open launcher is
-/// closed by the caller (defect 5 of the L8 review: two Exclusive strips).
+/// F16 T4 (S5): the one output whose launcher owns the shell's single
+/// launcher surface. The recorded owner wins while its launcher is still
+/// open; a stale record falls back to the first open frame, and every other
+/// open launcher is closed by the caller (two Exclusive surfaces must never
+/// fight over the keyboard).
 fn arbitrate_launcher_owner(recorded: Option<usize>, open: &[usize]) -> Option<usize> {
     recorded
         .filter(|index| open.contains(index))
         .or_else(|| open.first().copied())
-}
-
-/// The one grab decision for the whole shell: the single strip owner and
-/// whether the outside-click catcher rides it. The catcher covers the rest
-/// of every output only while the launcher is ENGAGED (typed into, or opened
-/// by click/logo) — an untouched hover peek catches nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct GrabPlan {
-    holder: Option<usize>,
-    catcher: bool,
-}
-
-fn grab_plan(recorded: Option<usize>, open: &[usize], engaged: &[bool]) -> GrabPlan {
-    let holder = arbitrate_launcher_owner(recorded, open);
-    let catcher = holder.is_some_and(|index| engaged.get(index).copied().unwrap_or(false));
-    GrabPlan { holder, catcher }
 }
 
 /// Whether a queued [`desktop::wallpaper::WallpaperEvent::ThemeApplied`]
@@ -3691,10 +3668,15 @@ struct Shell {
     /// loop handle exists (defect 1 of the L8 review).
     keyboard_pending: Option<wl_seat::WlSeat>,
     /// F16 T4 (S5): the ONE output that owns the open launcher. At most
-    /// one strip in the whole shell may hold the keyboard, so opening a
+    /// one surface in the whole shell may hold the keyboard, so opening a
     /// launcher on another output closes the others instead of letting
-    /// two Exclusive strips fight over it (defect 5 of the L8 review).
+    /// two Exclusive surfaces fight over it.
     launcher_owner: Option<usize>,
+    /// F16 T4 (S5, L16): the launcher's OWN layer surface, created when the
+    /// drawer opens and destroyed when it closes. It owns the page's
+    /// drawing, the keyboard and the outside-click area; the strips never
+    /// take the keyboard. At most one exists shell-wide.
+    launcher_surface: Option<desktop::launcher_surface::LauncherSurface>,
 }
 
 /// The notification currently displayed by the banner surface.
@@ -5410,35 +5392,11 @@ impl Shell {
         }
     }
 
-    /// F15 T8: the launcher slot under a pointer press on a desktop
-    /// strip — the bottom strip's PUBLISHED page layout (fail-closed,
-    /// the dashboard route's rule: only a committed page draw routes).
-    /// The frame is resolved BY SURFACE IDENTITY per event; resolves only
-    /// what the rail, dashboard and panel routes missed.
-    fn desktop_launcher_hit(
-        &self,
-        surface: &wl_surface::WlSurface,
-        position: (f64, f64),
-    ) -> Option<(usize, desktop::window::LauncherSlot)> {
-        let (index, frame) = self
-            .desktop_frames
-            .iter()
-            .enumerate()
-            .find(|(_, frame)| frame.owns_surface(surface))?;
-        let slot = frame.launcher_slot_at(surface, position.0, position.1)?;
-        Some((index, slot))
-    }
-
     /// F15 T8: one launcher page press. An entry launch hands the
     /// catalog's desktop path to the oh-launcher launch seam (`gio
     /// launch`, the F12 contract's bounded wait) and closes the drawer
-    /// on success — the reference's run() dismisses its launcher. F16
-    /// T4: the field routes nothing (the keyboard already sits on the
-    /// strip — typing is the drawer's own surface now, the separate
-    /// overlay's spawn is gone), and a press that misses every route on
-    /// a strip OUTSIDE the launcher page's box is the click-outside
-    /// dismissal. A failed launch degrades to a logged, inert press —
-    /// never a new command path. Inert and inside presses do nothing.
+    /// on success — the reference's run() dismisses its launcher. A
+    /// failed launch degrades to a logged, inert press.
     fn desktop_launcher_press(&mut self, index: usize, slot: desktop::window::LauncherSlot) {
         let decision = launcher_press_decision(Some(slot), &launcher_catalog().entries);
         match decision {
@@ -5459,105 +5417,109 @@ impl Shell {
         }
     }
 
-    /// F16 T4: a click outside the launcher page — the reference's focus
-    /// grab dismissal. The pointer press reached a desktop strip but
-    /// resolved through NO route (rail, popouts, dashboard, panels, the
-    /// launcher's rows): if the point also lands outside the launcher
-    /// page's drawn box, the launcher drawer closes. A press INSIDE the
-    /// box (the field, the page background) changes nothing — the user
-    /// aimed at the drawer, not past it. Pure decision below the route
-    /// resolution, so tests pin the inside/outside split.
-    fn desktop_press_outside_launcher(&mut self, surface: &wl_surface::WlSurface, position: (f64, f64)) {
-        let Some(index) = self
-            .desktop_frames
-            .iter()
-            .position(|frame| frame.owns_surface(surface))
-        else {
+    /// A press on the launcher surface: a drawn row routes, a press inside
+    /// the page changes nothing, and a press outside an ENGAGED launcher
+    /// closes it and is consumed. An untouched hover peek never dismisses
+    /// on an outside press (its input region does not even reach there).
+    fn desktop_launcher_pointer_press(&mut self, position: (f64, f64)) {
+        let Some(index) = self.launcher_owner else {
             return;
         };
-        let inside = self.desktop_frames[index].launcher_hole_contains(surface, position.0, position.1);
-        let open = self.desktop_frames[index].drawers().is_open(desktop::drawer::Drawer::Launcher);
-        if outside_press_dismisses(inside, open) {
-            let now = self.desktop_now();
-            self.desktop_frames[index]
-                .drawers_mut()
-                .close_direct(desktop::drawer::Drawer::Launcher, now);
-            self.apply_desktop_drawers();
+        let Some(frame) = self.desktop_frames.get(index) else {
+            return;
+        };
+        if !frame.drawers().is_open(desktop::drawer::Drawer::Launcher) {
+            return;
         }
-    }
-
-    /// F16 T4 (S5, L12 b): a real outside click landed on the catcher. Every
-    /// open launcher closes (the click is consumed by the caller); the
-    /// catcher itself unmaps in the same drive, so no exit path leaves it
-    /// stuck over the desktop.
-    fn dismiss_caught_launcher(&mut self) {
-        let now = self.desktop_now();
-        let mut closed = false;
-        for frame in &mut self.desktop_frames {
-            if frame.drawers().is_open(desktop::drawer::Drawer::Launcher) {
-                frame
-                    .drawers_mut()
-                    .close_direct(desktop::drawer::Drawer::Launcher, now);
-                closed = true;
+        let engaged = frame.launcher_engaged();
+        let slot = frame.launcher_slot_at(position.0, position.1);
+        let inside = frame.launcher_hole_contains(position.0, position.1);
+        match desktop::launcher_surface::press_route(slot.is_some(), inside, engaged) {
+            desktop::launcher_surface::PressRoute::Row => {
+                if let Some(slot) = slot {
+                    self.desktop_launcher_press(index, slot);
+                }
+            }
+            desktop::launcher_surface::PressRoute::Inside => {}
+            desktop::launcher_surface::PressRoute::Outside => {
+                self.close_desktop_launcher(index);
             }
         }
-        if closed {
-            self.stop_launcher_repeat();
-            self.apply_desktop_drawers();
-        }
     }
 
-    /// F16 T4: pointer hover over the launcher page — a row under the
-    /// pointer selects (the reference's StateLayer behavior; hover
-    /// never engages the drawer). Repaints only the bottom strip when
-    /// the selection moved.
-    fn desktop_launcher_hover(&mut self, surface: &wl_surface::WlSurface, position: (f64, f64)) {
-        let Some(index) = self
-            .desktop_frames
-            .iter()
-            .position(|frame| frame.owns_surface(surface))
-        else {
+    /// Closes one launcher directly and settles the surface in the same
+    /// drive (the click-outside and Escape paths).
+    fn close_desktop_launcher(&mut self, index: usize) {
+        let now = self.desktop_now();
+        if let Some(frame) = self.desktop_frames.get_mut(index) {
+            frame
+                .drawers_mut()
+                .close_direct(desktop::drawer::Drawer::Launcher, now);
+        }
+        self.apply_desktop_drawers();
+    }
+
+    /// Pointer hover over the launcher page: a row under the pointer
+    /// selects (the reference's StateLayer behavior; hover never engages
+    /// the drawer) and the page repaints when the selection moved.
+    fn desktop_launcher_hover(&mut self, position: (f64, f64)) {
+        let Some(index) = self.launcher_owner else {
             return;
         };
         let border = self.bar_config.document.desktop.frame.border;
         let changed = self.desktop_frames[index].launcher_hover_row_at(
-            surface,
             position.0,
             position.1,
             border,
         );
         if changed {
             self.sync_wallpaper_needs();
-            self.desktop_frames[index].mark_edge_dirty(desktop::frame::Edge::Bottom);
-            self.draw_desktop();
+            self.desktop_frames[index].mark_launcher_dirty();
+            self.apply_desktop_drawers();
         }
+    }
+
+    /// Pointer motion on the launcher surface: the drawer router sees the
+    /// output-space point exactly like a strip motion (a peek stays open
+    /// while the pointer rides its page), then a launcher row under the
+    /// pointer selects.
+    fn desktop_launcher_motion(&mut self, position: (f64, f64)) {
+        let Some(index) = self.launcher_owner else {
+            return;
+        };
+        let desktop = &self.bar_config.document.desktop;
+        let hit = self.desktop_frames[index]
+            .drawer_hit_at(desktop, (position.0 as f32, position.1 as f32));
+        let events = self.desktop_frames[index].route_drawer_hit(hit);
+        self.apply_desktop_drawer_events(index, events);
+        self.desktop_launcher_hover(position);
+    }
+
+    /// The pointer left the launcher surface: the routed drawer memory
+    /// alone decides (an engaged launcher stays, an untouched peek arms its
+    /// leave grace).
+    fn desktop_launcher_leave(&mut self) {
+        let Some(index) = self.launcher_owner else {
+            return;
+        };
+        let events = self.desktop_frames[index].route_drawer_leave();
+        self.apply_desktop_drawer_events(index, events);
     }
 
     /// F16 T5: the wheel over the open launcher walks the list (in the
     /// carousel, the path) through the same selection state the keys
     /// move; the decode window follows the new selection.
-    fn desktop_launcher_axis(
-        &mut self,
-        surface: &wl_surface::WlSurface,
-        vertical: AxisScroll,
-    ) {
+    fn desktop_launcher_axis(&mut self, vertical: AxisScroll) {
         let Some(up) = wheel_direction(vertical) else {
             return;
         };
-        let Some(index) = self
-            .desktop_frames
-            .iter()
-            .position(|frame| frame.owns_surface(surface))
-        else {
+        let Some(index) = self.launcher_owner else {
             return;
         };
         let border = self.bar_config.document.desktop.frame.border;
         if self.desktop_frames[index].launcher_wheel(up, border) {
             self.sync_wallpaper_needs();
-            self.desktop_frames[index].mark_edge_dirty(desktop::frame::Edge::Bottom);
-            // A wheel step engages like a key: settle the grab/catcher first.
-            self.reconcile_desktop_grabs();
-            self.draw_desktop();
+            self.apply_desktop_drawers();
         }
     }
 
@@ -5574,19 +5536,22 @@ impl Shell {
         utf8: Option<&str>,
         mods: desktop::launcher::LauncherMods,
     ) {
-        let Some(surface) = self.launcher_focus.clone() else {
+        // Keys reach the typed state only while the launcher surface has
+        // the keyboard and its drawer is open (fail-closed: a stale focus
+        // after an output death routes nothing).
+        if self.launcher_focus.is_none() {
             return;
-        };
-        let Some(index) = self
-            .desktop_frames
-            .iter()
-            .position(|frame| frame.owns_surface(&surface))
-        else {
-            // A stale focus surface (the strip's output died): forget it.
+        }
+        let Some(index) = self.launcher_owner else {
             self.launcher_focus = None;
             self.launcher_held_key = None;
             return;
         };
+        if !self.desktop_frames.get(index).is_some_and(|frame| {
+            frame.drawers().is_open(desktop::drawer::Drawer::Launcher)
+        }) {
+            return;
+        }
         let border = self.bar_config.document.desktop.frame.border;
         let outcome = self.desktop_frames[index].launcher_key(border, keysym, utf8, mods);
         match outcome {
@@ -5670,9 +5635,9 @@ impl Shell {
                 }
                 if changed {
                     self.sync_wallpaper_needs();
-                    // The scan engages the carousel: the catcher follows.
-                    self.reconcile_desktop_grabs();
-                    self.draw_desktop();
+                    // The scan engages the carousel: the launcher surface
+                    // re-measures, widens and repaints in the same drive.
+                    self.apply_desktop_drawers();
                 }
             }
             desktop::wallpaper::WallpaperEvent::Thumb { path, thumb } => {
@@ -5688,10 +5653,8 @@ impl Shell {
                 }
                 if changed {
                     self.sync_wallpaper_needs();
-                    // A landed thumb redraws the page; the catcher's hole is
-                    // refreshed against the draw.
-                    self.reconcile_desktop_grabs();
-                    self.draw_desktop();
+                    // A landed thumb redraws the page.
+                    self.apply_desktop_drawers();
                 }
             }
             desktop::wallpaper::WallpaperEvent::Picked(report) => {
@@ -6461,8 +6424,9 @@ impl Shell {
         self.apply_desktop_drawers();
     }
 
-    /// The shell's current grab plan from live state (no mutation).
-    fn desktop_grab_plan(&self) -> GrabPlan {
+    /// Arbitrates the one launcher owner from live state, closing every
+    /// other open launcher. Returns the owner.
+    fn arbitrate_desktop_launchers(&mut self) -> Option<usize> {
         let open: Vec<usize> = (0..self.desktop_frames.len())
             .filter(|index| {
                 self.desktop_frames[*index]
@@ -6470,20 +6434,9 @@ impl Shell {
                     .is_open(desktop::drawer::Drawer::Launcher)
             })
             .collect();
-        let engaged: Vec<bool> = self
-            .desktop_frames
-            .iter()
-            .map(|frame| frame.launcher_engaged())
-            .collect();
-        grab_plan(self.launcher_owner, &open, &engaged)
-    }
-
-    /// Arbitrates the one launcher owner (closing every other open launcher)
-    /// and mirrors ownership onto the frames. Returns the plan.
-    fn arbitrate_desktop_launchers(&mut self) -> GrabPlan {
-        let plan = self.desktop_grab_plan();
-        self.launcher_owner = plan.holder;
-        if let Some(owner) = plan.holder {
+        let holder = arbitrate_launcher_owner(self.launcher_owner, &open);
+        self.launcher_owner = holder;
+        if let Some(owner) = holder {
             let now = self.desktop_now();
             for index in 0..self.desktop_frames.len() {
                 if index != owner
@@ -6497,84 +6450,159 @@ impl Shell {
                 }
             }
         }
-        for index in 0..self.desktop_frames.len() {
-            self.desktop_frames[index].set_keyboard_owner(plan.holder == Some(index));
-        }
-        plan
+        holder
     }
 
-    /// Commits the one grab rule: every release before every acquire, then
-    /// the catcher, then the mirror settles. The only place the shell turns
-    /// the plan into surface requests.
-    fn commit_desktop_grabs(&mut self, plan: GrabPlan) {
-        let desired: Vec<desktop::window::GrabDesire> = (0..self.desktop_frames.len())
-            .map(|index| {
-                self.desktop_frames[index]
-                    .grab_desire(plan.holder == Some(index), plan.catcher)
-            })
-            .collect();
-        let applied: Vec<desktop::window::GrabApplied> = self
-            .desktop_frames
-            .iter()
-            .map(|frame| frame.grab_applied_state())
-            .collect();
-        let steps = desktop::window::grab_steps(&desired, &applied);
-        if let Some(layer_shell) = self.layer_shell.as_ref() {
-            for (frame, step) in &steps {
-                if matches!(step, desktop::window::GrabStep::Catcher { up: true }) {
-                    self.desktop_frames[*frame].ensure_catcher(layer_shell, &self.qh);
-                }
+    /// Keeps the shell's ONE launcher surface matching the owner's drawer:
+    /// created when it opens, DESTROYED (not null-buffered) when it closes,
+    /// and recreated when the owner moves to another output. The surface
+    /// itself owns the keyboard, the pointer and the outside-click area, so
+    /// no grab mirror or catcher state can outlive it.
+    fn sync_launcher_surface(&mut self) {
+        let (open, engaged, output) = match self
+            .launcher_owner
+            .and_then(|index| self.desktop_frames.get(index))
+        {
+            Some(frame) => (
+                frame.drawers().is_open(desktop::drawer::Drawer::Launcher),
+                frame.launcher_engaged(),
+                frame.output().cloned(),
+            ),
+            None => (false, false, None),
+        };
+        let desire = desktop::launcher_surface::launcher_desire(open, engaged);
+        let current = self.launcher_surface.as_ref().map(|surface| {
+            desktop::launcher_surface::SurfaceState {
+                scope: surface.scope(),
+                owner_matches: surface.output_matches(output.as_ref()),
             }
-        }
-        for (frame, step) in steps {
-            match step {
-                desktop::window::GrabStep::Strip { index, grab } => {
-                    self.desktop_frames[frame].commit_strip_grab(index, grab);
-                }
-                desktop::window::GrabStep::Catcher { up } => {
-                    let protect = plan.holder == Some(frame);
-                    self.desktop_frames[frame].sync_catcher(up, protect, &self.shm);
-                }
+        });
+        match desktop::launcher_surface::surface_action(desire, current) {
+            desktop::launcher_surface::SurfaceAction::Keep
+            | desktop::launcher_surface::SurfaceAction::InputChanged => {}
+            desktop::launcher_surface::SurfaceAction::Create => {
+                self.create_launcher_surface(output);
             }
-        }
-        for frame in &mut self.desktop_frames {
-            frame.settle_grab_mirror();
+            desktop::launcher_surface::SurfaceAction::Destroy => {
+                self.destroy_launcher_surface();
+            }
+            desktop::launcher_surface::SurfaceAction::Recreate => {
+                self.destroy_launcher_surface();
+                self.create_launcher_surface(output);
+            }
         }
     }
 
-    /// Recomputes and commits the grab without a draw (events that opened
-    /// or closed a launcher outside the drawer drive).
-    fn reconcile_desktop_grabs(&mut self) {
-        if !self.desktop_enabled() {
+    /// Creates the launcher overlay on `output` (the correct initial
+    /// commit → configure → attach handshake lives in the surface).
+    fn create_launcher_surface(&mut self, output: Option<wl_output::WlOutput>) {
+        let (Some(compositor), Some(layer_shell)) =
+            (self.compositor.as_ref(), self.layer_shell.as_ref())
+        else {
+            return;
+        };
+        self.launcher_surface = Some(desktop::launcher_surface::LauncherSurface::new(
+            compositor,
+            layer_shell,
+            &self.qh,
+            output,
+        ));
+    }
+
+    /// Destroys the launcher overlay: dropping the layer surface sends the
+    /// protocol destroy, so the surface, its keyboard and its input region
+    /// are gone together. The published page retires with it.
+    fn destroy_launcher_surface(&mut self) {
+        if self.launcher_surface.take().is_none() {
             return;
         }
-        let plan = self.arbitrate_desktop_launchers();
-        self.commit_desktop_grabs(plan);
+        self.launcher_focus = None;
+        self.stop_launcher_repeat();
+        // No surface, no routable page anywhere: every frame's published
+        // layout retires together (the owner may already have moved).
+        for frame in &mut self.desktop_frames {
+            frame.retire_launcher_page();
+        }
     }
 
-    /// Refreshes every catcher's input region against the page the draw just
-    /// published (a moved/resized launcher must never leave a stale hole or
-    /// a stale cover).
-    fn refresh_desktop_catchers(&mut self, plan: GrabPlan) {
-        if plan.catcher {
-            if let Some(layer_shell) = self.layer_shell.as_ref() {
-                for frame in &mut self.desktop_frames {
-                    frame.ensure_catcher(layer_shell, &self.qh);
-                }
-            }
+    /// Re-applies the launcher surface's input region: the whole output once
+    /// the launcher is engaged (an outside click closes and is consumed),
+    /// only the page plus the hot-edge path while it is an untouched peek.
+    fn sync_launcher_input(&mut self) {
+        let Some(owner) = self.launcher_owner else {
+            return;
+        };
+        let Some(frame) = self.desktop_frames.get(owner) else {
+            return;
+        };
+        let engaged = frame.launcher_engaged();
+        let scope = if engaged {
+            desktop::launcher_surface::LauncherInputScope::Engaged
+        } else {
+            desktop::launcher_surface::LauncherInputScope::Peek
+        };
+        let desktop = &self.bar_config.document.desktop;
+        let rects = desktop::launcher_surface::input_rects(
+            frame.screen(),
+            scope,
+            frame.launcher_page_box(desktop),
+            frame.launcher_hot_edge_rect(desktop),
+        );
+        let Some(surface) = self.launcher_surface.as_mut() else {
+            return;
+        };
+        surface.set_scope(scope);
+        if let Some(compositor) = self.compositor.as_ref() {
+            surface.set_input(compositor, rects);
         }
-        for (index, frame) in self.desktop_frames.iter_mut().enumerate() {
-            frame.sync_catcher(plan.catcher, plan.holder == Some(index), &self.shm);
+    }
+
+    /// Paints and commits the launcher surface when it owes a frame. The
+    /// page is painted by the owning frame into the full-output canvas.
+    fn draw_launcher_surface(&mut self) {
+        if self
+            .launcher_surface
+            .as_ref()
+            .is_none_or(|surface| !surface.wants_draw())
+        {
+            return;
         }
+        let Some(owner) = self.launcher_owner else {
+            return;
+        };
+        let shm = &self.shm;
+        let config = &self.bar_config;
+        let scale = self.scale;
+        let engine = &mut self.engine;
+        let Some(surface) = self.launcher_surface.as_mut() else {
+            return;
+        };
+        let Some(frame) = self.desktop_frames.get_mut(owner) else {
+            return;
+        };
+        surface.draw(shm, scale, |pixmap| {
+            frame.paint_launcher_surface(pixmap, engine, config, scale)
+        });
     }
 
     /// Removes one desktop frame and rebases every index that referenced it
     /// (the launcher owner, the wallpaper worker's per-frame origins). Its
-    /// strips and catcher are unmapped first: a dropped proxy must never
-    /// leave a stuck input surface behind.
+    /// strips and the launcher surface it owned are destroyed first: a
+    /// dropped proxy must never leave a stuck input surface behind.
     fn remove_desktop_frame(&mut self, pos: usize) {
         if pos >= self.desktop_frames.len() {
             return;
+        }
+        // A queued scan outlives the frame that asked for it: keep the
+        // request and hand it to a surviving carousel after the removal.
+        let pending_scan = self
+            .desktop_frames
+            .get(pos)
+            .and_then(|frame| frame.launcher_pending_scan());
+        // The launcher surface belongs to the owner's output: dropping the
+        // output destroys it (never a null-buffered leftover).
+        if self.launcher_owner == Some(pos) {
+            self.destroy_launcher_surface();
         }
         // Queued previews carry frame indices: the removed frame's drop and
         // every later frame's origin shifts down with it (rebased, not
@@ -6585,6 +6613,11 @@ impl Shell {
         }
         self.desktop_frames.remove(pos);
         self.launcher_owner = rebase_launcher_owner(self.launcher_owner, pos);
+        if let Some(dir) = pending_scan {
+            for frame in &mut self.desktop_frames {
+                frame.launcher_adopt_pending_scan(&dir);
+            }
+        }
         if !self.desktop_frames.is_empty() {
             self.sync_wallpaper_needs();
         }
@@ -6599,16 +6632,23 @@ impl Shell {
         // (a close, a switch or a modal suppression stops the fetch); a
         // cleared tree marks its frame dirty for the draw below.
         self.sync_popout_menu_state();
-        // F16 T4 (S5): the whole shell arbitrates ONE launcher owner and
-        // one grab. The plan is applied before the strips re-plan (so a
-        // losing launcher closes at this drive) and committed after it
-        // (so pool growth and parking are already known).
+        // F16 T4 (S5): the whole shell arbitrates ONE launcher owner. It is
+        // applied before the strips re-plan so a losing launcher closes at
+        // this drive.
         self.arbitrate_desktop_launchers();
         let layer_shell = self.layer_shell.as_ref();
         let mut closed_frames: Vec<usize> = Vec::new();
         for index in 0..self.desktop_frames.len() {
             self.desktop_frames[index]
                 .apply_drawers(&self.bar_config, layer_shell, &self.shm, &self.qh);
+            // The launcher surface follows the drawer's animated span, so
+            // every driven instant repaints its page.
+            if self.desktop_frames[index]
+                .drawers()
+                .is_open(desktop::drawer::Drawer::Launcher)
+            {
+                self.desktop_frames[index].mark_launcher_dirty();
+            }
             // F16 T4: the one close choke point — every drawer drive
             // retires the typed state when the launcher's target is no
             // longer open (Escape, launch, another drawer, the leave
@@ -6618,13 +6658,13 @@ impl Shell {
                 closed_frames.push(index);
             }
         }
-        // A close may have changed the owner or the engagement: plan again
-        // from the settled state, then commit releases before acquires.
-        let plan = self.arbitrate_desktop_launchers();
-        self.commit_desktop_grabs(plan);
+        // A close may have changed the owner: plan again from the settled
+        // state before the surface and the draw follow it.
+        self.arbitrate_desktop_launchers();
         if !closed_frames.is_empty() {
-            // A closed launcher stops any synthesized repeat with its grab
-            // (the compositor's leave/release also stops SCTK's timer).
+            // A closed launcher stops any synthesized repeat with its
+            // surface (the compositor's leave/release also stops SCTK's
+            // timer).
             if self.launcher_owner.is_none() {
                 self.stop_launcher_repeat();
             }
@@ -6636,8 +6676,11 @@ impl Shell {
             }
         }
         self.draw_desktop();
-        // The draw publishes the launcher page: the catcher's hole rides it.
-        self.refresh_desktop_catchers(plan);
+        // The draw re-measured the page: the surface's span, input region
+        // and pixels follow the settled geometry.
+        self.sync_launcher_surface();
+        self.sync_launcher_input();
+        self.draw_launcher_surface();
         self.arm_drawer_pace();
     }
 
@@ -7200,6 +7243,7 @@ impl Shell {
                 }
                 self.desktop_frames.clear();
                 self.launcher_owner = None;
+                self.destroy_launcher_surface();
             }
             let mut i = self.bars.len();
             while i > 0 {
@@ -8154,16 +8198,16 @@ impl KeyboardHandler for Shell {
         _raw: &[u32],
         _keysyms: &[smithay_client_toolkit::seat::keyboard::Keysym],
     ) {
-        // Keys route only to a desktop strip's surface (the open
-        // launcher's bottom strip holds the keyboard while the drawer is
-        // open); any other focus means nothing here. A held key from a
-        // previous focus never repeats across the boundary.
-        self.launcher_focus = (self.desktop_enabled()
-            && self
-                .desktop_frames
-                .iter()
-                .any(|frame| frame.owns_surface(surface)))
-        .then(|| surface.clone());
+        // Keys route only to the launcher's own surface (it holds the
+        // keyboard while the drawer is open); any other focus means nothing
+        // here. A held key from a previous focus never repeats across the
+        // boundary.
+        let on_launcher_surface = self
+            .launcher_surface
+            .as_ref()
+            .is_some_and(|launcher| launcher.owns_surface(surface));
+        self.launcher_focus = (self.desktop_enabled() && on_launcher_surface)
+            .then(|| surface.clone());
         self.launcher_held_key = None;
     }
 
@@ -8175,9 +8219,10 @@ impl KeyboardHandler for Shell {
         _surface: &wl_surface::WlSurface,
         _serial: u32,
     ) {
-        // Focus moved off the strip: the held key stops repeating and the
-        // focus memory retires. The click-outside dismissal belongs to the
-        // catcher's protocol route, never to a focus heuristic.
+        // Focus moved off the launcher surface: the held key stops
+        // repeating and the focus memory retires. The outside-click
+        // dismissal belongs to the surface's own press route, never to a
+        // focus heuristic.
         self.launcher_held_key = None;
         self.launcher_focus = None;
     }
@@ -8294,18 +8339,37 @@ impl PointerHandler for Shell {
             // leave grace); presses keep the rail's real actions and
             // open the drawer-bound targets.
             if self.desktop_enabled() {
-                // F16 T4 (S5, L12 b): the outside-click catcher owns every
-                // event on its surface. A left press closes the launcher and
-                // is consumed; nothing else reaches the strips through it.
-                if self.desktop_frames.iter().any(|frame| {
-                    frame
-                        .catcher_surface()
-                        .is_some_and(|catcher| catcher.id() == event.surface.id())
-                }) {
-                    if let PointerEventKind::Press { button, .. } = event.kind {
-                        if button == BTN_LEFT {
-                            self.dismiss_caught_launcher();
+                // F16 T4 (S5, L16): the launcher's own surface owns every
+                // event on it. A press routes rows, keeps the page inside,
+                // or closes and is consumed outside an engaged launcher;
+                // motion drives the drawer hover and the row selection.
+                let on_launcher_surface = self
+                    .launcher_surface
+                    .as_ref()
+                    .is_some_and(|surface| surface.owns_surface(&event.surface));
+                if on_launcher_surface {
+                    match event.kind {
+                        PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                            self.desktop_launcher_pointer_press(event.position);
                         }
+                        PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                            self.desktop_pointer = Some((event.surface.clone(), event.position));
+                            self.desktop_launcher_motion(event.position);
+                        }
+                        PointerEventKind::Leave { .. } => {
+                            if self
+                                .desktop_pointer
+                                .as_ref()
+                                .is_some_and(|(pointed, _)| pointed.id() == event.surface.id())
+                            {
+                                self.desktop_pointer = None;
+                            }
+                            self.desktop_launcher_leave();
+                        }
+                        PointerEventKind::Axis { vertical, .. } => {
+                            self.desktop_launcher_axis(vertical);
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -8347,23 +8411,6 @@ impl PointerHandler for Shell {
                             // paths; the rail and dashboard routes above
                             // stay untouched.
                             self.desktop_panel_press(index, slot);
-                        } else if let Some((index, slot)) =
-                            self.desktop_launcher_hit(&event.surface, event.position)
-                        {
-                            // F15 T8, F16 T4: the bottom strip routes the
-                            // drawn launcher page — entry rows launch
-                            // through the oh-launcher seam; the field
-                            // routes nothing (the keyboard already sits
-                            // on the strip). The routes above stay
-                            // untouched.
-                            self.desktop_launcher_press(index, slot);
-                        } else {
-                            // F16 T4: a press on a strip that resolves
-                            // through NO route and lands outside the
-                            // launcher page's drawn box is a click
-                            // outside — the launcher drawer dismisses
-                            // (the reference's focus-grab rule).
-                            self.desktop_press_outside_launcher(&event.surface, event.position);
                         }
                     }
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -8380,11 +8427,6 @@ impl PointerHandler for Shell {
                         {
                             self.desktop_drawer_motion(&event.surface, event.position);
                         }
-                        // F16 T4: hover selects — a launcher row under
-                        // the pointer becomes the keyboard's selection
-                        // (never engages the drawer; mouse-only browsing
-                        // still closes on leave).
-                        self.desktop_launcher_hover(&event.surface, event.position);
                     }
                     PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                         // F16 S7/T3: the panel and popout drags' releases
@@ -8415,7 +8457,6 @@ impl PointerHandler for Shell {
                         // its list.
                         self.desktop_osd_axis(&event.surface, vertical);
                         self.desktop_popout_axis(&event.surface, vertical);
-                        self.desktop_launcher_axis(&event.surface, vertical);
                     }
                     _ => {}
                 }
@@ -8599,7 +8640,7 @@ impl OutputHandler for Shell {
             if self.desktop_frames.is_empty() && self.desktop_enabled() {
                 self.exit_requested = true;
             } else {
-                self.reconcile_desktop_grabs();
+                self.apply_desktop_drawers();
             }
         }
     }
@@ -8631,6 +8672,26 @@ impl LayerShellHandler for Shell {
                 return;
             }
         }
+        // F16 T4: the launcher's own surface died (output removal or a
+        // compositor close). Drop it, close the drawer it belonged to and
+        // settle: no half-open launcher survives its surface.
+        if self
+            .launcher_surface
+            .as_ref()
+            .is_some_and(|surface| surface.owns(layer))
+        {
+            self.destroy_launcher_surface();
+            if let Some(index) = self.launcher_owner {
+                let now = self.desktop_now();
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame
+                        .drawers_mut()
+                        .close_direct(desktop::drawer::Drawer::Launcher, now);
+                }
+            }
+            self.apply_desktop_drawers();
+            return;
+        }
         // F15 T4: the desktop strip's output died. Removing the last frame
         // leaves nothing to render — exit, like the last bar's death.
         if let Some(pos) = self.desktop_frames.iter().position(|frame| frame.owns(layer)) {
@@ -8638,7 +8699,7 @@ impl LayerShellHandler for Shell {
             if self.desktop_frames.is_empty() && self.desktop_enabled() {
                 self.exit_requested = true;
             } else {
-                self.reconcile_desktop_grabs();
+                self.apply_desktop_drawers();
             }
             return;
         }
@@ -8693,6 +8754,21 @@ impl LayerShellHandler for Shell {
                 return;
             }
         }
+        // F16 T4: the launcher surface's configure is the moment it may
+        // attach its first buffer (the bufferless initial commit asked for
+        // it); the input region applies with that same commit.
+        if self
+            .launcher_surface
+            .as_ref()
+            .is_some_and(|surface| surface.owns(layer))
+        {
+            if let Some(surface) = self.launcher_surface.as_mut() {
+                surface.configure(configure.new_size);
+            }
+            self.sync_launcher_input();
+            self.draw_launcher_surface();
+            return;
+        }
         // F15 T4: the desktop strips paint through their own lifecycle; a
         // revealing configure folds the true screen extents back in,
         // clamped to the real output size so a stale echo can never
@@ -8717,11 +8793,11 @@ impl LayerShellHandler for Shell {
                 ours = true;
             }
             if ours {
-                // A catcher configure is the moment its buffer can map; a
-                // strip configure may have re-planned. Both settle through
-                // the one rule before the draw.
-                self.reconcile_desktop_grabs();
                 self.draw_desktop();
+                // A strip configure may have re-planned the drawer spans:
+                // the launcher surface's region and page follow them.
+                self.sync_launcher_input();
+                self.draw_launcher_surface();
                 return;
             }
         }
@@ -9490,18 +9566,6 @@ mod tests {
                 keywords: Vec::new(),
             },
         ]
-    }
-
-    #[test]
-    #[test]
-    fn a_click_outside_the_page_dismisses_but_a_press_inside_never_does() {
-        // F16 T4: the reference's focus-grab rule, pinned at the split —
-        // a routed-nowhere press on the strip dismisses an OPEN launcher
-        // only past the page's box.
-        assert!(outside_press_dismisses(false, true), "outside + open dismisses");
-        assert!(!outside_press_dismisses(true, true), "inside (the field, the page) never dismisses");
-        assert!(!outside_press_dismisses(false, false), "nothing open to dismiss");
-        assert!(!outside_press_dismisses(true, false));
     }
 
     #[test]
@@ -12676,27 +12740,6 @@ mod osd_pipeline {
         assert_eq!(arbitrate_launcher_owner(Some(3), &[0, 1]), Some(0), "stale record");
         assert_eq!(arbitrate_launcher_owner(None, &[2]), Some(2));
         assert_eq!(arbitrate_launcher_owner(Some(0), &[]), None);
-    }
-
-    #[test]
-    fn the_catcher_rides_only_an_engaged_owned_launcher() {
-        // L12 b: an untouched hover peek catches nothing; typing (or a
-        // click/logo open) engages it; only the owner's engagement counts.
-        assert_eq!(grab_plan(None, &[], &[]), GrabPlan { holder: None, catcher: false });
-        assert_eq!(
-            grab_plan(None, &[0], &[false]),
-            GrabPlan { holder: Some(0), catcher: false },
-            "an untouched peek catches nothing"
-        );
-        assert_eq!(
-            grab_plan(None, &[0], &[true]),
-            GrabPlan { holder: Some(0), catcher: true }
-        );
-        assert_eq!(
-            grab_plan(Some(1), &[0, 1], &[true, false]),
-            GrabPlan { holder: Some(1), catcher: false },
-            "a non-owner's engagement never raises the catcher"
-        );
     }
 
     #[test]

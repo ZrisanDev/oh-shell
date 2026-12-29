@@ -533,12 +533,17 @@ ranked application (name over its generic line, theme icon leading) up
 to the reference's `maxShown` (7, fewer on short screens), the
 fully-rounded search field pinned below, and the reference's own "No
 results · Try searching for something else" state when nothing lists.
-Typing happens IN the drawer: while the drawer is open its bottom strip
-takes the keyboard (layer-shell exclusive interactivity — niri hands it
-the focus, so typing works with no extra click) and releases it the
-moment the drawer closes, on every close path (Escape, a launch, another
-drawer opening, the leave grace, a config reload, an output going
-away). The query filters and ranks through the F12 catalog's own search
+Typing happens IN the drawer, on its own layer surface: the surface is
+created when the drawer opens and destroyed (not hidden) when it closes,
+and it alone takes the keyboard (layer-shell exclusive interactivity —
+niri hands it the focus, so typing works with no extra click) and owns
+the pointer and the outside-click area. The frame strips never take the
+keyboard. Every close path destroys it (Escape, a launch, a pick, the
+logo, another drawer, the leave grace, a config reload, an output going
+away), so no grab or catcher state can outlive the page. An untouched
+hover peek's input region is only the page plus the hot-edge path (it
+catches no outside clicks); once engaged, the whole output is covered so
+a click outside closes the launcher and is consumed. The query filters and ranks through the F12 catalog's own search
 — the exact match the `oh-launcher` overlay uses. Editing covers
 printable text (non-ASCII and any keyboard layout — the compositor
 derives the utf8), Backspace, `Ctrl+Backspace` (word), `Ctrl+U` (clear)

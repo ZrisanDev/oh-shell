@@ -44,6 +44,11 @@ pub mod drawer;
 /// search).
 pub mod launcher;
 
+/// F16 T4 (S5, L16): the launcher's own layer surface — drawing, keyboard,
+/// pointer and the outside-click area, created on open and destroyed on
+/// close (the strips never take the keyboard).
+pub mod launcher_surface;
+
 /// F16 T5 (S6): the wallpaper pin — the `>wallpaper` picker's scan and
 /// thumbnail worker, the pick flow (stop the rotation service, draw with
 /// swaybg, persist) and the matugen theme derivation.
