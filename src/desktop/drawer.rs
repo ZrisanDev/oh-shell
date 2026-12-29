@@ -273,8 +273,15 @@ impl DrawerState {
 
     /// F16 T4 (S5): the typed launcher's engagement bit (see the field's
     /// docs). The wiring mirrors the input model's touches into this.
+    /// Engaging cancels an already armed leave deadline: the user is
+    /// typing into the drawer, so a pointer-away grace armed before the
+    /// first keystroke must not close it under the query (the reference's
+    /// `leave.stop()` on interaction).
     pub fn set_engaged(&mut self, engaged: bool) {
         self.engaged = engaged;
+        if engaged {
+            self.leave = None;
+        }
     }
 
     /// F16 T4 (S5): whether the launcher drawer is engaged.
@@ -1423,6 +1430,23 @@ mod tests {
         s.tick(ms(100));
         s.close_direct(Drawer::Launcher, ms(100));
         assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "a mid-flight close releases at once");
+    }
+
+    #[test]
+    fn typing_cancels_an_already_armed_leave_grace() {
+        // The pointer left the peeked launcher and armed its grace; the
+        // user then types. The armed deadline must be cancelled, not fired
+        // under the query (defect 7 of the L8 review).
+        let mut s = state();
+        peek_launcher(&mut s, 0);
+        s.set_hover(Drawer::Launcher, true, ms(420));
+        s.set_hover(Drawer::Launcher, false, ms(430));
+        assert_eq!(s.next_wakeup(), Some(ms(430 + 220)), "pointer-away armed the grace");
+        s.set_engaged(true);
+        assert_eq!(s.next_wakeup(), None, "typing cancels the armed deadline");
+        s.expire_due_leave(ms(10_000));
+        assert!(s.is_open(Drawer::Launcher), "the typed drawer survives the old deadline");
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Launcher);
     }
 
     #[test]

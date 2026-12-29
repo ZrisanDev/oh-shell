@@ -747,6 +747,22 @@ fn launcher_item_slot(item: &LauncherItem) -> LauncherSlot {
     }
 }
 
+/// F16 T4 (S5): which launcher slot a press routes. Only an OPEN launcher
+/// routes: a closing drawer still shows its last published page, but a
+/// press on a row must not relaunch or reopen it (defect 8 of the L8
+/// review). Pure so the open gate is pinned without Wayland.
+fn launcher_press_slot(
+    open: bool,
+    published: Option<&LauncherPublished>,
+    x: f32,
+    y: f32,
+) -> Option<LauncherSlot> {
+    if !open {
+        return None;
+    }
+    published?.slot_at(x, y)
+}
+
 /// F16 T5: the PUBLISHED launcher page's layout — the app page's or the
 /// carousel's, whichever the last committed bottom-strip draw painted.
 /// The hit-test methods mirror [`LauncherLayout`]'s so every consumer
@@ -817,6 +833,46 @@ fn keyboard_interactivity(grab: KeyboardGrab) -> KeyboardInteractivity {
     match grab {
         KeyboardGrab::Free => KeyboardInteractivity::None,
         KeyboardGrab::Launcher => KeyboardInteractivity::Exclusive,
+    }
+}
+
+/// F16 T4 (S5) invariant: which strip may assert the keyboard grab this
+/// commit. At most one strip in the whole shell holds it: the BOTTOM
+/// strip of the one output that owns the open launcher (`owns_launcher`),
+/// and only while that strip can receive keys and is painted
+/// (`paintable`: configured, not parked by an allocation failure, and its
+/// pool holds the plan). Every other strip and every placement re-assert
+/// commits [`KeyboardGrab::Free`]. Pure so tests pin it without Wayland.
+fn strip_keyboard_grab(edge: Edge, owns_launcher: bool, paintable: bool) -> KeyboardGrab {
+    if edge == Edge::Bottom && owns_launcher && paintable {
+        KeyboardGrab::Launcher
+    } else {
+        KeyboardGrab::Free
+    }
+}
+
+/// F16 T4: whether a launcher keystroke must schedule a repaint. A key
+/// that changed the query or the selection changed pixels (the typed
+/// text, the caret, the ranked rows); Ignored and the closing outcomes
+/// (Dismiss/Launch/PickWallpaper repaint through their own paths) do
+/// not. Pure so the "a keystroke always marks the strip dirty" contract
+/// is pinned.
+fn keystroke_dirties(outcome: &LauncherKeyOutcome) -> bool {
+    *outcome == LauncherKeyOutcome::Changed
+}
+
+/// F16 T4 (S5): marks only the bottom strip's lifecycle for a keystroke that
+/// changed the painted page. Pure over the lifecycle array so the
+/// "a keystroke always marks its strip dirty" contract is pinned
+/// without Wayland (defect 6 of the L8 review).
+fn mark_keystroke_strip(lifecycle: &mut [StripLifecycle; 4], outcome: &LauncherKeyOutcome) {
+    if !keystroke_dirties(outcome) {
+        return;
+    }
+    for (index, edge) in EDGES.iter().enumerate() {
+        if *edge == Edge::Bottom {
+            lifecycle[index].mark_dirty();
+        }
     }
 }
 
@@ -1420,6 +1476,14 @@ impl StripLifecycle {
         self.configured && self.dirty && !self.failed
     }
 
+    /// The strip can carry pixels right now: configured and not parked by
+    /// an allocation/attach failure. Unlike [`ready`](Self::ready) this
+    /// does not require a pending redraw — a painted strip that owes
+    /// nothing is still paintable, and it may keep the keyboard.
+    pub fn paintable(&self) -> bool {
+        self.configured && !self.failed
+    }
+
     /// An allocation/attach failure parks the strip until a re-plan.
     pub fn on_allocation_failure(&mut self) {
         self.failed = true;
@@ -1555,6 +1619,11 @@ pub struct DesktopFrame {
     launcher_input: LauncherInput,
     launcher_rows: Vec<LauncherEntry>,
     grab_applied: KeyboardGrab,
+    /// F16 T4 (S5): whether THIS output owns the whole shell's one open
+    /// launcher. The shell arbitrates across outputs (at most one strip
+    /// in the whole shell may hold the keyboard); a frame that does not
+    /// own it never asserts the grab, whatever its own drawer state says.
+    keyboard_owner: bool,
     launcher_layout: Option<LauncherPublished>,
     /// F16 T5 (S6): the carousel's decoded thumbnails (bounded, keyed by
     /// path — Arc-cloned into every draw, never a pixel copy) and the
@@ -1638,6 +1707,7 @@ impl DesktopFrame {
                     launcher_input: LauncherInput::fresh(),
                     launcher_rows: Vec::new(),
                     grab_applied: KeyboardGrab::Free,
+                    keyboard_owner: false,
                     launcher_layout: None,
                     wallpaper_thumbs: HashMap::new(),
                     wallpaper_failed: HashSet::new(),
@@ -1684,6 +1754,7 @@ impl DesktopFrame {
             launcher_input: LauncherInput::fresh(),
             launcher_rows: Vec::new(),
             grab_applied: KeyboardGrab::Free,
+            keyboard_owner: false,
             launcher_layout: None,
             wallpaper_thumbs: HashMap::new(),
             wallpaper_failed: HashSet::new(),
@@ -1741,10 +1812,11 @@ impl DesktopFrame {
             self.output.as_ref(),
         );
         // F16 T4: a strip mapped while the launcher drawer is already
-        // open asserts the grab with its placement (the None reservation
-        // is the fresh surface's default, so this also covers the
-        // ordinary map).
-        let grab = self.drawers.keyboard_grab();
+        // open asserts the grab with its placement. A fresh surface has no
+        // configure yet, so it cannot receive keys or be painted: it
+        // commits the None reservation and the first committed draw
+        // re-asserts the grab (see `apply_keyboard_grab`).
+        let grab = strip_keyboard_grab(edge, self.keyboard_owner, false);
         apply_placement(&layer, &placement, grab);
         self.grab_applied = grab;
         // Initial commit without a buffer; the compositor answers with a
@@ -1822,6 +1894,12 @@ impl DesktopFrame {
     /// [`DesktopFrame::apply_drawers`] to re-plan the strips.
     pub fn drawers_mut(&mut self) -> &mut DrawerState {
         &mut self.drawers
+    }
+
+    /// F16 T4 (S5): the shell arbitrates which output owns the one open
+    /// launcher; a non-owning frame never asserts the keyboard grab.
+    pub fn set_keyboard_owner(&mut self, owns: bool) {
+        self.keyboard_owner = owns;
     }
 
     /// The drawer's chosen tab (per output — the reference's drawer
@@ -1973,7 +2051,15 @@ impl DesktopFrame {
         if strip.edge != Edge::Bottom {
             return None;
         }
-        self.launcher_layout.as_ref()?.slot_at(x as f32, y as f32)
+        // Only an OPEN launcher routes: a closing drawer still shows its
+        // last published page, but a press on a row must not relaunch or
+        // reopen it (defect 8 of the L8 review).
+        launcher_press_slot(
+            self.drawers.is_open(drawer::Drawer::Launcher),
+            self.launcher_layout.as_ref(),
+            x as f32,
+            y as f32,
+        )
     }
 
     /// F16 T3: the rail popout's hit layout, or `None` when no popout
@@ -2485,9 +2571,14 @@ impl DesktopFrame {
         let outcome =
             self.launcher_input
                 .key(&self.launcher_catalog, keysym, utf8, mods, viewport);
-        if outcome == LauncherKeyOutcome::Changed {
+        if keystroke_dirties(&outcome) {
             self.drawers.set_engaged(true);
             self.launcher_rows_rebuild();
+            // A keystroke changed the painted page (query, caret or
+            // selection): the strip owes a redraw even when the plan does
+            // not change. Without this mark the pixels stayed stale
+            // (defect 6 of the L8 review).
+            mark_keystroke_strip(&mut self.lifecycle, &outcome);
         }
         outcome
     }
@@ -2583,14 +2674,22 @@ impl DesktopFrame {
     /// grab. Returns whether the interactivity changed (the caller has
     /// already committed through this method).
     pub fn apply_keyboard_grab(&mut self) -> bool {
-        let decision = self.drawers.keyboard_grab();
-        if decision == self.grab_applied {
-            return false;
-        }
+        let wants = self.drawers.keyboard_grab();
         // The strips ride the EDGES order; the grab lives on the bottom
         // one (the launcher page's own strip).
         let index =
             EDGES.iter().position(|edge| *edge == Edge::Bottom).expect("the bottom edge exists");
+        let decision = match wants {
+            KeyboardGrab::Launcher => strip_keyboard_grab(
+                Edge::Bottom,
+                self.keyboard_owner,
+                self.strip_paintable(index),
+            ),
+            KeyboardGrab::Free => KeyboardGrab::Free,
+        };
+        if decision == self.grab_applied {
+            return false;
+        }
         if let Some(strip) = &self.strips[index] {
             strip
                 .layer
@@ -2599,6 +2698,18 @@ impl DesktopFrame {
         }
         self.grab_applied = decision;
         true
+    }
+
+    /// F16 T4 (S5): whether strip `index` can receive keys and is painted
+    /// right now: it exists, its configure landed, no allocation failure
+    /// parked it, and its pool holds the current plan. A parked or
+    /// unconfigured strip must never hold an invisible grab.
+    fn strip_paintable(&self, index: usize) -> bool {
+        let Some(strip) = self.strips[index].as_ref() else {
+            return false;
+        };
+        let required = strip_pool_bytes(scale_rect(plan_edge(&self.plan, EDGES[index]).buffer, self.scale));
+        self.lifecycle[index].paintable() && strip.pool.len() >= required
     }
 
     /// Replaces the measured drawer boxes (an explicit override seam;
@@ -2897,10 +3008,12 @@ impl DesktopFrame {
                 continue;
             }
             let strip_placement = placement(strip_plan.buffer, self.screen, zones[index]);
-            // F16 T4: the placement re-assert carries the current grab
-            // decision — a re-planned strip (the drawer growing under a
-            // typed query, a reload) must never drop the keyboard.
-            let grab = self.drawers.keyboard_grab();
+            // F16 T4 (S5): a re-planned strip (the drawer growing under a
+            // typed query, a reload, a resize) re-asserts only the grab
+            // THIS strip may hold: the one launcher-owning bottom strip,
+            // while it is paintable. Every other strip commits None, so a
+            // moved rail/top/right strip can never steal the keyboard.
+            let grab = strip_keyboard_grab(edge, self.keyboard_owner, self.strip_paintable(index));
             match self.strips[index].as_mut() {
                 Some(strip) => {
                     if strip.placement != strip_placement {
@@ -2988,11 +3101,11 @@ impl DesktopFrame {
                 }
             }
         }
-        // F16 T4: the placement re-asserts above carried the live grab
-        // decision (open_strip on recreation, apply_placement on moved
-        // placements); the mirror stays in step with what the surfaces
-        // hold now.
-        self.grab_applied = self.drawers.keyboard_grab();
+        // F16 T4 (S5): the placement re-asserts above carried each
+        // strip's own decision; re-assert the settled one now (a pool
+        // growth just succeeded, or a failure parked the strip) so the
+        // mirror always matches what the surfaces hold.
+        self.apply_keyboard_grab();
         // Retired left edge, moved rail input rects, or a rail parked by
         // a failed pool growth: the old published layout no longer
         // describes what a click hits. An unchanged, live, unparked
@@ -3420,6 +3533,10 @@ impl DesktopFrame {
                 }
             }
         }
+        // A failed bottom draw parks the strip: release the grab with it
+        // (a successful draw re-asserts the one the owner may hold). The
+        // no-op case commits nothing.
+        self.apply_keyboard_grab();
         drew
     }
 
@@ -4631,6 +4748,69 @@ mod policy_tests {
             keyboard_interactivity(KeyboardGrab::Launcher),
             KeyboardInteractivity::Exclusive
         );
+    }
+
+    #[test]
+    fn only_the_owner_bottom_paintable_strip_holds_the_keyboard() {
+        // Defects 2/3/5 of the L8 review: a moved rail/top/right strip never
+        // takes the grab, a non-owning output never takes it, and a strip
+        // that cannot receive keys or is not painted never takes it.
+        for edge in EDGES {
+            let expected = if edge == Edge::Bottom {
+                KeyboardGrab::Launcher
+            } else {
+                KeyboardGrab::Free
+            };
+            assert_eq!(strip_keyboard_grab(edge, true, true), expected, "{edge:?} owns and paints");
+            assert_eq!(strip_keyboard_grab(edge, false, true), KeyboardGrab::Free, "{edge:?} does not own");
+            assert_eq!(strip_keyboard_grab(edge, true, false), KeyboardGrab::Free, "{edge:?} cannot paint");
+        }
+    }
+
+    #[test]
+    fn a_changed_keystroke_dirties_and_every_other_outcome_does_not() {
+        // Defect 6 of the L8 review: a query/selection change owes a
+        // repaint of the bottom strip (and only it).
+        let mut lifecycle = [StripLifecycle::new(); 4];
+        for life in &mut lifecycle {
+            life.on_configure();
+        }
+        mark_keystroke_strip(&mut lifecycle, &LauncherKeyOutcome::Changed);
+        for (index, edge) in EDGES.iter().enumerate() {
+            assert_eq!(lifecycle[index].ready(), *edge == Edge::Bottom, "{edge:?} redraw scope");
+        }
+        let mut untouched = [StripLifecycle::new(); 4];
+        for life in &mut untouched {
+            life.on_configure();
+        }
+        for outcome in [
+            LauncherKeyOutcome::Ignored,
+            LauncherKeyOutcome::Dismiss,
+            LauncherKeyOutcome::Launch { desktop_path: std::path::PathBuf::from("/tmp/x.desktop") },
+            LauncherKeyOutcome::PickWallpaper { path: std::path::PathBuf::from("/tmp/x.png") },
+        ] {
+            mark_keystroke_strip(&mut untouched, &outcome);
+            assert!(untouched.iter().all(|life| !life.ready()), "{outcome:?} repaints through its own path");
+        }
+    }
+
+    #[test]
+    fn a_closing_launcher_routes_no_row_press() {
+        // Defect 8 of the L8 review: the closing drawer's published page must
+        // not receive presses (a row press reopened it).
+        let published = LauncherPublished::Apps(LauncherLayout {
+            hole: (0.0, 0.0, 683.0, 325.0),
+            items: vec![LauncherItem {
+                rect: (10.0, 10.0, 100.0, 50.0),
+                target: LauncherTarget::App("firefox".to_string()),
+                row: 0,
+            }],
+            field: (0.0, 300.0, 683.0, 47.0),
+        });
+        let open = launcher_press_slot(true, Some(&published), 20.0, 20.0);
+        assert_eq!(open, Some(LauncherSlot::App("firefox".to_string())));
+        assert_eq!(launcher_press_slot(false, Some(&published), 20.0, 20.0), None);
+        assert_eq!(launcher_press_slot(true, None, 20.0, 20.0), None, "no published page routes nothing");
     }
 
     #[test]

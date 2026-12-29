@@ -432,6 +432,9 @@ fn main() -> Result<()> {
         launcher_focus: None,
         launcher_mods: desktop::launcher::LauncherMods::default(),
         launcher_held_key: None,
+        keyboard: None,
+        keyboard_pending: None,
+        launcher_owner: None,
     };
 
     // Discover outputs first: one bar per connected output (F5 S2).
@@ -596,6 +599,9 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to register wayland source: {e}"))?;
     // Kept for surfaces/timers created after startup: the gamma pace timer.
     state.loop_handle = Some(event_loop.handle());
+    // F16 T4 (S5): a keyboard capability delivered by the initial roundtrip
+    // could not register its repeat source yet; register it now, once.
+    state.register_pending_keyboard(&qh);
 
     // Push feed: typed niri events update state in place — no subprocess.
     let (feed_tx, feed_rx) = channel::<FeedMsg>();
@@ -2429,6 +2435,45 @@ fn outside_press_dismisses(inside_box: bool, launcher_open: bool) -> bool {
     !inside_box && launcher_open
 }
 
+/// F16 T4 (S5): what a keyboard capability report needs from the shell.
+/// The repeat source requires the event loop's handle, so an early
+/// capability is REMEMBERED (never dropped) and registered once the loop
+/// exists (defect 1 of the L8 review). Pure so tests pin the three-way
+/// decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyboardCapability {
+    /// Nothing to do: no capability, or the keyboard already exists.
+    Ignore,
+    /// Register the keyboard now (the loop handle exists).
+    Register,
+    /// Remember the seat and retry once the loop handle exists.
+    Remember,
+}
+
+fn keyboard_capability_plan(
+    has_capability: bool,
+    registered: bool,
+    loop_ready: bool,
+) -> KeyboardCapability {
+    if !has_capability || registered {
+        KeyboardCapability::Ignore
+    } else if loop_ready {
+        KeyboardCapability::Register
+    } else {
+        KeyboardCapability::Remember
+    }
+}
+
+/// F16 T4 (S5): the one output that may hold the launcher's keyboard grab.
+/// The recorded owner wins while its launcher is still open; a stale record
+/// falls back to the first open frame, and every other open launcher is
+/// closed by the caller (defect 5 of the L8 review: two Exclusive strips).
+fn arbitrate_launcher_owner(recorded: Option<usize>, open: &[usize]) -> Option<usize> {
+    recorded
+        .filter(|index| open.contains(index))
+        .or_else(|| open.first().copied())
+}
+
 /// F15 T5: the model events the drawer bridge rides. The drawers'
 /// measured boxes re-measure from the bar model on every strip draw
 /// (since T7 the real panels measure — the controls page's level rows
@@ -2508,9 +2553,18 @@ fn patch_workspace_urgency(workspaces: &mut [NiriWorkspace], id: u64, urgent: bo
 
 /// F7 S3: one place sets the global focused app + its window title (the
 /// app-island hover swap reads the title; the icon resolves from app_id).
+/// F16 T4 (S5): a real focus move while the launcher is engaged is the
+/// niri-event half of the click-inside-an-application dismissal (defect 4
+/// of the L8 review): the click never reaches the strips, but the window it
+/// focused does.
 fn set_focused_app(state: &mut Shell, app: Option<String>, title: Option<String>) {
-    state.focused_app = app.unwrap_or_default();
+    let next = app.unwrap_or_default();
+    let changed = next != state.focused_app;
+    state.focused_app = next;
     state.focused_app_title = title.unwrap_or_default();
+    if changed {
+        state.dismiss_launchers_on_focus_change();
+    }
 }
 
 /// F7 S3: icon size (px) resolved for the focused-app chip.
@@ -3637,6 +3691,19 @@ struct Shell {
     /// — scans, bounded thumbnail decodes and the pick flow, all off the
     /// event loop on its one thread.
     wallpaper_worker: desktop::wallpaper::WallpaperWorker,
+    /// F16 T4 (S5): the seat keyboard this shell registered (kept so a
+    /// capability removal can release it and stop its repeat timers).
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// F16 T4 (S5): a keyboard capability that arrived before the event
+    /// loop existed (the initial roundtrip runs before `loop_handle` is
+    /// set). Remembered, never dropped: registration is retried once the
+    /// loop handle exists (defect 1 of the L8 review).
+    keyboard_pending: Option<wl_seat::WlSeat>,
+    /// F16 T4 (S5): the ONE output that owns the open launcher. At most
+    /// one strip in the whole shell may hold the keyboard, so opening a
+    /// launcher on another output closes the others instead of letting
+    /// two Exclusive strips fight over it (defect 5 of the L8 review).
+    launcher_owner: Option<usize>,
 }
 
 /// The notification currently displayed by the banner surface.
@@ -5110,6 +5177,13 @@ impl Shell {
         output_name: Option<String>,
         target: render::rail::RailTarget,
     ) {
+        // F16 T4 (S5): a rail press while the launcher is engaged is an
+        // outside press: the rail is a different strip, so the launcher's
+        // grab retires first (the L8 review's "routed rail presses bypass
+        // outside dismissal"; the launcher's own icon keeps its toggle).
+        if target != render::rail::RailTarget::Launcher {
+            self.dismiss_launchers_on_focus_change();
+        }
         match target {
             render::rail::RailTarget::Workspace { index } => {
                 // F7 S2's gate: the knob exists to disable click-switch.
@@ -5175,6 +5249,7 @@ impl Shell {
     /// horizontal center's open rule.
     fn desktop_drawer_press(&mut self, index: usize, drawer: desktop::drawer::Drawer) {
         let now = self.desktop_now();
+        let opened_launcher;
         {
             let Some(frame) = self.desktop_frames.get_mut(index) else {
                 return;
@@ -5188,9 +5263,17 @@ impl Shell {
                     self.notif_unseen = 0;
                 }
             }
+            opened_launcher =
+                drawer == desktop::drawer::Drawer::Launcher && drawers.is_open(drawer);
             // F16 T3: a direct open closes any popout (close_all) — the
             // routing memory goes with it, so hovering re-decides fresh.
             frame.reset_popout_routing();
+        }
+        if opened_launcher {
+            // F16 T4 (S5): an opened launcher makes this output the ONE
+            // owner; the drive closes any other output's launcher so two
+            // strips can never hold Exclusive (defect 5 of L8).
+            self.launcher_owner = Some(index);
         }
         self.apply_desktop_drawers();
     }
@@ -5500,6 +5583,7 @@ impl Shell {
                 self.apply_desktop_drawers();
             }
             desktop::launcher::LauncherKeyOutcome::Dismiss => {
+                self.stop_launcher_repeat();
                 let now = self.desktop_now();
                 self.desktop_frames[index]
                     .drawers_mut()
@@ -5509,6 +5593,7 @@ impl Shell {
             desktop::launcher::LauncherKeyOutcome::Launch { desktop_path } => {
                 match launcher_launch::launch(&desktop_path) {
                     Ok(()) => {
+                        self.stop_launcher_repeat();
                         let now = self.desktop_now();
                         self.desktop_frames[index]
                             .drawers_mut()
@@ -5519,6 +5604,7 @@ impl Shell {
                 }
             }
             desktop::launcher::LauncherKeyOutcome::PickWallpaper { path } => {
+                self.stop_launcher_repeat();
                 self.desktop_wallpaper_picked(path, index);
             }
         }
@@ -5607,6 +5693,55 @@ impl Shell {
         }
     }
 
+    /// F16 T4 (S5): registers the seat keyboard (with client-side repeat)
+    /// exactly once. The repeat source needs the event loop's handle, so a
+    /// capability that arrives before the loop exists is REMEMBERED and
+    /// registered later by [`Self::register_pending_keyboard`] — the
+    /// pre-fix code skipped it forever and the Exclusive grab then received
+    /// no key or Escape at all (defect 1 of the L8 review).
+    fn ensure_keyboard(&mut self, qh: &QueueHandle<Self>, seat: &wl_seat::WlSeat) {
+        match keyboard_capability_plan(true, self.keyboard.is_some(), self.loop_handle.is_some()) {
+            KeyboardCapability::Ignore => return,
+            KeyboardCapability::Remember => {
+                self.keyboard_pending = Some(seat.clone());
+                return;
+            }
+            KeyboardCapability::Register => {}
+        }
+        self.keyboard_pending = None;
+        let handle = self
+            .loop_handle
+            .clone()
+            .expect("Register implies the loop handle exists");
+        match self.seat_state.get_keyboard_with_repeat(
+            qh,
+            seat,
+            None,
+            handle,
+            Box::new(|state: &mut Shell, _keyboard, event| {
+                state.launcher_repeat_key(&event)
+            }),
+        ) {
+            Ok(keyboard) => self.keyboard = Some(keyboard),
+            Err(err) => eprintln!("oh-shell: cannot create the keyboard: {err}"),
+        }
+    }
+
+    /// F16 T4 (S5): retries a keyboard capability remembered before the
+    /// event loop existed. Called once the loop handle is set.
+    fn register_pending_keyboard(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(seat) = self.keyboard_pending.clone() {
+            self.ensure_keyboard(qh, &seat);
+        }
+    }
+
+    /// F16 T4 (S5): forgets the held key so a repeat synthesized after a
+    /// close (or a capability removal) acts on nothing even before the
+    /// compositor's leave/release stops SCTK's own repeat timer.
+    fn stop_launcher_repeat(&mut self) {
+        self.launcher_held_key = None;
+    }
+
     /// F16 T4: one synthesized repeat of an already-held key through the
     /// shared policy; text is recovered from the held-key snapshot (SCTK
     /// computes utf8 only for real presses, and synthesized repeats
@@ -5649,11 +5784,38 @@ impl Shell {
             }
         }
         if closed {
+            self.stop_launcher_repeat();
             self.apply_desktop_drawers();
         }
     }
 
-    // --- F16 S7: the OSD panel's live wiring --------------------------
+    /// F16 T4 (S5, defect 4 of the L8 review): niri focused another
+    /// application while a launcher was engaged. The click that did it
+    /// never reached the shell's strips (an app interior is outside their
+    /// input regions), but the compositor's focus event is the shell's own
+    /// evidence: retire the launcher's Exclusive grab exactly like the
+    /// reference's focus grab's `onCleared` does. This keeps the exclusive
+    /// interactivity (so typing still works without an extra click) while
+    /// still dismissing when the user turns to another window.
+    fn dismiss_launchers_on_focus_change(&mut self) {
+        if !self.desktop_enabled() {
+            return;
+        }
+        let now = self.desktop_now();
+        let mut closed = false;
+        for frame in &mut self.desktop_frames {
+            if frame.drawers().is_open(desktop::drawer::Drawer::Launcher) {
+                frame
+                    .drawers_mut()
+                    .close_direct(desktop::drawer::Drawer::Launcher, now);
+                closed = true;
+            }
+        }
+        if closed {
+            self.stop_launcher_repeat();
+            self.apply_desktop_drawers();
+        }
+    }
 
     /// F16 S7: the OSD panel's slider under a press on a desktop strip —
     /// the frame resolved by surface identity (every desktop route's
@@ -6253,6 +6415,7 @@ impl Shell {
             return;
         }
         let now = self.desktop_now();
+        let mut opened_launcher = false;
         {
             let Some(frame) = self.desktop_frames.get_mut(index) else {
                 return;
@@ -6261,6 +6424,11 @@ impl Shell {
                 match event {
                     desktop::window::DrawerPointerEvent::EdgeEnter(drawer) => {
                         frame.drawers_mut().edge_enter(drawer, now);
+                        if drawer == desktop::drawer::Drawer::Launcher
+                            && frame.drawers().is_open(drawer)
+                        {
+                            opened_launcher = true;
+                        }
                     }
                     desktop::window::DrawerPointerEvent::KeepPeek(drawer) => {
                         frame.drawers_mut().keep_peek(drawer);
@@ -6273,6 +6441,11 @@ impl Shell {
                     }
                 }
             }
+        }
+        if opened_launcher {
+            // F16 T4 (S5): the hot edge that opened this launcher makes
+            // its output the one owner.
+            self.launcher_owner = Some(index);
         }
         self.apply_desktop_drawers();
     }
@@ -6297,9 +6470,39 @@ impl Shell {
         // (a close, a switch or a modal suppression stops the fetch); a
         // cleared tree marks its frame dirty for the draw below.
         self.sync_popout_menu_state();
+        // F16 T4 (S5): the whole shell arbitrates ONE launcher owner. If
+        // more than one output's launcher is open (a hot edge on another
+        // output while one is engaged), the recorded owner wins; the
+        // others close instead of asserting a second Exclusive grab
+        // (defect 5 of the L8 review). Every frame is then told whether
+        // it owns the grab before it re-plans.
+        let open_launchers: Vec<usize> = (0..self.desktop_frames.len())
+            .filter(|index| {
+                self.desktop_frames[*index]
+                    .drawers()
+                    .is_open(desktop::drawer::Drawer::Launcher)
+            })
+            .collect();
+        let owner = arbitrate_launcher_owner(self.launcher_owner, &open_launchers);
+        self.launcher_owner = owner;
+        if let Some(owner) = owner {
+            let now = self.desktop_now();
+            for index in 0..self.desktop_frames.len() {
+                if index != owner
+                    && self.desktop_frames[index]
+                        .drawers()
+                        .is_open(desktop::drawer::Drawer::Launcher)
+                {
+                    self.desktop_frames[index]
+                        .drawers_mut()
+                        .close_direct(desktop::drawer::Drawer::Launcher, now);
+                }
+            }
+        }
         let layer_shell = self.layer_shell.as_ref();
         let mut launcher_closed = false;
         for index in 0..self.desktop_frames.len() {
+            self.desktop_frames[index].set_keyboard_owner(Some(index) == owner);
             self.desktop_frames[index]
                 .apply_drawers(&self.bar_config, layer_shell, &self.shm, &self.qh);
             // F16 T4: the one close choke point — every drawer drive
@@ -6315,6 +6518,11 @@ impl Shell {
             self.desktop_frames[index].apply_keyboard_grab();
         }
         if launcher_closed {
+            // A closed launcher stops any synthesized repeat with its grab
+            // (the compositor's leave/release also stops SCTK's timer).
+            if self.launcher_owner.is_none() {
+                self.stop_launcher_repeat();
+            }
             // F16 T5: the closed carousel's queued previews return (the
             // idle-memory rule); a queued pick still lands.
             self.wallpaper_worker.cancel();
@@ -7779,19 +7987,11 @@ impl SeatHandler for Shell {
         // the shell's own loop (SCTK schedules the compositor's delay and
         // rate, and cancels on release and focus loss; repeats arrive in
         // the callback below). Zero idle wakeups: the repeat timers
-        // exist only while a key is held.
+        // exist only while a key is held. Registration is retried once
+        // the loop exists (an early capability is remembered, never
+        // dropped).
         if capability == Capability::Keyboard {
-            if let Some(handle) = self.loop_handle.clone() {
-                let _ = self.seat_state.get_keyboard_with_repeat(
-                    qh,
-                    &seat,
-                    None,
-                    handle,
-                    Box::new(|state: &mut Shell, _keyboard, event| {
-                        state.launcher_repeat_key(&event)
-                    }),
-                );
-            }
+            self.ensure_keyboard(qh, &seat);
         }
     }
 
@@ -7804,6 +8004,18 @@ impl SeatHandler for Shell {
     ) {
         if capability == Capability::Pointer {
             self.pointer.take().unwrap().release();
+        }
+        if capability == Capability::Keyboard {
+            // No keyboard, no keys: drop the pending registration and stop
+            // the launcher's repeat state with it (a held key must not
+            // repeat through a dead seat).
+            self.keyboard_pending = None;
+            self.stop_launcher_repeat();
+            if let Some(keyboard) = self.keyboard.take() {
+                if keyboard.version() >= 3 {
+                    keyboard.release();
+                }
+            }
         }
     }
 
@@ -12296,5 +12508,41 @@ mod osd_pipeline {
             wheel_direction(AxisScroll { absolute: 0.0, discrete: 0, value120: 0, relative_direction: None, stop: false }),
             None
         );
+    }
+
+    #[test]
+    fn an_early_keyboard_capability_is_remembered_never_dropped() {
+        // Defect 1 of the L8 review: the initial roundtrip can deliver the
+        // keyboard capability before the event loop exists. The plan must
+        // remember it (and register later), not ignore it.
+        assert_eq!(
+            keyboard_capability_plan(true, false, false),
+            KeyboardCapability::Remember
+        );
+        assert_eq!(
+            keyboard_capability_plan(true, false, true),
+            KeyboardCapability::Register
+        );
+        assert_eq!(
+            keyboard_capability_plan(true, true, true),
+            KeyboardCapability::Ignore,
+            "one keyboard, never a second registration"
+        );
+        assert_eq!(
+            keyboard_capability_plan(false, false, true),
+            KeyboardCapability::Ignore,
+            "no capability, nothing to register"
+        );
+    }
+
+    #[test]
+    fn one_launcher_owns_the_shells_keyboard_grab() {
+        // Defect 5 of the L8 review: two outputs' launchers could both hold
+        // Exclusive. The recorded owner wins while open; a stale record
+        // falls back to the first open frame; nothing open owns nothing.
+        assert_eq!(arbitrate_launcher_owner(Some(1), &[0, 1]), Some(1));
+        assert_eq!(arbitrate_launcher_owner(Some(3), &[0, 1]), Some(0), "stale record");
+        assert_eq!(arbitrate_launcher_owner(None, &[2]), Some(2));
+        assert_eq!(arbitrate_launcher_owner(Some(0), &[]), None);
     }
 }

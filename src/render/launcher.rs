@@ -689,8 +689,13 @@ pub const WALL_IMG_H: f32 = WALL_ITEM / 16.0 * 9.0;
 /// `padding.medium` (12) scaled: the item's side insets.
 pub const WALL_PAD: f32 = px(12);
 /// The path step between item centers: the reference `itemWidth` — the
-/// 0.8-scaled neighbor width plus its insets.
+/// 0.8-scaled neighbor width plus its insets (the minimum step).
 pub const WALL_PATH_W: f32 = WALL_ITEM * 0.8 + 2.0 * WALL_PAD;
+/// The comfortable step: one `padding.medium` gap between the full-size
+/// current image and a 0.8 neighbor's image. The carousel widens toward
+/// it when the screen envelope allows, so the centred item never touches
+/// its neighbour.
+pub const WALL_SPACED_STEP: f32 = WALL_ITEM * 0.9 + WALL_PAD;
 /// The current item's full box (image plus its insets).
 pub const WALL_BOX_W: f32 = WALL_ITEM + 2.0 * WALL_PAD;
 /// `spacing.extraSmall` (4) scaled: image-to-label gap.
@@ -758,7 +763,17 @@ pub fn carousel_width(visible: usize) -> f32 {
 pub fn carousel_drawer_width(envelope: f32, count: usize) -> f32 {
     let envelope = envelope.max(WALL_BOX_W);
     let avail = (envelope - 2.0 * PAD).max(1.0);
-    (carousel_width(carousel_visible(count, avail)) + 2.0 * PAD).min(envelope)
+    let visible = carousel_visible(count, avail);
+    // Prefer the comfortable step (a gap between the centred image and its
+    // neighbour) when the envelope can hold it; the reference's path width
+    // is the floor, the envelope the ceiling.
+    let spaced = if visible > 1 {
+        WALL_SPACED_STEP * (visible - 1) as f32 + WALL_PATH_W
+    } else {
+        WALL_BOX_W
+    };
+    let band = carousel_width(visible).max(spaced).min(avail);
+    (band + 2.0 * PAD).min(envelope)
 }
 
 /// One carousel entry the painter renders: the image path (what a press
@@ -815,16 +830,31 @@ pub fn layout_wallpaper(page: &WallpaperPage) -> WallpaperLayout {
     let selected = page.selected.min(page.entries.len().saturating_sub(1)) as isize;
     let last_first = (page.entries.len() as isize - visible as isize).max(0);
     let first = (selected - half).clamp(0, last_first) as usize;
-    let center = page.width / 2.0;
+    let shown = page.entries.len().saturating_sub(first).min(visible).max(1);
+    // Equal spacing across the band, with the end insets wide enough for
+    // whatever box sits at each end (the current item is wider): every
+    // shown item stays fully visible even when the window is clamped at
+    // the first or last entry (the reference's PathView clamps its offset
+    // at the path ends instead of centering the current item off-band).
+    let current_slot = (selected as usize).saturating_sub(first);
+    let selected_half = WALL_BOX_W / 2.0;
+    let neighbor_half = WALL_PATH_W / 2.0;
+    let left_half = if current_slot == 0 { selected_half } else { neighbor_half };
+    let right_half = if current_slot + 1 == shown { selected_half } else { neighbor_half };
+    let step = if shown > 1 {
+        (avail - left_half - right_half).max(0.0) / (shown - 1) as f32
+    } else {
+        0.0
+    };
+    let first_center = PAD + left_half;
     let items = page.entries[first..]
         .iter()
-        .take(visible)
+        .take(shown)
         .enumerate()
         .map(|(index, entry)| {
             let slot = first + index;
-            let offset = (slot as f32 - selected as f32) * WALL_PATH_W;
             let box_w = if slot == page.selected { WALL_BOX_W } else { WALL_PATH_W };
-            let x = center + offset - box_w / 2.0;
+            let x = first_center + index as f32 * step - box_w / 2.0;
             LauncherItem {
                 rect: (x, PAD, box_w, WALL_ITEM_H),
                 target: LauncherTarget::Wallpaper(entry.path.clone()),
@@ -866,11 +896,16 @@ fn draw_image_box(
         ..tiny_skia::PixmapPaint::default()
     };
     scratch.draw_pixmap(
-        dx,
-        dy,
+        0,
+        0,
         src.as_ref(),
         &paint,
-        tiny_skia::Transform::from_scale(fit, fit),
+        // tiny-skia applies `transform` to the destination rect too, so the
+        // centering offset must ride INSIDE the transform (translate after
+        // scale). Passing dx/dy as the draw origin scaled them as well,
+        // which clipped the right/bottom of every neighbor thumbnail.
+        tiny_skia::Transform::from_translate(dx as f32, dy as f32)
+            .pre_scale(fit, fit),
         None,
     );
     // Round the corners on the scratch itself: a Mask passed to
@@ -959,7 +994,15 @@ pub fn paint_wallpaper(
     let s = scale;
     let label_spec = sans_spec(config, DETAIL_SIZE);
 
-    for item in &layout.items {
+    // The current item paints LAST (the reference's `z: PathView.z`, 1 for
+    // the current and 0 for the neighbours): its full-size image must never
+    // be clipped by a neighbour drawn over it.
+    let mut ordered: Vec<&LauncherItem> =
+        layout.items.iter().filter(|item| item.row != page.selected).collect();
+    if let Some(current) = layout.items.iter().find(|item| item.row == page.selected) {
+        ordered.push(current);
+    }
+    for item in ordered {
         let entry = &page.entries[item.row];
         let is_current = item.row == page.selected;
         // The image box inside the item's box.
@@ -1518,7 +1561,7 @@ mod tests {
     /// The drawer width for a visible path: the path plus the page's
     /// padding (what the wiring measures).
     fn page_width(visible: usize) -> f32 {
-        carousel_width(visible) + 2.0 * WALL_PAD
+        carousel_width(visible) + 2.0 * PAD
     }
 
     #[test]
@@ -1576,10 +1619,17 @@ mod tests {
 
     #[test]
     fn the_carousel_drawer_width_fits_the_path_and_clamps_to_the_screen() {
-        // A wide screen: five images show, the drawer is their path plus
-        // the page padding.
+        // A wide screen: five images show, the drawer widens toward the
+        // comfortable step so the centred image does not touch its neighbour.
         let wide = carousel_drawer_width(1788.0, 5);
-        assert_eq!(wide, carousel_width(5) + 2.0 * PAD);
+        assert_eq!(wide, WALL_SPACED_STEP * 4.0 + WALL_PATH_W + 2.0 * PAD);
+        let entries: Vec<WallpaperThumb> =
+            (0..5).map(|i| thumb(&format!("w{i}.png"), false)).collect();
+        let page = wall_page(&entries, 2, wide, "~/Pictures/Wallpapers");
+        let layout = layout_wallpaper(&page);
+        let centers: Vec<f32> =
+            layout.items.iter().map(|item| item.rect.0 + item.rect.2 / 2.0).collect();
+        assert!(centers[1] - centers[0] > WALL_ITEM * 0.9, "a real gap between images");
         // The empty picker keeps the current box plus padding.
         assert_eq!(carousel_drawer_width(1788.0, 0), WALL_BOX_W + 2.0 * PAD);
         // A narrow screen still shows one item (two never show).
@@ -1637,7 +1687,7 @@ mod tests {
         let entries: Vec<WallpaperThumb> =
             (0..5).map(|i| thumb(&format!("w{i}.png"), false)).collect();
         let width = page_width(3);
-        // Selected at 0: the window is 0..3, the first slot centered.
+        // Selected at 0: the window is 0..3, the first slot at the band's left.
         let page = wall_page(&entries, 0, width, "~/Pictures/Wallpapers");
         let layout = layout_wallpaper(&page);
         assert_eq!(layout.items.len(), 3);
@@ -1651,6 +1701,59 @@ mod tests {
         assert_eq!(layout.items[2].rect.2, WALL_BOX_W);
     }
 
+    #[test]
+    fn the_clamped_window_keeps_every_thumbnail_fully_visible_and_equally_spaced() {
+        // L9: at the ends the window used to stay centered on the selection,
+        // pushing thumbnails off the page's right (or left) edge. Every shown
+        // box now stays inside the band, with one equal center step.
+        let entries: Vec<WallpaperThumb> =
+            (0..7).map(|i| thumb(&format!("w{i}.png"), false)).collect();
+        let width = page_width(3);
+        for selected in 0..entries.len() {
+            let page = wall_page(&entries, selected, width, "~/Pictures/Wallpapers");
+            let layout = layout_wallpaper(&page);
+            for item in &layout.items {
+                assert!(item.rect.0 >= PAD - 0.01, "sel {selected}: left edge inside: {item:?}");
+                assert!(
+                    item.rect.0 + item.rect.2 <= width - PAD + 0.01,
+                    "sel {selected}: right edge inside: {item:?}"
+                );
+            }
+            let centers: Vec<f32> =
+                layout.items.iter().map(|item| item.rect.0 + item.rect.2 / 2.0).collect();
+            let step = centers[1] - centers[0];
+            for pair in centers.windows(2) {
+                assert!((pair[1] - pair[0] - step).abs() < 0.01, "sel {selected}: equal spacing");
+            }
+        }
+    }
+
+    #[test]
+    fn the_current_thumbnail_paints_over_its_neighbours() {
+        // L9: the centred item's right edge was covered by the next
+        // neighbour (painting order). The reference gives the current item
+        // z=1, so it paints last and stays whole.
+        let cfg = config();
+        let entries =
+            vec![thumb("alpha.png", true), thumb("beta.jpg", false), thumb("gamma.png", false)];
+        let width = page_width(3);
+        let page = wall_page(&entries, 0, width, "~/Pictures/Wallpapers");
+        let mut pixmap =
+            tiny_skia::Pixmap::new(width as u32, measured_wallpaper_height() as u32).expect("page");
+        let mut engine = TextEngine::new();
+        let layout = paint_wallpaper(&mut pixmap, &mut engine, &page, &cfg, 1.0);
+        let current = &layout.items[0];
+        let image_x = current.rect.0 + (current.rect.2 - WALL_ITEM) / 2.0;
+        for dx in [WALL_ITEM - 4.0, WALL_ITEM - 2.0, WALL_ITEM - 1.0] {
+            let p = pixel(
+                &pixmap,
+                (image_x + dx) as u32,
+                (PAD + WALL_TOP + WALL_IMG_H / 2.0) as u32,
+            );
+            let [r, g, b, a] = p;
+            assert!(a > 200 && r > 150 && g < 100 && b < 100, "right edge kept: {p:?}");
+        }
+    }
     #[test]
     fn paint_draws_thumbs_the_placeholder_and_the_labels() {
         let cfg = config();
@@ -1715,8 +1818,8 @@ mod tests {
             tiny_skia::Pixmap::new(width as u32, measured_wallpaper_height() as u32).expect("page");
         let mut engine = TextEngine::new();
         paint_wallpaper(&mut pixmap, &mut engine, &page, &cfg, 1.0);
-        // The scratch holds the page exactly: neighbors beyond the window
-        // are clipped by the canvas, not spilling anywhere.
+        // The scratch holds the page exactly: every shown item stays inside
+        // the band and nothing spills outside it.
         assert_eq!(pixmap.width(), width as u32);
         assert_eq!(pixmap.height(), measured_wallpaper_height() as u32);
     }

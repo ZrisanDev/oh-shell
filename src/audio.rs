@@ -2160,13 +2160,54 @@ Sink #55\n\tName: bare.output\n\tProperties:\n\t\tdevice.description = \"noise\"
         assert!(stream.next_line().is_none());
     }
 
-    /// True when some process's cmdline contains `marker` (NUL args joined
-    /// with spaces). Only meaningful for markers no other test uses.
+    /// One process's parent id, read from `/proc/<pid>/stat`. The comm field
+    /// may contain spaces and parentheses, so parse after its LAST `)`:
+    /// `state ppid ...`.
+    fn proc_ppid(pid: u32) -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(')')?.1;
+        let mut fields = rest.split_whitespace();
+        fields.next()?; // state
+        fields.next()?.parse().ok()
+    }
+
+    /// Whether `pid` is this test process or one of its descendants. The
+    /// executor's `timeout -> sh(sleep)` chain stays in our tree, while an
+    /// unrelated user `sleep 9...` does not.
+    fn is_our_descendant(mut pid: u32) -> bool {
+        let root = std::process::id();
+        for _ in 0..256 {
+            if pid == root {
+                return true;
+            }
+            if pid <= 1 {
+                return false;
+            }
+            match proc_ppid(pid) {
+                Some(parent) => pid = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// True when one of THIS test's own descendants has `marker` in its
+    /// cmdline (NUL args joined with spaces). Matching the whole system
+    /// would make the test fail whenever an unrelated process happens to
+    /// carry the same text (L9's flaky `sleep 9` match); the process tree
+    /// identifies only the child the executor spawned.
     fn sleeper_alive(marker: &str) -> bool {
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return false;
         };
         for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if !is_our_descendant(pid) {
+                continue;
+            }
             let Ok(cmdline) = std::fs::read_to_string(entry.path().join("cmdline")) else {
                 continue;
             };
