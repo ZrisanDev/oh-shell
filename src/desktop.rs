@@ -151,6 +151,10 @@ pub struct RailConfig {
     pub status: bool,
     /// The bottom session/power button (opens the T7 session panel).
     pub power: bool,
+    /// The settings gear (F17 T2): opens the settings panel from the
+    /// desktop so the style switch works in both directions. On by
+    /// default — a desktop without it would make the switch one-way.
+    pub settings: bool,
     /// The clock block's date lines under the stacked digits (the
     /// reference clock's `showDate`, default off).
     pub show_date: bool,
@@ -170,6 +174,7 @@ impl Default for RailConfig {
             layout_code: String::new(),
             status: false,
             power: false,
+            settings: true,
             show_date: false,
             min_workspaces: 0,
         }
@@ -292,6 +297,7 @@ fn parse_rail(value: &toml::Value) -> Result<RailConfig, ConfigError> {
             "layout_code" => rail.layout_code = optional_text(value, &path, "layout_code")?,
             "status" => rail.status = flag(value, &path, "status")?,
             "power" => rail.power = flag(value, &path, "power")?,
+            "settings" => rail.settings = flag(value, &path, "settings")?,
             "show_date" => rail.show_date = flag(value, &path, "show_date")?,
             "min_workspaces" => {
                 rail.min_workspaces =
@@ -300,7 +306,7 @@ fn parse_rail(value: &toml::Value) -> Result<RailConfig, ConfigError> {
             other => {
                 return Err(ConfigError::new(format!(
                     "unknown desktop.rail key `{other}` \
-                     (valid: width, group, logo, dashboard, layout_code, status, power, show_date, min_workspaces)"
+                     (valid: width, group, logo, dashboard, layout_code, status, power, settings, show_date, min_workspaces)"
                 ))
                 .at_path(path));
             }
@@ -850,5 +856,23 @@ wallpapers_dir = \"~/walls\"
             Some(value) => parse_desktop_table(value),
             None => panic!("test TOML must declare [desktop]: {src:?}"),
         }
+    }
+
+    // -- The settings gear knob (F17 T2) ------------------------------------
+
+    #[test]
+    fn the_rail_settings_gear_is_on_by_default_and_parses() {
+        // Discoverable by default: any [desktop] profile the user enables
+        // offers the gear, or the style switch would be one-way.
+        let config = parse_desktop_table_of("[desktop]\nenabled = true\n").expect("parses");
+        assert!(config.rail.settings, "the gear must be discoverable by default");
+
+        let config = parse_desktop_table_of("[desktop.rail]\nsettings = false\n").expect("parses");
+        assert!(!config.rail.settings);
+
+        let config = parse_desktop_table_of("[desktop.rail]\nsettings = true\n").expect("parses");
+        assert!(config.rail.settings);
+
+        parse_desktop_table_of("[desktop.rail]\nsettings = \"yes\"\n").expect_err("bool enforced");
     }
 }

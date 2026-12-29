@@ -1881,7 +1881,9 @@ fn draw_mic_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4], 
     }
 }
 
-fn draw_gear_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+/// The eight-tooth gear (the bar popout's settings button and the F17
+/// desktop rail's settings slot share it).
+pub(crate) fn draw_gear_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
     let width = 2.2 * s;
     for i in 0..8 {
         let angle = i as f32 * std::f32::consts::FRAC_PI_4;
@@ -2128,17 +2130,22 @@ pub const SETTINGS_PANEL_HEIGHT: f32 = 552.0;
 
 /// Total panel height with the "Monitores" section for `output_count`
 /// connected outputs (F6): the fixed v1 panel plus one toggle row per
-/// output and its section header.
+/// output and its section header. F17 T2 adds the "Estilo" lead row (a
+/// whole extra section would break the pinned 720px budget).
 pub fn settings_panel_height(output_count: usize) -> f32 {
-    if output_count == 0 {
-        return SETTINGS_PANEL_HEIGHT;
-    }
-    SETTINGS_PANEL_HEIGHT
-        + PANEL_HEADER_HEIGHT
-        + PANEL_HEADER_GAP
-        + output_count as f32 * PANEL_TOGGLE_HEIGHT
-        + (output_count as f32 - 1.0) * PANEL_TOGGLE_GAP
+    let monitores = if output_count == 0 {
+        0.0
+    } else {
+        PANEL_HEADER_HEIGHT
+            + PANEL_HEADER_GAP
+            + output_count as f32 * PANEL_TOGGLE_HEIGHT
+            + (output_count as f32 - 1.0) * PANEL_TOGGLE_GAP
+    };
+    SETTINGS_PANEL_HEIGHT + PANEL_STYLE_ROW + monitores
 }
+
+/// The "Estilo" selector row's slice (F17 T2): one toggle row + gap.
+const PANEL_STYLE_ROW: f32 = PANEL_TOGGLE_HEIGHT + PANEL_TOGGLE_GAP;
 
 /// Height the bar surface must grow to when the settings panel opens
 /// (the panel renders inside the bar canvas).
@@ -2300,14 +2307,24 @@ pub enum ToggleControl {
     ClickSwitch,
     /// F7: always show the focused window's page title (vs icon-only).
     ShowTitle,
+    /// F17 T2 (S3): the "Estilo" selector — the framed Caelestia desktop
+    /// vs the classic bar. It renders as the Comportamiento section's LEAD
+    /// row (a whole extra section would push the panel past the pinned
+    /// 720px/two-outputs budget) and writes through the preset-aware
+    /// writer [`crate::settings::set_desktop_enabled`], never plain
+    /// `set_bool`: turning on must splice the real Caelestia layout, not
+    /// a bare flag. LAST in `ALL`: the rows rendered before it keep their
+    /// historical indices.
+    DesktopStyle,
 }
 
 impl ToggleControl {
-    pub const ALL: [ToggleControl; 4] = [
+    pub const ALL: [ToggleControl; 5] = [
         ToggleControl::Notifications,
         ToggleControl::TrayMenu,
         ToggleControl::ClickSwitch,
         ToggleControl::ShowTitle,
+        ToggleControl::DesktopStyle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -2316,16 +2333,20 @@ impl ToggleControl {
             ToggleControl::TrayMenu => "Menú del tray",
             ToggleControl::ClickSwitch => "Cambio por click",
             ToggleControl::ShowTitle => "Título de la página",
+            ToggleControl::DesktopStyle => "Estilo: Escritorio Caelestia",
         }
     }
 
-    /// Config table written by [`crate::settings::set_bool`].
+    /// Config table written for this control. `DesktopStyle` goes through
+    /// [`crate::settings::set_desktop_enabled`] instead of `set_bool`; the
+    /// ("desktop", "enabled") pair still names what it owns.
     pub fn table(self) -> &'static str {
         match self {
             ToggleControl::Notifications => "notifications",
             ToggleControl::TrayMenu => "module.tray",
             ToggleControl::ClickSwitch => "behavior",
             ToggleControl::ShowTitle => "module.focused_app",
+            ToggleControl::DesktopStyle => "desktop",
         }
     }
 
@@ -2336,6 +2357,7 @@ impl ToggleControl {
             ToggleControl::TrayMenu => "menu",
             ToggleControl::ClickSwitch => "workspace_click_switch",
             ToggleControl::ShowTitle => "show_title",
+            ToggleControl::DesktopStyle => "enabled",
         }
     }
 
@@ -2345,6 +2367,7 @@ impl ToggleControl {
             ToggleControl::TrayMenu => state.tray_menu,
             ToggleControl::ClickSwitch => state.workspace_click_switch,
             ToggleControl::ShowTitle => state.show_title,
+            ToggleControl::DesktopStyle => state.desktop_enabled,
         }
     }
 
@@ -2354,6 +2377,7 @@ impl ToggleControl {
             ToggleControl::TrayMenu => state.tray_menu = value,
             ToggleControl::ClickSwitch => state.workspace_click_switch = value,
             ToggleControl::ShowTitle => state.show_title = value,
+            ToggleControl::DesktopStyle => state.desktop_enabled = value,
         }
     }
 }
@@ -3233,10 +3257,20 @@ pub fn layout_settings_panel(bounds: (f32, f32), output_bars: &[(String, bool)])
     }
     y += PANEL_SECTION_GAP;
 
-    // "Comportamiento": toggles (v1 bool controls).
+    // "Comportamiento": toggles (v1 bool controls). The F17 "Estilo"
+    // selector LEADS the section: it is the shell's headline switch, and
+    // one row is all the 720px budget can spare for it.
     headers.push(((left, y), "Comportamiento"));
     y += PANEL_HEADER_HEIGHT + PANEL_HEADER_GAP;
-    for (index, control) in ToggleControl::ALL.into_iter().enumerate() {
+    let behavior: Vec<ToggleControl> = std::iter::once(ToggleControl::DesktopStyle)
+        .chain(
+            ToggleControl::ALL
+                .into_iter()
+                .filter(|control| *control != ToggleControl::DesktopStyle),
+        )
+        .collect();
+    let behavior_count = behavior.len();
+    for (index, control) in behavior.into_iter().enumerate() {
         toggles.push(ToggleRow {
             rect: (left, y, content_w, PANEL_TOGGLE_HEIGHT),
             switch: (
@@ -3248,7 +3282,7 @@ pub fn layout_settings_panel(bounds: (f32, f32), output_bars: &[(String, bool)])
             control,
         });
         y += PANEL_TOGGLE_HEIGHT;
-        if index + 1 < ToggleControl::ALL.len() {
+        if index + 1 < behavior_count {
             y += PANEL_TOGGLE_GAP;
         }
     }
@@ -3318,6 +3352,76 @@ pub fn layout_settings_panel(bounds: (f32, f32), output_bars: &[(String, bool)])
                 name: row.name,
             })
             .collect(),
+    }
+}
+
+/// The settings panel laid out for its OWN layer surface (F17 T2): the
+/// framed desktop hosts the panel on a dedicated top-layer sheet — there
+/// is no bar canvas to grow — so the same panel geometry is re-homed to
+/// (0, 0) surface-local coordinates.
+pub struct StandaloneSettings {
+    /// The panel, surface-local (origin at (0, 0)).
+    pub layout: SettingsLayout,
+    /// The centered x within the output: the caller's layer-surface left
+    /// margin.
+    pub x: f32,
+    /// The panel's logical size (the requested surface size).
+    pub size: (f32, f32),
+}
+
+/// Lays the panel out for its own surface over an output of `bounds`.
+/// Identical content and size to [`layout_settings_panel`], shifted by
+/// minus the bar-canvas origin.
+pub fn layout_standalone_settings_panel(
+    bounds: (f32, f32),
+    output_bars: &[(String, bool)],
+) -> StandaloneSettings {
+    let bar = layout_settings_panel(bounds, output_bars);
+    let (ox, oy) = bar.origin;
+    let unshift = |r: Rect| (r.0 - ox, r.1 - oy, r.2, r.3);
+    let shift_row = |row: &ToggleRow| ToggleRow {
+        rect: unshift(row.rect),
+        switch: unshift(row.switch),
+        control: row.control,
+    };
+    StandaloneSettings {
+        x: ox,
+        size: bar.size,
+        layout: SettingsLayout {
+            origin: (0.0, 0.0),
+            size: bar.size,
+            close: unshift(bar.close),
+            headers: bar
+                .headers
+                .iter()
+                .map(|((hx, hy), title)| ((hx - ox, hy - oy), *title))
+                .collect(),
+            swatches: bar
+                .swatches
+                .iter()
+                .map(|chip| SwatchChip { rect: unshift(chip.rect), preset: chip.preset })
+                .collect(),
+            sliders: bar
+                .sliders
+                .iter()
+                .map(|row| SliderRow {
+                    rect: unshift(row.rect),
+                    hit: unshift(row.hit),
+                    track: unshift(row.track),
+                    control: row.control,
+                })
+                .collect(),
+            toggles: bar.toggles.iter().map(shift_row).collect(),
+            output_rows: bar
+                .output_rows
+                .iter()
+                .map(|row| OutputToggleRow {
+                    rect: unshift(row.rect),
+                    switch: unshift(row.switch),
+                    name: row.name.clone(),
+                })
+                .collect(),
+        },
     }
 }
 
@@ -5496,7 +5600,8 @@ mod tests {
     #[test]
     fn settings_panel_fits_and_clamps_inside_the_output() {
         let layout = panel_layout();
-        assert_eq!(layout.size, (SETTINGS_PANEL_WIDTH, SETTINGS_PANEL_HEIGHT));
+        // F17 T2: the panel grows by the "Estilo" selector row.
+        assert_eq!(layout.size, (SETTINGS_PANEL_WIDTH, settings_panel_height(0)));
         assert_eq!(layout.origin, ((1440.0 - 360.0) / 2.0, BAR_HEIGHT as f32));
 
         // All three sections and every control fit inside the panel.
@@ -5536,7 +5641,7 @@ mod tests {
         // A narrow output clamps the panel width instead of overflowing it.
         let small = layout_settings_panel((300.0, 400.0), &[]);
         assert_eq!(small.size.0, 300.0 - PANEL_MARGIN * 2.0);
-        assert_eq!(small.size.1, SETTINGS_PANEL_HEIGHT);
+        assert_eq!(small.size.1, settings_panel_height(0));
         assert!(small.origin.0 >= 0.0 && small.origin.0 + small.size.0 <= 300.0);
         assert_eq!(small.origin.1, BAR_HEIGHT as f32);
     }
@@ -5546,9 +5651,10 @@ mod tests {
         let layout = panel_layout();
         let panel = layout.rect();
         // The panel starts exactly at the strip's bottom edge and the whole
-        // thing fits in the grown bar canvas.
+        // thing fits in the grown bar canvas (F17 T2: the canvas grows by
+        // the Estilo row too).
         assert_eq!(panel.1, BAR_HEIGHT as f32);
-        assert!(panel.1 + panel.3 <= BAR_HEIGHT_SETTINGS as f32);
+        assert!(panel.1 + panel.3 <= settings_surface_height(0) as f32);
         // Every control lives below the strip too, never over the bar.
         for row in &layout.toggles {
             assert!(row.rect.1 >= BAR_HEIGHT as f32);
@@ -5630,8 +5736,10 @@ mod tests {
         let mut pixmap = Pixmap::new(1440, settings_surface_height(0)).expect("pixmap");
         draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
 
-        // "Menú del tray" defaults on: accent track, knob right.
-        let (sx, sy, sw, sh) = layout.toggles[1].switch;
+        // "Menú del tray" defaults on (toggles[2]: the F17 Estilo row
+        // leads the section, notifications follows): accent track, knob
+        // right.
+        let (sx, sy, sw, sh) = layout.toggles[2].switch;
         let px = pixmap
             .pixel((sx + sw - sh / 2.0) as u32, (sy + sh / 2.0) as u32)
             .expect("pixel");
@@ -5640,7 +5748,8 @@ mod tests {
             [0xff, 0xf8, 0xf6],
             "on-accent knob uses on_accent, never fg"
         );
-        // The off knob (over the hover track) stays fg.
+        // The off knob (the Estilo row, off in the default config: over
+        // the hover track) stays fg.
         let (sx, sy, sw, sh) = layout.toggles[0].switch;
         let px = pixmap
             .pixel((sx + sh / 2.0) as u32, (sy + sh / 2.0) as u32)
@@ -5796,10 +5905,79 @@ mod tests {
             }
         }
         // The compact 7-row section fits the PREVIOUS height budget: the
-        // panel stays at its pre-T2 552px, so no screen regresses.
+        // v1 content stays at its pre-T2 552px; the F17 "Estilo" section
+        // adds its own slice on top (settings_panel_height).
         assert_eq!(SETTINGS_PANEL_HEIGHT, 552.0);
         assert_eq!(layout.size.1, settings_panel_height(0));
-        assert_eq!(settings_surface_height(0), BAR_HEIGHT + 552);
+        assert_eq!(settings_surface_height(0), BAR_HEIGHT + settings_panel_height(0) as u32);
+    }
+
+    // -- The "Estilo" style selector (F17 T2) ------------------------------
+
+    #[test]
+    fn the_desktop_style_toggle_round_trips_the_state() {
+        let control = ToggleControl::DesktopStyle;
+        assert_eq!(control.label(), "Estilo: Escritorio Caelestia");
+        assert_eq!((control.table(), control.key()), ("desktop", "enabled"));
+        let mut state = SettingsState::default();
+        assert!(!control.value(&state));
+        control.set(&mut state, true);
+        assert!(control.value(&state));
+        assert!(state.desktop_enabled);
+    }
+
+    #[test]
+    fn the_estilo_selector_leads_the_comportamiento_section() {
+        let layout = layout_settings_panel((1440.0, 900.0), &[]);
+        // The style row is the section's first row and the panel's own
+        // ALL ordering keeps the historical rows' indices (DesktopStyle
+        // is LAST in ALL, FIRST on screen).
+        assert_eq!(
+            layout.toggles.first().map(|row| row.control),
+            Some(ToggleControl::DesktopStyle)
+        );
+        assert_eq!(layout.toggles.len(), ToggleControl::ALL.len());
+        let first = layout.toggles.first().expect("the style row");
+        assert_eq!(
+            layout.toggle_at(first.rect.0 + 5.0, first.rect.1 + 5.0),
+            Some(0),
+            "the lead row hit-tests to index 0"
+        );
+        // The panel still renders one row per control, under the
+        // Comportamiento header.
+        let header_y = layout
+            .headers
+            .iter()
+            .find(|(_, title)| *title == "Comportamiento")
+            .map(|((_, y), _)| *y)
+            .expect("Comportamiento header");
+        assert!(first.rect.1 > header_y);
+    }
+
+    #[test]
+    fn the_standalone_layout_rehomes_the_panel_to_its_own_surface() {
+        let bar = layout_settings_panel((1440.0, 900.0), &[]);
+        let own = layout_standalone_settings_panel((1440.0, 900.0), &[]);
+        assert_eq!(own.size, bar.size, "same panel, same size");
+        assert_eq!(own.layout.origin, (0.0, 0.0));
+        assert_eq!(own.layout.rect(), (0.0, 0.0, bar.size.0, bar.size.1));
+        // Every rect is the bar-canvas rect shifted by the bar origin.
+        let (ox, oy) = bar.origin;
+        for (own_chip, bar_chip) in own.layout.swatches.iter().zip(&bar.swatches) {
+            assert_eq!(
+                own_chip.rect,
+                (bar_chip.rect.0 - ox, bar_chip.rect.1 - oy, bar_chip.rect.2, bar_chip.rect.3)
+            );
+        }
+        assert_eq!(own.layout.close, (bar.close.0 - ox, bar.close.1 - oy, bar.close.2, bar.close.3));
+        assert!(own.layout.close_at(own.layout.close.0 + 2.0, own.layout.close.1 + 2.0));
+        // The centered x feeds the layer surface's left margin.
+        assert_eq!(own.x, ox);
+        assert_eq!(own.layout.size.1, settings_panel_height(0));
+        assert!(
+            settings_panel_height(0) > SETTINGS_PANEL_HEIGHT,
+            "the Estilo row adds height"
+        );
     }
 
     #[test]
@@ -6051,12 +6229,12 @@ mod tests {
             .expect("pixel");
         assert_eq!([px.red(), px.green(), px.blue()], [theme.accent.r, theme.accent.g, theme.accent.b]);
 
-        // Toggles: notifications is off (hover track on its right side),
-        // tray menu is on (accent track on its left side).
+        // Toggles: the Estilo row and notifications are off (hover track
+        // on the right), tray menu is on (accent track on its left).
         let off = layout.toggles[0].switch;
         let px = pixmap.pixel((off.0 + off.2 - 4.0) as u32, (off.1 + off.3 / 2.0) as u32).expect("pixel");
         assert_eq!([px.red(), px.green(), px.blue()], [theme.hover.r, theme.hover.g, theme.hover.b]);
-        let on = layout.toggles[1].switch;
+        let on = layout.toggles[2].switch;
         let px = pixmap.pixel((on.0 + 4.0) as u32, (on.1 + on.3 / 2.0) as u32).expect("pixel");
         assert_eq!([px.red(), px.green(), px.blue()], [theme.accent.r, theme.accent.g, theme.accent.b]);
     }

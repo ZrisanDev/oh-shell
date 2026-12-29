@@ -24,6 +24,12 @@ use std::sync::Mutex;
 use crate::config::{Color, Document, Value};
 use toml_edit::{DocumentMut, Item, Table};
 
+/// The shipped Caelestia Ink preset (F17 T2): one source of truth for the
+/// `[desktop]` section the "Estilo" writer splices into a config that has
+/// no `[desktop]` table. Slicing the real preset file keeps the injected
+/// layout the same one `OH_SHELL_CONFIG` users get — rail groups included.
+const CAELESTIA_INK_PRESET: &str = include_str!("caelestia_ink.toml");
+
 /// `[module.tray] menu` default: right-click opens the item's DBusMenu popup.
 pub const DEFAULT_TRAY_MENU: bool = true;
 /// `[module.tray] icon_size` default, matching the embedded default config.
@@ -59,6 +65,9 @@ pub struct SettingsState {
     /// `[tokens] line_height` (F14 T2): bar text line box (typography).
     pub line_height: f64,
     pub bar_gap: f64,
+    /// `[desktop] enabled` (F17 T2): the framed Caelestia desktop vs the
+    /// classic bar — the "Estilo" selector's read view.
+    pub desktop_enabled: bool,
 }
 
 impl Default for SettingsState {
@@ -112,6 +121,7 @@ pub fn settings_from_document(document: &Document) -> SettingsState {
         chip_gap: token_number("chip_gap", DEFAULT_CHIP_GAP),
         line_height: token_number("line_height", DEFAULT_LINE_HEIGHT),
         bar_gap: f64::from(document.bar.gap),
+        desktop_enabled: document.desktop.enabled,
     }
 }
 
@@ -233,6 +243,154 @@ const CORE_THEME_COLORS: &[&str] = &["bg", "fg", "accent", "hover", "card", "mut
 /// A missing table is created with the config model's default shape.
 pub fn set_bool(text: &str, table: &str, key: &str, value: bool) -> Result<String> {
     set_control(text, table, key, BOOL_CONTROLS, toml_edit::value(value))
+}
+
+/// The preset's `[desktop]` section: the shipped file sliced at its
+/// `[desktop]` header, so the injected table IS the preset's real layout
+/// (rail groups, frame, motion, fonts — and its comments).
+fn preset_desktop_section() -> Result<&'static str> {
+    const HEADER: &str = "\n[desktop]";
+    CAELESTIA_INK_PRESET
+        .rfind(HEADER)
+        .map(|index| &CAELESTIA_INK_PRESET[index + 1..])
+        .ok_or_else(|| SettingsError::InvalidToml("the shipped preset has no [desktop]".into()))
+}
+
+/// Flips `[desktop] enabled` — the "Estilo" selector's write half (F17
+/// T2 S3): on = the Caelestia framed desktop, off = the classic bar.
+///
+/// - An existing `[desktop]` table is kept and ONLY `enabled` flips:
+///   comments, rail groups and every other key survive untouched.
+/// - Turning ON with no `[desktop]` table splices the shipped preset's
+///   real `[desktop]` section (rail groups included) at the end of the
+///   document, and declares any referenced rail module the config lacks
+///   — otherwise validation would reject the candidate whole.
+/// - Colors are never written: `[tokens]` stays the user's own.
+/// - Turning OFF with no `[desktop]` table is a no-op (the desktop is
+///   already off: `DesktopConfig::default` is disabled), so the text is
+///   returned untouched.
+pub fn set_desktop_enabled(text: &str, value: bool) -> Result<String> {
+    let mut document = parse_document(text)?;
+    match document.get_mut("desktop") {
+        Some(Item::Table(table)) => {
+            if !table.is_dotted() {
+                // An implicit table (`[desktop.rail]` without a `[desktop]`
+                // header) must gain its header, or the new key would render
+                // under the previous section.
+                table.set_implicit(false);
+            }
+            set_item(table, "enabled", toml_edit::value(value));
+            Ok(document.to_string())
+        }
+        // An inline table is still an existing table: flip the key in
+        // place instead of rejecting a valid config.
+        Some(Item::Value(item)) => {
+            let Some(inline) = item.as_inline_table_mut() else {
+                return Err(SettingsError::NotATable { path: "desktop".to_string() });
+            };
+            inline.insert("enabled", toml_edit::Value::from(value));
+            Ok(document.to_string())
+        }
+        Some(_) => Err(SettingsError::NotATable { path: "desktop".to_string() }),
+        None if !value => Ok(document.to_string()),
+        None => {
+            declare_missing_rail_modules(&mut document)?;
+            let section = preset_desktop_section()?;
+            let preset = section
+                .parse::<DocumentMut>()
+                .map_err(|err: toml_edit::TomlError| SettingsError::InvalidToml(err.to_string()))?;
+            let Some(Item::Table(mut table)) = preset.get("desktop").cloned() else {
+                return Err(SettingsError::InvalidToml(
+                    "the shipped preset's [desktop] is not a table".into(),
+                ));
+            };
+            // Render AFTER every existing table: the preset lands as one
+            // contiguous block at the end (its sub-tables travel with it),
+            // and the edit stays deterministic for the round trip.
+            table.set_position(Some(max_table_position(&document) + 1));
+            // One newline before the header: the table's own decor renders
+            // after the document's trailing trivia, so the user's last line
+            // and the new section never fuse.
+            table.decor_mut().set_prefix("\n");
+            document.insert("desktop", Item::Table(table));
+            Ok(document.to_string())
+        }
+    }
+}
+
+/// The highest render position among the document's tables (any depth):
+/// appended tables are placed beyond it so they render last.
+fn max_table_position(document: &DocumentMut) -> isize {
+    fn walk_item(item: &Item, max: &mut isize) {
+        if let Some(table) = item.as_table() {
+            walk_table(table, max);
+        }
+        if let Some(tables) = item.as_array_of_tables() {
+            for table in tables.iter() {
+                walk_table(table, max);
+            }
+        }
+    }
+    fn walk_table(table: &Table, max: &mut isize) {
+        *max = (*max).max(table.position().unwrap_or(0));
+        for (_, child) in table.iter() {
+            walk_item(child, max);
+        }
+    }
+    let mut max: isize = 0;
+    for (_, item) in document.iter() {
+        walk_item(item, &mut max);
+    }
+    max
+}
+
+/// Declares every rail module the preset's groups reference that the
+/// document lacks, typed after the preset's own `[module.<id>]` decls.
+/// Without this the injected rail groups would reference undeclared ids
+/// and validation would reject the whole candidate.
+fn declare_missing_rail_modules(document: &mut DocumentMut) -> Result<()> {
+    // The groups live inside the [desktop] section; the module TYPES live
+    // in the full preset, so the preset is consulted for both.
+    let groups = CAELESTIA_INK_PRESET
+        .parse::<DocumentMut>()
+        .map_err(|err: toml_edit::TomlError| SettingsError::InvalidToml(err.to_string()))?;
+    let referenced: Vec<String> = groups
+        .get("desktop")
+        .and_then(|item| item.get("rail"))
+        .and_then(|item| item.get("group"))
+        .and_then(|item| item.as_array_of_tables())
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("modules"))
+        .filter_map(|item| item.as_array())
+        .flat_map(|array| array.iter())
+        .filter_map(|value| value.as_str())
+        .map(str::to_string)
+        .collect();
+    let mut declared: Vec<String> = Vec::new();
+    for id in referenced {
+        if document.get("module").is_some_and(|modules| modules.get(&id).is_some()) {
+            continue;
+        }
+        if declared.contains(&id) {
+            continue;
+        }
+        let Some(kind) = groups
+            .get("module")
+            .and_then(|modules| modules.get(&id))
+            .and_then(|module| module.get("type"))
+            .and_then(|item| item.as_str())
+        else {
+            // A group id the preset itself does not declare: validation
+            // rejects the candidate loudly instead of guessing a type.
+            continue;
+        };
+        let leaf = table_mut(document, &format!("module.{id}"))?;
+        leaf.decor_mut().set_prefix("\n");
+        set_item(leaf, "type", toml_edit::value(kind));
+        declared.push(id);
+    }
+    Ok(())
 }
 
 /// Sets one v1 numeric control, preserving all comments and formatting.
@@ -736,6 +894,7 @@ enabled = false # daemon off
                 chip_gap: 4.0,
                 line_height: 16.0,
                 bar_gap: 10.0,
+                desktop_enabled: false,
             }
         );
     }
@@ -1278,6 +1437,7 @@ font_size = 12
                 chip_gap: 7.0,
                 line_height: 19.0,
                 bar_gap: 6.0,
+                desktop_enabled: false,
             }
         );
     }
@@ -1489,6 +1649,202 @@ font_size = 12
         let written = std::fs::read_to_string(&path).expect("file exists");
         assert!(written.contains("font_size = 13"));
         assert!(written.contains("[tokens]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- The "Estilo" writer (F17 T2 S3) -----------------------------------
+
+    /// A commented config WITHOUT a `[desktop]` table: the exact shape the
+    /// writer must enrich without touching anything else.
+    const BAR_CONFIG_NO_DESKTOP: &str = r##"# my shell config
+# keep this header
+
+[tokens]
+bg = "#1a1b26" # background
+fg = "#c0caf5"
+accent = "#7aa2f7"
+font = "Noto Sans" # font family
+font_size = 12
+
+[module.tray]
+type = "tray"
+icon_size = 18 # tray icon px
+
+[bar]
+height = 40 # bar height
+"##;
+
+    #[test]
+    fn set_desktop_enabled_on_splices_the_preset_layout_and_needed_modules() {
+        let out = set_desktop_enabled(BAR_CONFIG_NO_DESKTOP, true).expect("edit applies");
+
+        // The user's own lines all survive, in order — the edit only adds
+        // the preset's sections (the declared modules may interleave next
+        // to the existing [module.*] table, the [desktop] block lands at
+        // the end).
+        let original: Vec<&str> = BAR_CONFIG_NO_DESKTOP.lines().collect();
+        let mut rest = out.as_str();
+        for line in &original {
+            let found = rest.find(line).unwrap_or_else(|| {
+                panic!("the user's line {line:?} did not survive:\n{out}")
+            });
+            rest = &rest[found + line.len()..];
+        }
+
+        // The REAL Caelestia layout landed: the shipped preset's [desktop]
+        // with its rail groups (not a bare enabled=true).
+        let doc = parse(&out);
+        assert!(doc.desktop.enabled);
+        assert_eq!(doc.desktop.rail.width, 60);
+        let names: Vec<_> = doc.desktop.rail.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["workspaces", "window", "system"]);
+        assert_eq!(doc.desktop.frame.border, 6);
+        assert_eq!(doc.desktop.motion.open_ms, 420);
+        assert_eq!(doc.desktop.fonts.sans, "Rubik");
+
+        // The modules the groups reference are declared (the config only
+        // had tray), so the whole candidate evaluates.
+        for id in ["workspaces", "focused_app", "clock"] {
+            assert!(doc.modules.contains_key(id), "missing module {id}");
+        }
+        crate::theme::evaluate_bar_config(&out).expect("the candidate evaluates");
+
+        // Comments untouched, colors untouched.
+        assert!(out.contains("# keep this header"));
+        assert!(out.contains("# background"));
+        assert!(out.contains("# tray icon px"));
+        assert_eq!(doc.tokens["font"], Expr::Lit(Lit::Str("Noto Sans".into())));
+        assert_eq!(doc.tokens["bg"], Expr::Lit(Lit::Color(Color::rgb(0x1a, 0x1b, 0x26))));
+    }
+
+    #[test]
+    fn set_desktop_enabled_flips_only_enabled_when_a_table_exists() {
+        let src = "# mine\n[desktop]\nenabled = false # the bar for now\nhot_edges = true\n\n[desktop.rail]\nwidth = 60\n\n[desktop.rail.group]\nname = \"workspaces\"\nmodules = [\"workspaces\"]\n";
+        let out = set_desktop_enabled(src, true).expect("edit applies");
+        assert!(out.contains("enabled = true # the bar for now"), "decor kept:\n{out}");
+        assert!(out.contains("width = 60"), "the existing layout stays");
+        assert_only_lines_changed(src, &out, &["enabled"]);
+
+        let off = set_desktop_enabled(&out, false).expect("edit applies");
+        assert!(off.contains("enabled = false # the bar for now"));
+        assert_only_lines_changed(&out, &off, &["enabled"]);
+    }
+
+    #[test]
+    fn the_style_round_trips_bar_desktop_bar_on_a_commented_config() {
+        // bar -> desktop
+        let once = set_desktop_enabled(BAR_CONFIG_NO_DESKTOP, true).expect("on");
+        // desktop -> bar: the [desktop] table stays, only the flag flips.
+        let back = set_desktop_enabled(&once, false).expect("off");
+        assert!(back.contains("[desktop]"));
+        assert!(!parse(&back).desktop.enabled);
+        assert!(back.contains("# keep this header"));
+        assert!(back.contains("width = 60"), "the layout table is kept, not stripped");
+        // bar -> desktop again: byte-identical to the first switch.
+        let again = set_desktop_enabled(&back, true).expect("on");
+        assert_eq!(again, once);
+        // An off write with no table is a no-op: the desktop is already off.
+        assert_eq!(
+            set_desktop_enabled(BAR_CONFIG_NO_DESKTOP, false).expect("off"),
+            BAR_CONFIG_NO_DESKTOP
+        );
+    }
+
+    #[test]
+    fn set_desktop_enabled_rejects_a_non_table_desktop() {
+        let src = "desktop = 3\n[bar]\nheight = 40\n";
+        assert!(matches!(
+            set_desktop_enabled(src, true),
+            Err(SettingsError::NotATable { .. })
+        ));
+    }
+
+    #[test]
+    fn an_implicit_desktop_table_gains_its_header_and_flips() {
+        // `[desktop.rail]` without a `[desktop]` header: the existing
+        // table is kept and the new key must not render under the
+        // previous section.
+        let src = "# mine\n[module.workspaces]\ntype = \"workspaces\"\n\n[desktop.rail]\nwidth = 60\n\n[[desktop.rail.group]]\nname = \"workspaces\"\nmodules = [\"workspaces\"]\n";
+        let out = set_desktop_enabled(src, true).expect("edit applies");
+        let doc = parse(&out);
+        assert!(doc.desktop.enabled);
+        assert_eq!(doc.desktop.rail.width, 60);
+        assert_eq!(doc.desktop.rail.groups.len(), 1);
+        assert!(out.contains("# mine"), "comments survive:\n{out}");
+        assert_eq!(out.matches("width = 60").count(), 1, "the rail line is kept once");
+        // The rendered header order keeps [desktop] ahead of [desktop.rail].
+        let desktop_header = out.find("[desktop]").expect("explicit header");
+        let rail_header = out.find("[desktop.rail]").expect("rail header");
+        assert!(desktop_header < rail_header, "[desktop] renders before [desktop.rail]:\n{out}");
+        // Off flips in place, header stays explicit.
+        let off = set_desktop_enabled(&out, false).expect("edit applies");
+        assert!(!parse(&off).desktop.enabled);
+    }
+
+    #[test]
+    fn set_desktop_enabled_is_idempotent() {
+        let once = set_desktop_enabled(BAR_CONFIG_NO_DESKTOP, true).expect("on");
+        assert_eq!(set_desktop_enabled(&once, true).expect("on"), once);
+    }
+
+    #[test]
+    fn set_desktop_enabled_declares_only_the_missing_rail_modules() {
+        let with_modules = format!(
+            "{BAR_CONFIG_NO_DESKTOP}\n[module.workspaces]\ntype = \"workspaces\"\n\n[module.clock]\ntype = \"clock\"\n"
+        );
+        let out = set_desktop_enabled(&with_modules, true).expect("on");
+        // Pre-declared modules are never duplicated; the missing ones land
+        // exactly once.
+        for id in ["workspaces", "clock", "tray"] {
+            assert_eq!(
+                out.matches(&format!("[module.{id}]")).count(),
+                1,
+                "module {id} must be declared exactly once:\n{out}"
+            );
+        }
+        assert_eq!(out.matches("[module.focused_app]").count(), 1);
+        assert_eq!(out.matches("[desktop]\n").count(), 1, "one [desktop] header:\n{out}");
+    }
+
+    #[test]
+    fn a_config_without_a_trailing_newline_still_gets_a_clean_section() {
+        let src = "[bar]\nheight = 40";
+        let out = set_desktop_enabled(src, true).expect("on");
+        assert!(
+            out.starts_with("[bar]\nheight = 40\n"),
+            "a glued header breaks TOML:\n{out}"
+        );
+        crate::theme::evaluate_bar_config(&out).expect("evaluates");
+    }
+
+    #[test]
+    fn read_view_carries_desktop_enabled() {
+        let doc = parse(BAR_CONFIG_NO_DESKTOP);
+        assert!(!settings_from_document(&doc).desktop_enabled);
+        let doc = parse(&set_desktop_enabled(BAR_CONFIG_NO_DESKTOP, true).expect("on"));
+        assert!(settings_from_document(&doc).desktop_enabled);
+    }
+
+    #[test]
+    fn the_panel_writer_turns_the_desktop_on_a_materialized_default() {
+        // The no-config-file case behaves exactly like the panel always
+        // has: the edit starts from the embedded default and the file
+        // materializes atomically on the first write.
+        let dir = scratch("desktop-default");
+        let path = dir.join("config.toml");
+        let wrote = write_config_file(
+            &path,
+            |text| set_desktop_enabled(text, true).map_err(|err| err.to_string()),
+            |candidate| crate::theme::evaluate_bar_config(candidate).map(|_| ()),
+            || true,
+        )
+        .expect("materialized");
+        assert!(wrote);
+        let written = std::fs::read_to_string(&path).expect("file exists");
+        let doc = parse(&written);
+        assert!(doc.desktop.enabled);
+        assert_eq!(doc.desktop.rail.groups.len(), 3, "the preset's rail groups landed");
+        crate::theme::evaluate_bar_config(&written).expect("evaluates");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

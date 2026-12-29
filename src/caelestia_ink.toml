@@ -113,6 +113,7 @@ logo = "distributor-logo-symbolic"  # the reference logo's own fallback name
 dashboard = false
 status = true  # one pill: speaker over mic (the reference statusIcons)
 power = true
+settings = true  # the settings gear: opens the panel from the desktop (F17)
 min_workspaces = 5  # the reference clamps the pill to at least 5 slots
 
 # Rail sections, top to bottom — the reference entries order: logo,

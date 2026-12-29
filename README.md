@@ -54,8 +54,11 @@ oh-shell reads a TOML document: the embedded Tokyo Night default, or
 keeps the running bar and logs the parse error, no restart ever.
 Don't want to hand-edit? Click the clock to open the popout, then the
 **gear button**: a settings panel (themes, sliders, toggles — shape,
-spacing and typography included) that edits
-this same file in place — your comments survive.
+spacing and typography included, plus the **Estilo** shell-style switch
+between the classic bar and the Caelestia framed desktop) that edits
+this same file in place — your comments survive. The panel opens from
+both styles: the popout's gear on the bar, the rail's settings gear on
+the framed desktop.
 
 ```toml
 [tokens]                # theme values every module can reference
@@ -122,6 +125,34 @@ and the live reload repaints on every write:
 
 Bar and tray geometry (`[bar] height`/`gap`, `[module.tray] icon_size`)
 keep their existing sliders in the same section.
+
+### Shell style (Estilo)
+
+The panel's **Comportamiento** section leads with **Estilo: Escritorio
+Caelestia** — the shell style switch. On, the shell swaps the classic
+horizontal bar for the framed Caelestia desktop; off, back to the bar.
+The switch is live: the write goes through the same live reload as any
+other edit, retiring or recreating the surfaces in place, and the
+choice persists in your config without losing comments.
+
+The writer is layout-aware: a config with no `[desktop]` table gains the
+shipped preset's real Caelestia layout — rail groups, frame, motion and
+fonts (`src/caelestia_ink.toml` is the single source; the injected block
+is sliced verbatim from it) plus declarations for any rail module the
+config lacked, so the candidate always evaluates. Colors are never
+touched. An existing `[desktop]` table is kept and only `enabled`
+flips; turning off with no table writes nothing (it is already off).
+With no config file, the panel behaves as it always has: the edit
+starts from the embedded default and the file materializes atomically
+on the first save.
+
+The panel is reachable from both styles, so the switch is never one-way:
+the classic bar opens it from the clock popout's gear, and the framed
+desktop carries its own **settings gear** on the rail, right above the
+power button (on by default, `[desktop.rail] settings`; it yields
+before the status pill on short screens). Switching while the panel is
+open closes it cleanly — the desktop side's sheet unmaps and the bar
+side's canvas shrinks — and the gear reopens it from the other style.
 
 Beyond the four core colors, a theme may declare a contrast trio; each
 absent member derives from that theme's own resolved colors, so even a
@@ -338,6 +369,9 @@ layout_code = ""            # keyboard-layout chip label; empty = hidden
 show_date = false           # clock date lines; the reference hides them by default
 status = true               # status pill — speaker over mic, real state only
 power = true                # bottom session button, always kept on tight screens
+settings = true             # settings gear above the power button (the
+                            # panel's opener from the desktop); yields
+                            # before the status pill on tight screens
 min_workspaces = 5          # empty-workspace dots pad the pill to this many slots (0–10)
 
 [[desktop.rail.group]]      # rail sections, top to bottom (max 8, names
@@ -392,7 +426,8 @@ media column only renders where a config declares the `media` module;
 the shipped preset keeps it in the dashboard. On short screens the rail
 compacts in a fixed order — the rotated window title shrinks, then the
 media title and note go with it, then tray chips drop one by one, then
-the optional slots yield (power always stays) — so content never
+the optional slots yield (the settings gear before the status pill;
+power always stays) — so content never
 leaves the screen.
 
 Status (F15 T4): the desktop now maps. With `desktop.enabled = true`, the

@@ -103,6 +103,10 @@ const POOL_SLOTS: u32 = 2;
 const NOTIF_HISTORY_CAP: usize = 50;
 /// Slots for the tray-menu popup pool (one frame in flight while drawing).
 const MENU_POOL_SLOTS: u32 = 2;
+/// Slots for the desktop settings panel's pool (F17 T2), same rule.
+const SETTINGS_POOL_SLOTS: u32 = 2;
+/// The desktop settings sheet's gap below the screen's top edge (F17 T2).
+const SETTINGS_TOP_MARGIN: i32 = 12;
 const MAX_POOL_WIDTH: u32 = 4096;
 /// Buffer scale. On a scale-1 output, rendering at 2x and letting the
 /// compositor downscale produces visible blur (bilinear resample); native 1x
@@ -272,6 +276,11 @@ struct SettingsPanel {
     drag: Option<usize>,
     /// Quiet-window debounce for slider writes.
     save: ReloadDebounce,
+    /// The desktop host's standalone layout (F17 T2): when Some, the
+    /// panel rides its own layer surface over the framed desktop instead
+    /// of the bar canvas, and every host decision (layout, close, redraw)
+    /// routes to that surface.
+    desktop_layout: Option<render::SettingsLayout>,
 }
 
 fn main() -> Result<()> {
@@ -384,6 +393,11 @@ fn main() -> Result<()> {
         menu_pool: None,
         menu_pool_size: 0,
         menu_configured: None,
+        settings_layer: None,
+        settings_pool: None,
+        settings_pool_size: 0,
+        settings_configured: None,
+        settings_frame_index: None,
         banner_layer: None,
         banner_pool: None,
         banner_scratch: None,
@@ -3863,6 +3877,18 @@ struct Shell {
     /// Size the menu surface last configured.
     menu_configured: Option<(u32, u32)>,
 
+    // Settings panel surface (F17 T2): the framed desktop has no bar to
+    // host the panel, so the gear opens it on its own top-layer sheet.
+    settings_layer: Option<LayerSurface>,
+    settings_pool: Option<SlotPool>,
+    /// Size (bytes) of the settings pool, so a taller panel can grow it.
+    settings_pool_size: usize,
+    /// Size the settings surface last configured.
+    settings_configured: Option<(u32, u32)>,
+    /// The desktop frame whose gear opened the panel (redraw + output
+    /// anchoring).
+    settings_frame_index: Option<usize>,
+
     // Notification banner (only when `[notifications] enabled = true`).
     banner_layer: Option<LayerSurface>,
     banner_pool: Option<SlotPool>,
@@ -4211,12 +4237,7 @@ impl Shell {
                     .map(|p| media_panel::panel_card(p, self.artwork.art())),
             }),
             output_bars: self.settings.output_bars.clone(),
-            settings: self.settings.open.then(|| render::SettingsModel {
-                state: self.settings.view,
-                selected_theme: self.settings.selected_theme,
-                hover_swatch: self.settings.hover_swatch,
-                output_bars: self.settings.output_bars.clone(),
-            }),
+            settings: self.settings_model(),
         };
         // F16 S14: the local previews. While a slider gesture is live (or its
         // final is held until the backend settles) the drawn value is the
@@ -5709,6 +5730,11 @@ impl Shell {
                     }
                 }
             }
+            render::rail::RailTarget::Settings => {
+                // F17 T2: the gear opens the settings panel on its own
+                // surface — the entry that keeps the style switch two-way.
+                self.open_desktop_settings(index);
+            }
             render::rail::RailTarget::Clock
             | render::rail::RailTarget::Dashboard
             | render::rail::RailTarget::Layout
@@ -5737,6 +5763,11 @@ impl Shell {
     /// corner is the center) — the unseen badge resets, exactly the
     /// horizontal center's open rule.
     fn desktop_drawer_press(&mut self, index: usize, drawer: desktop::drawer::Drawer) {
+        // F17 T2: mutual exclusivity — a drawer opening closes the desktop
+        // settings panel (the panel's own open path closes the drawers).
+        if self.settings.desktop_layout.is_some() {
+            self.close_desktop_settings();
+        }
         let now = self.desktop_now();
         let opened_launcher;
         {
@@ -7500,16 +7531,12 @@ impl Shell {
             if self.settings.drag.is_some() {
                 self.settings_move(x);
             }
-            // F14: the hovered swatch draws its ring; changes repaint.
-            let new_hover = match self.active_layout() {
-                Some(layout) => {
-                    layout.settings.as_ref().and_then(|panel| panel.swatch_at(x, y))
-                }
-                None => None,
-            };
+            // F14: the hovered swatch draws its ring; changes repaint the
+            // panel's host surface (bar canvas or the desktop's sheet).
+            let new_hover = self.settings_layout().and_then(|panel| panel.swatch_at(x, y));
             if new_hover != self.settings.hover_swatch {
                 self.settings.hover_swatch = new_hover;
-                self.mark_active_dirty();
+                self.redraw_settings_host();
             }
             return;
         }
@@ -7563,10 +7590,11 @@ impl Shell {
     fn handle_press(&mut self) {
         let (x, y) = self.pointer_pos;
         if self.settings.open {
-            // The panel is part of this surface: clicks inside its rect go to
-            // the panel controls first; anything else consumes the click and
-            // closes it (the bar shrinks back to its running height).
-            let panel = self.active_layout().and_then(|l| l.settings.clone());
+            // The panel is part of its hosting surface (the bar canvas, or
+            // the desktop's own sheet — F17 T2): clicks inside its rect go
+            // to the panel controls first; anything else consumes the
+            // click and closes it.
+            let panel = self.settings_layout();
             if let Some(panel) = panel {
                 if render::rect_contains(panel.rect(), x, y) {
                     self.settings_press(x, y);
@@ -7984,6 +8012,11 @@ impl Shell {
             }
         } else {
             if desktop_before && !self.desktop_frames.is_empty() {
+                // The desktop-hosted settings panel dies with its profile:
+                // close it through the REAL teardown (unmap, state reset)
+                // so no surface is stranded over the returning bars, and
+                // the bar path can reopen the panel from its own gear.
+                self.close_desktop_settings();
                 // The profile switched off live: unmap the strips (their
                 // proxies cannot be destroyed) and hand the screen back to
                 // the bar path — the reconciliation below recreates bars.
@@ -8076,10 +8109,11 @@ impl Shell {
             self.apply_desktop_drawers();
         }
         // A reload can come from the panel's own write: refresh the displayed
-        // values so a pending edit clears once the running config caught up.
+        // values so a pending edit clears once the running config caught up,
+        // and repaint the panel's host (bar canvas or the desktop's sheet).
         if self.settings.open {
             self.refresh_settings_view();
-            self.redraw_bar();
+            self.redraw_settings_host();
         }
     }
 
@@ -8376,7 +8410,25 @@ impl Shell {
     /// Opens the settings panel from the popout gear, growing the bar surface
     /// to strip + panel (the same set_size/commit path a bar-height change
     /// uses; the exclusive zone stays at the running bar height).
+    /// The panel's draw model, shared by the bar-canvas host and the
+    /// desktop's own surface (F17 T2).
+    fn settings_model(&self) -> Option<render::SettingsModel> {
+        self.settings.open.then(|| render::SettingsModel {
+            state: self.settings.view,
+            selected_theme: self.settings.selected_theme,
+            hover_swatch: self.settings.hover_swatch,
+            output_bars: self.settings.output_bars.clone(),
+        })
+    }
+
     fn open_settings_panel(&mut self) {
+        // F17 T2: under the framed desktop the panel rides its own layer
+        // surface (the gear in the rail); there is no bar to grow.
+        if self.desktop_enabled() {
+            let index = self.settings_frame_index.unwrap_or(0);
+            self.open_desktop_settings(index);
+            return;
+        }
         self.close_menu();
         // F10 (verifier advisory): reciprocal guard — the settings panel
         // and the audio panel share the host surface, never both.
@@ -8425,9 +8477,231 @@ impl Shell {
         }
     }
 
+    /// Opens the panel on the framed desktop (F17 T2): the gear in the
+    /// rail is the discoverable entry, and the panel rides its own
+    /// top-layer sheet — no bar exists to host it. Drawers close first
+    /// (modal exclusivity; the engaged launcher holds the keyboard).
+    fn open_desktop_settings(&mut self, index: usize) {
+        self.close_menu();
+        if self.audio_panel_open {
+            self.close_audio_panel();
+        }
+        let now = self.desktop_now();
+        for frame in &mut self.desktop_frames {
+            let drawers = frame.drawers_mut();
+            for drawer in desktop::drawer::Drawer::ALL {
+                if drawers.is_open(drawer) {
+                    drawers.close_direct(drawer, now);
+                }
+            }
+        }
+        self.apply_desktop_drawers();
+        let Some(frame) = self.desktop_frames.get(index) else {
+            return;
+        };
+        let output = frame.output().cloned();
+        let bounds = self.frame_bounds(index);
+        self.settings.open = true;
+        self.settings.drag = None;
+        self.refresh_settings_view();
+        let standalone = render::layout_standalone_settings_panel(bounds, &self.settings.output_bars);
+        let (x, size) = (standalone.x, standalone.size);
+        self.settings.desktop_layout = Some(standalone.layout);
+        self.settings_frame_index = Some(index);
+        if !self.ensure_settings_surface(output.as_ref(), x, size) {
+            // No surface is possible only without compositor/layer-shell
+            // or shm: leave the state consistent and closed — never a
+            // phantom panel.
+            self.settings.desktop_layout = None;
+            self.settings_frame_index = None;
+            self.settings.open = false;
+        }
+        self.draw_desktop_settings();
+    }
+
+    /// The panel's output bounds: the logical screen size the hosting
+    /// frame's output reports, the frame's own plan as the fallback.
+    fn frame_bounds(&self, index: usize) -> (f32, f32) {
+        self.desktop_frames
+            .get(index)
+            .and_then(|frame| {
+                frame
+                    .output()
+                    .and_then(|output| self.output_state.info(output))
+                    .and_then(|info| output_screen_size(&info))
+            })
+            .map(|(width, height)| (width as f32, height as f32))
+            .unwrap_or_else(|| {
+                self.desktop_frames
+                    .get(index)
+                    .map_or((1440.0, 900.0), |frame| {
+                        let (width, height) = frame.screen();
+                        (width as f32, height as f32)
+                    })
+            })
+    }
+
+    /// Creates the desktop panel's layer surface and its shm pool on first
+    /// use; re-asserts anchor/margins and re-negotiates the size on every
+    /// open (close_menu's rule — an unmap makes the compositor forget).
+    fn ensure_settings_surface(
+        &mut self,
+        output: Option<&wl_output::WlOutput>,
+        x: f32,
+        size: (f32, f32),
+    ) -> bool {
+        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
+            return false;
+        };
+        if self.settings_layer.is_none() {
+            let surface = compositor.create_surface(&self.qh);
+            let layer = layer_shell.create_layer_surface(
+                &self.qh,
+                surface,
+                Layer::Top,
+                Some("oh-shell-settings"),
+                output,
+            );
+            self.settings_layer = Some(layer);
+        }
+        let wanted = (size.0.ceil().max(1.0) as u32, size.1.ceil().max(1.0) as u32);
+        if let Some(layer) = self.settings_layer.as_ref() {
+            layer.set_anchor(Anchor::TOP);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_exclusive_zone(-1);
+            // The surface IS the panel: centered like the bar path's
+            // sheet via the left margin, a hand's width below the top.
+            layer.set_margin(SETTINGS_TOP_MARGIN, 0, 0, x.round() as i32);
+            if self.settings_configured != Some(wanted) {
+                self.settings_configured = None;
+                layer.set_size(wanted.0, wanted.1);
+                layer.commit(); // the compositor answers with a configure
+            }
+        }
+        let needed =
+            wanted.0 as usize * wanted.1 as usize * 4 * SETTINGS_POOL_SLOTS as usize
+                * self.scale as usize;
+        if self.settings_pool.is_none() || self.settings_pool_size < needed {
+            match SlotPool::new(needed, &self.shm) {
+                Ok(pool) => {
+                    self.settings_pool = Some(pool);
+                    self.settings_pool_size = needed;
+                }
+                Err(err) => {
+                    eprintln!("oh-shell settings: cannot create the panel pool: {err}");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Closes the desktop-hosted panel: unmap (park 1x1, detach) and a
+    /// full state reset, so no surface and no pending edit survive the
+    /// close — and the bar path can reopen the panel from its gear.
+    fn close_desktop_settings(&mut self) {
+        self.settings.open = false;
+        self.settings.drag = None;
+        self.settings.hover_swatch = None;
+        self.settings.desktop_layout = None;
+        self.settings_frame_index = None;
+        self.settings_configured = None;
+        if let Some(layer) = &self.settings_layer {
+            // Park 1x1 so the next open is always a state change for the
+            // compositor (close_menu's rule).
+            layer.set_size(1, 1);
+            layer.wl_surface().attach(None, 0, 0);
+            layer.commit();
+        }
+    }
+
+    /// Renders the desktop-hosted panel into its own shm pool and commits
+    /// it (draw_menu's transport, the panel's own painter).
+    fn draw_desktop_settings(&mut self) {
+        let Some(layout) = self.settings.desktop_layout.clone() else {
+            return;
+        };
+        let Some(layer) = self.settings_layer.clone() else {
+            return;
+        };
+        let Some(model) = self.settings_model() else {
+            return;
+        };
+        let Some(pool) = self.settings_pool.as_mut() else {
+            return;
+        };
+        let scale = self.scale;
+        let wanted = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
+        if self
+            .settings_configured
+            .is_some_and(|configured| configured != wanted)
+        {
+            // The surface still has the old size: a configure for the new
+            // one is on its way and will draw.
+            return;
+        }
+        // The compositor's configure is authoritative for the surface size;
+        // the layout size is the fallback before the first configure.
+        let (logical_w, logical_h) = self.settings_configured.unwrap_or(wanted);
+        let width = logical_w * scale;
+        let height = logical_h * scale;
+        let stride = (width * 4) as i32;
+        let (buffer, canvas) = match pool.create_buffer(
+            width as i32,
+            height as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                eprintln!("oh-shell settings: cannot create the panel buffer: {err}");
+                return;
+            }
+        };
+        let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
+            return;
+        };
+        render::draw_settings_panel(
+            &mut pixmap,
+            &mut self.engine,
+            &layout,
+            &model,
+            &self.bar_config.theme,
+            scale as f32,
+        );
+        render::rgba_to_bgra(pixmap.data(), canvas);
+
+        layer.wl_surface().set_buffer_scale(scale as i32);
+        layer
+            .wl_surface()
+            .damage_buffer(0, 0, width as i32, height as i32);
+        if let Err(err) = buffer.attach_to(layer.wl_surface()) {
+            eprintln!("oh-shell settings: cannot attach the panel buffer: {err}");
+            return;
+        }
+        layer.commit();
+    }
+
+    /// Repaints whichever surface hosts the open panel (F17 T2): the
+    /// desktop's own sheet, or the classic bar's canvas.
+    fn redraw_settings_host(&mut self) {
+        if self.settings.desktop_layout.is_some() {
+            self.draw_desktop_settings();
+        } else {
+            self.mark_active_dirty();
+            self.maybe_draw_active();
+        }
+    }
+
     /// Closes the panel; the bar surface shrinks back to the running height.
     fn close_settings_panel(&mut self) {
         if !self.settings.open {
+            return;
+        }
+        // F17 T2: the desktop's own surface closes through its teardown
+        // (unmap + state reset); the bar path below is not involved.
+        if self.settings.desktop_layout.is_some() {
+            self.close_desktop_settings();
             return;
         }
         self.settings.open = false;
@@ -8466,7 +8740,13 @@ impl Shell {
     }
 
     /// Panel geometry from the last bar frame, in bar-canvas coordinates.
+    /// Panel geometry for the open panel (F17 T2): the desktop's own
+    /// surface hosts the panel through the stored standalone layout;
+    /// otherwise the last bar frame's bar-canvas panel.
     fn settings_layout(&self) -> Option<render::SettingsLayout> {
+        if let Some(layout) = self.settings.desktop_layout.as_ref() {
+            return Some(layout.clone());
+        }
         self.active_layout()?.settings.clone()
     }
 
@@ -8484,7 +8764,7 @@ impl Shell {
         };
         self.set_pending_slider(index, value as f64);
         self.settings.save.changed(Instant::now());
-        self.redraw_bar();
+        self.redraw_settings_host();
     }
 
     /// Records a slider value locally: the panel shows it until the running
@@ -8515,19 +8795,26 @@ impl Shell {
                 entry.1 = !entry.1;
                 let value = entry.1;
                 let name = entry.0.clone();
-                self.redraw_bar();
+                self.redraw_settings_host();
                 self.write_settings(|text| settings::set_output_enabled(text, &name, value));
             }
             return;
         }
         if let Some(index) = layout.toggle_at(x, y) {
-            let Some(control) = render::ToggleControl::ALL.get(index).copied() else {
+            // The row carries its own control: the rendered order (the
+            // F17 "Estilo" selector leads) is independent of ALL's.
+            let Some(row) = layout.toggles.get(index) else {
                 return;
             };
+            let control = row.control;
+            let all_index = render::ToggleControl::ALL
+                .iter()
+                .position(|all| *all == control)
+                .expect("ALL member");
             let value = !control.value(&self.settings.view);
             control.set(&mut self.settings.view, value);
-            self.settings.pending_toggles[index] = Some(value);
-            self.redraw_bar();
+            self.settings.pending_toggles[all_index] = Some(value);
+            self.redraw_settings_host();
             self.write_toggle(control, value);
             return;
         }
@@ -8540,7 +8827,7 @@ impl Shell {
             if let Some(value) = layout.slider_value_at(index, x) {
                 self.set_pending_slider(index, value as f64);
                 self.settings.save.changed(Instant::now());
-                self.redraw_bar();
+                self.redraw_settings_host();
             }
         }
     }
@@ -8564,7 +8851,7 @@ impl Shell {
         // running for an older wallpaper pick is superseded.
         self.wallpaper_intent
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.redraw_bar();
+        self.redraw_settings_host();
         // Owned values: derived contrast trio entries are computed, not
         // preset literals (apply_theme takes any string-ish value).
         let pairs = themes::token_pairs(&preset);
@@ -8573,9 +8860,15 @@ impl Shell {
 
     /// Applies one toggle to the config file.
     fn write_toggle(&mut self, control: render::ToggleControl, value: bool) {
-        self.write_settings(|text| {
-            settings::set_bool(text, control.table(), control.key(), value)
-        });
+        // F17 T2: the style selector writes through the preset-aware
+        // writer; the plain toggles keep the narrow set_bool surface.
+        if control == render::ToggleControl::DesktopStyle {
+            self.write_settings(|text| settings::set_desktop_enabled(text, value));
+        } else {
+            self.write_settings(|text| {
+                settings::set_bool(text, control.table(), control.key(), value)
+            });
+        }
     }
 
     /// Reads the config file FRESH, applies `edit` and writes it back.
@@ -8624,7 +8917,7 @@ impl Shell {
             }
         }
         self.refresh_settings_view();
-        self.redraw_bar();
+        self.redraw_settings_host();
     }
 
     /// The config file the panel edits: OH_SHELL_CONFIG when known, else
@@ -9093,6 +9386,48 @@ impl PointerHandler for Shell {
                 }
                 continue;
             }
+            // F17 T2: the desktop-hosted settings panel owns every event
+            // on its sheet — the same handlers the bar path uses (the
+            // stored standalone layout routes them), then it is consumed
+            // outside the desktop routing below.
+            let on_settings_surface = self
+                .settings_layer
+                .as_ref()
+                .is_some_and(|layer| layer.wl_surface().id() == event.surface.id());
+            if on_settings_surface {
+                // The closed sheet stays parked at 1x1 (the menu's rule):
+                // a stray event on it is consumed, never routed into the
+                // bar or desktop paths underneath.
+                if !self.settings.open {
+                    continue;
+                }
+                let position = (event.position.0 as f32, event.position.1 as f32);
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        self.handle_move(position.0, position.1);
+                    }
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        self.pointer_pos = position;
+                        self.handle_press();
+                    }
+                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        self.handle_release();
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        // A drag that leaves the sheet finalizes like a
+                        // release (the bar paths' rule); the hover ring
+                        // clears with a repaint.
+                        if self.settings.drag.take().is_some() {
+                            self.settings.save.changed(Instant::now());
+                        }
+                        if self.settings.hover_swatch.take().is_some() {
+                            self.draw_desktop_settings();
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             // F15 T4: the framed desktop routes its own hits. Its strips
             // are not bars — under an enabled profile every remaining
             // surface here belongs to a frame, and the bar path below is
@@ -9435,6 +9770,21 @@ impl LayerShellHandler for Shell {
             self.menu_configured = None;
             return;
         }
+        // F17 T2: the settings sheet died (compositor close). Drop it and
+        // reset the panel state with the same teardown as a close — never
+        // a phantom open panel.
+        if self.settings_layer.as_ref() == Some(layer) {
+            self.settings_layer = None;
+            self.settings_pool = None;
+            self.settings_pool_size = 0;
+            self.settings_configured = None;
+            self.settings.desktop_layout = None;
+            self.settings_frame_index = None;
+            self.settings.open = false;
+            self.settings.drag = None;
+            self.settings.hover_swatch = None;
+            return;
+        }
         if self.banner_layer.as_ref() == Some(layer) {
             self.banner_layer = None;
             self.banner = None;
@@ -9505,6 +9855,15 @@ impl LayerShellHandler for Shell {
                 layout.size = (width as f32, height as f32);
             }
             self.draw_menu();
+            return;
+        }
+        // F17 T2: the settings sheet's configure is its draw license (the
+        // open path commits a new size and waits for this).
+        if self.settings_layer.as_ref() == Some(layer) {
+            let width = NonZeroU32::new(configure.new_size.0).map_or(1, NonZeroU32::get);
+            let height = NonZeroU32::new(configure.new_size.1).map_or(1, NonZeroU32::get);
+            self.settings_configured = Some((width, height));
+            self.draw_desktop_settings();
             return;
         }
         if self.banner_layer.as_ref() == Some(layer) {
@@ -9677,8 +10036,10 @@ mod tests {
         );
         // Still reserved until its desktop surface lands: the layout
         // chip (no compositor state yet) and the active-window column
-        // (T3 opens its hover popout from that target instead).
+        // (T3 opens its hover popout from that target instead). The F17
+        // settings gear opens the panel surface, not a drawer.
         assert_eq!(rail_drawer_target(&render::rail::RailTarget::Layout), None);
+        assert_eq!(rail_drawer_target(&render::rail::RailTarget::Settings), None);
         assert_eq!(rail_drawer_target(&render::rail::RailTarget::ActiveWindow), None);
         assert_eq!(
             rail_drawer_target(&render::rail::RailTarget::Workspace { index: 0 }),
@@ -9733,8 +10094,8 @@ mod tests {
             "the popup surface knob keeps gating menus"
         );
         // Click-only targets: the logo, the power button, the clock, the
-        // workspaces, the layout chip, the bell and the status pill open
-        // no popout on hover.
+        // workspaces, the layout chip, the bell, the status pill and the
+        // F17 settings gear open no popout on hover.
         for target in [
             render::rail::RailTarget::Launcher,
             render::rail::RailTarget::Session,
@@ -9743,6 +10104,7 @@ mod tests {
             render::rail::RailTarget::Layout,
             render::rail::RailTarget::Status,
             render::rail::RailTarget::Notifications,
+            render::rail::RailTarget::Settings,
             render::rail::RailTarget::Workspace { index: 0 },
         ] {
             assert_eq!(

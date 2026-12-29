@@ -223,6 +223,10 @@ pub enum RailTarget {
     Status,
     /// The power button (reserved; T7's session panel).
     Session,
+    /// The settings gear (F17 T2): opens the settings panel surface so
+    /// the shell style switches live in both directions. Click-only (no
+    /// hover popout, no drawer).
+    Settings,
 }
 
 /// One hit-testable rail region, in rail-local logical pixels
@@ -302,6 +306,10 @@ enum Block {
     },
     /// The bottom power button — the compact ladder never yields it.
     PowerButton(Rect),
+    /// The settings gear (F17 T2): opens the settings panel from the
+    /// desktop so the style switch works in both directions. A compact-
+    /// ladder optional: it yields before the status pill.
+    SettingsGear(Rect),
 }
 
 impl Block {
@@ -315,6 +323,7 @@ impl Block {
             | Block::Logo(rect)
             | Block::LayoutChip(rect, _)
             | Block::Dashboard(rect)
+            | Block::SettingsGear(rect)
             | Block::PowerButton(rect)
             | Block::Bell(rect)
             | Block::Speaker(rect)
@@ -345,6 +354,7 @@ impl Block {
             Block::Logo(rect) => Block::Logo(map(rect)),
             Block::LayoutChip(rect, code) => Block::LayoutChip(map(rect), code),
             Block::Dashboard(rect) => Block::Dashboard(map(rect)),
+            Block::SettingsGear(rect) => Block::SettingsGear(map(rect)),
             Block::Status { rect, speaker, mic } => {
                 Block::Status { rect: map(rect), speaker: map(speaker), mic: map(mic) }
             }
@@ -462,6 +472,7 @@ struct RailState {
     layout_on: bool,
     dashboard_on: bool,
     status_on: bool,
+    settings_on: bool,
     logo_on: bool,
 }
 
@@ -478,6 +489,7 @@ impl RailState {
             layout_on: !rail.layout_code.is_empty(),
             dashboard_on: rail.dashboard,
             status_on: rail.status,
+            settings_on: rail.settings,
             logo_on: !rail.logo.is_empty(),
         }
     }
@@ -560,6 +572,9 @@ fn build(
         }
         if state.status_on {
             status(cluster, rail_w, last, "status");
+        }
+        if state.settings_on {
+            settings_gear(cluster, rail_w, last);
         }
         if config.document.desktop.rail.power {
             power(cluster, rail_w, last, "power");
@@ -669,6 +684,16 @@ fn compact(
         }
         if state.dashboard_on {
             state.dashboard_on = false;
+            rebuild(config, model, rail_w, state, groups, content);
+            yielded = true;
+            if fits(groups, *content) {
+                return;
+            }
+        }
+        // F17 T2: the gear yields before the status pill — mute state
+        // beats the settings entry; power stays anchored below.
+        if state.settings_on {
+            state.settings_on = false;
             rebuild(config, model, rail_w, state, groups, content);
             yielded = true;
             if fits(groups, *content) {
@@ -1051,6 +1076,21 @@ fn power(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str) {
     );
 }
 
+/// The settings gear (F17 T2): the same 40x40 pill as the power button,
+/// right above it. One hit opens the settings panel from the desktop —
+/// the discoverable entry that keeps the style switch two-way.
+fn settings_gear(plan: &mut GroupPlan, rail_w: f32, group: usize) {
+    let rect = (cx_in(rail_w, PILL_W), 0.0, PILL_W, PILL_W);
+    let item = RailItem { rect, group, module: "settings".to_string(), target: RailTarget::Settings };
+    plan.push_module(
+        rail_w,
+        group,
+        "settings",
+        vec![Block::SettingsGear((0.0, 0.0, PILL_W, PILL_W))],
+        vec![item],
+    );
+}
+
 // --- public API ----------------------------------------------------------
 
 /// The rail's layout for one frame: pure geometry, no painting. T4 hit
@@ -1355,6 +1395,23 @@ fn draw_block(
             let (cx, cy) = chip_center(*rect, s);
             stroke_arc(pixmap, cx, cy + 1.5 * s, 7.0 * s, -35.0, 215.0, 2.4 * s, color);
             stroke_polyline(pixmap, &[(cx, cy - 8.5 * s), (cx, cy - 1.5 * s)], 2.4 * s, color);
+        }
+        Block::SettingsGear(rect) => {
+            // F17 T2: the same pill as the power button with the shared
+            // gear glyph — the panel's opener from the desktop.
+            let (x, y, w, h) = *rect;
+            fill_rounded(
+                pixmap,
+                x * s,
+                y * s,
+                w * s,
+                h * s,
+                (PILL_RADIUS * s).min(h * s / 2.0),
+                rgba(palette.pill),
+            );
+            let color = rgba(theme.accent);
+            let (cx, cy) = chip_center(*rect, s);
+            super::draw_gear_icon(pixmap, cx, cy, s, color);
         }
     }
 }
@@ -1767,6 +1824,7 @@ mod tests {
         doc.desktop.rail.dashboard = false;
         doc.desktop.rail.layout_code.clear();
         doc.desktop.rail.status = false;
+        doc.desktop.rail.settings = false; // F17 T2: the compatibility shape
         doc.desktop.rail.power = false;
         doc.desktop.rail.min_workspaces = 0;
         crate::render::BarConfig::new(doc).expect("resolves")
@@ -1814,14 +1872,14 @@ mod tests {
         assert_eq!(layout.height, 1080.0);
 
         // The reference entries order: logo, workspaces, spacer, active
-        // window, spacer, tray, clock, statusIcons, power. Group heights:
-        // workspaces 200 (logo 22 + gap 14 + pill 164); window 176 (icon
-        // 18 + gap 8 + the 150px rotated title); system 228 (tray 24 +
-        // 12 + clock 62 + 12 + status pill 66 + 12 + power 40). Fixed =
-        // 28 pads + 604 content; the two inter-group gaps split the
-        // free 448 evenly.
-        let gap = (1080.0 - 28.0 - 200.0 - 176.0 - 228.0) / 2.0;
-        assert_eq!(gap, 224.0);
+        // window, spacer, tray, clock, statusIcons, settings gear, power.
+        // Group heights: workspaces 200 (logo 22 + gap 14 + pill 164);
+        // window 176 (icon 18 + gap 8 + the 150px rotated title); system
+        // 280 (tray 24 + 12 + clock 62 + 12 + status pill 66 + 12 + gear
+        // 40 + 12 + power 40). Fixed = 28 pads + 656 content; the two
+        // inter-group gaps split the free 396 evenly.
+        let gap = (1080.0 - 28.0 - 200.0 - 176.0 - 280.0) / 2.0;
+        assert_eq!(gap, 198.0);
 
         // The logo tops the rail: a 22px block, no hit item (the
         // reference logo is not a button).
@@ -1915,8 +1973,14 @@ mod tests {
             item(&layout, "status", 1).target,
             RailTarget::Audio { device: Device::Mic }
         );
+        // The settings gear (F17 T2) rides between the status pill and
+        // the power button: the panel's opener from the desktop.
+        let gear = rect_of(&layout, "settings", 0);
+        assert_eq!(gear, (10.0, status.1 + 66.0 + 12.0, 40.0, 40.0));
+        assert_eq!(item(&layout, "settings", 0).target, RailTarget::Settings);
+        assert_eq!(item(&layout, "settings", 0).group, 2);
         let power = rect_of(&layout, "power", 0);
-        assert_eq!(power, (10.0, status.1 + 66.0 + 12.0, 40.0, 40.0));
+        assert_eq!(power, (10.0, gear.1 + 40.0 + 12.0, 40.0, 40.0));
         assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
         // The whole rail ends exactly at the bottom pad.
         let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
@@ -2001,9 +2065,9 @@ mod tests {
             let app_y = groups("focused_app");
             let clock_y = groups("clock");
             // Bottom cluster: clock 62 + 12 + status pill 66 + 12 +
-            // power 40.
+            // settings gear 40 + 12 + power 40.
             assert_eq!(pill_y, PAD + 36.0, "logo tops the pill at {height}");
-            assert_eq!(clock_y + 192.0, height - PAD, "power ends at the pad at {height}");
+            assert_eq!(clock_y + 244.0, height - PAD, "power ends at the pad at {height}");
             // Equal gaps: the free space splits evenly between the two
             // inter-group gaps (reference Spacers).
             let top = PAD + 200.0;
@@ -2091,7 +2155,7 @@ mod tests {
             RailTarget::Audio { device: Device::Output }
         );
         let power = rect_of(&layout, "power", 0);
-        assert_eq!(power, (10.0, status.1 + 66.0 + 12.0, 40.0, 40.0));
+        assert_eq!(power, (10.0, status.1 + 66.0 + 12.0 + 40.0 + 12.0, 40.0, 40.0));
         assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
 
         // The dashboard button stays supported for configs that turn it
@@ -2213,15 +2277,20 @@ mod tests {
         assert!(app_title.is_none(), "the window title yields first");
         assert_eq!(item(&layout, "power", 0).target, RailTarget::Session, "power anchors");
 
-        // A lighter squeeze: hiding the title alone absorbs it — tray
-        // and every bottom slot stay.
+        // A lighter squeeze: the F17 gear is one more optional slot, so
+        // the title, one tray chip and the gear absorb it — the status
+        // pill and the anchored power button stay.
         let layout = layout_rail(&config, &worst, 820.0);
         let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
         assert!(bottom <= 820.0 - PAD, "content stays inside, bottom {bottom}");
         assert_eq!(
             layout.items.iter().filter(|i| i.module == "tray").count(),
-            6,
-            "the title alone absorbed this squeeze"
+            5,
+            "one tray chip sheds with the gear"
+        );
+        assert!(
+            layout.items.iter().all(|i| i.module != "settings"),
+            "the gear yields in a light squeeze"
         );
         assert_eq!(rect_of(&layout, "status", 1).3, 33.0, "the pill stays");
         assert_eq!(item(&layout, "power", 0).target, RailTarget::Session);
@@ -2791,6 +2860,73 @@ mod tests {
             assert!(layout.hit_at(x + 1.0, y + 1.0).is_some(), "corner inside");
             assert_eq!(layout.hit_at(x - 0.5, y + 14.0), None, "just outside misses");
         }
+    }
+
+    // -- The settings gear (F17 T2) ------------------------------------------
+
+    #[test]
+    fn the_preset_rail_carries_a_settings_gear_targeting_the_panel() {
+        let config = config();
+        assert!(config.document.desktop.rail.settings, "the preset keeps the gear on");
+        let layout = layout_rail(&config, &full_model(), 1080.0);
+        let gear = item(&layout, "settings", 0);
+        assert_eq!(gear.target, RailTarget::Settings);
+        // Hit-testable where it is drawn.
+        let (x, y, _w, h) = gear.rect;
+        assert_eq!(
+            layout.hit_at(x + 1.0, y + 1.0).map(|hit| hit.target.clone()),
+            Some(RailTarget::Settings)
+        );
+        let bottom = rect_of(&layout, "power", 0);
+        assert!(y + h <= bottom.1, "the gear sits above the power button");
+    }
+
+    #[test]
+    fn a_rail_without_the_knob_renders_no_gear() {
+        let mut doc = profile::document().expect("the Ink preset parses");
+        doc.desktop.rail.settings = false;
+        let config = bare_config_of(doc);
+        let layout = layout_rail(&config, &full_model(), 1080.0);
+        assert!(
+            layout.items.iter().all(|item| item.module != "settings"),
+            "no gear item when the knob is off"
+        );
+    }
+
+    #[test]
+    fn the_gear_yields_before_the_status_pill_in_the_compact_ladder() {
+        // Isolated ladder order: a minimal rail whose ONLY optional slots
+        // are the gear and the status pill, squeezed exactly one slot
+        // past fitting. The ladder's yield order decides which goes —
+        // the gear yields, the pill (mute state) stays, power anchors.
+        let mut doc = profile::document().expect("the Ink preset parses");
+        doc.desktop.rail.groups = vec![crate::desktop::RailGroup {
+            name: "workspaces".into(),
+            modules: vec!["workspaces".into()],
+        }];
+        doc.desktop.rail.logo.clear();
+        doc.desktop.rail.dashboard = false;
+        doc.desktop.rail.layout_code.clear();
+        doc.desktop.rail.power = true;
+        doc.desktop.rail.status = true;
+        doc.desktop.rail.settings = true;
+        doc.desktop.rail.min_workspaces = 0;
+        let config = crate::render::BarConfig::new(doc).expect("resolves");
+        let model = quiet_model();
+
+        // Full-fit content height (everything renders, nothing yields).
+        let tall = layout_rail(&config, &model, 4000.0);
+        let bottom = tall.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
+        // The gear (pill + its module gap) sheds 52px. Budget = height -
+        // 2*PAD, so a height of `bottom - 24` leaves room for the rail
+        // WITHOUT the gear but not WITH it (14px of float slack).
+        let layout = layout_rail(&config, &model, bottom - 24.0);
+        assert!(
+            layout.items.iter().all(|item| item.module != "settings"),
+            "the gear yields"
+        );
+        assert!(layout.items.iter().any(|item| item.module == "status"), "status stays");
+        assert_eq!(item(&layout, "power", 0).target, RailTarget::Session, "power anchors");
     }
 }
 
