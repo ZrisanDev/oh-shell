@@ -984,11 +984,28 @@ fn centered_span_clamped(
     let length = (run.1 - run.0).max(0.0);
     let extent = extent.min(length);
     let center = if length >= extent {
-        center.clamp(run.0 + extent / 2.0, run.1 - extent / 2.0)
+        clamp_ordered(
+            center,
+            run.0 + extent / 2.0,
+            run.1 - extent / 2.0,
+            (run.0 + run.1) / 2.0,
+        )
     } else {
         (run.0 + run.1) / 2.0
     };
     centered_span(run, center, extent, depth, radius, depth_max, thickness)
+}
+
+/// `value.clamp(min, max)` that cannot abort the shell: unordered or NaN
+/// bounds (a box on a screen shorter than the frame border, where the run
+/// itself is inverted) fall back to the box's own midpoint rule instead.
+/// Valid bounds keep the exact `clamp` behaviour.
+fn clamp_ordered(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if min <= max {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
 }
 
 /// A hot-edge hover zone: `offset` along `edge` from its start (x for
@@ -2314,5 +2331,138 @@ mod tests {
         );
         // And the hole gains the notch (its four corners).
         assert_eq!(open_geometry.hole().len(), idle_geometry.hole().len() + 4);
+    }
+
+    #[test]
+    fn a_one_pixel_configure_screen_never_panics_the_popout_span() {
+        // A revealing strip configure can ratchet the frame's working
+        // screen down before the real output size is reconciled:
+        // adopt_configure_size clamps to the output maximum but has no
+        // minimum beyond one pixel. The popout's centered clamp must
+        // survive that degenerate run instead of panicking the whole shell
+        // (the live crash: min 6, max -5 on a 6 px border).
+        let screen = crate::desktop::window::adopt_configure_size(
+            (1680, 1050),
+            (true, true),
+            (0, 0, 0, 0),
+            (1680, 1),
+            Some((1680, 1050)),
+        )
+        .expect("a revealing configure adopts");
+        assert_eq!(screen, (1680, 1));
+        let spans = spans_with_popout(&focused(), screen);
+        assert_eq!(
+            spans.popout,
+            frame::Span::CLOSED,
+            "nothing fits a one-pixel screen"
+        );
+    }
+
+    /// Every visible span stays a real, ordered box inside the screen and
+    /// every depth stays finite and non-negative.
+    fn assert_spans_sane(spans: &DrawerSpans, screen: (u32, u32)) {
+        let edge = screen.0.max(screen.1) as f32 + 0.5;
+        for (name, span) in [
+            ("top", spans.top),
+            ("corner", frame::Span { from: 0.0, to: spans.corner.0, depth: spans.corner.1, radius: 0.0 }),
+            ("right", spans.right),
+            ("bottom", spans.bottom),
+            ("left", spans.left),
+            ("osd", spans.osd),
+            ("popout", spans.popout),
+        ] {
+            assert!(span.from.is_finite() && span.to.is_finite(), "{name} finite: {span:?}");
+            assert!(span.depth.is_finite() && span.depth >= 0.0, "{name} depth: {span:?}");
+            if span != frame::Span::CLOSED {
+                assert!(span.from <= span.to, "{name} ordered: {span:?}");
+                assert!(span.from >= 0.0 && span.to <= edge, "{name} inside {screen:?}: {span:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn clamp_ordered_keeps_valid_bounds_and_survives_degenerate_ones() {
+        assert_eq!(clamp_ordered(10.0, 0.0, 5.0, 0.0), 5.0);
+        assert_eq!(clamp_ordered(2.0, 0.0, 5.0, 0.0), 2.0);
+        // An inverted run (a screen shorter than the frame border) and a
+        // NaN bound fall back instead of panicking.
+        assert_eq!(clamp_ordered(2.0, 6.0, -5.0, 0.5), 0.5);
+        assert_eq!(clamp_ordered(2.0, f32::NAN, 5.0, 0.5), 0.5);
+        assert_eq!(clamp_ordered(2.0, 0.0, f32::NAN, 0.5), 0.5);
+    }
+
+    #[test]
+    fn every_drawer_and_popout_survives_open_switch_and_close_frame_by_frame() {
+        // The two live outputs: a 16 ms frame at a time through every
+        // drawer's and every popout page's open, switch and close, plus an
+        // empty tray menu and a zero-height page. Geometry is read every
+        // frame, exactly like the shell's draw loop.
+        for screen in [(1680, 1050), (1440, 900)] {
+            let mut t = 0u64;
+            for drawer in Drawer::ALL {
+                let mut s = state();
+                let mut frame = |s: &mut DrawerState, t: &mut u64| {
+                    *t += 16;
+                    s.tick(ms(*t));
+                    assert_spans_sane(&spans_with_popout(s, screen), screen);
+                };
+                s.open_direct(drawer, ms(t));
+                for _ in 0..64 {
+                    frame(&mut s, &mut t);
+                }
+                // A switch while open: close_all then the other drawer.
+                let other = Drawer::ALL[(drawer.index() + 1) % Drawer::ALL.len()];
+                s.open_direct(other, ms(t));
+                for _ in 0..64 {
+                    frame(&mut s, &mut t);
+                }
+                s.close_direct(other, ms(t));
+                for _ in 0..64 {
+                    frame(&mut s, &mut t);
+                }
+            }
+            let pages = [
+                audio_popout(),
+                Popout::Audio { device: Device::Mic },
+                Popout::ActiveWindow,
+                Popout::TrayMenu { key: "nm".into() },
+            ];
+            for (index, page) in pages.iter().enumerate() {
+                let mut s = state();
+                let mut frame = |s: &mut DrawerState, t: &mut u64| {
+                    *t += 16;
+                    s.tick(ms(*t));
+                    assert_spans_sane(&spans_with_popout(s, screen), screen);
+                };
+                s.focus_popout(page.clone(), 540.0, ms(t));
+                // Very short content: the box may be zero high mid-open.
+                s.set_popout_extent(0.0, ms(t));
+                for _ in 0..64 {
+                    frame(&mut s, &mut t);
+                }
+                if matches!(page, Popout::TrayMenu { .. }) {
+                    // An empty tray menu waits for its layout: no box, no
+                    // panic, and a late answer still opens it.
+                    s.set_popout_ready(false, ms(t));
+                    for _ in 0..32 {
+                        frame(&mut s, &mut t);
+                    }
+                    s.set_popout_ready(true, ms(t));
+                    for _ in 0..32 {
+                        frame(&mut s, &mut t);
+                    }
+                }
+                // Switch to the next page mid-life.
+                let next = &pages[(index + 1) % pages.len()];
+                s.focus_popout(next.clone(), 300.0, ms(t));
+                for _ in 0..64 {
+                    frame(&mut s, &mut t);
+                }
+                s.close_popout(ms(t));
+                for _ in 0..64 {
+                    frame(&mut s, &mut t);
+                }
+            }
+        }
     }
 }
