@@ -2488,6 +2488,14 @@ fn grab_plan(recorded: Option<usize>, open: &[usize], engaged: &[bool]) -> GrabP
     GrabPlan { holder, catcher }
 }
 
+/// Whether a queued [`desktop::wallpaper::WallpaperEvent::ThemeApplied`]
+/// still owns the theme intent: a manual theme change or a newer pick bumps
+/// the shared generation, and an unwatched file applies the worker's already
+/// evaluated config here (a watched one reloads through its watcher).
+fn theme_applied_action(generation: u64, current: u64, config_watched: bool) -> bool {
+    generation == current && !config_watched
+}
+
 /// The launcher owner after frame `removed` leaves the list: a removed owner
 /// releases the record, a later owner shifts down with its frame. Pure so the
 /// rebase is pinned without Wayland.
@@ -5695,10 +5703,15 @@ impl Shell {
                     self.redraw_bar();
                 }
             }
-            desktop::wallpaper::WallpaperEvent::ThemeApplied(config) => {
+            desktop::wallpaper::WallpaperEvent::ThemeApplied { generation, config } => {
                 // A watched file reloads through the F3 watcher; an unwatched
-                // one applies the worker's already-evaluated config here.
-                if !self.config_watched {
+                // one applies the worker's already-evaluated config here. The
+                // event may have waited in the queue: a newer intent (a manual
+                // theme or a newer pick) already wins.
+                let current = self
+                    .wallpaper_intent
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if theme_applied_action(generation, current, self.config_watched) {
                     self.apply_config(*config);
                 }
             }
@@ -6563,15 +6576,10 @@ impl Shell {
         if pos >= self.desktop_frames.len() {
             return;
         }
-        // Queued previews carry frame indices: cancel this frame's and every
-        // shifted one, then let the survivors forget their in-flight marks
-        // and re-request what they still need.
-        for origin in pos..self.desktop_frames.len() {
-            self.wallpaper_worker.cancel_previews(origin);
-        }
-        for frame in self.desktop_frames[pos..].iter_mut() {
-            frame.launcher_forget_preview_requests();
-        }
+        // Queued previews carry frame indices: the removed frame's drop and
+        // every later frame's origin shifts down with it (rebased, not
+        // cancelled and re-requested, so no request mark goes stale).
+        self.wallpaper_worker.rebase_previews(pos);
         if let Some(frame) = self.desktop_frames.get_mut(pos) {
             frame.hide();
         }
@@ -12698,6 +12706,22 @@ mod osd_pipeline {
         assert!(!repeat_belongs_to_held_key(None, 30));
         assert!(repeat_belongs_to_held_key(Some(30), 30));
         assert!(!repeat_belongs_to_held_key(Some(30), 31));
+    }
+
+    #[test]
+    fn a_queued_theme_applied_only_lands_for_its_own_generation() {
+        // L10-7: an event queued while a newer intent (a manual theme or a
+        // newer pick) arrived must never overwrite it; a watched file
+        // applies through its own watcher instead.
+        assert!(theme_applied_action(2, 2, false), "the current generation applies");
+        assert!(
+            !theme_applied_action(1, 2, false),
+            "a stale queued theme is dropped"
+        );
+        assert!(
+            !theme_applied_action(2, 2, true),
+            "a watched file reloads through its watcher"
+        );
     }
 
     #[test]

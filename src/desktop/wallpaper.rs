@@ -34,6 +34,7 @@
 
 use std::io::Read as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -386,11 +387,32 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<ExitStatus> {
     wait_bounded(&mut child, timeout)
 }
 
-/// Runs matugen bounded: argument array (the image is absolute, never an
-/// option), captured stdout capped at [`MATUGEN_OUTPUT_MAX`], killed at the
-/// timeout, and the reader joined with its own deadline (a grandchild that
-/// inherited the pipe can never wedge the worker). `None` on anything that
-/// went wrong — the caller keeps the current theme and logs.
+/// Drains whatever the pipe holds right now, appending at most
+/// [`MATUGEN_OUTPUT_MAX`] bytes (the rest is discarded, never buffered).
+/// `WouldBlock` ends one pass; the returned flag is `true` on EOF (the pipe
+/// is closed, no more output can arrive).
+fn drain_capped(pipe: &mut impl std::io::Read, kept: &mut Vec<u8>) -> std::io::Result<bool> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(read) => {
+                let room = MATUGEN_OUTPUT_MAX as usize - kept.len();
+                kept.extend_from_slice(&chunk[..read.min(room)]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Runs matugen bounded, with NO detached reader: the worker drains the
+/// non-blocking pipe itself while polling the child against one deadline
+/// (so the child never blocks on a full pipe). Once the child exits, all of
+/// its output is already in the pipe: one last drain reads it and an
+/// inherited writer (a grandchild holding the pipe) only delays EOF, which
+/// is never waited for. `None` on a timeout or a failed run — the caller
+/// keeps the current theme and logs.
 fn run_matugen(matugen: &Path, image: &Path, timeout: Duration) -> Option<MatugenColors> {
     let mut child = Command::new(matugen)
         .args([
@@ -409,36 +431,70 @@ fn run_matugen(matugen: &Path, image: &Path, timeout: Duration) -> Option<Matuge
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    // The reader drains the pipe as it fills (so the child never blocks on
-    // a full pipe) but keeps at most the cap: a runaway output is discarded,
-    // never buffered.
-    let piped = child.stdout.take();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut kept: Vec<u8> = Vec::new();
-        if let Some(mut pipe) = piped {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        let room = MATUGEN_OUTPUT_MAX as usize - kept.len();
-                        kept.extend_from_slice(&chunk[..read.min(room)]);
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-        let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
-    });
-    let status = wait_bounded(&mut child, timeout)?;
-    if !status.success() {
+    let mut pipe = child.stdout.take()?;
+    let fd = pipe.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        let _ = child.kill();
+        let _ = child.wait();
         return None;
     }
-    // Bounded join: the child is gone, so the pipe normally closes at once;
-    // an inherited pipe cannot hold the worker past this deadline.
-    let stdout = rx.recv_timeout(Duration::from_secs(2)).ok()?;
-    parse_matugen_json(&stdout)
+    let deadline = Instant::now() + timeout;
+    let mut kept: Vec<u8> = Vec::new();
+    loop {
+        match drain_capped(&mut pipe, &mut kept) {
+            Ok(false) => {}
+            Ok(true) => {
+                // The pipe closed early: no more output can arrive, so wait
+                // for the child within the same deadline instead of polling a
+                // hung-up fd in a spin.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                return wait_bounded(&mut child, remaining)
+                    .filter(|status| status.success())
+                    .and_then(|_| parse_matugen_json(&String::from_utf8_lossy(&kept)));
+            }
+            Err(_) => break,
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The child is gone: its writes are complete. Drain once more
+                // and return, never waiting for an inherited writer's EOF.
+                let _ = drain_capped(&mut pipe, &mut kept);
+                if !status.success() {
+                    return None;
+                }
+                let stdout = String::from_utf8_lossy(&kept);
+                return parse_matugen_json(&stdout);
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline - now;
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Short slices: an inherited writer keeps the pipe open with no data,
+        // so the child's exit must be re-checked often, not only after the
+        // whole deadline.
+        let millis = remaining.as_millis().clamp(1, 50) as i32;
+        let polled = unsafe { libc::poll(&mut poll_fd, 1, millis) };
+        if polled < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 /// One bounded systemctl call (argument array, nulled stdio).
@@ -509,7 +565,13 @@ fn executable_file(path: &Path) -> bool {
 /// oh-shell dies (even by SIGKILL) the compositor's wallpaper process gets
 /// SIGTERM, so restarts never accumulate orphans. The child is checked
 /// against the already-dead-parent race right after the fork.
+fn parent_still_alive(recorded: libc::pid_t, current: libc::pid_t) -> bool {
+    recorded == current
+}
+
 fn spawn_swaybg(swaybg: &Path, image: &Path) -> std::io::Result<Child> {
+    // The pid the forked child will see as its parent: our own.
+    let parent = std::process::id() as libc::pid_t;
     let mut command = Command::new(swaybg);
     command
         .args(["-m", "fill", "-i"])
@@ -520,12 +582,14 @@ fn spawn_swaybg(swaybg: &Path, image: &Path) -> std::io::Result<Child> {
     // SAFETY: pre_exec runs between fork and exec; prctl/getppid/_exit are
     // async-signal-safe and touch no Rust state.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // The parent may already be gone before prctl ran.
-            if libc::getppid() == 1 {
+            // The parent may already be gone before prctl ran: compare with
+            // the pid recorded before the fork (never with init's 1, which
+            // is also a legitimate parent pid).
+            if !parent_still_alive(parent, libc::getppid()) {
                 libc::_exit(1);
             }
             Ok(())
@@ -567,17 +631,32 @@ fn spawn_ready_swaybg(
     }
 }
 
-/// Replaces ONLY the swaybg processes oh-shell itself started: the tracked
-/// children are killed and reaped here, a swaybg started elsewhere is never
-/// touched. The new child stays tracked so the NEXT pick replaces exactly
-/// it; dropping the handle elsewhere never kills it.
-fn replace_own_swaybg(own: &Mutex<Vec<Child>>, child: Child) {
+/// Replaces ONLY the swaybg processes oh-shell itself started, and only
+/// after the replacement is confirmed ALIVE at the moment of destruction:
+/// the tracked children are killed and reaped under the same lock that just
+/// checked the new child, and a swaybg started elsewhere is never touched.
+/// A dead replacement is reaped and reported (`false`): nothing was
+/// destroyed, so the caller can roll the rotation service back. The new
+/// child stays tracked so the NEXT pick replaces exactly it; dropping the
+/// handle elsewhere never kills it.
+fn replace_own_swaybg_if_alive(own: &Mutex<Vec<Child>>, mut child: Child) -> bool {
     let mut own = own.lock().expect("wallpaper swaybg tracker");
+    match child.try_wait() {
+        Ok(None) => {}
+        _ => {
+            // Exited (or unwaitable) between the grace and now: reap it and
+            // keep every previous wallpaper running.
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
     for mut previous in own.drain(..) {
         let _ = previous.kill();
         let _ = previous.wait();
     }
     own.push(child);
+    true
 }
 
 /// Persists the picked image path so the pin survives a reboot. Raw OS
@@ -680,16 +759,28 @@ pub fn apply_pick(
             "oh-shell wallpaper: systemctl unavailable — the rotation service is left as it is"
         );
     }
-    replace_own_swaybg(own_swaybg, child);
-    report.drew = true;
-    // Rollback: unreachable in this order, but a future reordering that
-    // stopped the service before a failed draw must restart it.
-    if stopped && !report.drew {
-        let systemctl = env.systemctl.as_ref().expect("stopped implies systemctl");
-        if start_service(systemctl, &env.service, env.systemctl_timeout) {
-            report.stopped_service = false;
+    // Re-check the replacement after the stop and immediately before the
+    // previous wallpaper is destroyed: only a live process may replace it.
+    if !replace_own_swaybg_if_alive(own_swaybg, child) {
+        eprintln!(
+            "oh-shell wallpaper: the replacement died before the previous wallpaper was replaced"
+        );
+        // Every failure after the stop restores the rotation it stopped.
+        if stopped {
+            let systemctl = env.systemctl.as_ref().expect("stopped implies systemctl");
+            if start_service(systemctl, &env.service, env.systemctl_timeout) {
+                report.stopped_service = false;
+            } else {
+                eprintln!(
+                    "oh-shell wallpaper: could not restart {}; rotation stays stopped",
+                    env.service
+                );
+            }
         }
+        return report;
     }
+    report.drew = true;
+    // Persisted only after the replacement is drawn.
     report.persisted = persist_pick(env, &image);
     if derive_theme {
         match env.matugen.as_ref() {
@@ -743,8 +834,12 @@ pub enum WallpaperEvent {
     /// The pick flow finished; the wiring applies `report.theme`.
     Picked(PickReport),
     /// The derived theme was written AND evaluated on the worker: the event
-    /// loop applies this config directly (no file IO on the loop).
-    ThemeApplied(Box<crate::render::BarConfig>),
+    /// loop applies this config directly (no file IO on the loop) only while
+    /// `generation` still owns the theme intent.
+    ThemeApplied {
+        generation: u64,
+        config: Box<crate::render::BarConfig>,
+    },
 }
 
 /// The config write one pick may own: the file, plus the intent
@@ -879,6 +974,15 @@ impl WallpaperWorker {
         let WorkerState { queue, pending_thumbs, .. } = &mut *state;
         retain_previews_for_others(queue, pending_thumbs, origin);
     }
+
+    /// Drops one removed frame's queued previews and rebases every later
+    /// frame's origins (queue and dedupe set) instead of cancelling and
+    /// re-requesting them: no request mark is left pointing at shifted work.
+    pub fn rebase_previews(&self, removed: usize) {
+        let mut state = self.state.lock().expect("wallpaper worker state");
+        let WorkerState { queue, pending_thumbs, .. } = &mut *state;
+        rebase_preview_origins(queue, pending_thumbs, removed);
+    }
 }
 
 /// Keeps every queued job except one frame's previews: another monitor's
@@ -894,6 +998,46 @@ fn retain_previews_for_others(
         WallpaperTask::Pick { .. } | WallpaperTask::Pin => true,
     });
     pending.retain(|(task_origin, _)| *task_origin != origin);
+}
+
+/// Rebases the per-frame origins after frame `removed` leaves the list: its
+/// queued previews are dropped and every later origin shifts down by one, in
+/// the queue AND in the dedupe set. The surviving frames keep their request
+/// marks (their work was rebased, not cancelled), so no stale mark can starve
+/// a re-request.
+fn rebase_preview_origins(
+    queue: &mut std::collections::VecDeque<WallpaperTask>,
+    pending: &mut std::collections::HashSet<(usize, PathBuf)>,
+    removed: usize,
+) {
+    fn rebase(origin: usize, removed: usize) -> Option<usize> {
+        match origin.cmp(&removed) {
+            std::cmp::Ordering::Less => Some(origin),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(origin - 1),
+        }
+    }
+    let mut rebuilt = std::collections::VecDeque::with_capacity(queue.len());
+    for task in queue.drain(..) {
+        match task {
+            WallpaperTask::Scan { dir, origin } => {
+                if let Some(origin) = rebase(origin, removed) {
+                    rebuilt.push_back(WallpaperTask::Scan { dir, origin });
+                }
+            }
+            WallpaperTask::Thumb { path, origin } => {
+                if let Some(origin) = rebase(origin, removed) {
+                    rebuilt.push_back(WallpaperTask::Thumb { path, origin });
+                }
+            }
+            other => rebuilt.push_back(other),
+        }
+    }
+    *queue = rebuilt;
+    *pending = pending
+        .drain()
+        .filter_map(|(origin, path)| rebase(origin, removed).map(|origin| (origin, path)))
+        .collect();
 }
 
 impl Drop for WallpaperWorker {
@@ -1003,7 +1147,8 @@ fn worker_loop<S>(
                                 &write.config_file,
                                 palette,
                                 move || current.load(Ordering::SeqCst) == generation,
-                            );
+                            )
+                            .map(|config| (generation, config));
                             report.theme_written = applied.is_some();
                         }
                         Some(_) => eprintln!(
@@ -1015,8 +1160,11 @@ fn worker_loop<S>(
                 if !events(WallpaperEvent::Picked(report)) {
                     return;
                 }
-                if let Some(config) = applied {
-                    if !events(WallpaperEvent::ThemeApplied(Box::new(config))) {
+                if let Some((generation, config)) = applied {
+                    if !events(WallpaperEvent::ThemeApplied {
+                        generation,
+                        config: Box::new(config),
+                    }) {
                         return;
                     }
                 }
@@ -1725,6 +1873,70 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_that_dies_after_the_stop_is_rolled_back_and_never_persisted() {
+        let dir = temp_dir("pick-dies-after-stop");
+        let log = FakeLog::new(&dir);
+        let gate = dir.join("stop-gate");
+        let dead = dir.join("replacement-dead");
+        // The replacement survives the readiness grace, then dies exactly
+        // once the stop has run: stop creates the gate and waits for the
+        // death marker, so the post-stop re-check is deterministic.
+        let swaybg = FakeBin::logging(
+            "swaybg",
+            &log.0,
+            &format!(
+                "while [ ! -f '{}' ]; do sleep 0.01; done\n: > '{}'\nexit 1\n",
+                gate.display(),
+                dead.display()
+            ),
+        );
+        let systemctl = FakeBin::logging(
+            "systemctl",
+            &log.0,
+            &format!(
+                "if [ \"$2\" = is-active ]; then exit 0; fi\nif [ \"$2\" = stop ]; then : > '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; fi\n",
+                gate.display(),
+                dead.display()
+            ),
+        );
+        let env = env_with(
+            &dir,
+            Some(&swaybg.path),
+            Some(&systemctl.path),
+            None,
+            "wallpapers-rotate-fake.service",
+        );
+        let image = tiny_png_file(&dir, "chosen.png");
+        let sleeper = FakeBin::new("swaybg-old", "sleep 30\n");
+        let previous = std::process::Command::new(&sleeper.path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn old");
+        let own = std::sync::Mutex::new(vec![previous]);
+        let report = apply_pick(&image, &env, &own, false);
+        assert!(!report.drew, "a replacement that died is not a draw");
+        assert!(!report.persisted, "a failed draw is never persisted");
+        assert!(!report.stopped_service, "the stopped rotation service was started again");
+        assert!(!env.state_file.exists(), "no state written");
+        let lines = log.lines();
+        let stop = lines.iter().position(|l| l.contains("stop wallpapers-rotate-fake.service"));
+        let start = lines.iter().position(|l| l.contains("start wallpapers-rotate-fake.service"));
+        assert!(stop.is_some() && start.is_some(), "stop then rollback start: {lines:?}");
+        assert!(stop.unwrap() < start.unwrap(), "the rollback follows the stop: {lines:?}");
+        // The previous wallpaper was never killed.
+        let mut own = own.lock().expect("lock");
+        assert_eq!(own.len(), 1, "the previous swaybg is untouched");
+        let mut still = own.pop().expect("previous");
+        assert!(still.try_wait().expect("poll").is_none(), "it still runs");
+        still.kill().expect("stop");
+        still.wait().expect("reap");
+        drop(own);
+        cleanup(&dir);
+    }
+
+    #[test]
     fn a_pick_of_an_undecodable_image_touches_nothing() {
         let dir = temp_dir("pick-junk");
         let (log, env, _swaybg, _systemctl, _matugen) = running_env(&dir);
@@ -1780,6 +1992,46 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "bounded, not 30s");
         assert!(report.drew && report.persisted, "the wallpaper still applies");
         assert!(report.theme.is_none(), "no palette, the theme stays");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_matugen_grandchild_holding_the_pipe_never_detaches_a_reader() {
+        let dir = temp_dir("matugen-grandchild");
+        let (_log, env, _swaybg, _systemctl, _matugen) = running_env(&dir);
+        let json_path = dir.join("matugen.json");
+        std::fs::write(&json_path, MATUGEN_JSON).expect("fixture");
+        let pid_file = dir.join("grandchild.pid");
+        // matugen prints its palette, leaves a grandchild holding the pipe
+        // open, and exits successfully: its output is complete, only EOF is
+        // delayed. A detached reader would wait out its join deadline.
+        let script = format!(
+            "cat '{}'\nsleep 30 &\necho $! > '{}'\n",
+            json_path.display(),
+            pid_file.display()
+        );
+        let matugen = FakeBin::new("matugen", &script);
+        let env = PickEnv {
+            matugen: Some(matugen.path.clone()),
+            matugen_timeout: Duration::from_secs(5),
+            ..env
+        };
+        let image = tiny_png_file(&dir, "chosen.png");
+        let own = std::sync::Mutex::new(Vec::new());
+        let started = Instant::now();
+        let report = apply_pick(&image, &env, &own, true);
+        let elapsed = started.elapsed();
+        // Stop the grandchild before asserting: a failure leaves no process.
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid.trim().parse::<libc::pid_t>() {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+        assert!(report.theme.is_some(), "the complete palette is read without EOF");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "no detached-reader deadline is paid: {elapsed:?}"
+        );
         cleanup(&dir);
     }
 
@@ -1840,6 +2092,48 @@ mod tests {
             .collect();
         assert_eq!(remaining, ["pick", "thumb1", "pin"]);
         assert_eq!(pending, std::collections::HashSet::from([(1usize, PathBuf::from("/b.png"))]));
+    }
+
+    #[test]
+    fn removing_a_frame_rebases_the_surviving_preview_origins() {
+        let mut queue = std::collections::VecDeque::from(vec![
+            WallpaperTask::Scan { dir: PathBuf::from("/wall0"), origin: 0 },
+            WallpaperTask::Thumb { path: PathBuf::from("/gone.png"), origin: 1 },
+            WallpaperTask::Thumb { path: PathBuf::from("/b.png"), origin: 2 },
+            WallpaperTask::Pick { path: PathBuf::from("/pick.png"), derive_theme: false, theme: None },
+            WallpaperTask::Scan { dir: PathBuf::from("/wall3"), origin: 3 },
+            WallpaperTask::Pin,
+        ]);
+        let mut pending = std::collections::HashSet::from([
+            (0usize, PathBuf::from("/a.png")),
+            (1usize, PathBuf::from("/gone.png")),
+            (2usize, PathBuf::from("/b.png")),
+            (3usize, PathBuf::from("/c.png")),
+        ]);
+        rebase_preview_origins(&mut queue, &mut pending, 1);
+        let remaining: Vec<String> = queue
+            .iter()
+            .map(|task| match task {
+                WallpaperTask::Scan { origin, .. } => format!("scan{origin}"),
+                WallpaperTask::Thumb { origin, .. } => format!("thumb{origin}"),
+                WallpaperTask::Pick { .. } => "pick".to_string(),
+                WallpaperTask::Pin => "pin".to_string(),
+            })
+            .collect();
+        assert_eq!(
+            remaining,
+            ["scan0", "thumb1", "pick", "scan2", "pin"],
+            "the removed frame's previews drop, later origins shift down"
+        );
+        assert_eq!(
+            pending,
+            std::collections::HashSet::from([
+                (0usize, PathBuf::from("/a.png")),
+                (1usize, PathBuf::from("/b.png")),
+                (2usize, PathBuf::from("/c.png")),
+            ]),
+            "pending marks rebase with their frame"
+        );
     }
 
     #[test]
@@ -1948,6 +2242,16 @@ mod tests {
     // -----------------------------------------------------------------
     // L10 defect 3: exit-with-parent, proven across a real process exit
     // -----------------------------------------------------------------
+
+    #[test]
+    fn the_parent_check_compares_the_recorded_pid_not_init() {
+        // A shell whose own parent is init (pid 1) is legitimate: only a
+        // change from the pid recorded before the fork means reparenting.
+        assert!(parent_still_alive(1, 1), "a parent that is init is still the parent");
+        assert!(parent_still_alive(4242, 4242));
+        assert!(!parent_still_alive(4242, 1), "the child was reparented to init");
+        assert!(!parent_still_alive(4242, 4243));
+    }
 
     #[test]
     fn pdeath_child_helper() {

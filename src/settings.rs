@@ -19,6 +19,7 @@ use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::config::{Color, Document, Value};
 use toml_edit::{DocumentMut, Item, Table};
@@ -381,6 +382,17 @@ impl std::error::Error for WriteError {}
 /// One counter for unique same-directory temp names across threads.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// The one in-process writer lock: every read-compare-rename sequence that
+/// touches a config file holds it, so two writers in this process can never
+/// interleave between the compare and the rename (an external editor in that
+/// window is the accepted residual). A poisoned lock is still a valid lock:
+/// the file on disk is always the source of truth, so it is reused.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_writers() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 /// Replaces `path` atomically: a same-directory temp file, then a rename.
 ///
 /// The final target is resolved through symlinks, so a symlinked config is
@@ -388,6 +400,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// An existing target's permissions are copied onto the replacement; a new
 /// one keeps the process umask's default.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let _writers = lock_writers();
     let target = resolve_write_target(path)?;
     write_atomic_to(&target, contents, || Ok(()))
         .map_err(|err| match err {
@@ -417,6 +430,10 @@ where
     V: FnOnce(&str) -> std::result::Result<(), String>,
     C: FnMut() -> bool,
 {
+    // Hold the one writer lock across read, edit, validate, compare and
+    // rename: in-process writers serialize; only an external editor can
+    // still slip into the final compare/rename window (accepted residual).
+    let _writers = lock_writers();
     let target = resolve_write_target(path).map_err(|err| WriteError::Io(err.to_string()))?;
     let existing = match std::fs::read_to_string(&target) {
         Ok(text) => Some(text),
@@ -454,8 +471,9 @@ where
 }
 
 /// Follows a chain of symlinks to the path that actually holds the bytes:
-/// replacing the link itself would detach the user's config.
-fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+/// replacing the link itself would detach the user's config. The watcher
+/// resolves through the same rule, so both halves agree on the real file.
+pub(crate) fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
     let mut current = path.to_path_buf();
     for _ in 0..40 {
         match std::fs::symlink_metadata(&current) {
@@ -1347,6 +1365,64 @@ font_size = 12
         assert_eq!(
             std::fs::read_to_string(&path).expect("external edit kept"),
             "[tokens]\nbg = \"#123456\"\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_process_writers_are_serialized_under_one_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = scratch("serialized");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[tokens]\nbg = \"#000000\"\n").expect("seed");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let first_path = path.clone();
+        let first = std::thread::spawn(move || {
+            write_config_file(
+                &first_path,
+                |text| {
+                    entered_tx.send(()).expect("signal");
+                    release_rx.recv().expect("release");
+                    Ok(format!("{text}# first\n"))
+                },
+                |_candidate| Ok(()),
+                || true,
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first writer entered its critical section");
+        let (second_entered_tx, second_entered_rx) = mpsc::channel();
+        let second_path = path.clone();
+        let second = std::thread::spawn(move || {
+            write_config_file(
+                &second_path,
+                |text| {
+                    second_entered_tx.send(()).expect("signal");
+                    Ok(format!("{text}# second\n"))
+                },
+                |_candidate| Ok(()),
+                || true,
+            )
+        });
+        assert!(
+            second_entered_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "a second in-process writer must wait for the first"
+        );
+        release_tx.send(()).expect("release the first");
+        first.join().expect("first thread").expect("first write");
+        second_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second writer enters after the release");
+        second.join().expect("second thread").expect("second write");
+        let text = std::fs::read_to_string(&path).expect("final config");
+        assert!(
+            text.contains("# first") && text.contains("# second"),
+            "both edits survive: {text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

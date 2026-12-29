@@ -573,8 +573,10 @@ oh-shell proves the image decodes and that `swaybg` is executable, starts
 the replacement and confirms it survives, and only then stops your
 `wallpapers-rotate.service` if it is active (never disabled, never
 edited) and replaces the swaybg processes it started itself. The drawn
-wallpaper is never sacrificed for a failed one: a crash-on-start leaves
-the previous image and the rotation untouched, and nothing is persisted
+wallpaper is never sacrificed for a failed one: the replacement is
+re-checked after the stop and immediately before the old process is
+replaced, a failure there restarts the rotation and keeps the previous
+image, a crash-on-start leaves both untouched, and nothing is persisted
 until the draw succeeded. Each swaybg child exits with oh-shell
 (`PR_SET_PDEATHSIG`), so restarts never accumulate orphans; the startup
 pin re-applies the saved image from the same serialized worker as user
@@ -583,8 +585,11 @@ picks. The pick is remembered atomically under
 is derived from the image with `matugen`, written through the same
 atomic, evaluated, comment-preserving `[tokens]` writer the settings
 theme gallery uses. A manual theme change made while matugen runs wins
-over the late palette. Missing `swaybg`, `systemctl` or `matugen`
-degrades with a log line: the wallpaper applies without the theme, and
+over the late palette, even when that palette's event is already queued;
+the config watcher follows a symlinked config to the file the writer
+actually replaces, so the derived theme still applies there. Missing
+`swaybg`, `systemctl` or `matugen` degrades with a log line: the
+wallpaper applies without the theme, and
 the rotation service is never stopped when the image cannot be drawn.
 All wallpaper paths are absolute before they reach a process argument,
 so a folder starting with `-` is never read as an option. To unpin and

@@ -97,7 +97,13 @@ impl ConfigWatcher {
     /// a bad path is an error instead of a silent, endless wait.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, WatchError> {
         let path = path.into();
-        let metadata = match std::fs::metadata(&path) {
+        // Watch where the bytes actually live: the config writer resolves a
+        // symlinked config to its target, so watching the link's directory
+        // entry would never see the writes (the theme would never apply).
+        let target = crate::settings::resolve_write_target(&path).map_err(|source| {
+            WatchError::Io { action: "resolve", path: path.clone(), source }
+        })?;
+        let metadata = match std::fs::metadata(&target) {
             Ok(metadata) => metadata,
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
                 return Err(WatchError::MissingFile(path));
@@ -109,11 +115,11 @@ impl ConfigWatcher {
         if !metadata.is_file() {
             return Err(WatchError::NotAFile(path));
         }
-        let dir = match path.parent() {
+        let dir = match target.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
         };
-        let file_name = path
+        let file_name = target
             .file_name()
             .ok_or_else(|| WatchError::NotAFile(path.clone()))?
             .to_os_string();
@@ -276,6 +282,59 @@ mod tests {
         let err = try_reload("anything", |_| Err::<(), _>("bad theme value"))
             .expect_err("a parser error rejects the candidate");
         assert!(err.to_string().contains("bad theme value"), "{err}");
+    }
+
+    #[test]
+    fn a_symlinked_config_still_reports_changes_to_its_target() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!(
+            "oh-watch-symlink-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let real_dir = dir.join("real");
+        let link_dir = dir.join("link");
+        std::fs::create_dir_all(&real_dir).expect("real dir");
+        std::fs::create_dir_all(&link_dir).expect("link dir");
+        let real = real_dir.join("config.toml");
+        std::fs::write(&real, "[tokens]\nbg = \"#000000\"\n").expect("seed");
+        let link = link_dir.join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let watch_path = link.clone();
+        let handle = std::thread::spawn(move || {
+            let mut watcher = match ConfigWatcher::new(&watch_path) {
+                Ok(watcher) => watcher,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(()));
+            let _ = event_tx.send(watcher.next_event());
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watcher ready")
+            .expect("the watcher starts on a symlinked config");
+        // The shell's writer resolves the link and renames over the target.
+        std::fs::write(&real, "[tokens]\nbg = \"#ffffff\"\n").expect("target write");
+        let event = match event_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(event) => event,
+            Err(_) => {
+                // Wake the blocked watcher through the link's own entry so the
+                // helper thread ends, then fail with the real reason.
+                let _ = std::fs::remove_file(&link);
+                let _ = event_rx.recv_timeout(Duration::from_secs(2));
+                panic!("a write to the symlink target produced no watch event");
+            }
+        };
+        handle.join().expect("watcher thread");
+        assert_eq!(event.expect("watch event"), WatchEvent::Changed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
