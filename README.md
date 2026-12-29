@@ -67,6 +67,21 @@ Modules: `workspaces`, `focused_app`, `clock`, `notifications`, `audio`,
 true`, also the **Notificaciones** toggle in the settings panel — and
 skipped politely if another daemon already owns the bus name.
 
+### System tray and other watchers
+
+The tray adapts to whoever owns `org.kde.StatusNotifierWatcher` on the
+session bus. If nobody does, oh-shell serves the watcher itself. If
+another process owns it (kded6 in a Plasma session, for example),
+oh-shell registers as a `StatusNotifierHost` under
+`org.kde.StatusNotifierHost-<pid>` and follows that watcher's item list
+instead of fighting for the name. Ownership changes in either direction
+are picked up without a restart, and the items already known are carried
+across, because tray applications are not required to re-register with a
+new watcher. A registration that reappears under a different bus key is
+shown once, never twice. D-Bus offers no way to enumerate items that
+never registered with any watcher, so such an application appears when
+it registers (or when its watcher is snapshotted).
+
 ### Themes
 
 The settings panel's **Tema** grid carries six built-in presets: Tokyo

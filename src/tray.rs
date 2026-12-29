@@ -7,23 +7,36 @@
 //! Each connection resolves its role first. If `org.kde.StatusNotifierWatcher`
 //! is unowned, this process claims it (never stealing an existing owner),
 //! serves the watcher interface, and acts as its own host. Otherwise it is a
-//! plain StatusNotifierHost registered with the existing watcher. Both roles
-//! feed the same [`TrayEvent`] stream: the host loop snapshots `RegisteredItems`,
-//! follows the watcher's Registered/Unregistered signals and each item's `New*`
-//! signals. Watcher death or a bus error reconnects with bounded exponential
-//! backoff, re-resolving the role every time.
+//! StatusNotifierHost: it owns `org.kde.StatusNotifierHost-<pid>`, registers
+//! that name with the existing watcher, snapshots `RegisteredStatusNotifierItems`,
+//! and follows the watcher's Registered/Unregistered signals plus each item's
+//! `New*` signals. Both roles feed the same [`TrayEvent`] stream.
+//!
+//! Ownership can change in either direction (kded6 appearing or leaving), so
+//! every session re-resolves its role and carries the known items across: an
+//! application registers once and is not required to re-register with a new
+//! watcher. When this process becomes the watcher it seeds its own watcher
+//! state from those items; when it becomes a client again it merges live items
+//! into the new watcher's snapshot. Duplicate registrations of the same
+//! `(owner, path)` retire the old key before the new one is shown. Watcher death
+//! or a bus error reconnects with bounded exponential backoff, and repeated
+//! identical failures are logged once.
 //!
 //! Bounded coverage: item disappearance is detected from the bus-visible
 //! `NameOwnerChanged` for either the item's well-known name or its unique owner
-//! (the watcher-visible equivalent of `NameLost`). Ownership hand-offs are not
-//! re-resolved, and tooltips and SVG icons remain out of v1 scope. Each item
-//! also exposes its SNI `Menu` object path, which `menu.rs` turns into the
-//! right-click context menu.
+//! (the watcher-visible equivalent of `NameLost`), and name hand-offs are
+//! re-resolved. D-Bus has no way to enumerate SNI items that never registered
+//! with any watcher, so an app that appeared while no watcher existed is only
+//! picked up when it registers (or when a watcher it registered with is
+//! snapshotted). Tooltips and SVG icons remain out of v1 scope. Each item also
+//! exposes its SNI `Menu` object path, which `menu.rs` turns into the right-click
+//! context menu.
 //!
 //! No tokio runtime is involved: zbus is built with its `async-io` runtime and
 //! this module only uses the blocking API.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -52,6 +65,8 @@ pub const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 pub const ITEM_PATH: &str = "/StatusNotifierItem";
 /// Standard D-Bus properties interface.
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
+/// Prefix of the well-known name a StatusNotifierHost owns.
+pub const HOST_SERVICE_PREFIX: &str = "org.kde.StatusNotifierHost-";
 
 /// Subset of `org.kde.StatusNotifierWatcher` used by the host.
 #[zbus::proxy(
@@ -62,7 +77,7 @@ pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 trait StatusNotifierWatcher {
     fn register_status_notifier_host(&self, service: &str) -> zbus::Result<()>;
 
-    #[zbus(property)]
+    #[zbus(property, name = "RegisteredStatusNotifierItems")]
     fn registered_items(&self) -> zbus::Result<Vec<String>>;
 }
 
@@ -377,11 +392,13 @@ impl WatcherServer {
     async fn register_status_notifier_item(
         &mut self,
         service: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        let sender = emitter
-            .connection()
-            .unique_name()
+        // A bare object path is resolved against the caller's unique name, not
+        // this server's: the item belongs to the process that registered it.
+        let sender = header
+            .sender()
             .map(ToString::to_string)
             .unwrap_or_default();
         let Some((key, _, _)) = parse_item_registration(service, &sender) else {
@@ -418,7 +435,7 @@ impl WatcherServer {
         Ok(())
     }
 
-    #[zbus(property)]
+    #[zbus(property, name = "RegisteredStatusNotifierItems")]
     fn registered_items(&self) -> Vec<String> {
         lock_state(&self.state).registered_items()
     }
@@ -536,20 +553,56 @@ fn role_from_reply(reply: RequestNameReply) -> Role {
 }
 
 /// Claim the watcher name if it is free, otherwise become a host client.
+///
+/// zbus maps the bus's `RequestName` reply `Exists` to `Error::NameTaken`
+/// instead of returning it, so an owned name is a role, not a failure.
 fn resolve_role(connection: &Connection) -> Result<Role> {
-    let reply = connection
-        .request_name_with_flags(WATCHER_SERVICE, RequestNameFlags::DoNotQueue.into())
-        .context("request StatusNotifierWatcher name")?;
-    Ok(role_from_reply(reply))
+    // AllowReplacement lets a real watcher (kded6) take the name back cleanly;
+    // DoNotQueue still means we never steal it from a live owner.
+    let flags = RequestNameFlags::DoNotQueue | RequestNameFlags::AllowReplacement;
+    match connection.request_name_with_flags(WATCHER_SERVICE, flags) {
+        Ok(reply) => Ok(role_from_reply(reply)),
+        Err(zbus::Error::NameTaken) => Ok(Role::Client),
+        Err(err) => Err(err).context("request StatusNotifierWatcher name"),
+    }
 }
 
 /// Why a connected session ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
-    /// Watcher or bus went away; reconnect with backoff.
+    /// Watcher ownership changed or the bus closed; reconnect.
     Reconnect,
     /// The parent's channel is closed; the worker can exit.
     Closed,
+}
+
+/// What a session learned, kept across reconnects.
+///
+/// Items survive a watcher hand-off: an application registers once and is not
+/// required to re-register with a different watcher, so the next session seeds
+/// itself from this list instead of starting empty.
+#[derive(Default)]
+struct Carry {
+    items: Vec<TrayItem>,
+    role: Option<Role>,
+}
+
+/// Well-known name this host owns: `org.kde.StatusNotifierHost-<pid>`.
+fn host_service_name(pid: u32) -> String {
+    format!("{HOST_SERVICE_PREFIX}{pid}")
+}
+
+/// Request the conventional host name, falling back to the connection's
+/// unique name when it is already owned (a stale peer or a second instance).
+fn request_host_service(connection: &Connection) -> String {
+    let wanted = host_service_name(std::process::id());
+    match connection.request_name_with_flags(wanted.as_str(), RequestNameFlags::DoNotQueue.into()) {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => wanted,
+        _ => connection
+            .unique_name()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+    }
 }
 
 /// Blocking tray loop: connect, emit a snapshot, forward live events, and
@@ -558,28 +611,55 @@ enum End {
 /// Meant to be spawned in a `std::thread` by the parent.
 pub fn watch(events: Sender<TrayEvent>) -> Result<()> {
     let mut backoff = Backoff::default();
+    let mut carry = Carry::default();
+    let mut last_error: Option<String> = None;
+    let stop = AtomicBool::new(false);
     loop {
-        match watch_once(&events, &mut backoff) {
+        match watch_once(&events, &mut carry, &stop) {
             Ok(End::Closed) => return Ok(()),
-            Ok(End::Reconnect) => {}
-            Err(err) => eprintln!("oh-shell tray: {err:#}"),
+            // A clean session (ownership changed) starts the backoff over;
+            // only repeated failures grow it.
+            Ok(End::Reconnect) => {
+                backoff.reset();
+                last_error = None;
+            }
+            Err(err) => {
+                // One line per distinct failure: a watcher that keeps refusing
+                // must not turn into a log flood while the backoff grows.
+                let text = format!("{err:#}");
+                if last_error.as_deref() != Some(text.as_str()) {
+                    eprintln!("oh-shell tray: {text}");
+                    last_error = Some(text);
+                }
+            }
         }
         let delay = backoff.next_delay();
-        eprintln!("oh-shell tray: reconnecting in {delay:?}");
         std::thread::sleep(delay);
     }
 }
 
-fn watch_once(events: &Sender<TrayEvent>, backoff: &mut Backoff) -> Result<End> {
+fn watch_once(events: &Sender<TrayEvent>, carry: &mut Carry, stop: &AtomicBool) -> Result<End> {
     let connection = Connection::session().context("connect to the session bus")?;
+    observe_connection(&connection, events, carry, stop)
+}
 
+/// Run one connected session: resolve the role, publish a snapshot, then
+/// follow signals until the watcher changes, the bus closes or `stop` is set.
+///
+/// Split from [`watch_once`] so tests can drive it against a private bus.
+fn observe_connection(
+    connection: &Connection,
+    events: &Sender<TrayEvent>,
+    carry: &mut Carry,
+    stop: &AtomicBool,
+) -> Result<End> {
     // Claim the watcher name only when it is free. If another process owns it,
     // we stay a plain host client and register with that watcher instead.
-    let role = resolve_role(&connection)?;
+    let role = resolve_role(connection)?;
     let watcher_state = match role {
         Role::Watcher => {
             let state = Arc::new(Mutex::new(WatcherState::default()));
-            let _ = connection
+            connection
                 .object_server()
                 .at(WATCHER_PATH, WatcherServer::new(state.clone()))
                 .context("serve org.kde.StatusNotifierWatcher")?;
@@ -588,48 +668,112 @@ fn watch_once(events: &Sender<TrayEvent>, backoff: &mut Backoff) -> Result<End> 
         Role::Client => None,
     };
 
-    let watcher = StatusNotifierWatcherProxyBlocking::new(&connection)
+    let host = request_host_service(connection);
+    let watcher = StatusNotifierWatcherProxyBlocking::new(connection)
         .context("create StatusNotifierWatcher proxy")?;
-    let host = connection
-        .unique_name()
-        .context("session bus connection has no unique name")?
-        .to_string();
-    watcher
-        .register_status_notifier_host(&host)
-        .context("register StatusNotifierHost with the watcher")?;
-    backoff.reset();
+    // Host registration is advisory for what we consume: signals are broadcast
+    // and the item list is a property, so a watcher that rejects the host call
+    // must not send us into a retry loop with no tray at all.
+    if let Err(err) = watcher.register_status_notifier_host(&host) {
+        eprintln!("oh-shell tray: cannot register StatusNotifierHost {host}: {err:#}");
+    }
 
-    let watcher_owner = name_owner(&connection, WATCHER_SERVICE).unwrap_or_default();
+    let watcher_owner = name_owner(connection, WATCHER_SERVICE).unwrap_or_default();
 
     // A single broad signal rule keeps this loop single-threaded: D-Bus match
     // rules cannot OR the watcher interface with the item interface, so we
     // filter in userspace by interface/member/path/owner. Install it before the
     // snapshot so registrations racing the snapshot are queued, not lost.
     let rule = MatchRule::builder().msg_type(Type::Signal).build();
-    let mut signals = MessageIterator::for_match_rule(rule, &connection, Some(256))
+    let mut signals = MessageIterator::for_match_rule(rule, connection, Some(256))
         .context("subscribe to session-bus signals")?;
 
     let mut items = Vec::new();
     let mut seen = HashSet::new();
-    match watcher.registered_items() {
+
+    // When we serve the watcher, adopt the items we already know from the
+    // previous session (they will not register again) and publish them through
+    // our own watcher state so other hosts see them too.
+    if let Some(state) = &watcher_state {
+        for item in live_items(connection, &carry.items) {
+            if seen.contains(&item.key) {
+                continue;
+            }
+            match read_item(connection, &item.key, &item.service, &item.owner, &item.path) {
+                Ok(fresh) => {
+                    seen.insert(fresh.key.clone());
+                    lock_state(state).register_item(fresh.key.clone());
+                    items.push(fresh);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    match read_registered_items(connection, &watcher) {
         Ok(registered) => {
+            let mut listed = HashSet::new();
             for entry in registered {
-                if !seen.insert(entry.clone()) {
+                if !listed.insert(entry.clone()) || seen.contains(&entry) {
                     continue;
                 }
-                match resolve_item(&connection, &entry) {
-                    Ok(item) => items.push(item),
+                match resolve_item(connection, &entry) {
+                    Ok(item) => {
+                        seen.insert(entry);
+                        items = merge_items(items, vec![item]);
+                    }
                     Err(err) => eprintln!("oh-shell tray: cannot resolve {entry}: {err:#}"),
                 }
             }
         }
-        Err(err) => eprintln!("oh-shell tray: cannot read RegisteredItems: {err:#}"),
+        Err(err) => {
+            eprintln!("oh-shell tray: cannot read RegisteredStatusNotifierItems: {err:#}");
+            // Keep showing live carried items: during an ownership hand-off the
+            // old watcher can be gone before the bus processes its name release.
+            for item in live_items(connection, &carry.items) {
+                if seen.contains(&item.key) {
+                    continue;
+                }
+                match read_item(connection, &item.key, &item.service, &item.owner, &item.path) {
+                    Ok(fresh) => {
+                        seen.insert(fresh.key.clone());
+                        items = merge_items(items, vec![fresh]);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
     }
+
+    // A client that just lost the watcher name keeps live items the new
+    // watcher does not know about; a client that reconnects to the same
+    // watcher trusts its snapshot and drops anything unregistered meanwhile.
+    if watcher_state.is_none() && carry.role == Some(Role::Watcher) {
+        for item in live_items(connection, &carry.items) {
+            if seen.contains(&item.key) {
+                continue;
+            }
+            match read_item(connection, &item.key, &item.service, &item.owner, &item.path) {
+                Ok(fresh) => {
+                    seen.insert(fresh.key.clone());
+                    items = merge_items(items, vec![fresh]);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
     if !send(events, TrayEvent::Started(items.clone()))? {
         return Ok(End::Closed);
     }
+    carry.items = items.clone();
+    carry.role = Some(role);
 
-    while let Some(message) = signals.next() {
+    let mut end = End::Reconnect;
+    while !stop.load(Ordering::Relaxed) {
+        let Some(message) = signals.next() else {
+            break;
+        };
         let message = message.context("read session-bus signal")?;
         let header = message.header();
         let interface = header.interface().map(|name| name.as_str());
@@ -637,76 +781,104 @@ fn watch_once(events: &Sender<TrayEvent>, backoff: &mut Backoff) -> Result<End> 
 
         match classify_signal(interface, member) {
             SignalKind::WatcherRegistered => {
+                if !sender_is_watcher(&header, &watcher_owner) {
+                    continue;
+                }
                 let Some(entry) = signal_arg::<String>(&message) else {
                     continue;
                 };
-                if !seen.insert(entry.clone()) {
+                if seen.contains(&entry) {
                     continue;
                 }
-                match resolve_item(&connection, &entry) {
+                match resolve_item(connection, &entry) {
                     Ok(item) => {
-                        items.push(item.clone());
-                        if !send(events, TrayEvent::Added(item))? {
-                            return Ok(End::Closed);
+                        let replaced = adopt_item(&mut items, &mut seen, item, events)?;
+                        if let (Some(state), Some(old)) = (&watcher_state, replaced) {
+                            if lock_state(state).unregister_item(&old) {
+                                emit_watcher_unregistered(connection, &old)?;
+                            }
                         }
                     }
                     Err(err) => eprintln!("oh-shell tray: cannot resolve {entry}: {err:#}"),
                 }
             }
             SignalKind::WatcherUnregistered => {
+                if !sender_is_watcher(&header, &watcher_owner) {
+                    continue;
+                }
                 let Some(entry) = signal_arg::<String>(&message) else {
                     continue;
                 };
-                let known = items.iter().any(|item| item.key == entry);
-                seen.remove(&entry);
-                items.retain(|item| item.key != entry);
-                if known && !send(events, TrayEvent::Removed(entry))? {
-                    return Ok(End::Closed);
+                remove_item(&mut items, &mut seen, &entry, events)?;
+                if let Some(state) = &watcher_state {
+                    lock_state(state).unregister_item(&entry);
                 }
             }
             SignalKind::WatcherNameOwnerChanged => {
-                let Some((name, _old, new_owner)) =
-                    signal_arg::<(String, String, String)>(&message)
+                let Some((name, old_owner, _new_owner)) = signal_arg::<(String, String, String)>(&message)
                 else {
                     continue;
                 };
+                // The bus is authoritative: a queued NameOwnerChanged may
+                // describe an owner that was already replaced (the host name is
+                // reused across our own reconnects).
+                let current = current_owner(connection, &name);
                 if name == WATCHER_SERVICE {
-                    if new_owner.is_empty() || new_owner != watcher_owner {
-                        return Ok(End::Reconnect);
+                    if current.as_deref() != Some(watcher_owner.as_str()) {
+                        end = End::Reconnect;
+                        break;
                     }
                     continue;
                 }
-                // A non-empty new owner is a hand-off, not a disappearance.
-                if !new_owner.is_empty() {
+                if name == host {
+                    if current.is_none() {
+                        if let Some(state) = &watcher_state {
+                            lock_state(state).remove_hosts_for_name(&name);
+                        }
+                    }
                     continue;
                 }
-                // Best effort: the item's well-known name or its unique owner
-                // vanished. Remove every item matching either identity.
-                let vanished: Vec<String> = items
-                    .iter()
-                    .filter(|item| item.service == name || item.owner == name)
-                    .map(|item| item.key.clone())
-                    .collect();
-                for key in vanished {
-                    seen.remove(&key);
-                    items.retain(|item| item.key != key);
-                    if !send(events, TrayEvent::Removed(key))? {
-                        return Ok(End::Closed);
+                match current {
+                    Some(owner) if owner != old_owner => {
+                        // Well-known item name handed to a new process: refresh
+                        // in place instead of dropping the icon.
+                        let affected: Vec<TrayItem> = items
+                            .iter()
+                            .filter(|item| item.service == name || item.owner == old_owner)
+                            .cloned()
+                            .collect();
+                        for item in affected {
+                            match read_item(connection, &item.key, &item.service, &owner, &item.path) {
+                                Ok(updated) => refresh_item(&mut items, updated, events)?,
+                                Err(_) => {
+                                    remove_item(&mut items, &mut seen, &item.key, events)?;
+                                }
+                            }
+                        }
                     }
-                }
-                if let Some(state) = &watcher_state {
-                    let (removed, _) = {
-                        let mut state = lock_state(state);
-                        (
-                            state.remove_items_for_name(&name),
-                            state.remove_hosts_for_name(&name),
-                        )
-                    };
-                    for key in removed {
-                        if let Err(err) = emit_watcher_unregistered(&connection, &key) {
-                            eprintln!(
-                                "oh-shell tray: cannot emit StatusNotifierItemUnregistered for {key}: {err:#}"
-                            );
+                    Some(_) => continue,
+                    None => {
+                        // The item's well-known name or its unique owner
+                        // vanished. Remove every item matching either identity.
+                        let vanished: Vec<String> = items
+                            .iter()
+                            .filter(|item| item.service == name || item.owner == name)
+                            .map(|item| item.key.clone())
+                            .collect();
+                        for key in vanished {
+                            remove_item(&mut items, &mut seen, &key, events)?;
+                        }
+                        if let Some(state) = &watcher_state {
+                            let (removed, _) = {
+                                let mut state = lock_state(state);
+                                (
+                                    state.remove_items_for_name(&name),
+                                    state.remove_hosts_for_name(&name),
+                                )
+                            };
+                            for key in removed {
+                                emit_watcher_unregistered(connection, &key)?;
+                            }
                         }
                     }
                 }
@@ -718,37 +890,190 @@ fn watch_once(events: &Sender<TrayEvent>, backoff: &mut Backoff) -> Result<End> 
                 let Some(path) = header.path().map(|path| path.as_str()) else {
                     continue;
                 };
-                let Some(index) = items
+                let Some(current) = items
                     .iter()
-                    .position(|item| item.owner == owner && item.path == path)
+                    .find(|item| item.owner == owner && item.path == path)
+                    .cloned()
                 else {
                     continue;
                 };
-                let current = &items[index];
-                match read_item(
-                    &connection,
-                    &current.key,
-                    &current.service,
-                    owner,
-                    path,
-                ) {
-                    Ok(updated) => {
-                        items[index] = updated.clone();
-                        if !send(events, TrayEvent::Updated(updated))? {
-                            return Ok(End::Closed);
-                        }
-                    }
-                    Err(err) => eprintln!(
-                        "oh-shell tray: cannot refresh {}: {err:#}",
-                        current.key
-                    ),
+                match read_item(connection, &current.key, &current.service, owner, path) {
+                    Ok(updated) => refresh_item(&mut items, updated, events)?,
+                    Err(err) => eprintln!("oh-shell tray: cannot refresh {}: {err:#}", current.key),
                 }
             }
             SignalKind::Other => {}
         }
     }
 
-    Ok(End::Reconnect)
+    carry.items = items;
+    carry.role = Some(role);
+    Ok(end)
+}
+
+/// Items from `carry` whose owning service still exists on the bus.
+fn live_items(connection: &Connection, carry: &[TrayItem]) -> Vec<TrayItem> {
+    carry
+        .iter()
+        .filter(|item| current_owner(connection, &item.service).is_some())
+        .cloned()
+        .collect()
+}
+
+/// Append `extra` to `primary`, dropping repeated registration keys and
+/// repeated `(owner, path)` identities. The first entry wins, so a watcher's
+/// own snapshot keeps its key over a carried one for the same item.
+fn merge_items(primary: Vec<TrayItem>, extra: Vec<TrayItem>) -> Vec<TrayItem> {
+    let mut merged = Vec::new();
+    let mut keys = HashSet::new();
+    let mut identities = HashSet::new();
+    for item in primary.into_iter().chain(extra) {
+        if !keys.insert(item.key.clone()) {
+            continue;
+        }
+        if !identities.insert((item.owner.clone(), item.path.clone())) {
+            continue;
+        }
+        merged.push(item);
+    }
+    merged
+}
+
+/// Read the watcher's item list, tolerating an older peer that only exposes
+/// the non-standard `RegisteredItems` property name.
+fn read_registered_items(
+    connection: &Connection,
+    watcher: &StatusNotifierWatcherProxyBlocking<'_>,
+) -> Result<Vec<String>> {
+    match watcher.registered_items() {
+        Ok(items) => Ok(items),
+        Err(primary) => match read_string_array_property(
+            connection,
+            WATCHER_SERVICE,
+            WATCHER_PATH,
+            WATCHER_INTERFACE,
+            "RegisteredItems",
+        ) {
+            Ok(items) => Ok(items),
+            Err(_) => Err(primary).context("read RegisteredStatusNotifierItems"),
+        },
+    }
+}
+
+fn read_string_array_property(
+    connection: &Connection,
+    service: &str,
+    path: &str,
+    interface: &str,
+    name: &str,
+) -> Result<Vec<String>> {
+    let reply = connection
+        .call_method(
+            Some(service),
+            path,
+            Some(PROPERTIES_INTERFACE),
+            "Get",
+            &(interface, name),
+        )
+        .with_context(|| format!("Get {interface}.{name} on {service}{path}"))?;
+    let value = reply
+        .body()
+        .deserialize::<OwnedValue>()
+        .with_context(|| format!("deserialize {interface}.{name}"))?;
+    Vec::<String>::try_from(value)
+        .map_err(|err| anyhow::anyhow!("{interface}.{name} is not a string array: {err}"))
+}
+
+/// Current unique owner of `name` on the bus, or `None` when it is unowned.
+fn current_owner(connection: &Connection, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let dbus = DBusProxy::new(connection).ok()?;
+    let bus_name = BusName::try_from(name).ok()?;
+    if !dbus.name_has_owner(bus_name.clone()).unwrap_or(false) {
+        return None;
+    }
+    dbus.get_name_owner(bus_name)
+        .ok()
+        .map(|owner| owner.to_string())
+}
+
+/// Watcher signals are only trusted from the process that currently owns the
+/// watcher name.
+fn sender_is_watcher(header: &zbus::message::Header<'_>, watcher_owner: &str) -> bool {
+    header.sender().map(|sender| sender.as_str()) == Some(watcher_owner)
+}
+
+/// Insert or update one item, keeping the parent's list free of duplicates.
+///
+/// When the same `(owner, path)` arrives under a new registration key, the old
+/// key is retired with a `Removed` event before the new `Added`: the parent
+/// keys its icons by registration string. Returns the retired key, if any.
+fn adopt_item(
+    items: &mut Vec<TrayItem>,
+    seen: &mut HashSet<String>,
+    item: TrayItem,
+    events: &Sender<TrayEvent>,
+) -> Result<Option<String>> {
+    if let Some(existing) = items.iter_mut().find(|existing| existing.key == item.key) {
+        if *existing != item {
+            *existing = item.clone();
+            if !send(events, TrayEvent::Updated(item))? {
+                return Ok(None);
+            }
+        }
+        return Ok(None);
+    }
+    let replaced = items
+        .iter()
+        .position(|existing| existing.owner == item.owner && existing.path == item.path)
+        .map(|index| items.remove(index).key);
+    if let Some(old) = &replaced {
+        seen.remove(old);
+        if !send(events, TrayEvent::Removed(old.clone()))? {
+            return Ok(replaced);
+        }
+    }
+    seen.insert(item.key.clone());
+    items.push(item.clone());
+    if !send(events, TrayEvent::Added(item))? {
+        return Ok(replaced);
+    }
+    Ok(replaced)
+}
+
+/// Drop one item by registration key and tell the parent when it was shown.
+fn remove_item(
+    items: &mut Vec<TrayItem>,
+    seen: &mut HashSet<String>,
+    key: &str,
+    events: &Sender<TrayEvent>,
+) -> Result<()> {
+    seen.remove(key);
+    let known = items.iter().any(|item| item.key == key);
+    items.retain(|item| item.key != key);
+    if known {
+        send(events, TrayEvent::Removed(key.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Replace one item's properties in place, keeping its registration key.
+fn refresh_item(
+    items: &mut Vec<TrayItem>,
+    updated: TrayItem,
+    events: &Sender<TrayEvent>,
+) -> Result<()> {
+    let Some(existing) = items.iter_mut().find(|item| item.key == updated.key) else {
+        return Ok(());
+    };
+    if *existing == updated {
+        return Ok(());
+    }
+    *existing = updated.clone();
+    send(events, TrayEvent::Updated(updated))?;
+    Ok(())
 }
 
 /// Emit the watcher's `StatusNotifierItemUnregistered` for a vanished item.
@@ -1193,5 +1518,493 @@ mod tests {
         assert_eq!(role_from_reply(RequestNameReply::AlreadyOwner), Role::Watcher);
         assert_eq!(role_from_reply(RequestNameReply::Exists), Role::Client);
         assert_eq!(role_from_reply(RequestNameReply::InQueue), Role::Client);
+    }
+
+    // ---- private-bus coexistence tests -------------------------------------
+    //
+    // Every test starts its own dbus-daemon and connects by address, so the
+    // user's session bus is never touched. Fake watcher and item peers stand in
+    // for kded6 and tray applications.
+
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc::{channel, Receiver, TryRecvError};
+    use std::thread;
+    use std::time::Instant;
+
+    use zbus::blocking::connection::Builder as BlockingBuilder;
+
+    struct TestBus {
+        child: Child,
+        address: String,
+    }
+
+    impl TestBus {
+        fn start() -> Self {
+            let mut child = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start a private dbus-daemon");
+            let stdout = child.stdout.take().expect("dbus-daemon address pipe");
+            let mut address = String::new();
+            BufReader::new(stdout)
+                .read_line(&mut address)
+                .expect("read the private bus address");
+            Self {
+                child,
+                address: address.trim().to_string(),
+            }
+        }
+
+        fn connect(&self) -> Connection {
+            BlockingBuilder::address(self.address.as_str())
+                .expect("valid private bus address")
+                .build()
+                .expect("connect to the private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if ready() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("condition was not met within 5s");
+    }
+
+    #[derive(Default)]
+    struct FakeWatcherState {
+        items: Vec<String>,
+        hosts: Vec<String>,
+    }
+
+    struct FakeWatcher {
+        state: Arc<Mutex<FakeWatcherState>>,
+    }
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl FakeWatcher {
+        fn register_status_notifier_item(&self, service: &str) {
+            let mut state = self.state.lock().unwrap();
+            if !state.items.iter().any(|item| item == service) {
+                state.items.push(service.to_string());
+            }
+        }
+
+        fn register_status_notifier_host(&self, service: &str) {
+            let mut state = self.state.lock().unwrap();
+            if !state.hosts.iter().any(|host| host == service) {
+                state.hosts.push(service.to_string());
+            }
+        }
+
+        #[zbus(property, name = "RegisteredStatusNotifierItems")]
+        fn registered_items(&self) -> Vec<String> {
+            self.state.lock().unwrap().items.clone()
+        }
+
+        #[zbus(property)]
+        fn is_status_notifier_host_registered(&self) -> bool {
+            !self.state.lock().unwrap().hosts.is_empty()
+        }
+
+        #[zbus(property)]
+        fn protocol_version(&self) -> i32 {
+            0
+        }
+    }
+
+    struct WatcherPeer {
+        connection: Connection,
+        state: Arc<Mutex<FakeWatcherState>>,
+    }
+
+    impl WatcherPeer {
+        fn start(bus: &TestBus, items: Vec<String>) -> Self {
+            Self::start_with(bus, items, false)
+        }
+
+        fn start_replacing(bus: &TestBus, items: Vec<String>) -> Self {
+            Self::start_with(bus, items, true)
+        }
+
+        fn start_with(bus: &TestBus, items: Vec<String>, replacing: bool) -> Self {
+            let connection = bus.connect();
+            let state = Arc::new(Mutex::new(FakeWatcherState {
+                items,
+                hosts: Vec::new(),
+            }));
+            connection
+                .object_server()
+                .at(
+                    WATCHER_PATH,
+                    FakeWatcher {
+                        state: state.clone(),
+                    },
+                )
+                .unwrap();
+            let flags = if replacing {
+                RequestNameFlags::ReplaceExisting | RequestNameFlags::DoNotQueue
+            } else {
+                RequestNameFlags::DoNotQueue.into()
+            };
+            let reply = connection
+                .request_name_with_flags(WATCHER_SERVICE, flags)
+                .unwrap();
+            assert!(matches!(
+                reply,
+                RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner
+            ));
+            Self { connection, state }
+        }
+
+        fn hosts(&self) -> Vec<String> {
+            self.state.lock().unwrap().hosts.clone()
+        }
+
+        fn add_item(&self, key: &str) {
+            {
+                let mut state = self.state.lock().unwrap();
+                if !state.items.iter().any(|item| item == key) {
+                    state.items.push(key.to_string());
+                }
+            }
+            self.emit("StatusNotifierItemRegistered", key);
+        }
+
+        fn remove_item(&self, key: &str) {
+            self.state.lock().unwrap().items.retain(|item| item != key);
+            self.emit("StatusNotifierItemUnregistered", key);
+        }
+
+        fn emit(&self, member: &str, key: &str) {
+            self.connection
+                .emit_signal(
+                    None::<&str>,
+                    WATCHER_PATH,
+                    WATCHER_INTERFACE,
+                    member,
+                    &(key.to_string(),),
+                )
+                .unwrap();
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeItemState {
+        id: String,
+        title: String,
+        status: String,
+        icon_name: String,
+    }
+
+    struct FakeItem {
+        state: Arc<Mutex<FakeItemState>>,
+    }
+
+    #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+    impl FakeItem {
+        #[zbus(property)]
+        fn id(&self) -> String {
+            self.state.lock().unwrap().id.clone()
+        }
+
+        #[zbus(property)]
+        fn title(&self) -> String {
+            self.state.lock().unwrap().title.clone()
+        }
+
+        #[zbus(property)]
+        fn status(&self) -> String {
+            self.state.lock().unwrap().status.clone()
+        }
+
+        #[zbus(property)]
+        fn icon_name(&self) -> String {
+            self.state.lock().unwrap().icon_name.clone()
+        }
+    }
+
+    struct ItemPeer {
+        connection: Connection,
+        state: Arc<Mutex<FakeItemState>>,
+        path: String,
+    }
+
+    impl ItemPeer {
+        fn start(bus: &TestBus, service: &str) -> Self {
+            let connection = bus.connect();
+            let state = Arc::new(Mutex::new(FakeItemState {
+                id: service.to_string(),
+                title: "Test item".to_string(),
+                status: "Active".to_string(),
+                icon_name: "application-x-executable".to_string(),
+            }));
+            connection
+                .object_server()
+                .at(
+                    ITEM_PATH,
+                    FakeItem {
+                        state: state.clone(),
+                    },
+                )
+                .unwrap();
+            let reply = connection
+                .request_name_with_flags(service, RequestNameFlags::DoNotQueue.into())
+                .unwrap();
+            assert!(matches!(
+                reply,
+                RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner
+            ));
+            Self {
+                connection,
+                state,
+                path: ITEM_PATH.to_string(),
+            }
+        }
+
+        fn set_title(&self, title: &str) {
+            self.state.lock().unwrap().title = title.to_string();
+            self.connection
+                .emit_signal(
+                    None::<&str>,
+                    self.path.as_str(),
+                    ITEM_INTERFACE,
+                    "NewTitle",
+                    &(),
+                )
+                .unwrap();
+        }
+    }
+
+    struct Session {
+        events: calloop::channel::Channel<TrayEvent>,
+        done: Receiver<()>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+        address: String,
+    }
+
+    impl Session {
+        fn start(bus: &TestBus) -> Self {
+            let (tx, events) = calloop::channel::channel();
+            let (done_tx, done) = channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = stop.clone();
+            let address = bus.address.clone();
+            let thread_address = address.clone();
+            let handle = thread::spawn(move || {
+                let mut carry = Carry::default();
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let Ok(connection) = BlockingBuilder::address(thread_address.as_str())
+                        .and_then(|builder| builder.build())
+                    else {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    let _ = observe_connection(&connection, &tx, &mut carry, &thread_stop);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let _ = done_tx.send(());
+            });
+            Self {
+                events,
+                done,
+                stop,
+                handle: Some(handle),
+                address,
+            }
+        }
+
+        fn next(&self) -> TrayEvent {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match self.events.try_recv() {
+                    Ok(event) => return event,
+                    Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(TryRecvError::Empty) => panic!("no tray event within 5s"),
+                    Err(TryRecvError::Disconnected) => panic!("tray event channel closed"),
+                }
+            }
+        }
+
+        fn next_started(&self) -> Vec<TrayItem> {
+            loop {
+                if let TrayEvent::Started(items) = self.next() {
+                    return items;
+                }
+            }
+        }
+
+        fn next_added(&self) -> TrayItem {
+            loop {
+                if let TrayEvent::Added(item) = self.next() {
+                    return item;
+                }
+            }
+        }
+
+        fn stop(mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Ok(connection) = BlockingBuilder::address(self.address.as_str())
+                .and_then(|builder| builder.build())
+            {
+                let _ = connection.emit_signal(
+                    None::<&str>,
+                    "/",
+                    "org.freedesktop.DBus",
+                    "Wakeup",
+                    &(),
+                );
+            }
+            let _ = self.done.recv_timeout(Duration::from_secs(5));
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn host_role_reads_the_standard_property_and_follows_an_external_watcher() {
+        let bus = TestBus::start();
+        let item = ItemPeer::start(&bus, "org.example.Item");
+        let watcher = WatcherPeer::start(&bus, vec!["org.example.Item".to_string()]);
+        let session = Session::start(&bus);
+
+        let started = session.next_started();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].key, "org.example.Item");
+        assert_eq!(started[0].title, "Test item");
+        assert!(
+            watcher
+                .hosts()
+                .iter()
+                .any(|host| host.starts_with(HOST_SERVICE_PREFIX)),
+            "host registered under its conventional name: {:?}",
+            watcher.hosts()
+        );
+
+        let _second = ItemPeer::start(&bus, "org.example.Item2");
+        watcher.add_item("org.example.Item2");
+        let added = session.next_added();
+        assert_eq!(added.key, "org.example.Item2");
+
+        item.set_title("Updated title");
+        match session.next() {
+            TrayEvent::Updated(updated) => {
+                assert_eq!(updated.key, "org.example.Item");
+                assert_eq!(updated.title, "Updated title");
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+
+        watcher.remove_item("org.example.Item2");
+        match session.next() {
+            TrayEvent::Removed(key) => assert_eq!(key, "org.example.Item2"),
+            other => panic!("expected Removed, got {other:?}"),
+        }
+        session.stop();
+    }
+
+    #[test]
+    fn host_takes_over_when_the_external_watcher_leaves_and_keeps_its_items() {
+        let bus = TestBus::start();
+        let _item = ItemPeer::start(&bus, "org.example.Item");
+        let watcher = WatcherPeer::start(&bus, vec!["org.example.Item".to_string()]);
+        let session = Session::start(&bus);
+        assert_eq!(session.next_started().len(), 1);
+
+        drop(watcher);
+        let probe = bus.connect();
+        wait_for(|| {
+            read_string_array_property(
+                &probe,
+                WATCHER_SERVICE,
+                WATCHER_PATH,
+                WATCHER_INTERFACE,
+                "RegisteredStatusNotifierItems",
+            )
+            .map(|items| items == vec!["org.example.Item".to_string()])
+            .unwrap_or(false)
+        });
+
+        let reply = probe
+            .call_method(
+                Some(WATCHER_SERVICE),
+                WATCHER_PATH,
+                Some(PROPERTIES_INTERFACE),
+                "Get",
+                &(WATCHER_INTERFACE, "IsStatusNotifierHostRegistered"),
+            )
+            .unwrap();
+        let value = reply.body().deserialize::<OwnedValue>().unwrap();
+        assert!(bool::try_from(value).unwrap(), "we host our own watcher");
+
+        let _second = ItemPeer::start(&bus, "org.example.Item2");
+        probe
+            .call_method(
+                Some(WATCHER_SERVICE),
+                WATCHER_PATH,
+                Some(WATCHER_INTERFACE),
+                "RegisterStatusNotifierItem",
+                &("org.example.Item2",),
+            )
+            .unwrap();
+        assert_eq!(session.next_added().key, "org.example.Item2");
+        session.stop();
+    }
+
+    #[test]
+    fn watcher_hands_off_to_a_replacement_without_duplicate_icons() {
+        let bus = TestBus::start();
+        let session = Session::start(&bus);
+        assert!(session.next_started().is_empty());
+
+        let _item = ItemPeer::start(&bus, "org.example.Item");
+        let probe = bus.connect();
+        probe
+            .call_method(
+                Some(WATCHER_SERVICE),
+                WATCHER_PATH,
+                Some(WATCHER_INTERFACE),
+                "RegisterStatusNotifierItem",
+                &("org.example.Item",),
+            )
+            .unwrap();
+        assert_eq!(session.next_added().key, "org.example.Item");
+
+        let watcher = WatcherPeer::start_replacing(&bus, Vec::new());
+        wait_for(|| !watcher.hosts().is_empty());
+        let carried = session.next_started();
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].key, "org.example.Item");
+
+        // Same item, new registration string: retire the old key, never show two.
+        watcher.add_item("org.example.Item/StatusNotifierItem");
+        match session.next() {
+            TrayEvent::Removed(key) => assert_eq!(key, "org.example.Item"),
+            other => panic!("expected Removed, got {other:?}"),
+        }
+        match session.next() {
+            TrayEvent::Added(item) => {
+                assert_eq!(item.key, "org.example.Item/StatusNotifierItem")
+            }
+            other => panic!("expected Added, got {other:?}"),
+        }
+        session.stop();
     }
 }
