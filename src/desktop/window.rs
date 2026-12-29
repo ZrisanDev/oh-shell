@@ -67,9 +67,14 @@
 //! The horizontal bar path is untouched: the shell creates
 //! [`DesktopFrame`]s instead of bars only when `desktop.enabled` is true.
 
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState, KeyboardGrab};
 use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
-use crate::desktop::launcher::{LauncherInput, LauncherKeyOutcome, LauncherMods};
+use crate::desktop::launcher::{
+    LauncherInput, LauncherKeyOutcome, LauncherMode, LauncherMods, ACTIONS,
+};
 use crate::desktop::popout::PopoutPointerHit;
 use crate::desktop::DesktopConfig;
 use crate::launcher_catalog::Catalog;
@@ -77,6 +82,7 @@ use crate::render::controls::{self, ControlTarget, ControlsLayout, Panel, PanelH
 use crate::render::dashboard::{self, DashLayout, DashTab, DashTarget};
 use crate::render::launcher::{
     self, LauncherEntry, LauncherItem, LauncherLayout, LauncherPage, LauncherTarget,
+    WallpaperLayout, WallpaperPage, WallpaperThumb,
 };
 use crate::render::popout::{self as render_popout, PopoutLayout, PopoutRow};
 use crate::render::rail::{self, RailLayout};
@@ -131,6 +137,7 @@ pub const LAUNCHER_HEIGHT: f32 = 325.0;
 pub fn measured_sizes(model: &BarModel) -> DrawerSizes {
     DrawerSizes {
         dashboard: drawer::DASHBOARD_SIZE,
+        launcher_width: drawer::LAUNCHER_WIDTH,
         // F16 T4: the launcher boots at the reference's maxShown (7)
         // rows — the full page — until the draw re-measures from the
         // live typed state.
@@ -708,13 +715,18 @@ pub enum PanelSlot {
 }
 
 /// F16 T4: the launcher slot a bottom-strip press resolves to: an entry
-/// row, keyed by the catalog id the drawn row rendered. The field routes
-/// nothing — the keyboard already sits on the strip while the drawer is
-/// open, so a field press needs no target (and the click-outside rule
-/// reads the page's hole, not a field slot).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// row, keyed by the catalog id the drawn row rendered. Since T5 (S6) a
+/// carousel thumbnail resolves to its image path (the pick). The field
+/// routes nothing — the keyboard already sits on the strip while the
+/// drawer is open, so a field press needs no target (and the
+/// click-outside rule reads the page's hole, not a field slot).
+#[derive(Clone, Debug, PartialEq)]
 pub enum LauncherSlot {
     App(String),
+    /// An action row press runs this action id (the `>` list).
+    Action(String),
+    /// A wallpaper thumbnail press picks this image.
+    Wallpaper(PathBuf),
 }
 
 /// The slot under a point in one PUBLISHED launcher layout — pure so the
@@ -722,9 +734,64 @@ pub enum LauncherSlot {
 /// empty state draws no rows and answers nothing there, the reference's
 /// own rule; the field routes nothing since T4).
 fn launcher_slot_in(layout: &LauncherLayout, x: f32, y: f32) -> Option<LauncherSlot> {
-    let item = layout.hit_at(x, y)?;
+    layout.hit_at(x, y).map(launcher_item_slot)
+}
+
+/// The slot one hit item routes: an app row by its catalog key, a
+/// carousel thumbnail by its image path.
+fn launcher_item_slot(item: &LauncherItem) -> LauncherSlot {
     match &item.target {
-        LauncherTarget::App(key) => Some(LauncherSlot::App(key.clone())),
+        LauncherTarget::App(key) => LauncherSlot::App(key.clone()),
+        LauncherTarget::Action(id) => LauncherSlot::Action(id.clone()),
+        LauncherTarget::Wallpaper(path) => LauncherSlot::Wallpaper(path.clone()),
+    }
+}
+
+/// F16 T5: the PUBLISHED launcher page's layout — the app page's or the
+/// carousel's, whichever the last committed bottom-strip draw painted.
+/// The hit-test methods mirror [`LauncherLayout`]'s so every consumer
+/// (slots, hover, the click-outside hole) stays type-blind.
+#[derive(Clone, Debug, PartialEq)]
+enum LauncherPublished {
+    Apps(LauncherLayout),
+    Wallpaper(WallpaperLayout),
+}
+
+impl LauncherPublished {
+    fn hit_at(&self, x: f32, y: f32) -> Option<&LauncherItem> {
+        match self {
+            LauncherPublished::Apps(layout) => layout.hit_at(x, y),
+            LauncherPublished::Wallpaper(layout) => layout.hit_at(x, y),
+        }
+    }
+
+    fn hole_contains(&self, x: f32, y: f32) -> bool {
+        match self {
+            LauncherPublished::Apps(layout) => layout.hole_contains(x, y),
+            LauncherPublished::Wallpaper(layout) => layout.hole_contains(x, y),
+        }
+    }
+
+    /// The routable slot under a point, whichever page published.
+    fn slot_at(&self, x: f32, y: f32) -> Option<LauncherSlot> {
+        match self {
+            LauncherPublished::Apps(layout) => launcher_slot_in(layout, x, y),
+            LauncherPublished::Wallpaper(layout) => layout.hit_at(x, y).map(launcher_item_slot),
+        }
+    }
+}
+
+/// F16 T5: the empty state's dir hint shortens `$HOME` to `~` (the
+/// reference `Paths.shortenHome`'s reading). A path without the HOME
+/// prefix passes through unchanged.
+fn shorten_home(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    match std::env::var_os("HOME") {
+        Some(home) => {
+            let home = home.to_string_lossy().into_owned();
+            text.strip_prefix(&home).map(|rest| format!("~{rest}")).unwrap_or(text)
+        }
+        None => text,
     }
 }
 
@@ -735,6 +802,7 @@ fn launcher_slot_in(layout: &LauncherLayout, x: f32, y: f32) -> Option<LauncherS
 fn launcher_row_of(app: &crate::launcher_catalog::AppEntry) -> LauncherEntry {
     LauncherEntry {
         key: app.id.clone(),
+        kind: crate::render::launcher::LauncherRowKind::App,
         name: app.name.clone(),
         detail: app.generic.clone().filter(|generic| !generic.is_empty()),
         icon: app.icon.clone(),
@@ -979,6 +1047,68 @@ fn paint_launcher_page(
         Some(&mask),
     );
     Some(translate_launcher_layout(&layout, origin))
+}
+
+/// F16 T5: translates the carousel's page-local layout into strip-local
+/// coordinates (the launcher page's own convention). Pure.
+fn translate_wallpaper_layout(layout: &WallpaperLayout, origin: (f32, f32)) -> WallpaperLayout {
+    let off = |r: Rect| (r.0 + origin.0, r.1 + origin.1, r.2, r.3);
+    WallpaperLayout {
+        hole: off(layout.hole),
+        items: layout
+            .items
+            .iter()
+            .map(|item| LauncherItem {
+                rect: off(item.rect),
+                target: item.target.clone(),
+                row: item.row,
+            })
+            .collect(),
+        field: off(layout.field),
+    }
+}
+
+/// F16 T5 (S6): the `>wallpaper` carousel's scratch-and-mask paint into a
+/// strip pixmap — the launcher page's convention over the carousel's own
+/// measured box. `None` with nothing shown or any allocation failed.
+#[allow(clippy::too_many_arguments)]
+fn paint_wallpaper_page(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    page: &WallpaperPage,
+    config: &BarConfig,
+    origin: (f32, f32),
+    shown: (f32, f32),
+    radius: f32,
+    scale: f32,
+) -> Option<WallpaperLayout> {
+    if shown.0 <= 0.0 || shown.1 <= 0.0 || page.width <= 0.0 {
+        return None;
+    }
+    let page_h = launcher::measured_wallpaper_height();
+    let mut page_canvas = tiny_skia::Pixmap::new(
+        (page.width * scale).ceil() as u32,
+        (page_h * scale).ceil() as u32,
+    )?;
+    let layout = launcher::paint_wallpaper(&mut page_canvas, engine, page, config, scale);
+    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+    let path = shown_box_path_top_rounded(
+        origin.0 * scale,
+        origin.1 * scale,
+        shown.0 * scale,
+        shown.1 * scale,
+        radius * scale,
+    )?;
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+    pixmap.draw_pixmap(
+        (origin.0 * scale).round() as i32,
+        (origin.1 * scale).round() as i32,
+        page_canvas.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        Some(&mask),
+    );
+    Some(translate_wallpaper_layout(&layout, origin))
 }
 
 /// F16 T3: paints the popout page into a strip pixmap — the edge pages'
@@ -1425,7 +1555,21 @@ pub struct DesktopFrame {
     launcher_input: LauncherInput,
     launcher_rows: Vec<LauncherEntry>,
     grab_applied: KeyboardGrab,
-    launcher_layout: Option<LauncherLayout>,
+    launcher_layout: Option<LauncherPublished>,
+    /// F16 T5 (S6): the carousel's decoded thumbnails (bounded, keyed by
+    /// path — Arc-cloned into every draw, never a pixel copy) and the
+    /// paths known undecodable (they keep the placeholder). Both clear
+    /// with the drawer (the idle-memory rule).
+    wallpaper_thumbs: HashMap<PathBuf, Arc<tiny_skia::Pixmap>>,
+    wallpaper_failed: HashSet<PathBuf>,
+    /// Paths with a decode in flight (dedupe: a fast keyboard walk must
+    /// not pile decodes of one image).
+    wallpaper_requested: HashSet<PathBuf>,
+    /// The scan state: requested-but-unfulfilled dir, and the dir the
+    /// current listing came from (one scan per drawer session; a config
+    /// change mid-session re-requests).
+    wallpaper_scan_requested: Option<PathBuf>,
+    wallpaper_scan_have: Option<PathBuf>,
     /// Cloned handle so surfaces and input regions can be (re)built on
     /// demand, like the shell keeps one for the tray menu popup.
     compositor: CompositorState,
@@ -1495,6 +1639,11 @@ impl DesktopFrame {
                     launcher_rows: Vec::new(),
                     grab_applied: KeyboardGrab::Free,
                     launcher_layout: None,
+                    wallpaper_thumbs: HashMap::new(),
+                    wallpaper_failed: HashSet::new(),
+                    wallpaper_requested: HashSet::new(),
+                    wallpaper_scan_requested: None,
+                    wallpaper_scan_have: None,
                     compositor: compositor.clone(),
                 };
             }
@@ -1536,6 +1685,11 @@ impl DesktopFrame {
             launcher_rows: Vec::new(),
             grab_applied: KeyboardGrab::Free,
             launcher_layout: None,
+            wallpaper_thumbs: HashMap::new(),
+            wallpaper_failed: HashSet::new(),
+            wallpaper_requested: HashSet::new(),
+            wallpaper_scan_requested: None,
+            wallpaper_scan_have: None,
             compositor: compositor.clone(),
         };
         for index in 0..EDGES.len() {
@@ -1819,7 +1973,7 @@ impl DesktopFrame {
         if strip.edge != Edge::Bottom {
             return None;
         }
-        launcher_slot_in(self.launcher_layout.as_ref()?, x as f32, y as f32)
+        self.launcher_layout.as_ref()?.slot_at(x as f32, y as f32)
     }
 
     /// F16 T3: the rail popout's hit layout, or `None` when no popout
@@ -2032,11 +2186,148 @@ impl DesktopFrame {
 
     /// F16 T4: clears the typed state and re-ranks the fresh page — the
     /// close rule ("text clears on close") and the catalog-reload path's
-    /// one reset.
+    /// one reset. F16 T5: the carousel's caches go with it — the scanned
+    /// listing, the in-flight decode marks and every decoded thumbnail
+    /// (the idle-memory rule: what the drawer held, the drawer returns).
     pub fn launcher_reset(&mut self) {
         self.launcher_input.reset();
         self.launcher_input.rank_over(&self.launcher_catalog);
         self.launcher_rows_rebuild();
+        self.wallpaper_thumbs.clear();
+        self.wallpaper_failed.clear();
+        self.wallpaper_requested.clear();
+        self.wallpaper_scan_requested = None;
+        self.wallpaper_scan_have = None;
+    }
+
+    /// F16 T5: which list the query drives (the frame's paint/measure
+    /// dispatch reads it).
+    pub fn launcher_mode(&self) -> LauncherMode {
+        self.launcher_input.mode()
+    }
+
+    /// F16 T5: one wheel step over the open launcher. The carousel walks
+    /// its path (up = previous) and the app list walks rows; the scroll
+    /// window follows the selection. Returns whether the selection moved
+    /// (the wiring then repaints and feeds the carousel's decode window).
+    pub fn launcher_wheel(&mut self, up: bool, border: u32) -> bool {
+        if !self.launcher_input.is_active() {
+            return false;
+        }
+        let viewport = self.launcher_viewport(border);
+        let delta = if up { -1 } else { 1 };
+        if !self.launcher_input.move_selection(delta, viewport) {
+            return false;
+        }
+        // A wheel step is a real interaction: it engages like a key.
+        self.drawers.set_engaged(true);
+        self.launcher_rows_rebuild();
+        true
+    }
+
+    /// F16 T5: whether this frame's open carousel still needs the scan
+    /// of `dir` — wallpaper mode live, this dir neither requested nor
+    /// fulfilled (a config change mid-session re-requests naturally).
+    pub fn launcher_wants_scan(&self, dir: &Path) -> bool {
+        self.launcher_mode() == LauncherMode::Wallpaper
+            && self.wallpaper_scan_have.as_deref() != Some(dir)
+            && self.wallpaper_scan_requested.as_deref() != Some(dir)
+    }
+
+    /// F16 T5: marks `dir` requested (the wiring's dedupe mark).
+    pub fn launcher_scan_requested(&mut self, dir: &Path) {
+        self.wallpaper_scan_requested = Some(dir.to_path_buf());
+    }
+
+    /// F16 T5: the scan landed for `dir` on a frame that asked for it:
+    /// feeds the model (re-ranks the live query against it), remembers
+    /// the fulfilled dir. Returns whether this frame consumed it.
+    pub fn launcher_take_scan(&mut self, dir: &Path, paths: &[PathBuf]) -> bool {
+        if self.launcher_mode() != LauncherMode::Wallpaper
+            || self.wallpaper_scan_requested.as_deref() != Some(dir)
+        {
+            return false;
+        }
+        self.wallpaper_scan_requested = None;
+        self.wallpaper_scan_have = Some(dir.to_path_buf());
+        self.launcher_input.set_wallpapers(paths.to_vec());
+        self.launcher_rows_rebuild();
+        self.drawers.set_engaged(true);
+        true
+    }
+
+    /// F16 T5: the decoded thumbnails the carousel still needs — the
+    /// bounded window around the selection (up to
+    /// [`crate::render::launcher::WALL_CACHE_WINDOW`] neighbors each
+    /// side), minus what is cached, failed or already in flight.
+    /// Returns the paths to request (dedupe marks set).
+    pub fn launcher_missing_thumbs(&mut self) -> Vec<PathBuf> {
+        if self.launcher_mode() != LauncherMode::Wallpaper {
+            return Vec::new();
+        }
+        let selected = self.launcher_input.selected() as isize;
+        let window = launcher::WALL_CACHE_WINDOW as isize;
+        let mut missing = Vec::new();
+        for row in (selected - window).max(0)..=(selected + window) {
+            let Some(path) = self.launcher_input.wallpaper_at(row as usize) else {
+                continue;
+            };
+            let path = path.clone();
+            if self.wallpaper_thumbs.contains_key(&path)
+                || self.wallpaper_failed.contains(&path)
+                || self.wallpaper_requested.contains(&path)
+            {
+                continue;
+            }
+            self.wallpaper_requested.insert(path.clone());
+            missing.push(path);
+        }
+        missing
+    }
+
+    /// F16 T5: one thumbnail landed. Only a live carousel accepts (a
+    /// closed drawer's cache is empty by contract — the event dies
+    /// here). A decode failure marks the path (the placeholder stays,
+    /// no repaint needed); a success inserts, evicts the farthest
+    /// (bounded count) and reports a repaint. In-flight marks clear
+    /// either way.
+    pub fn launcher_accept_thumb(
+        &mut self,
+        path: PathBuf,
+        thumb: Option<Arc<tiny_skia::Pixmap>>,
+    ) -> bool {
+        if self.launcher_mode() != LauncherMode::Wallpaper {
+            return false;
+        }
+        self.wallpaper_requested.remove(&path);
+        let Some(thumb) = thumb else {
+            self.wallpaper_failed.insert(path);
+            return false;
+        };
+        self.wallpaper_thumbs.insert(path, thumb);
+        // Bounded cache: when over the cap, evict whatever sits farthest
+        // from the selection (the window the user is walking).
+        const WALL_CACHE_MAX: usize = 16;
+        while self.wallpaper_thumbs.len() > WALL_CACHE_MAX {
+            let selected = self.launcher_input.selected();
+            let farthest = self
+                .launcher_input
+                .results_iter()
+                .enumerate()
+                .filter_map(|(position, row)| {
+                    self.launcher_input.wallpaper_at(row).map(|path| {
+                        (path.clone(), position.abs_diff(selected))
+                    })
+                })
+                .filter(|(path, _)| self.wallpaper_thumbs.contains_key(path))
+                .max_by_key(|(_, distance)| *distance)
+                .map(|(path, _)| path);
+            let Some(farthest) = farthest else {
+                break;
+            };
+            self.wallpaper_thumbs.remove(&farthest);
+        }
+        true
     }
 
     /// F16 T4: whether the typed state still holds anything (the
@@ -2049,12 +2340,42 @@ impl DesktopFrame {
     /// F16 T4: maps the ranked results into the painter's rows — one
     /// rebuild per keystroke, never per frame.
     fn launcher_rows_rebuild(&mut self) {
-        self.launcher_rows = self
-            .launcher_input
-            .results_iter()
-            .filter_map(|index| self.launcher_catalog.entries.get(index))
-            .map(launcher_row_of)
-            .collect();
+        self.launcher_rows = match self.launcher_input.mode() {
+            LauncherMode::Apps => self
+                .launcher_input
+                .results_iter()
+                .filter_map(|index| self.launcher_catalog.entries.get(index))
+                .map(launcher_row_of)
+                .collect(),
+            // The `>` action rows paint through the same app page: their
+            // name over their description, the theme icon leading.
+            LauncherMode::Actions => self
+                .launcher_input
+                .results_iter()
+                .filter_map(|index| ACTIONS.get(index))
+                .map(|action| LauncherEntry {
+                    key: action.id.to_string(),
+                    kind: crate::render::launcher::LauncherRowKind::Action,
+                    name: action.name.to_string(),
+                    detail: Some(action.desc.to_string()),
+                    icon: action.icon.to_string(),
+                })
+                .collect(),
+            // The carousel paints its own page; no rows.
+            LauncherMode::Wallpaper => Vec::new(),
+        };
+    }
+
+    /// F16 T5: runs one action row's command (a press on the `>` list).
+    /// Returns whether the page changed (the wiring then repaints and
+    /// feeds the carousel's scan).
+    pub fn launcher_activate_action(&mut self, id: &str) -> bool {
+        if !self.launcher_input.activate_action(id) {
+            return false;
+        }
+        self.launcher_rows_rebuild();
+        self.drawers.set_engaged(true);
+        true
     }
 
     /// F16 T4: rows the launcher viewport shows on THIS output — the
@@ -2082,15 +2403,66 @@ impl DesktopFrame {
     /// frame mutably (its pools), so the page cannot ride a borrow
     /// through it. One small clone per draw (≤ [`launcher::MAX_SHOWN`]
     /// rows).
+    /// F16 T4: the page snapshot the painter and the hit tests render —
+    /// the ranked rows under the typed state's scroll window and
+    /// selection; since T5 (S6) the carousel snapshot when the query is
+    /// in the wallpaper mode (entries carrying their cached thumbnails).
     fn launcher_snapshot(&self, border: u32) -> LauncherSnapshot {
+        if self.launcher_mode() == LauncherMode::Wallpaper {
+            let dir = self
+                .wallpaper_scan_have
+                .clone()
+                .or(self.wallpaper_scan_requested.clone())
+                .map(|path| shorten_home(&path))
+                .unwrap_or_default();
+            return LauncherSnapshot::Wallpaper {
+                entries: self.wallpaper_entries(),
+                query: self.launcher_input.query().to_string(),
+                selected: self.launcher_input.selected(),
+                width: self.launcher_wallpaper_width(),
+                dir,
+            };
+        }
         let page = self.launcher_page(border);
-        LauncherSnapshot {
+        LauncherSnapshot::Apps {
             rows: page.rows.to_vec(),
             query: page.query.to_string(),
             selected: page.selected,
             first_row: page.first_row,
             viewport: page.viewport,
         }
+    }
+
+    /// F16 T5: the carousel's entries — the model's filtered paths
+    /// carrying their cached thumbnails (Arc-cloned; undecodable and
+    /// in-flight paths paint the placeholder).
+    fn wallpaper_entries(&self) -> Vec<WallpaperThumb> {
+        (0..self.launcher_input.results_len())
+            .filter_map(|row| self.launcher_input.wallpaper_at(row).cloned())
+            .map(|path| WallpaperThumb {
+                name: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                thumb: self.wallpaper_thumbs.get(&path).cloned(),
+                path,
+            })
+            .collect()
+    }
+
+    /// F16 T5: the carousel band's width on THIS output: how many items
+    /// fit between the rail band and the frame's far fillets (the same
+    /// envelope the drawer span clamps into), the reference's own
+    /// numItems rules applied. Pure arithmetic off the geometry.
+    fn launcher_wallpaper_width(&self) -> f32 {
+        // The screen envelope the bottom span can occupy (the same walls
+        // the drawer span clamps into), less the page's own padding.
+        let envelope = (self.logical.width
+            - self.logical.rail
+            - self.logical.border
+            - 2.0 * drawer::LAUNCHER_RADIUS)
+            .max(launcher::WALL_BOX_W);
+        launcher::carousel_drawer_width(envelope, self.launcher_input.results_len())
     }
 
     /// F16 T4: one key press against the launcher's typed state, while
@@ -2702,7 +3074,7 @@ impl DesktopFrame {
         // live through it.
         let desktop = &config.document.desktop;
         let launcher_snapshot = self.launcher_snapshot(desktop.frame.border);
-        sizes.launcher_height = launcher::measured_height(launcher_snapshot.shown_rows());
+        (sizes.launcher_width, sizes.launcher_height) = launcher_snapshot.measured();
         // F16 T3: the popout measures its live page the same way — the
         // audio page's device rows, the menu's row count. Content that
         // cannot render yet (a tray menu before its tree arrives) keeps
@@ -2923,16 +3295,45 @@ impl DesktopFrame {
                             self.screen.1 as f32,
                             self.scale,
                         );
-                        paint_launcher_page(
-                            &mut pixmap,
-                            engine,
-                            &launcher_snapshot.page(),
-                            config,
-                            origin,
-                            shown,
-                            spans.bottom_radius,
-                            dash_scale,
-                        )
+                        match &launcher_snapshot {
+                            LauncherSnapshot::Apps { .. } => paint_launcher_page(
+                                &mut pixmap,
+                                engine,
+                                &launcher_snapshot.page(),
+                                config,
+                                origin,
+                                shown,
+                                spans.bottom_radius,
+                                dash_scale,
+                            )
+                            .map(LauncherPublished::Apps),
+                            LauncherSnapshot::Wallpaper {
+                                entries,
+                                query,
+                                selected,
+                                width,
+                                dir,
+                            } => {
+                                let page = WallpaperPage {
+                                    entries,
+                                    query,
+                                    selected: *selected,
+                                    width: *width,
+                                    dir,
+                                };
+                                paint_wallpaper_page(
+                                    &mut pixmap,
+                                    engine,
+                                    &page,
+                                    config,
+                                    origin,
+                                    shown,
+                                    spans.bottom_radius,
+                                    dash_scale,
+                                )
+                                .map(LauncherPublished::Wallpaper)
+                            }
+                        }
                     });
                 }
                 let stride = (width * 4) as i32;
@@ -3039,30 +3440,53 @@ impl DesktopFrame {
     }
 }
 
-/// F16 T4: the typed launcher page's owned snapshot for one draw (see
-/// [`DesktopFrame::launcher_snapshot`]).
-struct LauncherSnapshot {
-    rows: Vec<LauncherEntry>,
-    query: String,
-    selected: Option<usize>,
-    first_row: usize,
-    viewport: usize,
+/// F16 T4/T5: the typed launcher page's owned snapshot for one draw (see
+/// [`DesktopFrame::launcher_snapshot`]) — the app page (T4) or the
+/// wallpaper carousel (S6), never both.
+enum LauncherSnapshot {
+    Apps {
+        rows: Vec<LauncherEntry>,
+        query: String,
+        selected: Option<usize>,
+        first_row: usize,
+        viewport: usize,
+    },
+    Wallpaper {
+        entries: Vec<WallpaperThumb>,
+        query: String,
+        selected: usize,
+        width: f32,
+        dir: String,
+    },
 }
 
 impl LauncherSnapshot {
-    /// Rows the snapshot's viewport draws (the empty state stacks one).
-    fn shown_rows(&self) -> usize {
-        self.rows.len().min(self.viewport.max(1)).max(1)
+    /// The page's measured `(width, height)`: the app page is the pinned
+    /// WIDTH × depth-at-rows; the carousel grows with its visible path.
+    fn measured(&self) -> (f32, f32) {
+        match self {
+            LauncherSnapshot::Apps { rows, viewport, .. } => (
+                launcher::WIDTH,
+                launcher::measured_height(rows.len().min(*viewport.max(&1)).max(1)),
+            ),
+            LauncherSnapshot::Wallpaper { width, .. } => {
+                (*width, launcher::measured_wallpaper_height())
+            }
+        }
     }
 
-    /// The painter's borrowed page view.
+    /// The painter's borrowed app page view (apps only — the caller
+    /// dispatches on the snapshot kind first).
     fn page(&self) -> LauncherPage<'_> {
-        LauncherPage {
-            rows: &self.rows,
-            query: &self.query,
-            selected: self.selected,
-            first_row: self.first_row,
-            viewport: self.viewport,
+        match self {
+            LauncherSnapshot::Apps { rows, query, selected, first_row, viewport } => LauncherPage {
+                rows,
+                query,
+                selected: *selected,
+                first_row: *first_row,
+                viewport: *viewport,
+            },
+            LauncherSnapshot::Wallpaper { .. } => unreachable!("dispatch on Apps first"),
         }
     }
 }
@@ -3990,6 +4414,7 @@ mod policy_tests {
         .into_iter()
         .map(|(key, name, detail)| LauncherEntry {
             key: key.to_string(),
+            kind: crate::render::launcher::LauncherRowKind::App,
             name: name.to_string(),
             detail: detail.map(str::to_string),
             icon: "no-theme-carries-this-icon".to_string(),
@@ -4016,7 +4441,7 @@ mod policy_tests {
         let mut drawers = DrawerState::new(desktop.motion.clone());
         drawers.open_direct(drawer::Drawer::Launcher, Duration::from_secs(0));
         drawers.tick(Duration::from_secs(10));
-        let snapshot = LauncherSnapshot {
+        let snapshot = LauncherSnapshot::Apps {
             rows: rows.to_vec(),
             query: query.to_string(),
             selected,
@@ -4024,7 +4449,8 @@ mod policy_tests {
             viewport,
         };
         let sizes = DrawerSizes {
-            launcher_height: launcher::measured_height(snapshot.shown_rows()),
+            launcher_width: snapshot.measured().0,
+            launcher_height: snapshot.measured().1,
             ..DrawerSizes::reference()
         };
         let spans = drawer::frame_spans(&desktop, screen, &sizes, &drawers)

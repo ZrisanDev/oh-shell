@@ -645,17 +645,26 @@ const PANEL_COVER_BOX: u32 = 224;
 /// would skip texels and alias photographic covers). Runs on the worker
 /// thread, never the UI thread.
 fn bound_cover_for_panel(pixmap: Pixmap) -> Pixmap {
+    fit_pixmap_into(pixmap, PANEL_COVER_BOX)
+}
+
+/// Bounds a decoded image to fit a square `max_box` of device pixels,
+/// preserving the aspect ratio and premultiplied alpha (the panel cover
+/// rule generalized for T5's wallpaper thumbnails — the same two-stage
+/// halve-then-bilinear refit, never an upscale). Images that already fit
+/// are returned untouched.
+pub(crate) fn fit_pixmap_into(pixmap: Pixmap, max_box: u32) -> Pixmap {
     let (mut width, mut height) = (pixmap.width(), pixmap.height());
-    if width <= PANEL_COVER_BOX && height <= PANEL_COVER_BOX {
+    if width <= max_box && height <= max_box {
         return pixmap;
     }
     let mut pixmap = pixmap;
-    while width.max(height) > 2 * PANEL_COVER_BOX {
+    while width.max(height) > 2 * max_box {
         pixmap = halve_pixmap(&pixmap);
         width = pixmap.width();
         height = pixmap.height();
     }
-    let scale = PANEL_COVER_BOX as f32 / width.max(height) as f32;
+    let scale = max_box as f32 / width.max(height) as f32;
     let new_w = ((width as f32 * scale).floor() as u32).max(1);
     let new_h = ((height as f32 * scale).floor() as u32).max(1);
     if new_w == width && new_h == height {
@@ -720,6 +729,15 @@ fn load_local_file(path: &Path) -> Result<Pixmap, ArtworkError> {
         return Err(ArtworkError::TooLarge);
     }
     decode_artwork(&bytes)
+}
+
+/// Reads and decodes a LOCAL image file by path through the same bounded
+/// pipeline as [`load_local_file`] (T5's wallpaper thumbnails): the
+/// nonblocking symlink-refusing open, the size cap off the open
+/// descriptor, and PNG/JPEG-only bounded decoding. Raw bytes never leave
+/// the function.
+pub(crate) fn read_local_image(path: &Path) -> Result<Pixmap, ArtworkError> {
+    load_local_file(path)
 }
 
 /// Opens a local source without blocking and without path re-resolution:

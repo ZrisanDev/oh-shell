@@ -60,7 +60,8 @@ use crate::launcher_catalog::{AppEntry, Catalog};
 
 /// What one key press asked the wiring to do. `Changed` covers every
 /// mutation (text, selection, scroll) — the caller repaints the page and
-/// marks the drawer engaged; `Dismiss` and `Launch` are the two closers.
+/// marks the drawer engaged; `Dismiss` and `Launch`/`PickWallpaper` are
+/// the closers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherKeyOutcome {
     /// The key means nothing here; the page did not change.
@@ -72,7 +73,55 @@ pub enum LauncherKeyOutcome {
     /// Enter semantics: launch the selected row through the catalog's
     /// desktop path (the oh-launcher launch seam, `gio launch`).
     Launch { desktop_path: PathBuf },
+    /// T5 (S6): Enter semantics in the `>wallpaper ` mode — the user
+    /// picked this image; the wiring runs the pin flow (stop the rotation
+    /// service, draw with swaybg, derive the theme) and closes the drawer.
+    PickWallpaper { path: PathBuf },
 }
+
+/// Which list the query currently drives (the reference's
+/// `AppList.stateForText`): plain text ranks apps, `>` filters the action
+/// list and `>wallpaper ` (the trailing space is part of the prefix) shows
+/// the wallpaper carousel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LauncherMode {
+    Apps,
+    Actions,
+    Wallpaper,
+}
+
+/// One action the `>` list offers (the reference's action rows). T5 ships
+/// only actions that really work in this shell: the wallpaper picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LauncherAction {
+    /// The stable id the press routes map against (`wallpaper`).
+    pub id: &'static str,
+    /// The row's first line.
+    pub name: &'static str,
+    /// The row's second line.
+    pub desc: &'static str,
+    /// The theme icon name; an unresolved icon stays blank (the rows'
+    /// own rule).
+    pub icon: &'static str,
+}
+
+/// The action prefix, verbatim (the reference `actionPrefix` default).
+pub const ACTION_PREFIX: &str = ">";
+/// The wallpaper autocomplete's full query (`>wallpaper `): the trailing
+/// space is part of the mode prefix, exactly like the reference's
+/// `` `${prefix}wallpaper ` `` check.
+pub const WALLPAPER_QUERY_PREFIX: &str = ">wallpaper ";
+
+/// The actions the `>` list offers, in display order. Only what really
+/// works here (the task's rule): selecting the wallpaper action
+/// autocompletes the query to [`WALLPAPER_QUERY_PREFIX`], the reference's
+/// `autocomplete` command.
+pub const ACTIONS: &[LauncherAction] = &[LauncherAction {
+    id: "wallpaper",
+    name: "Wallpaper",
+    desc: "Pick a wallpaper from your wallpapers folder",
+    icon: "wallpaper-symbolic",
+}];
 
 /// Modifier state mirrored from the keyboard's `update_modifiers`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,22 +132,34 @@ pub struct LauncherMods {
 }
 
 /// The typed launcher's state for one output: the query, the ranked
-/// results as catalog indices, the selection and the scroll window.
+/// results as indices (into the catalog in apps mode, into [`ACTIONS`]
+/// in actions mode, into the scanned wallpapers in wallpaper mode), the
+/// selection and the scroll window.
 pub struct LauncherInput {
     query: String,
-    /// Matched entries as indices into the catalog's entries, in the
-    /// ranker's own order (`Catalog::search_indices_into`).
+    /// Matched entries as indices, in rank order — the meaning depends on
+    /// [`Self::mode`].
     results: Vec<usize>,
     selected: usize,
     scroll: usize,
     touched: bool,
+    /// The scanned wallpaper images (paths), fed by the wiring's worker
+    /// once the scan lands. Cleared with the query on close.
+    wallpapers: Vec<PathBuf>,
 }
 
 impl LauncherInput {
     /// A fresh state: empty query, nothing touched. The results are
-    /// ranked by [`Self::rank_over`] before first use.
+    /// ranked before first use.
     pub fn fresh() -> LauncherInput {
-        LauncherInput { query: String::new(), results: Vec::new(), selected: 0, scroll: 0, touched: false }
+        LauncherInput {
+            query: String::new(),
+            results: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            touched: false,
+            wallpapers: Vec::new(),
+        }
     }
 
     /// Clears everything — the close rule ("text clears on close"): the
@@ -110,6 +171,7 @@ impl LauncherInput {
         self.selected = 0;
         self.scroll = 0;
         self.touched = false;
+        self.wallpapers.clear();
     }
 
     /// Whether anything is live — the wiring's "needs a close sync" probe:
@@ -175,14 +237,115 @@ impl LauncherInput {
         (self.scroll, shown)
     }
 
-    /// Re-runs the F12 ranker (THE shared ranker — the oh-launcher
-    /// overlay's own call) for the current query, resets the selection to
-    /// the first row (the reference's `onValuesChanged`) and re-clamps the
-    /// scroll. The caller feeds the catalog the wiring loaded.
+    /// Re-runs the ranker for the current query and mode, resets the
+    /// selection to the first row (the reference's `onValuesChanged`) and
+    /// re-clamps the scroll. The caller feeds the catalog the wiring
+    /// loaded.
     pub fn rank_over(&mut self, apps: &Catalog) {
-        apps.search_indices_into(&self.query, &mut self.results);
+        self.rank(apps);
         self.selected = 0;
         self.scroll = 0;
+    }
+
+    /// Which list the query drives right now (the reference's
+    /// `stateForText`, prefix constants included).
+    pub fn mode(&self) -> LauncherMode {
+        if self.query.starts_with(WALLPAPER_QUERY_PREFIX) {
+            LauncherMode::Wallpaper
+        } else if self.query.starts_with(ACTION_PREFIX) {
+            LauncherMode::Actions
+        } else {
+            LauncherMode::Apps
+        }
+    }
+
+    /// The one ranker dispatch: apps through the shared F12 ranker,
+    /// actions and wallpapers through a plain case-insensitive all-tokens
+    /// filter (the reference's lightweight `Searcher` for these lists —
+    /// the shell's app ranker stays THE app ranker; these lists are
+    /// single-digit and need no scoring). Stable scan/display order.
+    fn rank(&mut self, apps: &Catalog) {
+        self.results.clear();
+        match self.mode() {
+            LauncherMode::Apps => {
+                apps.search_indices_into(&self.query, &mut self.results);
+            }
+            LauncherMode::Actions => {
+                let filter = self.query[ACTION_PREFIX.len()..].to_lowercase();
+                for (index, action) in ACTIONS.iter().enumerate() {
+                    if tokens_match(&filter, action.name) {
+                        self.results.push(index);
+                    }
+                }
+            }
+            LauncherMode::Wallpaper => {
+                let filter = self.query[WALLPAPER_QUERY_PREFIX.len()..].to_lowercase();
+                for (index, path) in self.wallpapers.iter().enumerate() {
+                    let name =
+                        path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+                    if tokens_match(&filter, name) {
+                        self.results.push(index);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Feeds the scanned wallpaper images (the worker's listing) and
+    /// re-ranks the current query against them. Selection resets to the
+    /// first row like every text-driven re-rank.
+    pub fn set_wallpapers(&mut self, paths: Vec<PathBuf>) {
+        self.wallpapers = paths;
+        // Keep the catalog only for the apps mode; the other modes ignore
+        // it, so an empty catalog is honest here.
+        self.rank_over(&Catalog { entries: Vec::new() });
+    }
+
+    /// The scanned wallpaper count (the wiring's memory probe).
+    #[allow(dead_code)] // the model's query surface — pinned by tests
+    pub fn wallpapers_len(&self) -> usize {
+        self.wallpapers.len()
+    }
+
+    /// The filtered wallpaper path at one absolute ranked row.
+    pub fn wallpaper_at(&self, row: usize) -> Option<&PathBuf> {
+        self.results.get(row).and_then(|&index| self.wallpapers.get(index))
+    }
+
+    /// The filtered action at one absolute ranked row.
+    pub fn action_at(&self, row: usize) -> Option<&'static LauncherAction> {
+        self.results.get(row).and_then(|&index| ACTIONS.get(index))
+    }
+
+    /// The selected action right now (what Enter autocompletes).
+    fn selected_action(&self) -> Option<&'static LauncherAction> {
+        self.action_at(self.selected)
+    }
+
+    /// The selected wallpaper right now (what Enter picks).
+    fn selected_wallpaper(&self) -> Option<&PathBuf> {
+        self.wallpaper_at(self.selected)
+    }
+
+    /// Runs one action row's command by id (the reference's `onClicked`):
+    /// only what really works here exists, so an unknown id is a no-op.
+    /// Returns whether the page changed.
+    pub fn activate_action(&mut self, id: &str) -> bool {
+        if id != "wallpaper" || self.mode() != LauncherMode::Actions {
+            return false;
+        }
+        self.autocomplete_wallpaper();
+        true
+    }
+
+    /// The reference's `autocomplete` command: the query becomes the
+    /// wallpaper prefix and the page re-ranks into the carousel mode.
+    fn autocomplete_wallpaper(&mut self) -> LauncherKeyOutcome {
+        self.query.clear();
+        self.query.push_str(WALLPAPER_QUERY_PREFIX);
+        self.touched = true;
+        self.rank_over(&Catalog { entries: Vec::new() });
+        LauncherKeyOutcome::Changed
     }
 
     /// Appends printable `text` at the (implicit, always-at-end) caret and
@@ -194,7 +357,7 @@ impl LauncherInput {
         }
         self.query.push_str(text);
         self.touched = true;
-        self.rank_over(apps);
+        self.rank(apps);
     }
 
     /// Removes the one trailing `char` (whole glyphs — multibyte input
@@ -202,7 +365,7 @@ impl LauncherInput {
     pub fn backspace(&mut self, apps: &Catalog) {
         if self.query.pop().is_some() {
             self.touched = true;
-            self.rank_over(apps);
+            self.rank(apps);
         }
     }
 
@@ -219,7 +382,7 @@ impl LauncherInput {
             .map_or(0, |space| space + 1);
         self.query.truncate(cut);
         self.touched = true;
-        self.rank_over(apps);
+        self.rank(apps);
     }
 
     /// Clears the whole query (`Ctrl+U`); a no-op when already empty.
@@ -229,7 +392,7 @@ impl LauncherInput {
         }
         self.query.clear();
         self.touched = true;
-        self.rank_over(apps);
+        self.rank(apps);
     }
 
     /// Moves the keyboard selection by `delta` rows over a `viewport`-row
@@ -289,15 +452,17 @@ impl LauncherInput {
             return false;
         }
         match keysym {
-            Keysym::BackSpace | Keysym::Up | Keysym::Down | Keysym::Tab => true,
+            Keysym::BackSpace | Keysym::Up | Keysym::Down | Keysym::Left | Keysym::Right
+            | Keysym::Tab => true,
             _ => utf8.is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control)),
         }
     }
 
     /// One key press against the live state. Escape first (dismiss wins
-    /// over every other meaning), then Enter (launch the selected row),
-    /// then editing and selection. Selection keys are the reference's own
-    /// set: Up/Down, `Ctrl+J/K/N/P`, Tab/Shift+Tab.
+    /// over every other meaning), then Enter (launch, autocomplete or
+    /// pick, per mode), then editing and selection. Selection keys are
+    /// the reference's own set: Up/Down (and Left/Right in the carousel),
+    /// `Ctrl+J/K/N/P`, Tab/Shift+Tab.
     pub fn key(
         &mut self,
         apps: &Catalog,
@@ -312,14 +477,36 @@ impl LauncherInput {
             return LauncherKeyOutcome::Dismiss;
         }
         if keysym == Keysym::Return || keysym == Keysym::KP_Enter {
-            return match self.selected_entry(apps) {
-                Some(entry) => LauncherKeyOutcome::Launch { desktop_path: entry.desktop_path.clone() },
-                None => LauncherKeyOutcome::Ignored,
+            return match self.mode() {
+                LauncherMode::Apps => match self.selected_entry(apps) {
+                    Some(entry) => {
+                        LauncherKeyOutcome::Launch { desktop_path: entry.desktop_path.clone() }
+                    }
+                    None => LauncherKeyOutcome::Ignored,
+                },
+                LauncherMode::Actions => match self.selected_action() {
+                    // Only the wallpaper autocomplete exists; the action
+                    // table is the single source.
+                    Some(_) => self.autocomplete_wallpaper(),
+                    None => LauncherKeyOutcome::Ignored,
+                },
+                LauncherMode::Wallpaper => match self.selected_wallpaper() {
+                    Some(path) => LauncherKeyOutcome::PickWallpaper { path: path.clone() },
+                    None => LauncherKeyOutcome::Ignored,
+                },
             };
         }
         let moved = match (keysym, mods) {
             (Keysym::Up, _) => self.move_selection(-1, viewport),
             (Keysym::Down, _) => self.move_selection(1, viewport),
+            // The carousel's horizontal step (the reference PathView's own
+            // keys); inert in the vertical app list.
+            (Keysym::Left, _) if self.mode() == LauncherMode::Wallpaper => {
+                self.move_selection(-1, viewport)
+            }
+            (Keysym::Right, _) if self.mode() == LauncherMode::Wallpaper => {
+                self.move_selection(1, viewport)
+            }
             // The reference's vim keybinds: Ctrl+J/N down, Ctrl+K/P up
             // (case-insensitive — a caps-lock layout sends the uppercase
             // keysyms).
@@ -368,6 +555,14 @@ impl LauncherInput {
             LauncherKeyOutcome::Ignored
         }
     }
+}
+
+/// The lightweight filter behind the action and wallpaper lists: every
+/// whitespace token must appear (case-folded) in the haystack. An empty
+/// filter matches everything (the reference `Searcher.query`'s own rule).
+fn tokens_match(lowercased_filter: &str, haystack: &str) -> bool {
+    let haystack = haystack.to_lowercase();
+    lowercased_filter.split_whitespace().all(|token| haystack.contains(token))
 }
 
 #[cfg(test)]
@@ -595,7 +790,7 @@ mod tests {
         let apps = catalog();
         // Five results in a 3-row viewport: rows 0..3 show.
         assert_eq!(input.window(view), (0, 3));
-        let mut step = |input: &mut LauncherInput, keysym: Keysym| {
+        let step = |input: &mut LauncherInput, keysym: Keysym| {
             input.key(&apps, keysym, None, LauncherMods::default(), view);
         };
         step(&mut input, Keysym::Down);
@@ -616,7 +811,7 @@ mod tests {
 
     #[test]
     fn a_short_viewport_shows_fewer_rows_than_exist() {
-        let mut input = fresh();
+        let input = fresh();
         let (first, shown) = input.window(2);
         assert_eq!((first, shown), (0, 2), "two rows of five");
     }
@@ -711,19 +906,205 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // T5 seam: `>` is plain text today, routed through key()
+    // T5: the `>` action list and the `>wallpaper ` carousel mode
     // -----------------------------------------------------------------
 
-    #[test]
-    fn an_action_prefix_query_ranks_apps_and_implements_no_commands_yet() {
+    fn wallpapers() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from("/tmp/oh-f16-test/walls/alpha.png"),
+            PathBuf::from("/tmp/oh-f16-test/walls/beta.jpg"),
+            PathBuf::from("/tmp/oh-f16-test/walls/gamma.png"),
+        ]
+    }
+
+    fn typed(text: &str) -> LauncherInput {
         let mut input = fresh();
-        key(&mut input, Keysym::greater, Some(">"), LauncherMods::default());
-        assert_eq!(input.query(), ">");
-        assert_eq!(input.results_len(), 0, "no app is named `>`; commands land in T5");
+        for ch in text.chars() {
+            key(&mut input, Keysym::from_char(ch), Some(&ch.to_string()), LauncherMods::default());
+        }
+        input
+    }
+
+    #[test]
+    fn a_gt_query_shows_the_action_list_and_the_wallpaper_action_autocompletes() {
+        let mut input = typed(">");
+        assert_eq!(input.mode(), LauncherMode::Actions, "`>` opens the action list");
+        let names: Vec<&str> =
+            (0..input.results_len()).map(|row| input.action_at(row).expect("action row").name).collect();
+        assert_eq!(names, ["Wallpaper"], "only actions that really work here");
+        // Enter on the Wallpaper action autocompletes to `>wallpaper ` —
+        // the reference's `autocomplete` command — and switches the mode.
+        assert_eq!(
+            key(&mut input, Keysym::Return, None, LauncherMods::default()),
+            LauncherKeyOutcome::Changed,
+            "autocomplete is a page change, never a launch"
+        );
+        assert_eq!(input.query(), ">wallpaper ");
+        assert_eq!(input.mode(), LauncherMode::Wallpaper, "the trailing space flips the mode");
+    }
+
+    #[test]
+    fn the_action_list_filters_by_the_text_after_the_prefix() {
+        let input = typed(">wallp");
+        assert_eq!(input.mode(), LauncherMode::Actions);
+        assert_eq!(input.results_len(), 1, "a prefix of the action's name still matches");
+        let mut input = typed(">zzz");
+        assert_eq!(input.results_len(), 0);
         assert_eq!(
             key(&mut input, Keysym::Return, None, LauncherMods::default()),
             LauncherKeyOutcome::Ignored,
-            "Enter with no results does nothing"
+            "Enter with no matching action does nothing"
         );
+    }
+
+    #[test]
+    fn wallpaper_mode_needs_the_trailing_space_like_the_reference() {
+        let input = typed(">wallpaper");
+        assert_eq!(input.mode(), LauncherMode::Actions, "no space: still filtering actions");
+        let input = typed(">wallpaper ");
+        assert_eq!(input.mode(), LauncherMode::Wallpaper);
+    }
+
+    #[test]
+    fn wallpaper_mode_filters_by_file_name_and_blank_lists_every_image() {
+        let mut input = typed(">wallpaper ");
+        input.set_wallpapers(wallpapers());
+        assert_eq!(input.results_len(), 3, "a blank filter lists every scanned image");
+        // A typed filter keeps name matches in scan order.
+        for ch in "al".chars() {
+            key(&mut input, Keysym::from_char(ch), Some(&ch.to_string()), LauncherMods::default());
+        }
+        assert_eq!(input.results_len(), 1);
+        assert_eq!(input.wallpaper_at(0), Some(&wallpapers()[0]));
+        assert_eq!(input.mode(), LauncherMode::Wallpaper);
+    }
+
+    #[test]
+    fn enter_in_wallpaper_mode_picks_the_selected_image() {
+        let mut input = typed(">wallpaper ");
+        input.set_wallpapers(wallpapers());
+        assert_eq!(
+            key(&mut input, Keysym::Return, None, LauncherMods::default()),
+            LauncherKeyOutcome::PickWallpaper { path: wallpapers()[0].clone() },
+            "the selection starts at the first image"
+        );
+        key(&mut input, Keysym::Down, None, LauncherMods::default());
+        assert_eq!(
+            key(&mut input, Keysym::KP_Enter, None, LauncherMods::default()),
+            LauncherKeyOutcome::PickWallpaper { path: wallpapers()[1].clone() },
+            "the keypad Enter picks too"
+        );
+    }
+
+    #[test]
+    fn enter_on_an_empty_wallpaper_list_is_a_noop() {
+        let mut input = typed(">wallpaper ");
+        input.set_wallpapers(wallpapers());
+        // Filter everything out, then Enter.
+        for ch in "zz".chars() {
+            key(&mut input, Keysym::from_char(ch), Some(&ch.to_string()), LauncherMods::default());
+        }
+        assert_eq!(input.results_len(), 0);
+        assert_eq!(
+            key(&mut input, Keysym::Return, None, LauncherMods::default()),
+            LauncherKeyOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn left_right_up_down_and_tab_move_the_wallpaper_selection_clamped() {
+        let mut input = typed(">wallpaper ");
+        input.set_wallpapers(wallpapers());
+        key(&mut input, Keysym::Right, None, LauncherMods::default());
+        key(&mut input, Keysym::Down, None, LauncherMods::default());
+        assert_eq!(input.selected(), 2, "Right and Down both step forward");
+        key(&mut input, Keysym::Right, None, LauncherMods::default());
+        assert_eq!(input.selected(), 2, "the last image clamps");
+        key(&mut input, Keysym::Left, None, LauncherMods::default());
+        key(&mut input, Keysym::Up, None, LauncherMods::default());
+        assert_eq!(input.selected(), 0, "Left and Up both step back");
+        key(&mut input, Keysym::Left, None, LauncherMods::default());
+        assert_eq!(input.selected(), 0, "the first image clamps");
+        key(&mut input, Keysym::Tab, Some("\t"), LauncherMods::default());
+        key(&mut input, Keysym::Tab, Some("\t"), LauncherMods::default());
+        assert_eq!(input.selected(), 2, "Tab steps forward like the reference");
+        key(&mut input, Keysym::Tab, Some("\t"), LauncherMods { shift: true, ..Default::default() });
+        assert_eq!(input.selected(), 1, "Shift+Tab steps back");
+    }
+
+    #[test]
+    fn hover_moves_the_wallpaper_selection_without_touching_it() {
+        let mut input = typed(">wallpaper ");
+        input.set_wallpapers(wallpapers());
+        // Typing already engaged the drawer; hover must not CHANGE the bit.
+        let touched = input.touched();
+        assert!(input.hover_row(2, 7), "hovering a thumbnail selects it");
+        assert_eq!(input.selected(), 2);
+        assert_eq!(input.touched(), touched, "hover never engages the drawer");
+    }
+
+    #[test]
+    fn escape_dismisses_from_action_and_wallpaper_modes() {
+        assert_eq!(plain(Keysym::Escape, None), LauncherKeyOutcome::Dismiss);
+        let mut input = typed(">wallpaper ");
+        input.set_wallpapers(wallpapers());
+        assert_eq!(
+            key(&mut input, Keysym::Escape, None, LauncherMods::default()),
+            LauncherKeyOutcome::Dismiss
+        );
+    }
+
+    #[test]
+    fn reset_clears_the_scanned_wallpaper_list_for_the_next_open() {
+        let mut input = typed(">wallpaper ");
+        input.set_wallpapers(wallpapers());
+        assert_eq!(input.wallpapers_len(), 3);
+        input.reset();
+        assert_eq!(input.wallpapers_len(), 0);
+        assert_eq!(input.results_len(), 0);
+        assert_eq!(input.mode(), LauncherMode::Apps, "a fresh open starts in the app list");
+    }
+
+    #[test]
+    fn left_and_right_never_move_the_app_selection() {
+        let mut input = fresh();
+        key(&mut input, Keysym::Right, None, LauncherMods::default());
+        assert_eq!(input.selected(), 0, "the vertical app list keeps Left/Right inert");
+    }
+
+    #[test]
+    fn left_right_keys_repeat_like_the_other_selection_keys() {
+        let mods = LauncherMods::default();
+        assert!(LauncherInput::repeatable(Keysym::Left, None, mods));
+        assert!(LauncherInput::repeatable(Keysym::Right, None, mods));
+    }
+
+    #[test]
+    fn the_wallpaper_action_carries_its_reference_identity() {
+        let action = ACTIONS.iter().find(|a| a.id == "wallpaper").expect("the wallpaper action exists");
+        assert_eq!(action.id, "wallpaper");
+        assert_eq!(action.name, "Wallpaper");
+        assert!(!action.desc.is_empty());
+    }
+
+    #[test]
+    fn an_action_row_runs_only_real_actions() {
+        let mut input = typed(">");
+        assert!(input.activate_action("wallpaper"), "the wallpaper action exists");
+        assert_eq!(input.query(), ">wallpaper ");
+        assert_eq!(input.mode(), LauncherMode::Wallpaper);
+        let mut input = typed(">");
+        assert!(!input.activate_action("calculator"), "no invented action exists");
+        assert_eq!(input.query(), ">");
+    }
+
+    #[test]
+    fn the_mode_reads_off_the_query_only() {
+        assert_eq!(typed("firefox").mode(), LauncherMode::Apps);
+        assert_eq!(typed(">").mode(), LauncherMode::Actions);
+        assert_eq!(typed(">w").mode(), LauncherMode::Actions);
+        assert_eq!(typed(">wallpaper").mode(), LauncherMode::Actions);
+        assert_eq!(typed(">wallpaper ").mode(), LauncherMode::Wallpaper);
+        assert_eq!(typed(">wallpaper su").mode(), LauncherMode::Wallpaper);
     }
 }

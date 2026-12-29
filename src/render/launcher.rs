@@ -51,6 +51,8 @@
 //!   (`Type ">" for commands`); it paints in the muted ink a placeholder
 //!   reads as, while the typed query paints in the input ink.
 
+use std::path::PathBuf;
+
 use crate::desktop::drawer;
 use crate::icons;
 use crate::theme::Rgba;
@@ -137,9 +139,16 @@ pub const SEARCH_ICON: &str = "system-search-symbolic";
 const HIGHLIGHT_ALPHA: u8 = 20;
 
 /// Upstream text metrics: the line box is `size * 1.2` rounded, at least
-/// a pixel (the dashboard's convention).
-fn line_height(size: f32) -> f32 {
-    (size * 1.2).round().max(1.0)
+/// a pixel (the dashboard's convention). `const` so the carousel's pinned
+/// measurements below stay compile-time constants: for positive sizes
+/// `(x + 0.5) as u32` is exactly `x.round()`.
+const fn line_height(size: f32) -> f32 {
+    let rounded = (size * 1.2 + 0.5) as u32 as f32;
+    if rounded < 1.0 {
+        1.0
+    } else {
+        rounded
+    }
 }
 
 fn sans_spec(config: &BarConfig, size: f32) -> TextSpec<'_> {
@@ -165,6 +174,9 @@ struct LauncherPalette {
     muted: Rgba,
     /// Token `faint` (reference FAINT): the empty row's magnifier.
     faint: Rgba,
+    /// Token `accent_deep` (reference ACCENT_DEEP): the current
+    /// thumbnail's ring.
+    accent_deep: Rgba,
 }
 
 impl LauncherPalette {
@@ -182,6 +194,7 @@ impl LauncherPalette {
             ink: or("fg", theme.fg),
             muted: theme.muted,
             faint: or("faint", theme.muted),
+            accent_deep: or("accent_deep", theme.accent),
         }
     }
 }
@@ -193,9 +206,11 @@ impl LauncherPalette {
 /// catalog's ranked results — this module invents no discovery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherEntry {
-    /// The catalog's desktop-file id — the stable key the router maps
-    /// back to the catalog entry (and its `gio launch` path).
+    /// The catalog's desktop-file id (or an action's stable id) — the
+    /// stable key the router maps back.
     pub key: String,
+    /// What a press on this row means: an app launch or an action.
+    pub kind: LauncherRowKind,
     /// Localized display name (`Name=`): the row's first line.
     pub name: String,
     /// Localized `GenericName=`: the row's second line; `None` draws a
@@ -214,6 +229,20 @@ pub struct LauncherEntry {
 pub enum LauncherTarget {
     /// Launch the entry with this catalog key.
     App(String),
+    /// F16 T5: run this launcher action (its stable id) — the `>` list.
+    Action(String),
+    /// F16 T5 (S6): pick this wallpaper image (the carousel's thumbnail).
+    Wallpaper(PathBuf),
+}
+
+/// F16 T5: what a row press routes beyond its key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LauncherRowKind {
+    /// An application row: launch the catalog entry by key.
+    #[default]
+    App,
+    /// An action row: run the action by id (the `>` list).
+    Action,
 }
 
 /// One hit-testable launcher region, page-local logical px in
@@ -327,7 +356,10 @@ pub fn layout_launcher(page: &LauncherPage) -> LauncherLayout {
         .enumerate()
         .map(|(index, entry)| LauncherItem {
             rect: (PAD, PAD + index as f32 * ROW, column, ROW),
-            target: LauncherTarget::App(entry.key.clone()),
+            target: match entry.kind {
+                LauncherRowKind::App => LauncherTarget::App(entry.key.clone()),
+                LauncherRowKind::Action => LauncherTarget::Action(entry.key.clone()),
+            },
             row: page.first_row + index,
         })
         .collect();
@@ -646,12 +678,408 @@ pub fn paint_launcher(
 }
 
 // ---------------------------------------------------------------------------
+// T5: the `>wallpaper` carousel (reference WallpaperList/WallpaperItem)
+// ---------------------------------------------------------------------------
+
+/// The reference's `wallpaperWidth` (280) at this page's 21/16 scale:
+/// the image box the CURRENT item draws at.
+pub const WALL_ITEM: f32 = px(280);
+/// The image box's height: the reference's own 16:9 (`width / 16 * 9`).
+pub const WALL_IMG_H: f32 = WALL_ITEM / 16.0 * 9.0;
+/// `padding.medium` (12) scaled: the item's side insets.
+pub const WALL_PAD: f32 = px(12);
+/// The path step between item centers: the reference `itemWidth` — the
+/// 0.8-scaled neighbor width plus its insets.
+pub const WALL_PATH_W: f32 = WALL_ITEM * 0.8 + 2.0 * WALL_PAD;
+/// The current item's full box (image plus its insets).
+pub const WALL_BOX_W: f32 = WALL_ITEM + 2.0 * WALL_PAD;
+/// `spacing.extraSmall` (4) scaled: image-to-label gap.
+pub const WALL_LABEL_GAP: f32 = px(4);
+/// `padding.large` (16) scaled: the image's top inset inside the item.
+pub const WALL_TOP: f32 = px(16);
+/// `padding.medium` (12) scaled: the label's bottom inset.
+pub const WALL_BOTTOM: f32 = px(12);
+/// The label's line box (the row detail's size — the reference's
+/// `font.label.medium` rides the same small sans).
+pub const WALL_LABEL_LINE: f32 = line_height(DETAIL_SIZE);
+/// One item's total height (top inset + image + gap + label + bottom).
+pub const WALL_ITEM_H: f32 = WALL_TOP + WALL_IMG_H + WALL_LABEL_GAP + WALL_LABEL_LINE + WALL_BOTTOM;
+/// The reference's `maxWallpapers` (9): the most items one page shows.
+pub const WALL_MAX_SHOWN: usize = 9;
+/// The reference's empty state, verbatim (`ContentList.qml`'s wallpaper
+/// branch).
+pub const WALL_EMPTY_TITLE: &str = "No wallpapers found";
+/// The cache window: decodes are requested for the selection plus this
+/// many neighbors on each side (the reference's `cacheItemCount: 4`
+/// spirit, halved — bounded count, and the carousel shows ≤ 9).
+pub const WALL_CACHE_WINDOW: usize = 3;
+
+/// The wallpaper carousel's band height for a page: the item box plus
+/// the page's own padding (the chrome — border, padding, gap, field —
+/// stays exactly the app page's).
+pub fn measured_wallpaper_height() -> f32 {
+    BORDER + 2.0 * PAD + GAP + WALL_ITEM_H + FIELD
+}
+
+/// How many items the carousel shows for `count` entries on a band that
+/// fits `avail` logical px: what the width fits, capped at
+/// [`WALL_MAX_SHOWN`] and the count, then made odd (the reference's
+/// `numItems` rules — two items never show, one does).
+pub fn carousel_visible(count: usize, avail: f32) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let fits = if avail <= 0.0 {
+        0
+    } else {
+        (avail / WALL_PATH_W).floor() as usize
+    };
+    let visible = fits.min(WALL_MAX_SHOWN).min(count).max(1);
+    if visible == 2 {
+        1
+    } else if visible > 1 && visible % 2 == 0 {
+        visible - 1
+    } else {
+        visible
+    }
+}
+
+/// The carousel band's width for `visible` items: the path it covers,
+/// never narrower than the current item's own box (the reference's
+/// `max(itemWidth * 1.2, implicitWidth)` floor, taken at the box).
+pub fn carousel_width(visible: usize) -> f32 {
+    WALL_BOX_W.max(visible as f32 * WALL_PATH_W)
+}
+
+/// The drawer width the carousel needs on a screen that can give it
+/// `envelope` logical px: the visible path plus the page's padding,
+/// clamped to the envelope (the reference's Content width rule). The app
+/// page keeps its pinned width; only the wallpaper page widens.
+pub fn carousel_drawer_width(envelope: f32, count: usize) -> f32 {
+    let envelope = envelope.max(WALL_BOX_W);
+    let avail = (envelope - 2.0 * PAD).max(1.0);
+    (carousel_width(carousel_visible(count, avail)) + 2.0 * PAD).min(envelope)
+}
+
+/// One carousel entry the painter renders: the image path (what a press
+/// picks), its file name (the label) and the decoded thumbnail when one
+/// has landed (a missing or undecodable thumb paints the placeholder).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallpaperThumb {
+    pub path: PathBuf,
+    pub name: String,
+    pub thumb: Option<std::sync::Arc<tiny_skia::Pixmap>>,
+}
+
+/// The wallpaper page the painter renders: the entries, the centered
+/// selection, the band's width and the wallpapers dir for the empty
+/// state's hint (pre-shortened by the caller).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallpaperPage<'a> {
+    pub entries: &'a [WallpaperThumb],
+    pub query: &'a str,
+    pub selected: usize,
+    pub width: f32,
+    pub dir: &'a str,
+}
+
+/// The carousel page's layout: the shown slots (page-local, absolute
+/// entry indices carried) and the field.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WallpaperLayout {
+    pub hole: Rect,
+    pub items: Vec<LauncherItem>,
+    pub field: Rect,
+}
+
+impl WallpaperLayout {
+    /// The thumbnail whose region contains the point, if any.
+    pub fn hit_at(&self, x: f32, y: f32) -> Option<&LauncherItem> {
+        self.items.iter().find(|item| super::rect_contains(item.rect, x, y))
+    }
+
+    pub fn hole_contains(&self, x: f32, y: f32) -> bool {
+        super::rect_contains(self.hole, x, y)
+    }
+}
+
+/// The carousel's layout: `visible` slots centered on the selection,
+/// the current one at its full box, neighbors at the 0.8 path step, the
+/// field below spanning the page. Pure.
+pub fn layout_wallpaper(page: &WallpaperPage) -> WallpaperLayout {
+    // The page's own padding is not part of the path's room.
+    let avail = (page.width - 2.0 * PAD).max(1.0);
+    let visible = carousel_visible(page.entries.len(), avail).max(1);
+    // The window: centered on the selection, clamped into the entries.
+    let half = (visible / 2) as isize;
+    let selected = page.selected.min(page.entries.len().saturating_sub(1)) as isize;
+    let last_first = (page.entries.len() as isize - visible as isize).max(0);
+    let first = (selected - half).clamp(0, last_first) as usize;
+    let center = page.width / 2.0;
+    let items = page.entries[first..]
+        .iter()
+        .take(visible)
+        .enumerate()
+        .map(|(index, entry)| {
+            let slot = first + index;
+            let offset = (slot as f32 - selected as f32) * WALL_PATH_W;
+            let box_w = if slot == page.selected { WALL_BOX_W } else { WALL_PATH_W };
+            let x = center + offset - box_w / 2.0;
+            LauncherItem {
+                rect: (x, PAD, box_w, WALL_ITEM_H),
+                target: LauncherTarget::Wallpaper(entry.path.clone()),
+                row: slot,
+            }
+        })
+        .collect();
+    WallpaperLayout {
+        hole: (0.0, 0.0, page.width, measured_wallpaper_height()),
+        items,
+        field: (PAD, PAD + WALL_ITEM_H + GAP, page.width - 2.0 * PAD, FIELD),
+    }
+}
+
+/// Draws one image box: the decoded pixmap cover-fit into a
+/// rounded-corner clipped scratch (the reference `ClipRect`), centered
+/// crop. Nothing paints when the box degenerates.
+fn draw_image_box(
+    pixmap: &mut tiny_skia::Pixmap,
+    src: &tiny_skia::Pixmap,
+    box_rect: Rect,
+    radius: f32,
+    scale: f32,
+) {
+    let s = scale.max(1.0);
+    let w = (box_rect.2 * s).ceil() as i32;
+    let h = (box_rect.3 * s).ceil() as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(mut scratch) = tiny_skia::Pixmap::new(w as u32, h as u32) else {
+        return;
+    };
+    let fit = (w as f32 / src.width().max(1) as f32).max(h as f32 / src.height().max(1) as f32);
+    let dx = ((w as f32 - src.width() as f32 * fit) / 2.0).round() as i32;
+    let dy = ((h as f32 - src.height() as f32 * fit) / 2.0).round() as i32;
+    let paint = tiny_skia::PixmapPaint {
+        quality: tiny_skia::FilterQuality::Bilinear,
+        ..tiny_skia::PixmapPaint::default()
+    };
+    scratch.draw_pixmap(
+        dx,
+        dy,
+        src.as_ref(),
+        &paint,
+        tiny_skia::Transform::from_scale(fit, fit),
+        None,
+    );
+    // Round the corners on the scratch itself: a Mask passed to
+    // draw_pixmap lives in destination space, while this one is the
+    // image box's own w×h.
+    let mut mask = tiny_skia::Mask::new(w as u32, h as u32).expect("image mask");
+    if let Some(path) = rounded_rect(0.0, 0.0, w as f32, h as f32, radius * s) {
+        mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+    }
+    scratch.apply_mask(&mask);
+    pixmap.draw_pixmap(
+        (box_rect.0 * s).round() as i32,
+        (box_rect.1 * s).round() as i32,
+        scratch.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+/// The hand-drawn image glyph for undecodable files and the empty state
+/// (the reference's `image` material icon, redrawn): a rounded frame, a
+/// sun circle and a mountain polyline, stroked.
+fn draw_image_glyph(
+    pixmap: &mut tiny_skia::Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    scale: f32,
+    color: [u8; 4],
+) {
+    let s = scale * (size / 24.0);
+    let stroke = tiny_skia::Stroke {
+        width: 2.0 * s,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        ..tiny_skia::Stroke::default()
+    };
+    let paint = solid_paint(color);
+    // Frame (the glyph is designed on a 24-unit box; `s` is device px
+    // per unit, `cx`/`cy` the LOGICAL center).
+    let (bx, by) = (cx * scale - 10.0 * s, cy * scale - 10.0 * s);
+    if let Some(path) = rounded_rect(bx, by, 20.0 * s, 20.0 * s, 3.0 * s) {
+        pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+    }
+    let mut pb = tiny_skia::PathBuilder::new();
+    // Sun.
+    pb.push_circle(cx * scale - 3.5 * s, cy * scale - 3.5 * s, 2.2 * s);
+    pixmap.fill_path(
+        &pb.finish().expect("sun path"),
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    // Mountains: two peaks from the lower frame area.
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(cx * scale - 8.0 * s, cy * scale + 7.0 * s);
+    pb.line_to(cx * scale - 2.0 * s, cy * scale + 0.5 * s);
+    pb.line_to(cx * scale + 1.5 * s, cy * scale + 4.0 * s);
+    pb.line_to(cx * scale + 5.0 * s, cy * scale + 1.0 * s);
+    pb.line_to(cx * scale + 8.0 * s, cy * scale + 7.0 * s);
+    if let Some(path) = pb.finish() {
+        pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+    }
+}
+
+/// Paints the wallpaper page into `pixmap` (a scratch the caller sizes
+/// to `page.width × measured_wallpaper_height()` in device px) at
+/// `scale`, returning the page-local layout. The thumbnails draw
+/// cover-fit into rounded boxes; undecodable or still-decoding entries
+/// paint the card placeholder with the image glyph; the current item
+/// draws at its full box with an accent ring; every item labels its
+/// file name (ink for the current, muted for the rest); an empty page
+/// paints the reference's own "No wallpapers found" state.
+pub fn paint_wallpaper(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    page: &WallpaperPage,
+    config: &BarConfig,
+    scale: f32,
+) -> WallpaperLayout {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let layout = layout_wallpaper(page);
+    let palette = LauncherPalette::of(config);
+    let s = scale;
+    let label_spec = sans_spec(config, DETAIL_SIZE);
+
+    for item in &layout.items {
+        let entry = &page.entries[item.row];
+        let is_current = item.row == page.selected;
+        // The image box inside the item's box.
+        let inset = (item.rect.2 - if is_current { WALL_ITEM } else { WALL_ITEM * 0.8 }) / 2.0;
+        let image = (
+            item.rect.0 + inset,
+            PAD + WALL_TOP,
+            item.rect.2 - 2.0 * inset,
+            WALL_IMG_H,
+        );
+        match entry.thumb.as_ref() {
+            Some(thumb) => {
+                draw_image_box(pixmap, thumb, image, ROW_RADIUS, s);
+            }
+            None => {
+                // The placeholder: card fill, glyph in faint.
+                if let Some(path) =
+                    rounded_rect(image.0 * s, image.1 * s, image.2 * s, image.3 * s, ROW_RADIUS * s)
+                {
+                    pixmap.fill_path(
+                        &path,
+                        &solid_paint(rgba(palette.card)),
+                        tiny_skia::FillRule::Winding,
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                }
+                draw_image_glyph(
+                    pixmap,
+                    image.0 + image.2 / 2.0,
+                    image.1 + image.3 / 2.0,
+                    32.0,
+                    s,
+                    rgba(palette.faint),
+                );
+            }
+        }
+        // The current item's ring: the reference's elevation cue, drawn
+        // as a 2px accent outline (tiny-skia has no gaussian blur; this
+        // is the shell's documented stand-in).
+        if is_current {
+            let stroke = tiny_skia::Stroke {
+                width: 2.0 * s,
+                ..tiny_skia::Stroke::default()
+            };
+            if let Some(path) =
+                rounded_rect(image.0 * s, image.1 * s, image.2 * s, image.3 * s, ROW_RADIUS * s)
+            {
+                pixmap.stroke_path(
+                    &path,
+                    &solid_paint(rgba(palette.accent_deep)),
+                    &stroke,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+        }
+        // The label: the file name, elided to the image's width, under
+        // the image box.
+        let label_w = image.2;
+        let label = elide_text(engine, &entry.name, label_spec, label_w);
+        let label_y = PAD + WALL_TOP + WALL_IMG_H + WALL_LABEL_GAP;
+        let label_x = image.0 + (image.2 - engine.measure(&label, label_spec, 1.0).min(label_w)) / 2.0;
+        engine.draw_text(
+            pixmap,
+            &label,
+            label_x * s,
+            label_y * s,
+            label_spec,
+            s,
+            rgba(if is_current { palette.ink } else { palette.muted }),
+        );
+    }
+
+    // The empty state: the reference's wallpaper branch, verbatim texts.
+    if page.entries.is_empty() {
+        let column = page.width - 2.0 * PAD;
+        let title = elide_text(engine, WALL_EMPTY_TITLE, label_spec, column);
+        let hint_text = format!("Try putting some wallpapers in {}", page.dir);
+        let hint = elide_text(engine, &hint_text, label_spec, column);
+        let title_w = engine.measure(&title, label_spec, 1.0);
+        let hint_w = engine.measure(&hint, label_spec, 1.0);
+        let text_w = title_w.max(hint_w);
+        let glyph = 32.0;
+        let gap = EMPTY_GAP;
+        let content = glyph + gap + text_w;
+        let x0 = PAD + (column - content) / 2.0;
+        let cy = PAD + WALL_ITEM_H / 2.0;
+        let top = cy - (2.0 * label_spec.line_height + 1.0) / 2.0;
+        draw_image_glyph(pixmap, x0 + glyph / 2.0, cy, glyph, s, rgba(palette.faint));
+        engine.draw_text(
+            pixmap,
+            &title,
+            (x0 + glyph + gap) * s,
+            top * s,
+            label_spec,
+            s,
+            rgba(palette.muted),
+        );
+        engine.draw_text(
+            pixmap,
+            &hint,
+            (x0 + glyph + gap) * s,
+            (top + label_spec.line_height + 1.0) * s,
+            label_spec,
+            s,
+            rgba(palette.muted),
+        );
+    }
+    layout
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn config() -> BarConfig {
         let doc = crate::desktop::profile::document().expect("the Ink preset parses");
@@ -661,6 +1089,7 @@ mod tests {
     fn entry(key: &str, name: &str, detail: Option<&str>) -> LauncherEntry {
         LauncherEntry {
             key: key.to_string(),
+            kind: LauncherRowKind::App,
             name: name.to_string(),
             detail: detail.map(str::to_string),
             icon: "no-theme-carries-this-icon".to_string(),
@@ -1055,5 +1484,240 @@ mod tests {
             |p| p[3] > 0,
         );
         assert_eq!(overflow, 0, "the name never paints past its budget");
+    }
+
+    // -----------------------------------------------------------------
+    // T5: the `>wallpaper` carousel
+    // -----------------------------------------------------------------
+
+    fn thumb(path: &str, with_pixmap: bool) -> WallpaperThumb {
+        let pixmap = with_pixmap.then(|| {
+            let mut pixmap = tiny_skia::Pixmap::new(64, 36).expect("thumb");
+            for pixel in pixmap.pixels_mut() {
+                *pixel =
+                    tiny_skia::PremultipliedColorU8::from_rgba(200, 40, 40, 255).expect("opaque");
+            }
+            std::sync::Arc::new(pixmap)
+        });
+        WallpaperThumb {
+            path: PathBuf::from(format!("/tmp/oh-f16-test/walls/{path}")),
+            name: path.to_string(),
+            thumb: pixmap,
+        }
+    }
+
+    fn wall_page<'a>(
+        entries: &'a [WallpaperThumb],
+        selected: usize,
+        width: f32,
+        dir: &'a str,
+    ) -> WallpaperPage<'a> {
+        WallpaperPage { entries, query: ">wallpaper ", selected, width, dir }
+    }
+
+    /// The drawer width for a visible path: the path plus the page's
+    /// padding (what the wiring measures).
+    fn page_width(visible: usize) -> f32 {
+        carousel_width(visible) + 2.0 * WALL_PAD
+    }
+
+    #[test]
+    fn an_action_row_routes_its_action_id() {
+        let rows = vec![LauncherEntry {
+            key: "wallpaper".to_string(),
+            kind: LauncherRowKind::Action,
+            name: "Wallpaper".to_string(),
+            detail: Some("Pick a wallpaper".to_string()),
+            icon: String::new(),
+        }];
+        let layout = layout_launcher(&page(&rows, ">", Some(0), 0, 7));
+        assert_eq!(
+            layout.items[0].target,
+            LauncherTarget::Action("wallpaper".to_string()),
+            "an action row runs by id, never as an app launch"
+        );
+    }
+
+    #[test]
+    fn the_wallpaper_measurements_match_the_reference_scale() {
+        // 21/16 of the reference's own tokens: wallpaperWidth 280,
+        // padding.medium 12, spacing.extraSmall 4, padding.large 16.
+        assert_eq!(WALL_ITEM, 368.0);
+        assert_eq!(WALL_IMG_H, 207.0, "the 16:9 image box");
+        assert_eq!(WALL_PATH_W, 0.8 * WALL_ITEM + 2.0 * WALL_PAD);
+        assert_eq!(WALL_BOX_W, WALL_ITEM + 2.0 * WALL_PAD);
+        // The page keeps the launcher chrome (border, padding, gap, field)
+        // but swaps the row stack for the carousel band.
+        let expected = BORDER + 2.0 * PAD + GAP + WALL_ITEM_H + FIELD;
+        assert_eq!(measured_wallpaper_height(), expected);
+    }
+
+    #[test]
+    fn carousel_visible_follows_the_reference_rules() {
+        // The reference's numItems: what fits, capped at maxWallpapers (9)
+        // and the count, then made odd (two items never show; one does).
+        let path_w = WALL_PATH_W;
+        assert_eq!(carousel_visible(9, 9.0 * path_w), 9, "everything fits");
+        assert_eq!(carousel_visible(12, 9.0 * path_w), 9, "maxWallpapers caps");
+        assert_eq!(carousel_visible(9, 3.0 * path_w), 3);
+        assert_eq!(carousel_visible(9, 4.0 * path_w - 1.0), 3, "a sliver short of four fits three");
+        assert_eq!(carousel_visible(2, 3.0 * path_w), 1, "an even two collapses to one");
+        assert_eq!(carousel_visible(4, 9.0 * path_w), 3, "four is even: three show");
+        assert_eq!(carousel_visible(0, 9.0 * path_w), 0, "nothing to show");
+        assert_eq!(carousel_visible(1, 0.0), 1, "a tiny screen still shows the current item");
+    }
+
+    #[test]
+    fn carousel_width_covers_the_visible_path_never_under_the_current_box() {
+        assert_eq!(carousel_width(3), 3.0 * WALL_PATH_W);
+        assert_eq!(carousel_width(1), WALL_BOX_W, "one item still gets its full box");
+        assert!(carousel_width(2) >= WALL_BOX_W);
+    }
+
+    #[test]
+    fn the_carousel_drawer_width_fits_the_path_and_clamps_to_the_screen() {
+        // A wide screen: five images show, the drawer is their path plus
+        // the page padding.
+        let wide = carousel_drawer_width(1788.0, 5);
+        assert_eq!(wide, carousel_width(5) + 2.0 * PAD);
+        // The empty picker keeps the current box plus padding.
+        assert_eq!(carousel_drawer_width(1788.0, 0), WALL_BOX_W + 2.0 * PAD);
+        // A narrow screen still shows one item (two never show).
+        assert_eq!(carousel_drawer_width(700.0, 9), carousel_width(1) + 2.0 * PAD);
+        // An envelope narrower than the current box clamps to it instead
+        // of overflowing.
+        assert_eq!(carousel_drawer_width(400.0, 9), WALL_BOX_W);
+        // Degenerate envelopes never go under the current box.
+        assert_eq!(carousel_drawer_width(0.0, 9), WALL_BOX_W);
+    }
+
+    #[test]
+    fn the_wallpaper_layout_centers_the_selected_item_and_routes_thumbs() {
+        let entries = vec![
+            thumb("alpha.png", false),
+            thumb("beta.jpg", false),
+            thumb("gamma.png", false),
+            thumb("delta.png", false),
+            thumb("epsilon.png", false),
+        ];
+        let width = page_width(3);
+        let page = wall_page(&entries, 2, width, "~/Pictures/Wallpapers");
+        let layout = layout_wallpaper(&page);
+        assert_eq!(layout.hole, (0.0, 0.0, width, measured_wallpaper_height()));
+        // Three slots centered on the selection: neighbors at one path
+        // step each side, their rects the path-width box.
+        assert_eq!(layout.items.len(), 3);
+        let center = width / 2.0;
+        for (index, item) in layout.items.iter().enumerate() {
+            // Selected 2 with three visible: the window is 1..4.
+            let slot = 1 + index as isize; // absolute entry index
+            let expected_center = center + (slot as f32 - 2.0) * WALL_PATH_W;
+            let cx = item.rect.0 + item.rect.2 / 2.0;
+            assert!((cx - expected_center).abs() < 0.01, "item {index} centered on its path slot");
+            assert_eq!(item.row, slot as usize, "absolute entry index carried");
+            assert_eq!(
+                item.target,
+                LauncherTarget::Wallpaper(entries[slot as usize].path.clone()),
+                "a thumbnail press picks its image"
+            );
+        }
+        // The selected slot's box is the full-size one; neighbors are not.
+        assert_eq!(layout.items[1].rect.2, WALL_BOX_W, "the current item box");
+        assert_eq!(layout.items[0].rect.2, WALL_PATH_W, "a neighbor at 0.8");
+        // The field spans the page under the carousel and routes nothing.
+        assert_eq!(layout.field, (PAD, PAD + WALL_ITEM_H + GAP, width - 2.0 * PAD, FIELD));
+        let first = &layout.items[1];
+        assert!(layout.hit_at(first.rect.0 + 10.0, first.rect.1 + WALL_IMG_H / 2.0).is_some());
+        assert!(layout.hit_at(layout.field.0 + 30.0, layout.field.1 + 5.0).is_none());
+        assert!(layout.hole_contains(layout.field.0 + 30.0, layout.field.1 + 5.0));
+    }
+
+    #[test]
+    fn the_wallpaper_page_clamps_the_window_at_both_ends() {
+        let entries: Vec<WallpaperThumb> =
+            (0..5).map(|i| thumb(&format!("w{i}.png"), false)).collect();
+        let width = page_width(3);
+        // Selected at 0: the window is 0..3, the first slot centered.
+        let page = wall_page(&entries, 0, width, "~/Pictures/Wallpapers");
+        let layout = layout_wallpaper(&page);
+        assert_eq!(layout.items.len(), 3);
+        assert_eq!(layout.items[0].row, 0);
+        assert_eq!(layout.items[0].rect.2, WALL_BOX_W);
+        // Selected at the last: the window is the tail 2..5.
+        let page = wall_page(&entries, 4, width, "~/Pictures/Wallpapers");
+        let layout = layout_wallpaper(&page);
+        assert_eq!(layout.items.len(), 3);
+        assert_eq!(layout.items[2].row, 4);
+        assert_eq!(layout.items[2].rect.2, WALL_BOX_W);
+    }
+
+    #[test]
+    fn paint_draws_thumbs_the_placeholder_and_the_labels() {
+        let cfg = config();
+        let entries =
+            vec![thumb("alpha.png", true), thumb("beta.jpg", false), thumb("gamma.png", false)];
+        let width = page_width(3);
+        let page = wall_page(&entries, 0, width, "~/Pictures/Wallpapers");
+        let mut pixmap =
+            tiny_skia::Pixmap::new(width as u32, measured_wallpaper_height() as u32).expect("page");
+        let mut engine = TextEngine::new();
+        let layout = paint_wallpaper(&mut pixmap, &mut engine, &page, &cfg, 1.0);
+        assert_eq!(layout, layout_wallpaper(&page));
+        // The current slot's image box carries the thumbnail's red.
+        let red = count_where(layout.items[0].rect, &pixmap, |p| {
+            let [r, g, b, a] = p;
+            a > 200 && r > 150 && g < 100 && b < 100
+        });
+        assert!(red > 5_000, "the decoded thumbnail paints, got {red}");
+        // The neighbor slot holds the placeholder: card fill under the
+        // glyph (never black, never empty).
+        let palette = LauncherPalette::of(&cfg);
+        let card = rgba(palette.card);
+        let placeholder = count_where(layout.items[1].rect, &pixmap, |p| p == card);
+        assert!(placeholder > 20_000, "the placeholder fills card, got {placeholder}");
+        // Labels: the current name paints ink inside its slot.
+        let ink = rgba(palette.ink);
+        let label = count_near(layout.items[0].rect, &pixmap, ink, 60);
+        assert!(label > 20, "the selected item's label paints ink, got {label}");
+    }
+
+    #[test]
+    fn the_empty_wallpaper_page_paints_the_no_wallpapers_state() {
+        let cfg = config();
+        let entries: Vec<WallpaperThumb> = Vec::new();
+        let width = page_width(1);
+        let page = wall_page(&entries, 0, width, "~/Pictures/Wallpapers");
+        let mut pixmap =
+            tiny_skia::Pixmap::new(width as u32, measured_wallpaper_height() as u32).expect("page");
+        let mut engine = TextEngine::new();
+        let layout = paint_wallpaper(&mut pixmap, &mut engine, &page, &cfg, 1.0);
+        let palette = LauncherPalette::of(&cfg);
+        // The reference's own two-line state, verbatim.
+        let texts = count_near(
+            (PAD, PAD, width - 2.0 * PAD, WALL_ITEM_H),
+            &pixmap,
+            rgba(palette.muted),
+            60,
+        );
+        assert!(texts > 60, "the empty texts paint, got {texts}");
+        assert!(layout.items.is_empty(), "nothing hits in the empty state");
+        assert!(layout.hole_contains(layout.field.0 + 10.0, layout.field.1 + 5.0));
+    }
+
+    #[test]
+    fn the_wallpaper_page_never_paints_outside_the_measured_box() {
+        let cfg = config();
+        let entries: Vec<WallpaperThumb> =
+            (0..6).map(|i| thumb(&format!("w{i}.png"), true)).collect();
+        let width = page_width(3);
+        let page = wall_page(&entries, 0, width, "~/Pictures/Wallpapers");
+        let mut pixmap =
+            tiny_skia::Pixmap::new(width as u32, measured_wallpaper_height() as u32).expect("page");
+        let mut engine = TextEngine::new();
+        paint_wallpaper(&mut pixmap, &mut engine, &page, &cfg, 1.0);
+        // The scratch holds the page exactly: neighbors beyond the window
+        // are clipped by the canvas, not spilling anywhere.
+        assert_eq!(pixmap.width(), width as u32);
+        assert_eq!(pixmap.height(), measured_wallpaper_height() as u32);
     }
 }

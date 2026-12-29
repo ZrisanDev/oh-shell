@@ -195,6 +195,35 @@ const NUMBER_CONTROLS: &[(&str, &str)] = &[
 /// else in `[tokens]` (font, geometry, custom tokens) stays.
 const THEME_COLORS: &[&str] = &["bg", "fg", "accent", "hover", "card", "muted", "on_accent"];
 
+/// The full color surface the WRITER accepts: the gallery's seven plus
+/// the declared desktop extras (T5) — the tokens the desktop renderers
+/// actually read (theme.rs, rail, popouts, dashboard, controls). A
+/// wallpaper-derived theme must be able to refresh every one of them,
+/// so no preset color is left stale. Still colors only: the narrow
+/// control surface stands (no geometry, no arbitrary keys).
+const THEME_COLORS_FULL: &[&str] = &[
+    "bg",
+    "fg",
+    "accent",
+    "hover",
+    "card",
+    "muted",
+    "on_accent",
+    "urgent",
+    "pill",
+    "selected",
+    "divider",
+    "faint",
+    "accent_deep",
+    "blush",
+    "track",
+    "umber",
+    "olive",
+];
+
+/// The gallery's seven: a wallpaper theme ALWAYS writes these.
+const CORE_THEME_COLORS: &[&str] = &["bg", "fg", "accent", "hover", "card", "muted", "on_accent"];
+
 /// Sets one v1 boolean control, preserving all comments and formatting.
 ///
 /// A missing table is created with the config model's default shape.
@@ -248,11 +277,40 @@ pub fn set_output_enabled(text: &str, name: &str, value: bool) -> Result<String>
 /// derived contrast trio). Every other token (`font`, `font_size`,
 /// geometry, custom tokens) and every comment is left exactly as it was.
 pub fn apply_theme<T: AsRef<str>>(text: &str, color_tokens: &[(&str, T)]) -> Result<String> {
+    apply_theme_over(text, color_tokens, THEME_COLORS)
+}
+
+/// T5 (S6): applies a wallpaper-derived palette through the SAME
+/// comment-preserving writer the theme gallery uses. The gallery's seven
+/// core colors always land; each extra desktop token lands ONLY when the
+/// document already declares it — a config that never named `pill`
+/// keeps falling back to the derived theme colors, so no keys are
+/// injected and no preset color is left stale.
+pub fn apply_wallpaper_theme(text: &str, palette: &[(String, String)]) -> Result<String> {
+    let document = parse_document(text)?;
+    let declared: Option<&Table> = document.get("tokens").and_then(|item| item.as_table());
+    let wanted = |name: &str| {
+        CORE_THEME_COLORS.contains(&name)
+            || declared.is_some_and(|tokens| tokens.contains_key(name))
+    };
+    let pairs: Vec<(&str, &String)> = palette
+        .iter()
+        .filter(|(name, _)| wanted(name))
+        .map(|(name, value)| (name.as_str(), value))
+        .collect();
+    apply_theme_over(text, &pairs, THEME_COLORS_FULL)
+}
+
+fn apply_theme_over<T: AsRef<str>>(
+    text: &str,
+    color_tokens: &[(&str, T)],
+    valid: &[&str],
+) -> Result<String> {
     for &(name, ref value) in color_tokens {
-        if !THEME_COLORS.contains(&name) {
+        if !valid.contains(&name) {
             return Err(SettingsError::UnknownColorToken {
                 name: name.to_string(),
-                valid: THEME_COLORS.join(", "),
+                valid: valid.join(", "),
             });
         }
         Color::parse_hex(value.as_ref()).map_err(|problem| SettingsError::InvalidColor {
@@ -832,6 +890,136 @@ pill_radius = 15
             set_bool(&once, "notifications", "enabled", true).expect("edit applies"),
             once
         );
+    }
+
+    #[test]
+    fn the_wallpaper_theme_writes_the_core_and_the_declared_extras() {
+        // An Ink-shaped document: the extras the preset declares must all
+        // refresh (no stale Ink color beside a new wallpaper theme), and
+        // one undeclared token must NOT get injected.
+        let inked = r##"# user config
+[tokens]
+bg = "#fcf5f3"          # SURFACE
+fg = "#251b1a"          # INK
+accent = "#8a4136"      # ACCENT
+hover = "#f1dcd8"       # HOVER
+card = "#f8e7e4"        # CARD
+muted = "#76625f"       # MUTED
+on_accent = "#fff8f6"   # ON_ACCENT
+urgent = "#5c3431"      # urgent dot
+pill = "#f6e1dc"        # PILL
+faint = "#b4a4a0"       # FAINT
+accent_deep = "#5c3431" # ACCENT_DEEP
+umber = "#6e5153"       # UMBER
+track = "#f7d9d3"       # TRACK
+olive = "#7d7341"       # OLIVE
+font = "Rubik"
+font_size = 12
+"##;
+        let palette: Vec<(String, String)> = [
+            ("bg", "#fff8f6"),
+            ("fg", "#231a16"),
+            ("accent", "#8e4d31"),
+            ("hover", "#f6e4de"),
+            ("card", "#fceae4"),
+            ("muted", "#53433e"),
+            ("on_accent", "#ffffff"),
+            ("urgent", "#93000a"),
+            ("pill", "#fef0eb"),
+            ("selected", "#ffdbce"), // undeclared: must NOT appear
+            ("divider", "#d8c2ba"),
+            ("faint", "#d8c2ba"),
+            ("accent_deep", "#33120a"),
+            ("blush", "#ffdbce"),
+            ("track", "#ffdbce"),
+            ("umber", "#85736d"),
+            ("olive", "#685f30"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let out = apply_wallpaper_theme(inked, &palette).expect("the wallpaper theme applies");
+        // Only palette lines changed: comments, font, font_size survive.
+        assert_only_lines_changed(
+            inked,
+            &out,
+            &[
+                "bg", "fg", "accent", "hover", "card", "muted", "on_accent",
+                "urgent", "pill", "faint", "accent_deep", "umber", "track", "olive",
+            ],
+        );
+        let document = parse(&out);
+        let color = |key: &str| match &document.tokens[key] {
+            Expr::Lit(Lit::Str(text)) => text.clone(),
+            // Hex colors parse into the color literal.
+            Expr::Lit(Lit::Color(color)) => color.to_hex(),
+            other => panic!("{key} not a color: {other:?}"),
+        };
+        for (key, hex) in [
+            ("bg", "#fff8f6"),
+            ("fg", "#231a16"),
+            ("accent", "#8e4d31"),
+            ("hover", "#f6e4de"),
+            ("card", "#fceae4"),
+            ("muted", "#53433e"),
+            ("on_accent", "#ffffff"),
+            ("urgent", "#93000a"),
+            ("pill", "#fef0eb"),
+            ("faint", "#d8c2ba"),
+            ("accent_deep", "#33120a"),
+            ("umber", "#85736d"),
+            ("track", "#ffdbce"),
+            ("olive", "#685f30"),
+        ] {
+            assert_eq!(color(key), hex, "[{key}] refreshed");
+        }
+        assert!(!document.tokens.contains_key("selected"), "no keys injected");
+        assert_eq!(color("font") == "Rubik", true);
+    }
+
+    #[test]
+    fn a_minimal_config_gets_only_the_seven_core_colors() {
+        let bare = "[tokens]\nbg = \"#1a1b26\"\nfont_size = 12\n";
+        let palette: Vec<(String, String)> = [
+            ("bg", "#fff8f6"),
+            ("fg", "#231a16"),
+            ("accent", "#8e4d31"),
+            ("hover", "#f6e4de"),
+            ("card", "#fceae4"),
+            ("muted", "#53433e"),
+            ("on_accent", "#ffffff"),
+            ("pill", "#fef0eb"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let out = apply_wallpaper_theme(bare, &palette).expect("applies");
+        let document = parse(&out);
+        assert_eq!(
+            document.tokens.len(),
+            8,
+            "the seven core colors + the pre-existing font_size, nothing else"
+        );
+        assert!(document.tokens.contains_key("font_size"));
+        assert!(document.tokens.contains_key("accent"), "the core seven always land");
+        assert!(!document.tokens.contains_key("pill"), "an undeclared extra is never injected");
+    }
+
+    #[test]
+    fn the_wallpaper_theme_is_idempotent_and_rejects_bad_colors() {
+        let inked = "[tokens]\nbg = \"#fcf5f3\"\npill = \"#f6e1dc\"\n";
+        let palette: Vec<(String, String)> = vec![
+            ("bg".to_string(), "#fff8f6".to_string()),
+            ("pill".to_string(), "#fef0eb".to_string()),
+        ];
+        let once = apply_wallpaper_theme(inked, &palette).expect("applies");
+        assert_eq!(apply_wallpaper_theme(&once, &palette).expect("applies"), once);
+        let bad: Vec<(String, String)> =
+            vec![("bg".to_string(), "nope".to_string())];
+        assert!(matches!(
+            apply_wallpaper_theme(inked, &bad),
+            Err(SettingsError::InvalidColor { .. })
+        ));
     }
 
     #[test]

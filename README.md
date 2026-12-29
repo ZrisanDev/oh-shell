@@ -335,6 +335,9 @@ leave_ms = 220              # hover-off grace before a peek closes, 0–2000 ms
 sans = "Rubik"              # UI faces (max 64 chars each)
 mono = "Cascadia Code"      # monospaced faces, e.g. the rail clock
 fallback = "Noto Sans"      # used when a configured family is missing
+
+[desktop.launcher]
+wallpapers_dir = "~/Pictures/Wallpapers"  # the >wallpaper carousel's folder
 ```
 
 Every knob is validated on parse and on live reload: out-of-range values,
@@ -552,10 +555,35 @@ seam and dismisses the drawer. The drawer's depth follows its content
 (the reference's own depth-at-rows rule), presses fail closed (a row the
 catalog no longer lists stays inert), and unresolved icons stay blank
 instead of inventing a glyph. The launcher opens from the bottom hot
-edge or the rail logo. The reference's `>` commands, calculator and
-clipboard rows stay overlay-only for now — the shell has no clipboard
-history or math evaluator to back them, and the `>wallpaper` picker is
-the next unit; today a `>` query simply ranks apps.
+edge or the rail logo. Typing `>` opens the reference's action list with
+only the actions that really work here: **Wallpaper**, which
+autocompletes to `>wallpaper `. That carousel shows the images in the
+wallpapers folder (`[desktop.launcher] wallpapers_dir`, default
+`~/Pictures/Wallpapers`) filtered by file name, the current item centred
+and larger with its file name, thumbnails decoded off the event loop and
+bounded in size and count; `←`/`→`/`↑`/`↓`, `Tab`, the wheel and hover
+move, Enter or a click picks, Escape closes, and an empty folder paints
+the reference's own "No wallpapers found" state. Undecodable files show a
+placeholder, and closing the drawer releases the thumbnails. The
+reference's calculator and clipboard rows stay overlay-only: the shell
+has no clipboard history or math evaluator to back them.
+
+Picking a wallpaper pins it (the chosen "Fijar el elegido" behaviour):
+oh-shell stops your `wallpapers-rotate.service` only if it is active
+(never disabled, never edited), draws the image on every output with
+`swaybg -m fill` (replacing only the swaybg processes it started),
+remembers the pick under `$XDG_STATE_HOME/oh-shell/wallpaper`,
+re-applies it at startup, and derives a light theme from the image with
+`matugen`, written through the same comment-preserving `[tokens]` writer
+the settings theme gallery uses. Missing `swaybg`, `systemctl` or
+`matugen` degrades with a log line: the wallpaper applies without the
+theme, and the rotation service is never stopped when the image cannot
+be drawn. To unpin and let the rotation own the wallpaper again:
+
+```sh
+rm "${XDG_STATE_HOME:-$HOME/.local/state}/oh-shell/wallpaper"
+systemctl --user start wallpapers-rotate.service
+```
 
 ### What the chips show
 

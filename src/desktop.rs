@@ -44,6 +44,11 @@ pub mod drawer;
 /// search).
 pub mod launcher;
 
+/// F16 T5 (S6): the wallpaper pin — the `>wallpaper` picker's scan and
+/// thumbnail worker, the pick flow (stop the rotation service, draw with
+/// swaybg, persist) and the matugen theme derivation.
+pub mod wallpaper;
+
 // ---------------------------------------------------------------------------
 // Bounded knobs
 // ---------------------------------------------------------------------------
@@ -71,6 +76,8 @@ pub const MAX_MODULES_PER_GROUP: usize = 12;
 pub const WORKSPACE_SLOTS_RANGE: (u32, u32) = (0, 10);
 /// Longest accepted rail icon name / layout label.
 pub const RAIL_TEXT_MAX_CHARS: usize = 64;
+/// Longest accepted wallpapers folder path (`[desktop.launcher]`).
+pub const WALLPAPERS_DIR_MAX_CHARS: usize = 512;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -95,6 +102,9 @@ pub struct DesktopConfig {
     pub motion: MotionConfig,
     /// Font families for the desktop surfaces, with a fallback.
     pub fonts: FontConfig,
+    /// The bottom launcher's own knobs (T5): the wallpapers folder the
+    /// `>wallpaper` carousel scans.
+    pub launcher: LauncherConfig,
 }
 
 impl Default for DesktopConfig {
@@ -106,6 +116,7 @@ impl Default for DesktopConfig {
             hot_edges: true,
             motion: MotionConfig::default(),
             fonts: FontConfig::default(),
+            launcher: LauncherConfig::default(),
         }
     }
 }
@@ -223,6 +234,14 @@ impl Default for FontConfig {
     }
 }
 
+/// `[desktop.launcher]`: the bottom launcher's knobs (F16 T5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LauncherConfig {
+    /// The folder the `>wallpaper` carousel scans; `None` (or empty) keeps
+    /// the reference default `~/Pictures/Wallpapers`. `~/` expands.
+    pub wallpapers_dir: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // TOML -> typed table (dispatched from `config::Document::parse`)
 // ---------------------------------------------------------------------------
@@ -240,10 +259,11 @@ pub(crate) fn parse_desktop_table(value: &toml::Value) -> Result<DesktopConfig, 
             "frame" => config.frame = parse_frame(value)?,
             "motion" => config.motion = parse_motion(value)?,
             "fonts" => config.fonts = parse_fonts(value)?,
+            "launcher" => config.launcher = parse_launcher(value)?,
             other => {
                 return Err(ConfigError::new(format!(
                     "unknown desktop key `{other}` \
-                     (valid: enabled, hot_edges, rail, frame, motion, fonts)"
+                     (valid: enabled, hot_edges, rail, frame, motion, fonts, launcher)"
                 ))
                 .at_path(path));
             }
@@ -422,6 +442,39 @@ fn parse_fonts(value: &toml::Value) -> Result<FontConfig, ConfigError> {
         }
     }
     Ok(fonts)
+}
+
+fn parse_launcher(value: &toml::Value) -> Result<LauncherConfig, ConfigError> {
+    let table = as_table(value, "desktop.launcher")?;
+    let mut launcher = LauncherConfig::default();
+    for (key, value) in table {
+        let path = format!("desktop.launcher.{key}");
+        match key.as_str() {
+            "wallpapers_dir" => {
+                let text = value.as_str().ok_or_else(|| {
+                    ConfigError::new(format!(
+                        "`wallpapers_dir` must be a string, found {}",
+                        value.type_str()
+                    ))
+                    .at_path(&path)
+                })?;
+                if text.chars().count() > WALLPAPERS_DIR_MAX_CHARS {
+                    return Err(ConfigError::new(format!(
+                        "`wallpapers_dir` accepts at most {WALLPAPERS_DIR_MAX_CHARS} characters"
+                    ))
+                    .at_path(&path));
+                }
+                launcher.wallpapers_dir = Some(text.to_string());
+            }
+            other => {
+                return Err(ConfigError::new(format!(
+                    "unknown desktop.launcher key `{other}` (valid: wallpapers_dir)"
+                ))
+                .at_path(path));
+            }
+        }
+    }
+    Ok(launcher)
 }
 
 /// Rail groups may only compose declared modules: the same contract as bar
@@ -627,6 +680,8 @@ leave_ms = 150
 sans = \"Inter\"
 mono = \"JetBrains Mono\"
 fallback = \"DejaVu Sans\"
+[desktop.launcher]
+wallpapers_dir = \"~/walls\"
 ";
         let config = parse(src);
         assert!(config.enabled);
@@ -653,6 +708,10 @@ fallback = \"DejaVu Sans\"
         assert_eq!(config.fonts.sans, "Inter");
         assert_eq!(config.fonts.mono, "JetBrains Mono");
         assert_eq!(config.fonts.fallback, "DejaVu Sans");
+        assert_eq!(
+            config.launcher,
+            LauncherConfig { wallpapers_dir: Some("~/walls".to_string()) }
+        );
     }
 
     #[test]
@@ -663,6 +722,7 @@ fallback = \"DejaVu Sans\"
             "[desktop.frame]\nnope = true\n",
             "[desktop.motion]\nnope = true\n",
             "[desktop.fonts]\nnope = true\n",
+            "[desktop.launcher]\nnope = true\n",
             "[desktop]\n[[desktop.rail.group]]\nname = \"a\"\nmodules = [\"b\"]\nnope = 1\n",
         ] {
             let err = parse_desktop_table_of(src).expect_err(src);

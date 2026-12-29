@@ -323,6 +323,16 @@ fn main() -> Result<()> {
     // for the same reason; requests and cancels never need the loop.
     let (artwork_tx, artwork_rx) = channel::<(u64, artwork::ArtworkEvent)>();
 
+    // F16 T5: the wallpaper worker — the `>wallpaper` picker's scan,
+    // thumbnail and pick thread. Production binaries resolve off the
+    // ambient PATH once; the worker never blocks the event loop.
+    let (wallpaper_tx, wallpaper_rx) = channel::<desktop::wallpaper::WallpaperEvent>();
+    let wallpaper_env = desktop::wallpaper::PickEnv::production();
+    let wallpaper_worker = desktop::wallpaper::WallpaperWorker::new(
+        move |event| wallpaper_tx.send(event).is_ok(),
+        wallpaper_env.clone(),
+    );
+
     let mut state = Shell {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -401,6 +411,8 @@ fn main() -> Result<()> {
         media: MediaLifecycle::new(),
         artwork_events: artwork_tx,
         artwork: ArtworkPanel::new(),
+        // F16 T5: the wallpaper worker behind the `>wallpaper` picker.
+        wallpaper_worker,
         audio_panel_card: None,
         media_status: None,
         notif_history: std::collections::VecDeque::new(),
@@ -651,6 +663,31 @@ fn main() -> Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("failed to register artwork feed: {e}"))?;
+    // F16 T5: the wallpaper worker's events, mirrored the same way.
+    let wallpaper_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(wallpaper_rx, move |event, (), _state| {
+            if let Event::Msg(wallpaper_event) = event {
+                let _ = wallpaper_feed.send(FeedMsg::WallpaperEvent(wallpaper_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register wallpaper feed: {e}"))?;
+
+    // F16 T5: the startup pin — a persisted pick re-applies the same way
+    // (stop the active rotation service, draw with swaybg) so it survives
+    // a reboot. Off the loop, on the worker's own tracker, so a later
+    // pick replaces exactly the swaybg this shell drew. No state file,
+    // gone image, missing swaybg: nothing happens (the rotation keeps
+    // going), and the theme needs no re-derivation — the pick already
+    // wrote it into the config it lives with.
+    {
+        let own = state.wallpaper_worker.own_swaybg_handle();
+        let env = wallpaper_env;
+        std::thread::spawn(move || {
+            let _ = desktop::wallpaper::startup_pin(&env, &own);
+        });
+    }
     // One audio backend, spawned only while a slot actually composes the
     // audio module (F10 S5); live reloads re-run this gate.
     state.sync_audio_backend();
@@ -666,6 +703,9 @@ fn main() -> Result<()> {
             Event::Msg(FeedMsg::MediaEvent(media_event)) => state.handle_media_event(media_event),
             Event::Msg(FeedMsg::ArtworkEvent(artwork_event)) => {
                 state.handle_artwork_event(artwork_event)
+            }
+            Event::Msg(FeedMsg::WallpaperEvent(wallpaper_event)) => {
+                state.handle_wallpaper_event(wallpaper_event)
             }
             Event::Msg(FeedMsg::EventStreamEnded) => { /* compositor gone; keep last frame */ }
             Event::Closed => {}
@@ -914,6 +954,10 @@ enum FeedMsg {
     /// the same way; the loader exists only while the panel is open, so
     /// anything arriving after a close is dropped at the gate.
     ArtworkEvent((u64, artwork::ArtworkEvent)),
+    /// F16 T5: the wallpaper worker's events — folder scans, decoded
+    /// thumbnails, pick reports. One worker thread, one channel; the
+    /// event loop only consumes.
+    WallpaperEvent(desktop::wallpaper::WallpaperEvent),
 }
 
 /// F10: whether an audio event may apply. A snapshot carries the
@@ -2346,6 +2390,11 @@ fn launcher_catalog() -> &'static launcher_catalog::Catalog {
 #[derive(Clone, Debug, PartialEq)]
 enum LauncherPress {
     Launch { key: String, desktop_path: PathBuf },
+    /// F16 T5: an action row click, by the action's stable id.
+    Action(String),
+    /// F16 T5: a wallpaper pick — the carousel's click, resolved to the
+    /// image path at draw time.
+    PickWallpaper { path: PathBuf },
     Inert,
 }
 
@@ -2361,6 +2410,12 @@ fn launcher_press_decision(
                 key: app.id.clone(),
                 desktop_path: app.desktop_path.clone(),
             }),
+        // F16 T5: a thumbnail press picks that image (the pin flow),
+        // exactly like Enter on the carousel's selection.
+        Some(desktop::window::LauncherSlot::Action(id)) => LauncherPress::Action(id),
+        Some(desktop::window::LauncherSlot::Wallpaper(path)) => {
+            LauncherPress::PickWallpaper { path }
+        }
         None => LauncherPress::Inert,
     }
 }
@@ -3578,6 +3633,10 @@ struct Shell {
     /// for real presses; compositor-synthesized repeats arrive without
     /// it — the oh-launcher window's own convention).
     launcher_held_key: Option<KeyEvent>,
+    /// F16 T5 (S6): the wallpaper worker behind the `>wallpaper` picker
+    /// — scans, bounded thumbnail decodes and the pick flow, all off the
+    /// event loop on its one thread.
+    wallpaper_worker: desktop::wallpaper::WallpaperWorker,
 }
 
 /// The notification currently displayed by the banner surface.
@@ -5316,6 +5375,13 @@ impl Shell {
                     Err(err) => eprintln!("oh-shell launcher: gio launch failed: {err}"),
                 }
             }
+            LauncherPress::Action(id) => {
+                if self.desktop_frames[index].launcher_activate_action(&id) {
+                    self.sync_wallpaper_needs();
+                    self.apply_desktop_drawers();
+                }
+            }
+            LauncherPress::PickWallpaper { path } => self.desktop_wallpaper_picked(path, index),
             LauncherPress::Inert => {}
         }
     }
@@ -5367,6 +5433,33 @@ impl Shell {
             border,
         );
         if changed {
+            self.sync_wallpaper_needs();
+            self.desktop_frames[index].mark_edge_dirty(desktop::frame::Edge::Bottom);
+            self.draw_desktop();
+        }
+    }
+
+    /// F16 T5: the wheel over the open launcher walks the list (in the
+    /// carousel, the path) through the same selection state the keys
+    /// move; the decode window follows the new selection.
+    fn desktop_launcher_axis(
+        &mut self,
+        surface: &wl_surface::WlSurface,
+        vertical: AxisScroll,
+    ) {
+        let Some(up) = wheel_direction(vertical) else {
+            return;
+        };
+        let Some(index) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(surface))
+        else {
+            return;
+        };
+        let border = self.bar_config.document.desktop.frame.border;
+        if self.desktop_frames[index].launcher_wheel(up, border) {
+            self.sync_wallpaper_needs();
             self.desktop_frames[index].mark_edge_dirty(desktop::frame::Edge::Bottom);
             self.draw_desktop();
         }
@@ -5403,6 +5496,7 @@ impl Shell {
         match outcome {
             desktop::launcher::LauncherKeyOutcome::Ignored => {}
             desktop::launcher::LauncherKeyOutcome::Changed => {
+                self.sync_wallpaper_needs();
                 self.apply_desktop_drawers();
             }
             desktop::launcher::LauncherKeyOutcome::Dismiss => {
@@ -5423,6 +5517,92 @@ impl Shell {
                     }
                     Err(err) => eprintln!("oh-shell launcher: gio launch failed: {err}"),
                 }
+            }
+            desktop::launcher::LauncherKeyOutcome::PickWallpaper { path } => {
+                self.desktop_wallpaper_picked(path, index);
+            }
+        }
+    }
+
+    /// F16 T5 (S6): the user picked a wallpaper (Enter in the carousel,
+    /// or a thumbnail press). The drawer closes like a launch — the
+    /// reference's own rule — and the pin flow runs OFF the event loop;
+    /// the derived theme lands with the Picked event through the SAME
+    /// config-token writer the settings theme gallery uses.
+    fn desktop_wallpaper_picked(&mut self, path: PathBuf, index: usize) {
+        let now = self.desktop_now();
+        self.desktop_frames[index]
+            .drawers_mut()
+            .close_direct(desktop::drawer::Drawer::Launcher, now);
+        self.apply_desktop_drawers();
+        self.wallpaper_worker
+            .request(desktop::wallpaper::WallpaperTask::Pick { path, derive_theme: true });
+    }
+
+    /// F16 T5: one wallpaper worker event, on the loop thread. Scans and
+    /// thumbnails feed the frames whose carousel is open (idle frames
+    /// ignore — a closed drawer's cache is empty by contract); a pick
+    /// report applies its derived theme when matugen delivered one.
+    fn handle_wallpaper_event(&mut self, event: desktop::wallpaper::WallpaperEvent) {
+        if !self.desktop_enabled() {
+            return;
+        }
+        match event {
+            desktop::wallpaper::WallpaperEvent::Scanned { dir, paths } => {
+                let mut changed = false;
+                for index in 0..self.desktop_frames.len() {
+                    if self.desktop_frames[index].launcher_take_scan(&dir, &paths) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.sync_wallpaper_needs();
+                    self.draw_desktop();
+                }
+            }
+            desktop::wallpaper::WallpaperEvent::Thumb { path, thumb } => {
+                let mut changed = false;
+                for index in 0..self.desktop_frames.len() {
+                    // Arc clones per frame: cheap, and every open carousel
+                    // keeps its own cache entry.
+                    if self.desktop_frames[index]
+                        .launcher_accept_thumb(path.clone(), thumb.clone())
+                    {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.sync_wallpaper_needs();
+                    self.draw_desktop();
+                }
+            }
+            desktop::wallpaper::WallpaperEvent::Picked(report) => {
+                if let Some(theme) = report.theme {
+                    // The SAME comment-preserving writer the theme gallery
+                    // uses; a failed edit degrades to a logged no-op there.
+                    self.write_settings(|text| settings::apply_wallpaper_theme(text, &theme));
+                }
+            }
+        }
+    }
+
+    /// F16 T5: keeps every open carousel fed — the one scan request per
+    /// drawer session (the configured dir) and the bounded decode window
+    /// around the selection.
+    fn sync_wallpaper_needs(&mut self) {
+        let configured = self.bar_config.document.desktop.launcher.wallpapers_dir.clone();
+        let dir = desktop::wallpaper::wallpapers_dir(configured.as_deref());
+        for index in 0..self.desktop_frames.len() {
+            if let Some(scan_dir) = dir.as_ref() {
+                if self.desktop_frames[index].launcher_wants_scan(scan_dir) {
+                    self.wallpaper_worker
+                        .request(desktop::wallpaper::WallpaperTask::Scan { dir: scan_dir.clone() });
+                    self.desktop_frames[index].launcher_scan_requested(scan_dir);
+                }
+            }
+            for path in self.desktop_frames[index].launcher_missing_thumbs() {
+                self.wallpaper_worker
+                    .request(desktop::wallpaper::WallpaperTask::Thumb { path });
             }
         }
     }
@@ -6118,6 +6298,7 @@ impl Shell {
         // cleared tree marks its frame dirty for the draw below.
         self.sync_popout_menu_state();
         let layer_shell = self.layer_shell.as_ref();
+        let mut launcher_closed = false;
         for index in 0..self.desktop_frames.len() {
             self.desktop_frames[index]
                 .apply_drawers(&self.bar_config, layer_shell, &self.shm, &self.qh);
@@ -6129,8 +6310,14 @@ impl Shell {
             // launcher's target is open, None the moment it closes).
             if self.desktop_frames[index].sync_launcher_closed() {
                 self.desktop_frames[index].mark_dirty();
+                launcher_closed = true;
             }
             self.desktop_frames[index].apply_keyboard_grab();
+        }
+        if launcher_closed {
+            // F16 T5: the closed carousel's queued previews return (the
+            // idle-memory rule); a queued pick still lands.
+            self.wallpaper_worker.cancel();
         }
         self.draw_desktop();
         self.arm_drawer_pace();
@@ -7888,9 +8075,11 @@ impl PointerHandler for Shell {
                     PointerEventKind::Axis { vertical, .. } => {
                         // F16 S7/T3: wheel over a panel column or the
                         // popout's slider steps it through the existing
-                        // write paths.
+                        // write paths; F16 T5: the launcher's wheel walks
+                        // its list.
                         self.desktop_osd_axis(&event.surface, vertical);
                         self.desktop_popout_axis(&event.surface, vertical);
+                        self.desktop_launcher_axis(&event.surface, vertical);
                     }
                     _ => {}
                 }
@@ -8994,6 +9183,14 @@ mod tests {
                 &launcher_test_apps()
             ),
             LauncherPress::Inert
+        );
+        // F16 T5: an action row carries its id (the wiring runs it).
+        assert_eq!(
+            launcher_press_decision(
+                Some(desktop::window::LauncherSlot::Action("wallpaper".into())),
+                &launcher_test_apps()
+            ),
+            LauncherPress::Action("wallpaper".into())
         );
         // F16 T4: the field routes NOTHING (the keyboard already sits on
         // the strip while the drawer is open — the overlay spawn is

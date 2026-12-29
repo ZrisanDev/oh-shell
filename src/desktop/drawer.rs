@@ -599,6 +599,7 @@ impl DrawerSizes {
     pub fn reference() -> Self {
         Self {
             dashboard: DASHBOARD_SIZE,
+            launcher_width: LAUNCHER_WIDTH,
             launcher_height: 325.0,
             notes_height: 200.0,
             controls_height: 160.0,
@@ -654,6 +655,10 @@ fn bezier_at(x: f32, (x1, y1, x2, y2): (f32, f32, f32, f32)) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawerSizes {
     pub dashboard: (f32, f32),
+    /// The launcher's measured width: the pinned [`LAUNCHER_WIDTH`] for
+    /// the app page, the carousel's own width when the `>wallpaper`
+    /// picker shows (the reference widens the launcher there).
+    pub launcher_width: f32,
     pub launcher_height: f32,
     pub notes_height: f32,
     pub controls_height: f32,
@@ -844,7 +849,7 @@ pub fn frame_spans(
     let mut bottom = centered_span(
         top_run,
         mid,
-        LAUNCHER_WIDTH,
+        sizes.launcher_width,
         depth(Drawer::Launcher) * sizes.launcher_height,
         LAUNCHER_RADIUS,
         h - border,
@@ -963,8 +968,8 @@ pub fn hot_edge_triggers(
         EdgeTrigger {
             edge: frame::Edge::Bottom,
             drawer: Drawer::Launcher,
-            offset: mid(LAUNCHER_WIDTH),
-            extent: LAUNCHER_WIDTH as u32,
+            offset: mid(sizes.launcher_width),
+            extent: sizes.launcher_width as u32,
         },
         EdgeTrigger {
             edge: frame::Edge::Right,
@@ -1500,6 +1505,7 @@ mod tests {
     fn sizes() -> DrawerSizes {
         DrawerSizes {
             dashboard: DASHBOARD_SIZE,
+            launcher_width: LAUNCHER_WIDTH,
             launcher_height: 325.0,
             notes_height: 200.0,
             controls_height: 160.0,
