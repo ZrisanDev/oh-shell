@@ -213,6 +213,9 @@ pub enum RailTarget {
     ActiveWindow,
     /// The dashboard button (reserved; T6 opens the dashboard).
     Dashboard,
+    /// The logo slot (F16 T3): toggles the bottom launcher drawer on
+    /// click; hover opens nothing (the reference's taskbarLogo click).
+    Launcher,
     /// The layout chip (reserved; switches the keyboard layout once the
     /// shell tracks real layout state).
     Layout,
@@ -416,8 +419,9 @@ impl GroupPlan {
 
     /// Tops the group with the configured logo: a 22px icon block plus the
     /// reference's 14px gap ahead of whatever rendered first. The logo is
-    /// not a button, so no hit item moves with it.
-    fn prepend_logo(&mut self, rail_w: f32) {
+    /// a button (the reference taskbarLogo toggles the launcher), so its
+    /// hit moves with the block.
+    fn prepend_logo(&mut self, rail_w: f32, group: usize) {
         let dy = LOGO + LOGO_GAP;
         let mut blocks = Vec::with_capacity(self.blocks.len() + 1);
         blocks.push(Block::Logo((0.0, 0.0, LOGO, LOGO)).centered(rail_w));
@@ -426,6 +430,12 @@ impl GroupPlan {
         for item in &mut self.items {
             item.rect = move_y(item.rect, dy);
         }
+        self.items.push(RailItem {
+            rect: (cx_in(rail_w, LOGO), 0.0, LOGO, LOGO),
+            group,
+            module: "logo".to_string(),
+            target: RailTarget::Launcher,
+        });
         self.height += dy;
     }
 }
@@ -532,8 +542,12 @@ fn build(
     }
 
     if state.logo_on {
-        if let Some(first) = groups.iter_mut().find(|group| group.height > 0.0) {
-            first.prepend_logo(rail_w);
+        if let Some((index, first)) = groups
+            .iter_mut()
+            .enumerate()
+            .find(|(_, group)| group.height > 0.0)
+        {
+            first.prepend_logo(rail_w, index);
         }
     }
     if let Some(last) = groups.iter().rposition(|group| group.height > 0.0) {
@@ -1249,15 +1263,22 @@ fn draw_block(
             );
         }
         Block::Logo(rect) => {
-            // The reference logo: a theme icon at 22px. An unresolved name
-            // stays blank instead of inventing a glyph.
-            let name = config.document.desktop.rail.logo.as_str();
-            if name.is_empty() {
-                return;
-            }
+            // F16 T3 (S1): the reference OsIcon — the configured logo, the
+            // distro logo from os-release `LOGO`, and when no themed icon
+            // resolves a built-in glyph: never a blank slot (the pinned
+            // preset's `distributor-logo-symbolic` is missing from the
+            // user's icon theme and used to draw nothing).
             let size = (LOGO * s).round().max(1.0) as u32;
-            if let Some(icon) = icons::resolve(&[], name, size) {
-                draw_icon(pixmap, &icon, LayoutRect::new(rect.0, rect.1, LOGO, LOGO), s);
+            let drawn = logo_candidates(&config.document.desktop.rail.logo, os_release_logo().as_deref())
+                .iter()
+                .find_map(|name| icons::resolve(&[], name, size));
+            match drawn {
+                Some(icon) => draw_icon(pixmap, &icon, LayoutRect::new(rect.0, rect.1, LOGO, LOGO), s),
+                None => {
+                    let color = rgba(theme.accent);
+                    let (cx, cy) = chip_center(*rect, s);
+                    draw_logo_glyph(pixmap, cx, cy, s, color);
+                }
             }
         }
         Block::LayoutChip(rect, code) => {
@@ -1403,6 +1424,84 @@ fn draw_desktop_glyph(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, s: f32, 
     );
 }
 
+/// The built-in logo glyph (F16 T3): a terminal prompt — a rounded
+/// frame, a `>` chevron and its cursor line — drawn with the shell's
+/// other hand-drawn weights, in accent ink. The slot that shows when
+/// neither the configured logo nor the distro logo resolves.
+fn draw_logo_glyph(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    stroke_polyline(
+        pixmap,
+        &[
+            (cx - 8.0 * s, cy + 2.0 * s),
+            (cx - 8.0 * s, cy - 7.0 * s),
+            (cx + 8.0 * s, cy - 7.0 * s),
+            (cx + 8.0 * s, cy + 7.0 * s),
+            (cx - 4.0 * s, cy + 7.0 * s),
+            (cx - 8.0 * s, cy + 3.0 * s),
+        ],
+        1.6 * s,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[
+            (cx - 4.5 * s, cy - 2.5 * s),
+            (cx - 1.0 * s, cy + 0.5 * s),
+            (cx - 4.5 * s, cy + 3.5 * s),
+        ],
+        1.6 * s,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[(cx + 1.5 * s, cy + 3.5 * s), (cx + 5.5 * s, cy + 3.5 * s)],
+        1.6 * s,
+        color,
+    );
+}
+
+/// The logo's icon-name candidates, in the reference OsIcon order: the
+/// configured `[desktop.rail] logo` first, then the distro logo from
+/// os-release `LOGO` — empties and duplicates dropped (a name that fails
+/// to resolve simply falls through to the next; paint draws the glyph
+/// when every candidate misses).
+fn logo_candidates(configured: &str, os_logo: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if !configured.is_empty() {
+        candidates.push(configured.to_string());
+    }
+    if let Some(logo) = os_logo {
+        if !candidates.iter().any(|candidate| candidate == logo) {
+            candidates.push(logo.to_string());
+        }
+    }
+    candidates
+}
+
+/// The `LOGO=` value of `/etc/os-release`, read once per process (the
+/// reference SysInfo's FileView rule). A missing file or key answers
+/// `None` — the candidate list just gets shorter.
+fn os_release_logo() -> Option<String> {
+    static LOGO: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LOGO
+        .get_or_init(|| {
+            let text = std::fs::read_to_string("/etc/os-release")
+                .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+                .ok()?;
+            parse_os_release_logo(&text)
+        })
+        .clone()
+}
+
+/// Parses `LOGO=` out of os-release text: `KEY=value` lines, double
+/// quotes stripped, first match wins. Pure so tests pin it.
+fn parse_os_release_logo(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("LOGO="))
+        .map(|value| value.trim().trim_matches(['\'', '"']).to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// Draws `text` centered in a box of `box_w` logical px with its line box
 /// at `y` (all logical; the text engine works in buffer pixels).
 fn draw_centered(
@@ -1514,7 +1613,7 @@ fn blit_rotated_cw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_title, layout_rail, paint_rail, plan, rgba, sans_spec, Block, RailItem, RailLayout, RailTarget, TITLE_SIZE};
+    use super::{fit_title, layout_rail, logo_candidates, paint_rail, parse_os_release_logo, plan, rgba, sans_spec, Block, RailItem, RailLayout, RailTarget, TITLE_SIZE};
     use crate::audio::{AudioState, Device, DeviceState};
     use crate::desktop::profile;
     use crate::icons::IconPixmap;
@@ -1580,7 +1679,7 @@ mod tests {
                 .expect("9x9 pixmap")],
                 icon_name: "network-wireless-symbolic".into(),
             }],
-            audio: AudioState { output: device(0.75, false), mic: device(0.5, true) },
+            audio: AudioState { output: device(0.75, false), mic: device(0.5, true), ..Default::default() },
             media: vec![PlayerState {
                 identity: "mpd".into(),
                 bus_name: "org.mpris.MediaPlayer2.mpd".into(),
@@ -1732,7 +1831,15 @@ mod tests {
             })
             .expect("the logo block renders");
         assert_eq!(logo, (19.0, 14.0, 22.0, 22.0));
-        assert!(!layout.items.iter().any(|item| item.module == "logo"));
+        // F16 T3: the logo is a button now — its hit carries the
+        // launcher toggle and rides the drawn block exactly.
+        let logo_hit = layout
+            .items
+            .iter()
+            .find(|item| item.module == "logo")
+            .expect("the logo carries its launcher hit");
+        assert_eq!(logo_hit.target, RailTarget::Launcher);
+        assert_eq!(logo_hit.rect, logo);
 
         // Workspaces pill: five 28px slots at a 31 pitch inside a pill
         // that is pill-x + 6 at the left, below the logo block. Item 0 is
@@ -2228,14 +2335,56 @@ mod tests {
         let label = count_where(&pixmap, chip, is_dark);
         assert!(label > 8, "layout code drawn, got {label}");
 
-        // The unresolved logo paints nothing (and does not panic).
+        // F16 T3: the unresolved logo draws the built-in glyph — never a
+        // blank slot (the preset's distributor-logo-symbolic is missing
+        // from the user's icon theme; it used to draw nothing).
         let blocks = blocks_of(&config, &model, 1080.0);
         let logo = blocks.iter().find_map(|block| match block {
             Block::Logo(rect) => Some(*rect),
             _ => None,
         });
         let logo = logo.expect("the logo block exists even when unresolved");
-        assert_eq!(count_where(&pixmap, logo, |p| p[3] > 0), 0, "unresolved logo stays blank");
+        let glyph = count_where(&pixmap, logo, |p| p[3] > 0);
+        assert!(glyph > 15, "the built-in glyph fills the slot, got {glyph}");
+
+        // The logo is a button: its hit toggles the launcher (F16 T3).
+        let hit = layout
+            .hit_at(logo.0 + logo.2 / 2.0, logo.1 + logo.3 / 2.0)
+            .expect("the logo answers hits");
+        assert_eq!(hit.target, RailTarget::Launcher);
+    }
+
+    #[test]
+    fn the_logo_falls_back_from_the_configured_name_to_os_release_to_the_glyph() {
+        // The candidate chain, pinned pure: the configured name first,
+        // then os-release LOGO, duplicates and empties dropped.
+        assert_eq!(logo_candidates("distributor-logo", Some("cachyos")), vec![
+            "distributor-logo".to_string(),
+            "cachyos".to_string()
+        ]);
+        assert_eq!(
+            logo_candidates("", Some("cachyos")),
+            vec!["cachyos".to_string()],
+            "an empty configured logo skips"
+        );
+        assert_eq!(
+            logo_candidates("cachyos", Some("cachyos")),
+            vec!["cachyos".to_string()],
+            "a duplicate os logo drops"
+        );
+        assert_eq!(
+            logo_candidates("", None),
+            Vec::<String>::new(),
+            "no candidates: paint draws the glyph"
+        );
+
+        // os-release parsing: quotes stripped, first LOGO wins, missing
+        // keys answer nothing.
+        let text = "NAME=\"CachyOS\"\nID=cachyos\nLOGO=\"cachyos\"\nLOGO=other\n";
+        assert_eq!(parse_os_release_logo(text), Some("cachyos".to_string()));
+        assert_eq!(parse_os_release_logo("NAME=x\n"), None);
+        assert_eq!(parse_os_release_logo("LOGO=\n"), None);
+        assert_eq!(parse_os_release_logo("LOGO=plain"), Some("plain".to_string()));
     }
 
     #[test]

@@ -390,6 +390,9 @@ fn main() -> Result<()> {
         audio_drag: AudioDrag::new(),
         // F16 S7: no panel drag in flight, no remembered desktop pointer.
         osd_drag: None,
+        // F16 T3: no popout drag in flight, no tray-menu popout target.
+        popout_drag: None,
+        popout_menu_target: None,
         desktop_pointer: None,
         audio_status: None,
         audio_mic_stale: false,
@@ -1599,6 +1602,13 @@ struct OsdDrag {
     kind: render::controls::SliderKind,
 }
 
+/// F16 T3: the popout's volume drag in flight (the OSD drag's mirror:
+/// the frame whose published slider steers the shared AudioDrag).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PopoutDrag {
+    frame: usize,
+}
+
 /// T2 S3: the volume drag's write state machine — the ONE production
 /// implementation the Shell drives and the tests drive directly (no test
 /// mirror). Coalescing happens at the source: at most one tagged write is
@@ -2229,7 +2239,73 @@ fn rail_drawer_target(target: &render::rail::RailTarget) -> Option<desktop::draw
         render::rail::RailTarget::Session => Some(desktop::drawer::Drawer::Session),
         render::rail::RailTarget::Notifications => Some(desktop::drawer::Drawer::Notifications),
         render::rail::RailTarget::Status => Some(desktop::drawer::Drawer::Controls),
+        // F16 T3 (S1): the logo toggles the bottom launcher drawer on
+        // click; hover opens nothing (rail_popout_focus's rule).
+        render::rail::RailTarget::Launcher => Some(desktop::drawer::Drawer::Launcher),
         _ => None,
+    }
+}
+
+/// F16 T3 (S1): the popout one rail item's HOVER opens — the reference
+/// `checkPopout`'s rules: speaker/mic open the audio popout, the active
+/// window opens its popout (a "Desktop" rail opens nothing), a tray item
+/// with a menu opens its menu; every other item (the logo and power
+/// included) opens nothing. Pure so tests pin it.
+fn rail_popout_focus(
+    target: &render::rail::RailTarget,
+    focused_app: &str,
+    tray_has_menu: bool,
+    tray_menu_enabled: bool,
+) -> Option<desktop::popout::Popout> {
+    match target {
+        render::rail::RailTarget::Audio { device } => {
+            Some(desktop::popout::Popout::Audio { device: *device })
+        }
+        render::rail::RailTarget::ActiveWindow if !focused_app.is_empty() => {
+            Some(desktop::popout::Popout::ActiveWindow)
+        }
+        render::rail::RailTarget::Tray { key } if tray_has_menu && tray_menu_enabled => {
+            Some(desktop::popout::Popout::TrayMenu { key: key.clone() })
+        }
+        _ => None,
+    }
+}
+
+/// One popout page press's decision, pure so tests pin it — the pages
+/// route through EXISTING paths only: a device row switches the default
+/// through the audio backend's own command, a menu leaf sends the
+/// DBusMenu click, a parent row expands in place, the Back row pops, and
+/// the volume slider starts the shared AudioDrag (the OSD's rule).
+#[derive(Clone, Debug, PartialEq)]
+enum PopoutPress {
+    Device { device: audio::Device, name: String },
+    Volume { fraction: f64 },
+    MenuClick { id: u32 },
+    MenuSubmenu { id: u32 },
+    MenuBack,
+    Inert,
+}
+
+fn popout_press_decision(
+    slot: Option<desktop::window::PopoutSlot>,
+    tree: Option<&menu::MenuTree>,
+) -> PopoutPress {
+    match slot {
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::Device { device, name })) => {
+            PopoutPress::Device { device, name }
+        }
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::Menu { id })) => {
+            match tree.and_then(|tree| tree.find(id)) {
+                Some(node) if node.opens_submenu() => PopoutPress::MenuSubmenu { id },
+                Some(_) => PopoutPress::MenuClick { id },
+                // A row the stored tree does not list stays inert
+                // (fail-closed, the drawn rows' rule).
+                None => PopoutPress::Inert,
+            }
+        }
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::Back)) => PopoutPress::MenuBack,
+        Some(desktop::window::PopoutSlot::Volume(fraction)) => PopoutPress::Volume { fraction },
+        None => PopoutPress::Inert,
     }
 }
 
@@ -3427,6 +3503,11 @@ struct Shell {
     audio_drag: AudioDrag,
     /// F16 S7: the OSD panel's live drag in flight, if any.
     osd_drag: Option<OsdDrag>,
+    /// F16 T3: the popout's live volume drag in flight, if any.
+    popout_drag: Option<PopoutDrag>,
+    /// F16 T3: the frame index + tray key the menu worker is fetching
+    /// for (the popout's menu, not the floating popup).
+    popout_menu_target: Option<(usize, String)>,
     /// F16 S7: the last desktop pointer position, per surface — the
     /// wheel has no coordinates of its own, so it aims with this.
     desktop_pointer: Option<(wl_surface::WlSurface, (f64, f64))>,
@@ -5003,6 +5084,7 @@ impl Shell {
             | render::rail::RailTarget::Status
             | render::rail::RailTarget::Session
             | render::rail::RailTarget::ActiveWindow
+            | render::rail::RailTarget::Launcher
             | render::rail::RailTarget::Notifications => {
                 // F15 T5: the drawer-bound targets open (or dismiss)
                 // their drawer now — no panel content yet, the drawer
@@ -5038,6 +5120,9 @@ impl Shell {
                     self.notif_unseen = 0;
                 }
             }
+            // F16 T3: a direct open closes any popout (close_all) — the
+            // routing memory goes with it, so hovering re-decides fresh.
+            frame.reset_popout_routing();
         }
         self.apply_desktop_drawers();
     }
@@ -5236,6 +5321,172 @@ impl Shell {
     /// the frame resolved by surface identity (every desktop route's
     /// rule), `None` when the panel's page is not the one shown (the
     /// session page owns the strip then, and its own routes run).
+    /// F16 T3: the popout slot under a pointer press on a desktop strip
+    /// — the PUBLISHED page layout (fail-closed: only a committed popout
+    /// draw routes). The frame is resolved BY SURFACE IDENTITY per event.
+    fn desktop_popout_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, desktop::window::PopoutSlot)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        let slot = frame.popout_slot_at(surface, position.0, position.1)?;
+        Some((index, slot))
+    }
+
+    /// F16 T3: one popout page press — every routed action goes through
+    /// an EXISTING command path (the audio backend's default-device
+    /// switch, the DBusMenu worker's click, the shared AudioDrag), the
+    /// rail mute press's rule. The popout stays open across a device
+    /// switch (the reference radio rows); a triggered menu item closes
+    /// it (the reference TrayMenu's own rule).
+    fn desktop_popout_press(&mut self, index: usize, slot: desktop::window::PopoutSlot) {
+        let tree = self.desktop_frames.get(index).and_then(|frame| frame.tray_menu_tree());
+        match popout_press_decision(Some(slot), tree.as_ref()) {
+            PopoutPress::Device { device, name } => {
+                let command = match device {
+                    audio::Device::Output => audio::AudioCommand::SetDefaultSink(name),
+                    audio::Device::Mic => audio::AudioCommand::SetDefaultSource(name),
+                };
+                if let Some(commands) = &self.audio_commands {
+                    let _ = commands.send(command);
+                }
+                // The popout and the rail paint device state: one redraw
+                // now, the backend echo confirming (or correcting) later.
+                self.dirty_all();
+                self.draw_desktop();
+            }
+            PopoutPress::Volume { fraction } => {
+                let output_name = self
+                    .desktop_frames
+                    .get(index)
+                    .and_then(|frame| frame.output_name().map(str::to_string));
+                let output_available = self
+                    .model_for_output(output_name.as_deref())
+                    .audio
+                    .output
+                    .available;
+                if output_available {
+                    // The shared machine: live preview + paced tagged
+                    // writes; the release/leave commit guarantees the
+                    // final value (the OSD press's rule).
+                    let command = self.audio_drag.begin_live(fraction, Instant::now());
+                    self.send_drag_write(command);
+                    self.popout_drag = Some(PopoutDrag { frame: index });
+                }
+            }
+            PopoutPress::MenuClick { id } => {
+                self.menu_worker.click(id);
+                // The reference TrayMenu closes on a triggered leaf.
+                let now = self.desktop_now();
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.drawers_mut().close_popout(now);
+                }
+                self.apply_desktop_drawers();
+            }
+            PopoutPress::MenuSubmenu { id } => {
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.push_tray_menu_path(id);
+                }
+                self.draw_desktop();
+            }
+            PopoutPress::MenuBack => {
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.pop_tray_menu_path();
+                }
+                self.draw_desktop();
+            }
+            PopoutPress::Inert => {}
+        }
+    }
+
+    /// F16 T3: steers an in-flight popout volume drag from pointer motion
+    /// on a desktop strip. Returns whether a drag consumed the event —
+    /// the caller then freezes the drawer and popout routing, so the box
+    /// stays open while the pointer strays outside it.
+    fn desktop_popout_drag_motion(&mut self, surface: &wl_surface::WlSurface, position: (f64, f64)) -> bool {
+        let Some(drag) = self.popout_drag else {
+            return false;
+        };
+        let Some(frame) = self.desktop_frames.get(drag.frame) else {
+            self.desktop_popout_drag_release();
+            return false;
+        };
+        let Some(fraction) = frame.popout_steering_fraction(surface, position.0, position.1) else {
+            // A vanished page finishes the drag (the implicit grab keeps
+            // the events arriving on the pressed surface, so this only
+            // happens when the popout really closed).
+            self.desktop_popout_drag_release();
+            return true;
+        };
+        // T2 S3's machine: live preview + paced tagged writes; the
+        // release/leave commit guarantees the final value.
+        if let Some(command) = self.audio_drag.move_to(fraction, Instant::now()) {
+            self.send_drag_write(command);
+        }
+        true
+    }
+
+    /// F16 T3: the popout drag's release — wherever the pointer is (a
+    /// release outside the box commits the same as one inside it), the
+    /// F13 settle rules own the commit. Consuming a finished latch is a
+    /// no-op.
+    fn desktop_popout_drag_release(&mut self) {
+        if self.popout_drag.take().is_some() {
+            self.finish_audio_drag();
+        }
+    }
+
+    /// F16 T3: the popout's wheel — the reference sliders' own wheel
+    /// steps through the existing write paths: one `SetVolume` per step
+    /// from the sink's current value. The wheel carries no coordinates,
+    /// so it aims with the last desktop pointer position.
+    fn desktop_popout_axis(&mut self, surface: &wl_surface::WlSurface, vertical: AxisScroll) {
+        // A wheel step never interleaves with a drag in flight.
+        if self.popout_drag.is_some() {
+            return;
+        }
+        let Some(up) = wheel_direction(vertical) else {
+            return;
+        };
+        let aimed = self
+            .desktop_pointer
+            .as_ref()
+            .filter(|(pointed, _)| pointed.id() == surface.id())
+            .map(|(_, position)| *position);
+        let Some((x, y)) = aimed else {
+            return;
+        };
+        let Some(index) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(surface))
+        else {
+            return;
+        };
+        if !matches!(
+            self.desktop_frames[index].popout_slot_at(surface, x, y),
+            Some(desktop::window::PopoutSlot::Volume(_))
+        ) {
+            return;
+        }
+        if let Some(command) = osd_wheel_volume(
+            self.audio_state.output.volume,
+            self.audio_state.output.available,
+            up,
+        ) {
+            if let Some(commands) = &self.audio_commands {
+                let _ = commands.send(command);
+            }
+            self.dirty_all();
+            self.draw_desktop();
+        }
+    }
+
     fn desktop_osd_hit(
         &self,
         surface: &wl_surface::WlSurface,
@@ -5414,6 +5665,9 @@ impl Shell {
                 desktop::drawer::OSD_HIDE_DELAY_MS,
                 now,
             );
+            // F16 T3: the announcement is a close_all — the popout's
+            // routing memory goes with it.
+            frame.reset_popout_routing();
         }
         self.apply_desktop_drawers();
     }
@@ -5439,6 +5693,192 @@ impl Shell {
             });
         let events = self.desktop_frames[index].route_drawer_hit(hit);
         self.apply_desktop_drawer_events(index, events);
+        self.desktop_popout_motion(index, surface, position);
+    }
+
+    /// F16 T3 (S1): the popout half of the same motion — only the left
+    /// strip carries rail items and the box (the other strips are no
+    /// evidence, exactly like the drawers' routing memory). The hit is
+    /// the box's containment first, then the rail item's popout focus
+    /// ([`rail_popout_focus`]) or a blank rail; the routed memory decides
+    /// the transitions and the state re-plans.
+    fn desktop_popout_motion(
+        &mut self,
+        index: usize,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) {
+        if self.desktop_frames[index].surface_edge(surface) != Some(desktop::frame::Edge::Left) {
+            return;
+        }
+        let Some(point) = self.desktop_frames[index]
+            .surface_point(surface, position.0, position.1)
+            .map(|(_, point)| point)
+        else {
+            return;
+        };
+        let desktop = self.bar_config.document.desktop.clone();
+        // The immutable decision half: containment, rail item, focus.
+        enum RailDecision {
+            Box,
+            Item(desktop::popout::Popout, f32),
+            Blank,
+        }
+        // The per-output model first (the resolver's cache borrows the
+        // shell mutably); the frame borrow below stays immutable.
+        let output_name = self.desktop_frames[index].output_name().map(str::to_string);
+        let model = self.model_for_output(output_name.as_deref());
+        let tray_menu_on = tray_menu_enabled(&self.bar_config.document);
+        let decision = {
+            let frame = &self.desktop_frames[index];
+            if frame.popout_contains(&desktop, point) {
+                RailDecision::Box
+            } else {
+                let item = frame.rail_layout().and_then(|rail| rail.hit_at(point.0, point.1));
+                match item {
+                    Some(item) => {
+                        let tray_has_menu = match &item.target {
+                            render::rail::RailTarget::Tray { key } => self
+                                .tray_items
+                                .iter()
+                                .find(|tray| &tray.key == key)
+                                .is_some_and(|tray| tray.menu.is_some()),
+                            _ => false,
+                        };
+                        match rail_popout_focus(
+                            &item.target,
+                            &model.focused_app,
+                            tray_has_menu,
+                            tray_menu_on,
+                        ) {
+                            Some(popout) => {
+                                RailDecision::Item(popout, item.rect.1 + item.rect.3 / 2.0)
+                            }
+                            None => RailDecision::Blank,
+                        }
+                    }
+                    None => RailDecision::Blank,
+                }
+            }
+        };
+        let (hit, center) = match decision {
+            RailDecision::Box => (Some(desktop::popout::PopoutPointerHit::Box), None),
+            RailDecision::Item(popout, center) => (
+                Some(desktop::popout::PopoutPointerHit::Rail(popout)),
+                Some(center),
+            ),
+            RailDecision::Blank => (Some(desktop::popout::PopoutPointerHit::RailBlank), None),
+        };
+        let events = self.desktop_frames[index].route_popout_hit(hit);
+        self.apply_popout_events(index, events, center);
+    }
+
+    /// F16 T3: applies the routed popout events at the routing instant,
+    /// requests a tray menu for a freshly focused tray popout, then
+    /// bridges and redraws. An empty decision draws nothing.
+    fn apply_popout_events(
+        &mut self,
+        index: usize,
+        events: Vec<desktop::popout::PopoutPointerEvent>,
+        center: Option<f32>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        // The tray-menu request first (immutable pass): the worker fetch
+        // happens after the mutable frame block below.
+        let mut menu_request: Option<(String, String, String)> = None;
+        for event in &events {
+            if let desktop::popout::PopoutPointerEvent::Open(
+                desktop::popout::Popout::TrayMenu { key },
+            ) = event
+            {
+                menu_request = self.tray_items.iter().find(|item| &item.key == key).and_then(
+                    |item| {
+                        item.menu
+                            .clone()
+                            .map(|path| (item.service.clone(), path, key.clone()))
+                    },
+                );
+            }
+        }
+        let now = self.desktop_now();
+        {
+            let Some(frame) = self.desktop_frames.get_mut(index) else {
+                return;
+            };
+            for event in events {
+                match event {
+                    desktop::popout::PopoutPointerEvent::Open(popout) => {
+                        let center =
+                            center.unwrap_or_else(|| frame.drawers().popout().center());
+                        // A modal drawer refuses: forget the routing hit,
+                        // so the pointer re-decides once the modal closes
+                        // instead of trusting a hit the state refused.
+                        if !frame.drawers_mut().focus_popout(popout.clone(), center, now) {
+                            frame.reset_popout_routing();
+                        }
+                    }
+                    desktop::popout::PopoutPointerEvent::Keep => {
+                        let center =
+                            center.unwrap_or_else(|| frame.drawers().popout().center());
+                        frame.drawers_mut().keep_popout(center, now);
+                    }
+                    desktop::popout::PopoutPointerEvent::Hover(hovering) => {
+                        frame.drawers_mut().popout_hover(hovering, now);
+                    }
+                    desktop::popout::PopoutPointerEvent::Blank => {
+                        frame.drawers_mut().blank_popout_rail(now);
+                    }
+                }
+            }
+        }
+        // The worker fetch (the target routes the layout event into the
+        // frame's popout instead of the floating popup).
+        if let Some((service, path, key)) = menu_request {
+            let wanted = self.desktop_frames.get(index).is_some_and(|frame| {
+                frame.drawers().popout().current()
+                    == Some(&desktop::popout::Popout::TrayMenu { key: key.clone() })
+                    && !frame.has_tray_menu(&key)
+            });
+            if wanted {
+                self.popout_menu_target = Some((index, key));
+                self.menu_worker.open(service, path);
+            }
+        }
+        self.apply_desktop_drawers();
+    }
+
+    /// F16 T3: keeps the tray-menu popout's worker/fetch state in sync
+    /// with the live popouts — the single choke point every drawer drive
+    /// runs through. When no frame holds the targeted tray-menu popout
+    /// any more (closed, switched away, suppressed by a modal drawer),
+    /// the worker's watch stops and the stored tree clears. Returns
+    /// whether state was cleaned (the caller's draw covers the repaint).
+    fn sync_popout_menu_state(&mut self) -> bool {
+        let live = self.desktop_frames.iter().enumerate().find_map(|(index, frame)| {
+            frame.drawers().popout().current().and_then(|popout| match popout {
+                desktop::popout::Popout::TrayMenu { key } => Some((index, key.clone())),
+                _ => None,
+            })
+        });
+        match (self.popout_menu_target.take(), live) {
+            (Some((old_index, old_key)), Some((index, key)))
+                if old_index == index && old_key == key =>
+            {
+                // Still live: keep the target.
+                self.popout_menu_target = Some((old_index, old_key));
+                false
+            }
+            (Some((old_index, _)), _) => {
+                self.menu_worker.close();
+                if let Some(frame) = self.desktop_frames.get_mut(old_index) {
+                    frame.clear_tray_menu();
+                }
+                true
+            }
+            (None, _) => false,
+        }
     }
 
     /// F15 T5: the pointer left a desktop strip. Only the frame's routed
@@ -5455,6 +5895,13 @@ impl Shell {
         };
         let events = self.desktop_frames[index].route_drawer_leave();
         self.apply_desktop_drawer_events(index, events);
+        // F16 T3: the popout's own leave — only the left strip's matters
+        // (the rail and the box live there); another strip's leave is no
+        // evidence and never resets an armed grace.
+        if self.desktop_frames[index].surface_edge(surface) == Some(desktop::frame::Edge::Left) {
+            let events = self.desktop_frames[index].route_popout_leave();
+            self.apply_popout_events(index, events, None);
+        }
     }
 
     /// F15 T5: applies the routed drawer events at the routing instant,
@@ -5508,6 +5955,10 @@ impl Shell {
     /// while any frame still owes a wakeup. An idle bridge re-plans
     /// nothing and the timer stays dropped — no idle wakes.
     fn apply_desktop_drawers(&mut self) {
+        // F16 T3: the tray-menu popout's worker state follows its popout
+        // (a close, a switch or a modal suppression stops the fetch); a
+        // cleared tree marks its frame dirty for the draw below.
+        self.sync_popout_menu_state();
         let layer_shell = self.layer_shell.as_ref();
         for index in 0..self.desktop_frames.len() {
             self.desktop_frames[index]
@@ -6150,6 +6601,22 @@ impl Shell {
 
     /// Applies one DBusMenu event (push-driven from the menu worker).
     fn handle_menu_event(&mut self, event: menu::MenuEvent) {
+        // F16 T3: a tray-menu popout's fetch lands in its frame's page,
+        // never in the floating popup. The target routes only while its
+        // popout is still the one that asked (a switched-away fetch is
+        // dropped by set_tray_menu's key check).
+        if let (Some((index, key)), menu::MenuEvent::Updated(tree)) =
+            (self.popout_menu_target.clone(), &event)
+        {
+            let adopted = self
+                .desktop_frames
+                .get_mut(index)
+                .is_some_and(|frame| frame.set_tray_menu(&key, tree.clone()));
+            if adopted {
+                self.draw_desktop();
+                return;
+            }
+        }
         if !self.menu_requested {
             return; // a closed menu's watch may still emit
         }
@@ -7017,6 +7484,13 @@ impl PointerHandler for Shell {
                             self.desktop_osd_hit(&event.surface, event.position)
                         {
                             self.desktop_osd_press(index, kind, fraction);
+                        } else if let Some((index, slot)) =
+                            self.desktop_popout_hit(&event.surface, event.position)
+                        {
+                            // F16 T3: the popout page routes before the
+                            // rail (its box lives beside the rail on the
+                            // left strip; the rail route stays untouched).
+                            self.desktop_popout_press(index, slot);
                         } else if let Some((index, output_name, target)) =
                             self.desktop_hit(&event.surface, event.position)
                         {
@@ -7053,24 +7527,29 @@ impl PointerHandler for Shell {
                         // position, so motion remembers it.
                         self.desktop_pointer =
                             Some((event.surface.clone(), event.position));
-                        // An in-flight panel drag steers its slider and
-                        // freezes the drawer routing: the panel stays open
-                        // while the pointer strays outside it.
-                        if !self.desktop_osd_drag_motion(&event.surface, event.position) {
+                        // An in-flight panel or popout drag steers its
+                        // slider and freezes the drawer/popout routing:
+                        // the surface stays open while the pointer strays
+                        // outside it.
+                        if !self.desktop_osd_drag_motion(&event.surface, event.position)
+                            && !self.desktop_popout_drag_motion(&event.surface, event.position)
+                        {
                             self.desktop_drawer_motion(&event.surface, event.position);
                         }
                     }
                     PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-                        // F16 S7: the panel drag's release commits the
-                        // final value wherever the pointer is (the F13
-                        // settle rules own the commit).
+                        // F16 S7/T3: the panel and popout drags' releases
+                        // commit the final value wherever the pointer is
+                        // (the F13 settle rules own the commit).
                         self.desktop_osd_drag_release();
+                        self.desktop_popout_drag_release();
                     }
                     PointerEventKind::Leave { .. } => {
-                        // F16 S7: a drag that leaves mid-gesture finalizes
-                        // like a release (the bar paths' rule) — then the
-                        // leave routes the drawer memory as usual.
+                        // F16 S7/T3: a drag that leaves mid-gesture
+                        // finalizes like a release (the bar paths' rule) —
+                        // then the leave routes the drawer memory as usual.
                         self.desktop_osd_drag_release();
+                        self.desktop_popout_drag_release();
                         if self
                             .desktop_pointer
                             .as_ref()
@@ -7081,9 +7560,11 @@ impl PointerHandler for Shell {
                         self.desktop_drawer_leave(&event.surface);
                     }
                     PointerEventKind::Axis { vertical, .. } => {
-                        // F16 S7: wheel over a panel column steps it
-                        // through the existing write paths.
+                        // F16 S7/T3: wheel over a panel column or the
+                        // popout's slider steps it through the existing
+                        // write paths.
                         self.desktop_osd_axis(&event.surface, vertical);
+                        self.desktop_popout_axis(&event.surface, vertical);
                     }
                     _ => {}
                 }
@@ -7478,6 +7959,134 @@ mod tests {
             rail_drawer_target(&render::rail::RailTarget::Workspace { index: 0 }),
             None
         );
+        // F16 T3 (S1): the logo toggles the bottom launcher drawer on
+        // click — the reference taskbarLogo's own action.
+        assert_eq!(
+            rail_drawer_target(&render::rail::RailTarget::Launcher),
+            Some(Drawer::Launcher),
+            "the logo toggles the launcher"
+        );
+    }
+
+    #[test]
+    fn rail_popout_focus_follows_the_reference_hover_rules() {
+        use desktop::popout::Popout;
+        // Speaker and mic open the audio popout, each its own device.
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::Audio { device: audio::Device::Output }, "", false, true),
+            Some(Popout::Audio { device: audio::Device::Output })
+        );
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::Audio { device: audio::Device::Mic }, "", false, true),
+            Some(Popout::Audio { device: audio::Device::Mic })
+        );
+        // The active window opens its popout — but a rail showing
+        // "Desktop" opens nothing (the reference's rule).
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::ActiveWindow, "kitty", false, true),
+            Some(Popout::ActiveWindow)
+        );
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::ActiveWindow, "", false, true),
+            None,
+            "\"Desktop\" shows no popout"
+        );
+        // A tray item with a menu opens its menu; without one — and with
+        // the popup surface disabled — it opens nothing.
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::Tray { key: "nm".into() }, "", true, true),
+            Some(Popout::TrayMenu { key: "nm".into() })
+        );
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::Tray { key: "nm".into() }, "", false, true),
+            None,
+            "a tray item without a menu opens nothing"
+        );
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::Tray { key: "nm".into() }, "", true, false),
+            None,
+            "the popup surface knob keeps gating menus"
+        );
+        // Click-only targets: the logo, the power button, the clock, the
+        // workspaces, the layout chip, the bell and the status pill open
+        // no popout on hover.
+        for target in [
+            render::rail::RailTarget::Launcher,
+            render::rail::RailTarget::Session,
+            render::rail::RailTarget::Clock,
+            render::rail::RailTarget::Dashboard,
+            render::rail::RailTarget::Layout,
+            render::rail::RailTarget::Status,
+            render::rail::RailTarget::Notifications,
+            render::rail::RailTarget::Workspace { index: 0 },
+        ] {
+            assert_eq!(
+                rail_popout_focus(&target, "kitty", true, true),
+                None,
+                "{target:?} is a click-only target"
+            );
+        }
+    }
+
+    #[test]
+    fn popout_press_decision_routes_only_existing_paths() {
+        use desktop::window::PopoutSlot;
+        use render::popout::Slot;
+        // A device row switches the default through the audio backend.
+        assert_eq!(
+            popout_press_decision(
+                Some(PopoutSlot::Row(Slot::Device {
+                    device: audio::Device::Output,
+                    name: "sink.b".into()
+                })),
+                None,
+            ),
+            PopoutPress::Device { device: audio::Device::Output, name: "sink.b".into() }
+        );
+        // A menu leaf clicks; a parent row expands in place.
+        let tree = menu::MenuTree {
+            id: 0,
+            children: vec![
+                menu::MenuTree {
+                    id: 1,
+                    label: "Open".into(),
+                    enabled: true,
+                    submenu: false,
+                    children: Vec::new(),
+                },
+                menu::MenuTree {
+                    id: 2,
+                    label: "Outputs".into(),
+                    enabled: true,
+                    submenu: true,
+                    children: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            popout_press_decision(Some(PopoutSlot::Row(Slot::Menu { id: 1 })), Some(&tree)),
+            PopoutPress::MenuClick { id: 1 }
+        );
+        assert_eq!(
+            popout_press_decision(Some(PopoutSlot::Row(Slot::Menu { id: 2 })), Some(&tree)),
+            PopoutPress::MenuSubmenu { id: 2 }
+        );
+        // A row the stored tree does not list stays inert (fail-closed).
+        assert_eq!(
+            popout_press_decision(Some(PopoutSlot::Row(Slot::Menu { id: 99 })), Some(&tree)),
+            PopoutPress::Inert
+        );
+        // The Back row pops; a slider press carries its groove fraction.
+        assert_eq!(
+            popout_press_decision(Some(PopoutSlot::Row(Slot::Back)), None),
+            PopoutPress::MenuBack
+        );
+        assert_eq!(
+            popout_press_decision(Some(PopoutSlot::Volume(0.4)), None),
+            PopoutPress::Volume { fraction: 0.4 }
+        );
+        assert_eq!(popout_press_decision(None, None), PopoutPress::Inert);
     }
 
     #[test]
@@ -7924,6 +8533,7 @@ mod tests {
                     available: true,
                     reason: None,
                 },
+                ..Default::default()
             },
             media: players,
             audio_mic_stale: false,
@@ -8508,7 +9118,8 @@ mod tests {
         let live = audio::AudioState {
             output: device(true),
             mic: device(true),
-        };
+                    ..Default::default()
+};
         // Healthy devices toggle.
         assert_eq!(
             rail_mute_request(&live, false, audio::Device::Output),
@@ -9426,6 +10037,7 @@ mod audio_pipeline {
                 available: true,
                 ..Default::default()
             },
+            ..Default::default()
         }
     }
 
@@ -10900,7 +11512,7 @@ mod osd_pipeline {
     }
 
     fn audio_state(output: audio::DeviceState, mic: audio::DeviceState) -> audio::AudioState {
-        audio::AudioState { output, mic }
+        audio::AudioState { output, mic, ..Default::default() }
     }
 
     #[test]

@@ -46,6 +46,11 @@ pub mod controls;
 /// module's text/icon machinery inside the T5 bottom drawer box.
 pub mod launcher;
 
+/// F16 T3 (S1): the rail popouts' pages — audio (device lists + live
+/// slider), active window (icon/title/app id) and tray menus, drawn as
+/// the left frame strip's second page family.
+pub mod popout;
+
 /// Geometry copied from the quickshell shell.qml (logical pixels).
 pub const BAR_HEIGHT: u32 = 40;
 const TEXT_SIZE: f32 = 12.0;
@@ -3700,6 +3705,7 @@ mod tests {
                 available: true,
                 ..Default::default()
             },
+            ..Default::default()
         }
     }
 

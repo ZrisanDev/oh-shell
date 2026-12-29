@@ -1037,6 +1037,7 @@ mod tests {
                     available: true,
                     ..Default::default()
                 },
+                ..Default::default()
             },
             media: Vec::new(),
             output: None,

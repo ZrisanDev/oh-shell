@@ -103,6 +103,15 @@ impl DeviceState {
     }
 }
 
+/// One device of the popout's radio lists (F16 T3): its PulseAudio name
+/// (what [`AudioCommand::SetDefaultSink`] writes) and its human
+/// description (what the row shows).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DeviceEntry {
+    pub name: String,
+    pub description: String,
+}
+
 /// Full audio snapshot pushed to the UI.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct AudioState {
@@ -110,6 +119,12 @@ pub struct AudioState {
     pub output: DeviceState,
     /// Default microphone (source) state.
     pub mic: DeviceState,
+    /// Every sink, in PulseAudio's order — the audio popout's output
+    /// rows (F16 T3). Empty when listing failed: the rows vanish, the
+    /// rest of the popout still works.
+    pub sinks: Vec<DeviceEntry>,
+    /// Every source, in PulseAudio's order — the popout's input rows.
+    pub sources: Vec<DeviceEntry>,
 }
 
 /// Events pushed from the backend thread to the UI.
@@ -147,6 +162,11 @@ pub enum AudioCommand {
     /// Re-read state now and emit the snapshot even if unchanged; also
     /// revives a lost event stream. Use when the panel opens.
     Refresh,
+    /// F16 T3: make this sink the default (the audio popout's output
+    /// row). `pactl set-default-sink`, then the ordinary resync.
+    SetDefaultSink(String),
+    /// F16 T3: make this source the default (the popout's input row).
+    SetDefaultSource(String),
     /// Stop the backend and kill the event stream child.
     Shutdown,
 }
@@ -302,12 +322,72 @@ fn device_state(exec: &mut dyn Executor, device: Device) -> DeviceState {
     state
 }
 
-/// Reads both devices; sink and source are queried independently.
+/// Reads both devices; sink and source are queried independently. The
+/// device lists ride along (F16 T3) — each is one extra `pactl list`
+/// query inside the same coalescing window, so a refresh costs one
+/// bounded burst, never a loop.
 fn refresh(exec: &mut dyn Executor) -> AudioState {
     AudioState {
         output: device_state(exec, Device::Output),
         mic: device_state(exec, Device::Mic),
+        sinks: device_list(exec, "sinks"),
+        sources: device_list(exec, "sources"),
     }
+}
+
+/// One device kind's list: `pactl list sinks` / `pactl list sources`,
+/// parsed best-effort. A failed or unreadable listing degrades to an
+/// empty list — the popout's rows vanish, nothing else breaks.
+fn device_list(exec: &mut dyn Executor, kind: &str) -> Vec<DeviceEntry> {
+    match exec.run(PACTL, &["list", kind]) {
+        Ok(output) if output.success => parse_pactl_blocks(&output.stdout),
+        _ => Vec::new(),
+    }
+}
+
+/// Parses `pactl list sinks|sources` output: blocks opened by a
+/// `Sink #N` / `Source #N` header line, each contributing its FIRST
+/// top-level `Name:` and `Description:` (first-match wins, so the
+/// deeper-indented `Properties:` noise below can never override them).
+/// A block without a description falls back to its name — a row is
+/// never blank. Unreadable input yields an empty list.
+fn parse_pactl_blocks(output: &str) -> Vec<DeviceEntry> {
+    let mut entries = Vec::new();
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    for line in output.lines() {
+        let header = line.starts_with("Sink #") || line.starts_with("Source #");
+        if header {
+            if let Some(name) = name.take() {
+                entries.push(DeviceEntry {
+                    description: description.take().unwrap_or_else(|| name.clone()),
+                    name,
+                });
+            }
+            name = None;
+            description = None;
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(['\t', ' ']).len();
+        if indent != 1 {
+            continue; // Properties: noise lives two tabs deep
+        }
+        let mut fields = line.trim_start().splitn(2, ": ");
+        match (fields.next(), fields.next()) {
+            (Some("Name"), Some(value)) if name.is_none() => name = Some(value.trim().to_string()),
+            (Some("Description"), Some(value)) if description.is_none() => {
+                description = Some(value.trim().to_string())
+            }
+            _ => {}
+        }
+    }
+    if let Some(name) = name {
+        entries.push(DeviceEntry {
+            description: description.take().unwrap_or(name.clone()),
+            name,
+        });
+    }
+    entries
 }
 
 /// Emits a snapshot unless an identical one was already sent. Returns `false`
@@ -465,6 +545,14 @@ fn apply_command(
         AudioCommand::ToggleMute(device) => {
             let result = exec.run(WPCTL, &["set-mute", device.alias(), "toggle"]);
             finish_write(&result, device, events, exec, last_emitted)
+        }
+        AudioCommand::SetDefaultSink(name) => {
+            let result = exec.run(PACTL, &["set-default-sink", &name]);
+            finish_write(&result, Device::Output, events, exec, last_emitted)
+        }
+        AudioCommand::SetDefaultSource(name) => {
+            let result = exec.run(PACTL, &["set-default-source", &name]);
+            finish_write(&result, Device::Mic, events, exec, last_emitted)
         }
     }
 }
@@ -1291,6 +1379,134 @@ mod tests {
         assert_eq!(parse_volume("Volume:"), None);
         // Absurd values are parser noise, not volume.
         assert_eq!(parse_volume("Volume: 99"), None);
+    }
+
+    // --- F16 T3: device lists (the audio popout's radio rows) ------------
+
+    #[test]
+    fn pactl_device_blocks_parse_name_and_description() {
+        let output = "\
+Sink #55\n\tState: RUNNING\n\tName: alsa_output.pci.analog-stereo\n\tDescription: Built-in Audio Analog Stereo\n\tDriver: PipeWire\n\nSink #61\n\tState: SUSPENDED\n\tName: bluez_output.XX_YY.headset\n\tDescription: WH-1000XM5\n\tDriver: PipeWire\n";
+        let sinks = parse_pactl_blocks(output);
+        assert_eq!(
+            sinks,
+            vec![
+                DeviceEntry {
+                    name: "alsa_output.pci.analog-stereo".into(),
+                    description: "Built-in Audio Analog Stereo".into(),
+                },
+                DeviceEntry {
+                    name: "bluez_output.XX_YY.headset".into(),
+                    description: "WH-1000XM5".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pactl_device_blocks_fall_back_to_the_name_and_skip_properties() {
+        // A block without a Description falls back to its name (the row is
+        // never blank), and property noise after `Properties:` never wins
+        // the first-match rule.
+        let output = "\
+Sink #55\n\tName: bare.output\n\tProperties:\n\t\tdevice.description = \"noise\"\n\t\talsa.card = \"0\"\n";
+        let sinks = parse_pactl_blocks(output);
+        assert_eq!(
+            sinks,
+            vec![DeviceEntry {
+                name: "bare.output".into(),
+                description: "bare.output".into(),
+            }]
+        );
+        assert_eq!(parse_pactl_blocks(""), Vec::new());
+    }
+
+    #[test]
+    fn refresh_carries_the_device_lists() {
+        let mut fake = FakeBackend::new();
+        script_both_devices(&fake);
+        fake.script(
+            "pactl list sinks",
+            output(
+                true,
+                "Sink #55\n\tName: alsa_output.pci.analog-stereo\n\tDescription: Built-in Audio Analog Stereo\n",
+            ),
+        );
+        fake.script(
+            "pactl list sources",
+            output(true, "Source #60\n\tName: alsa_input.mono-fallback\n\tDescription: Mono Fallback\n"),
+        );
+        let state = refresh(&mut fake);
+        assert_eq!(
+            state.sinks,
+            vec![DeviceEntry {
+                name: "alsa_output.pci.analog-stereo".into(),
+                description: "Built-in Audio Analog Stereo".into(),
+            }]
+        );
+        assert_eq!(
+            state.sources,
+            vec![DeviceEntry {
+                name: "alsa_input.mono-fallback".into(),
+                description: "Mono Fallback".into(),
+            }]
+        );
+        // A failed or missing listing degrades to an empty list, never a
+        // garbage row.
+        let mut bare = FakeBackend::new();
+        script_both_devices(&bare);
+        bare.script("pactl list sinks", failing("pactl: error"));
+        let state = refresh(&mut bare);
+        assert!(state.sinks.is_empty());
+    }
+
+    #[test]
+    fn default_device_switching_writes_and_resyncs() {
+        let fake = FakeBackend::new();
+        script_both_devices(&fake);
+        fake.script(
+            "pactl list sinks",
+            output(true, "Sink #55\n\tName: alsa_output.pci.analog-stereo\n\tDescription: Built-in Audio Analog Stereo\n"),
+        );
+        fake.script(
+            "pactl list sources",
+            output(true, "Source #60\n\tName: alsa_input.mono-fallback\n\tDescription: Mono Fallback\n"),
+        );
+        fake.script("pactl set-default-sink bluez_output.XX_YY.headset", output(true, ""));
+        fake.script("pactl set-default-source alsa_input.other", output(true, ""));
+        fake.push_stream_lines(&["Event 'new' on client #7"]); // confirms startup
+        let (handle, rx) = serve_with(&fake);
+        recv_event(&rx); // initial State
+
+        assert!(handle.send(AudioCommand::SetDefaultSink(
+            "bluez_output.XX_YY.headset".into()
+        )));
+        assert!(handle.send(AudioCommand::SetDefaultSource(
+            "alsa_input.other".into()
+        )));
+        assert!(handle.send(AudioCommand::Refresh)); // sentinel
+        let AudioEvent::State(_) = recv_event(&rx) else {
+            panic!("expected state after refresh");
+        };
+        assert!(drain_events(&rx).is_empty(), "successful writes stay quiet");
+        let queries = fake.queries();
+        assert!(queries.contains(
+            &"pactl set-default-sink bluez_output.XX_YY.headset".to_string()
+        ));
+        assert!(queries.contains(&"pactl set-default-source alsa_input.other".to_string()));
+
+        // A failed switch surfaces WriteFailed for the device it targeted.
+        fake.script(
+            "pactl set-default-sink gone",
+            failing("pactl: no such sink"),
+        );
+        assert!(handle.send(AudioCommand::SetDefaultSink("gone".into())));
+        let failed = recv_event(&rx);
+        assert!(
+            matches!(failed, AudioEvent::WriteFailed { device: Device::Output, .. }),
+            "a failed sink switch targets the output: {failed:?}"
+        );
+        handle.shutdown();
     }
 
     // --- Refresh ---------------------------------------------------------

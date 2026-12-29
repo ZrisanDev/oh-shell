@@ -47,6 +47,7 @@
 use std::time::Duration;
 
 use crate::desktop::frame;
+use crate::desktop::popout::{Popout, PopoutState};
 use crate::desktop::{DesktopConfig, MotionConfig};
 /// The controls drawer's width beside the bar — the render page's own
 /// pinned `control::BODY`, imported verbatim so the geometry and the
@@ -137,6 +138,11 @@ pub struct DrawerState {
     peek: Option<Drawer>,
     leave: Option<Leave>,
     legs: [Option<Leg>; Drawer::ALL.len()],
+    /// F16 T3 (S1): the rail popouts' own state — the drawers' smaller
+    /// sibling on the left edge. A modal drawer suppresses it, and every
+    /// `close_all` closes it with the rest, so the popout and the other
+    /// drawers never fight over an edge.
+    popout: PopoutState,
 }
 
 impl DrawerState {
@@ -148,13 +154,14 @@ impl DrawerState {
     /// A fresh, idle, all-closed state for one output.
     pub fn new(motion: MotionConfig) -> Self {
         Self {
-            motion,
+            motion: motion.clone(),
             open: [false; Drawer::ALL.len()],
             progress: [0.0; Drawer::ALL.len()],
             hovered: [false; Drawer::ALL.len()],
             peek: None,
             leave: None,
             legs: [None; Drawer::ALL.len()],
+            popout: PopoutState::new(motion),
         }
     }
 
@@ -173,6 +180,47 @@ impl DrawerState {
     /// The drawer a hot edge peeked, if any (the reference's `peek`).
     pub fn peeked(&self) -> Option<Drawer> {
         self.peek
+    }
+
+    /// F16 T3: the rail popouts' state (queries: current popout, box
+    /// hover, eased depth, center).
+    pub fn popout(&self) -> &PopoutState {
+        &self.popout
+    }
+
+    /// F16 T3: the pointer moved onto a rail item whose popout is
+    /// `popout` (centered on the item's output-space `center` y). A
+    /// modal drawer refuses — the popout never opens over one — and the
+    /// refusal is reported (`false`) so the caller's routing memory can
+    /// forget the hit and re-decide once the modal closes.
+    pub fn focus_popout(&mut self, popout: Popout, center: f32, now: Duration) -> bool {
+        if self.is_modal() {
+            return false;
+        }
+        self.popout.focus(popout, center, now);
+        true
+    }
+
+    /// F16 T3: the pointer is back on the current popout's rail item —
+    /// an armed grace cancels, the center refreshes.
+    pub fn keep_popout(&mut self, center: f32, now: Duration) {
+        self.popout.keep(center, now);
+    }
+
+    /// F16 T3: the pointer moved onto the rail with no popout under it.
+    pub fn blank_popout_rail(&mut self, now: Duration) {
+        self.popout.blank_rail(now);
+    }
+
+    /// F16 T3: the pointer entered or left the popout box.
+    pub fn popout_hover(&mut self, hovering: bool, now: Duration) {
+        self.popout.set_hover(hovering, now);
+    }
+
+    /// F16 T3: a direct close (a triggered menu item's own rule — the
+    /// reference TrayMenu closes after `triggered()`).
+    pub fn close_popout(&mut self, now: Duration) {
+        self.popout.close(now);
     }
 
     /// Whether the pointer is over the drawer's contents.
@@ -226,14 +274,26 @@ impl DrawerState {
         if let Some(leave) = self.leave {
             consider(leave.at);
         }
+        // F16 T3: the popout's legs and grace ride the same schedule.
+        if let Some(at) = self.popout.next_wakeup() {
+            consider(at);
+        }
         earliest
     }
 
-    /// Whether an open/close leg is in flight. The shell's pace timer
+    /// Whether an open/close leg is in flight (drawers and the popout
+    /// alike). The shell's pace timer
     /// renders at its bounded cadence only while this is true; a settled
     /// state — an armed grace included — waits for its exact deadline.
     pub fn is_animating(&self) -> bool {
-        self.legs.iter().any(|leg| leg.is_some())
+        self.legs.iter().any(|leg| leg.is_some()) || self.popout_leg_in_flight()
+    }
+
+    /// The popout's own leg-in-flight check (the private leg stays
+    /// encapsulated in [`PopoutState`]; animating is all the pace timer
+    /// needs).
+    fn popout_leg_in_flight(&self) -> bool {
+        self.popout.is_animating()
     }
 
     // -- Events ----------------------------------------------------------
@@ -315,6 +375,8 @@ impl DrawerState {
                 }
             }
         }
+        // F16 T3: the popout's grace fires with the drawers' own.
+        self.popout.expire_due_leave(now);
     }
 
     /// The pointer is back on a still-peeked drawer's hot edge (the
@@ -351,14 +413,17 @@ impl DrawerState {
     /// change) while preserving every bit of drawer state: open targets,
     /// in-flight legs, progress, hover and peek memory. An in-flight leg
     /// keeps its recorded start and duration — the new pace applies from
-    /// the next transition on, never mid-flight.
+    /// the next transition on, never mid-flight. The popout adopts the
+    /// same rule.
     pub fn reload_motion(&mut self, motion: MotionConfig) {
+        self.popout.reload_motion(motion.clone());
         self.motion = motion;
     }
 
     /// Advances every in-flight animation to `now`. Progress clamps at
     /// its target and the leg retires; grace deadlines are NOT fired
-    /// here — drive [`Self::expire_due_leave`] for those.
+    /// here — drive [`Self::expire_due_leave`] for those. The popout's
+    /// leg advances with the rest.
     pub fn tick(&mut self, now: Duration) {
         for (index, slot) in self.legs.iter_mut().enumerate() {
             if let Some(leg) = *slot {
@@ -372,6 +437,7 @@ impl DrawerState {
                 }
             }
         }
+        self.popout.tick(now);
     }
 
     // -- Internals (the reference's private helpers) ----------------------
@@ -394,6 +460,9 @@ impl DrawerState {
         }
         self.peek = None;
         self.leave = None;
+        // F16 T3: the popout closes with the rest — a direct open, a
+        // hot-edge peek and the OSD announce all own the screen.
+        self.popout.close(now);
     }
 
     /// Arms one `leave_ms` grace deadline. Re-arming restarts the full
@@ -473,6 +542,9 @@ impl DrawerSizes {
             launcher_height: 325.0,
             notes_height: 200.0,
             controls_height: 160.0,
+            // F16 T3: the popout boots at the audio page's reference box;
+            // every draw re-measures from the live content.
+            popout: (crate::render::popout::WIDTH, 160.0),
         }
     }
 }
@@ -525,6 +597,10 @@ pub struct DrawerSizes {
     pub launcher_height: f32,
     pub notes_height: f32,
     pub controls_height: f32,
+    /// F16 T3: the popout box's measured `(width, height)` — the page's
+    /// own [`crate::render::popout::page_size`], re-measured every draw
+    /// like the launcher's rows.
+    pub popout: (f32, f32),
 }
 
 /// One drawer's measured spans for the frame and the strips: what
@@ -549,6 +625,13 @@ pub struct DrawerSpans {
     /// inward like the session — its smaller neighbor, never shown
     /// beside it (the two share the edge; the panel yields).
     pub osd: frame::Span,
+    /// F16 T3: the rail popout (S1) — `from..to` down the LEFT edge,
+    /// `depth` inward from the SCREEN's left edge (rail + box width,
+    /// the controls drawer's own convention), centered on the hovered
+    /// rail item and clamped into the screen. Its smaller neighbor on
+    /// the same edge: a showing controls drawer owns the edge and the
+    /// popout yields (one left box at every instant).
+    pub popout: frame::Span,
 }
 
 /// Maps drawer progress and the configured profile to the measured
@@ -608,6 +691,26 @@ pub fn frame_spans(
         rail,
     );
     let controls_shows = left != frame::Span::CLOSED;
+
+    // F16 T3: the popout — the left edge's second box, attached to the
+    // rail and vertically centered on the hovered rail item (`center`),
+    // clamped into the screen like every box. The controls drawer wins
+    // the edge (modal blocks the popout's state anyway); one left box at
+    // every instant, the session/osd rule.
+    let popout = if controls_shows {
+        frame::Span::CLOSED
+    } else {
+        let eased = state.popout.eased().max(0.0);
+        centered_span(
+            side_run,
+            state.popout.center(),
+            sizes.popout.1,
+            rail + eased * sizes.popout.0,
+            0.0,
+            w - rail,
+            rail,
+        )
+    };
 
     // Top (dashboard, reference `Motion::top()`): centered on the frame
     // mid, depth eased. The corner owns the top-right band at every
@@ -725,6 +828,7 @@ pub fn frame_spans(
         bottom_radius: LAUNCHER_RADIUS,
         left,
         osd,
+        popout,
     })
 }
 
@@ -1185,7 +1289,16 @@ mod tests {
             launcher_height: 325.0,
             notes_height: 200.0,
             controls_height: 160.0,
+            popout: (crate::render::popout::WIDTH, crate::render::popout::WIDTH - 120.0),
         }
+    }
+
+    fn popout_width() -> f32 {
+        sizes().popout.0
+    }
+
+    fn popout_height() -> f32 {
+        sizes().popout.1
     }
 
     fn spans_on(state: &DrawerState) -> DrawerSpans {
@@ -1656,8 +1769,7 @@ mod tests {
     }
 
     #[test]
-    fn bridged_spans_drive_actual_frame_plans_and_an_idle_plan_is_untouched() {
-        let idle_geometry = FrameGeometry::from_config(&ink_profile(), 1920, 1080)
+    fn bridged_spans_drive_actual_frame_plans_and_an_idle_plan_is_untouched() {        let idle_geometry = FrameGeometry::from_config(&ink_profile(), 1920, 1080)
             .expect("enabled profile");
         let mut open_geometry = FrameGeometry::from_config(&ink_profile(), 1920, 1080)
             .expect("enabled profile");
@@ -1688,5 +1800,162 @@ mod tests {
         // And the hole gains the session notch (its four corners).
         let idle_hole = idle_geometry.hole().len();
         assert_eq!(open_geometry.hole().len(), idle_hole + 4);
+    }
+
+    // -- F16 T3: the rail popouts -----------------------------------------
+
+    use crate::audio::Device;
+    use crate::desktop::popout::{Popout, PopoutState};
+
+    fn audio_popout() -> Popout {
+        Popout::Audio { device: Device::Output }
+    }
+
+    fn focused() -> DrawerState {
+        let mut s = state();
+        s.focus_popout(audio_popout(), 540.0, ms(0));
+        s.tick(ms(1_000)); // settled open
+        s
+    }
+
+    #[test]
+    fn focusing_a_rail_item_opens_the_popout_inside_the_drawer_state() {
+        let mut s = state();
+        s.focus_popout(audio_popout(), 540.0, ms(0));
+        assert_eq!(s.popout().current(), Some(&audio_popout()));
+        assert_eq!(s.next_wakeup(), Some(ms(420)), "the pace timer covers the popout");
+        s.tick(ms(210));
+        assert!(s.is_animating(), "the popout leg is a paced animation");
+        s.tick(ms(420));
+        assert!(!s.is_animating());
+        // Hovered and settled: the whole state is quiet — zero wakeups.
+        s.popout_hover(true, ms(420));
+        assert_eq!(s.next_wakeup(), None);
+    }
+
+    #[test]
+    fn a_modal_drawer_refuses_popout_focus_and_direct_opens_close_it() {
+        let mut s = state();
+        s.focus_popout(audio_popout(), 540.0, ms(0));
+        s.tick(ms(1_000));
+        // A modal drawer holds the screen: popouts refuse to open…
+        s.open_direct(Drawer::Session, ms(1_000));
+        assert!(s.is_modal());
+        s.focus_popout(Popout::ActiveWindow, 300.0, ms(1_100));
+        assert_ne!(s.popout().current(), Some(&Popout::ActiveWindow), "modal suppresses focus");
+        // …and the direct open closed the already-open one (close_all):
+        // the box closes through its close leg.
+        assert_eq!(s.popout().next_wakeup(), Some(ms(1_000 + 240)));
+        s.tick(ms(1_000 + 240));
+        close_to(s.popout().eased(), 0.0);
+        assert!(!s.popout().showing());
+    }
+
+    #[test]
+    fn an_announced_osd_closes_the_popout_too() {
+        let mut s = focused();
+        s.announce(Drawer::Osd, 2_000, ms(1_000));
+        assert_eq!(
+            s.popout().next_wakeup(),
+            Some(ms(1_000 + 240)),
+            "the OSD announce is a close_all: the popout closes"
+        );
+        s.tick(ms(1_240));
+        assert!(!s.popout().showing());
+    }
+
+    #[test]
+    fn the_popout_rides_the_grace_and_pace_paths() {
+        let mut s = focused();
+        s.blank_popout_rail(ms(1_000));
+        assert_eq!(s.next_wakeup(), Some(ms(1_220)), "the shared leave grace");
+        s.tick(ms(1_219));
+        s.expire_due_leave(ms(1_219));
+        assert!(s.popout().showing(), "the drawers' expiry fires the popout's too");
+        s.expire_due_leave(ms(1_220));
+        s.tick(ms(1_220 + 240));
+        close_to(s.popout().eased(), 0.0);
+    }
+
+    #[test]
+    fn a_popout_reload_preserves_state_and_adopts_timings() {
+        let mut s = focused();
+        s.reload_motion(MotionConfig { open_ms: 100, close_ms: 50, leave_ms: 30 });
+        assert!(s.popout().showing(), "reload preserves the open popout");
+        s.popout_hover(false, ms(1_000));
+        assert_eq!(s.next_wakeup(), Some(ms(1_030)), "the new leave_ms");
+    }
+
+    fn spans_with_popout(state: &DrawerState, screen: (u32, u32)) -> DrawerSpans {
+        frame_spans(&ink_profile(), screen, &sizes(), state).expect("enabled profile spans")
+    }
+
+    #[test]
+    fn the_popout_span_hangs_off_the_rail_centered_on_its_item() {
+        let spans = spans_with_popout(&focused(), screen());
+        assert!(spans.popout != frame::Span::CLOSED, "the box shows");
+        // Attached to the rail: the wall counts from the screen's left
+        // edge — rail + the full popout width.
+        assert_eq!(spans.popout.depth, 60.0 + popout_width());
+        // Centered on the focused item's center (540), full extent.
+        let center = (spans.popout.from + spans.popout.to) / 2.0;
+        assert!((center - 540.0).abs() < 0.5);
+        assert_eq!(spans.popout.to - spans.popout.from, popout_height());
+        // The controls drawer stays shut: one left box at a time.
+        assert_eq!(spans.left, frame::Span::CLOSED);
+    }
+
+    #[test]
+    fn the_popout_clamps_near_the_bottom_of_a_720px_screen() {
+        // A tray chip near the bottom: its centered box must clamp into
+        // the edge's run instead of running off the screen.
+        let mut s = state();
+        s.focus_popout(Popout::TrayMenu { key: "nm".into() }, 660.0, ms(0));
+        s.tick(ms(1_000));
+        let spans = spans_with_popout(&s, (1280, 720));
+        assert!(spans.popout != frame::Span::CLOSED);
+        assert!(spans.popout.from >= 6.0 && spans.popout.to <= 714.0);
+        assert!(spans.popout.to > spans.popout.from, "a clamped box still shows");
+        let center = (spans.popout.from + spans.popout.to) / 2.0;
+        assert!(center < 660.0, "clamped toward the screen's center: {center}");
+    }
+
+    #[test]
+    fn a_showing_controls_drawer_suppresses_the_popout_span() {
+        // Controls (modal) wins the left edge; the popout's own state is
+        // closed anyway (the modal refusal), but the geometry rule is
+        // pinned independently: one left box at every instant.
+        let spans = spans_on(&open_settled(Drawer::Controls));
+        assert!(spans.left != frame::Span::CLOSED);
+        assert_eq!(spans.popout, frame::Span::CLOSED);
+    }
+
+    #[test]
+    fn the_popout_box_lands_in_the_left_plans_geometry() {
+        let idle_geometry = FrameGeometry::from_config(&ink_profile(), 1920, 1080)
+            .expect("enabled profile");
+        let mut open_geometry = FrameGeometry::from_config(&ink_profile(), 1920, 1080)
+            .expect("enabled profile");
+        let spans = spans_with_popout(&focused(), screen());
+        open_geometry.popout = spans.popout;
+        // Idle: identical plans (the bridge adds nothing when closed).
+        let mut closed_geometry = idle_geometry.clone();
+        closed_geometry.popout = spans_on(&state()).popout;
+        assert_eq!(idle_geometry.plan(), closed_geometry.plan());
+        // Open: the left strip widens over the box and its input carries it.
+        let open = open_geometry.plan();
+        let idle = idle_geometry.plan();
+        assert!(open.left.buffer.width > idle.left.buffer.width, "the box deepens the left strip");
+        assert!(
+            open.left.input.iter().any(|rect| {
+                rect.y >= spans.popout.from as i32 - 1
+                    && rect.y + rect.height as i32 <= spans.popout.to as i32 + 1
+                    && rect.width > (60 - 6) as u32
+            }),
+            "the popout box lands in the left strip's input: {:?}",
+            open.left.input
+        );
+        // And the hole gains the notch (its four corners).
+        assert_eq!(open_geometry.hole().len(), idle_geometry.hole().len() + 4);
     }
 }

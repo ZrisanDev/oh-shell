@@ -1,0 +1,606 @@
+//! F16 T3 (S1): the framed desktop's rail popouts — pure per-output state.
+//!
+//! The reference `popouts/Wrapper.qml` keeps ONE popout open at a time,
+//! attached to the bar and vertically centered on the hovered item
+//! (`currentCenter`, clamped by the panels), and `Interactions.qml`
+//! closes it only once the pointer is on neither the bar nor the panel —
+//! the ordinary leave grace keeps it alive while the pointer crosses
+//! between them. This module is that state as an ordinary struct: which
+//! popout the box holds, how far it has animated out of the rail, the
+//! rail item center it hangs from, and the armed grace. Like
+//! [`crate::desktop::drawer::DrawerState`] it owns no timers: it reports
+//! the single next instant it must be driven, so an idle or settled
+//! popout costs zero wakeups.
+//!
+//! Ownership lives inside [`crate::desktop::drawer::DrawerState`] (field
+//! `popout`): a modal drawer suppresses popouts (focus refuses), and
+//! every `close_all` (direct opens, hot-edge peeks, the OSD announce)
+//! closes the popout with the rest — the popout and the other drawers
+//! never fight over an edge.
+
+use std::time::Duration;
+
+use crate::audio::Device;
+use crate::desktop::{drawer, MotionConfig};
+
+/// Which popout the rail's hovered item opens (the reference's
+/// `currentName`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Popout {
+    /// The audio popout opened by the speaker or mic: the device lists,
+    /// the volume title and the live slider. The device only decides
+    /// identity (speaker → mic switches, the box re-centers); the page
+    /// shows both sections either way, like the reference AudioPopout.
+    Audio { device: Device },
+    /// The active window's icon, full title and app id. A rail showing
+    /// "Desktop" opens nothing.
+    ActiveWindow,
+    /// A tray item's DBusMenu; items without a menu never open one.
+    TrayMenu { key: String },
+}
+
+/// One in-flight depth animation (drawer.rs `Leg`, mirrored: the box
+/// grows out of the rail at the same configured open/close pace).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Leg {
+    from: f32,
+    to: f32,
+    start: Duration,
+    duration: Duration,
+}
+
+/// Per-output popout state: which popout the box holds, how far it has
+/// animated, the rail item center it hangs from, the box hover, and the
+/// pending leave grace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PopoutState {
+    motion: MotionConfig,
+    current: Option<Popout>,
+    progress: f32,
+    hovered: bool,
+    leave: Option<Duration>,
+    leg: Option<Leg>,
+    center: f32,
+}
+
+impl PopoutState {
+    /// Smallest depth the reference treats as "showing" — the drawers'
+    /// own threshold, so the frame's half-pixel rules hold for the
+    /// popout's box too.
+    const EPSILON: f32 = 1e-3;
+
+    /// A fresh, idle, closed state for one output.
+    pub fn new(motion: MotionConfig) -> Self {
+        Self {
+            motion,
+            current: None,
+            progress: 0.0,
+            hovered: false,
+            leave: None,
+            leg: None,
+            center: 0.0,
+        }
+    }
+
+    // -- Queries ---------------------------------------------------------
+
+    /// The popout the box currently holds (including one still closing).
+    pub fn current(&self) -> Option<&Popout> {
+        self.current.as_ref()
+    }
+
+    /// The rail item center (output-space y) the box hangs from.
+    pub fn center(&self) -> f32 {
+        self.center
+    }
+
+    /// Whether the pointer hovers the box.
+    pub fn hovered(&self) -> bool {
+        self.hovered
+    }
+
+    /// Whether the popout's box occupies pixels (`progress > epsilon` —
+    /// the
+    /// frame's half-pixel rules make anything below invisible anyway).
+    pub fn showing(&self) -> bool {
+        self.progress > Self::EPSILON
+    }
+
+    /// Whether anything can still move or show: the box showing or an
+    /// open leg in flight. Guards the grace: nothing open arms nothing.
+    pub fn active(&self) -> bool {
+        self.showing() || self.leg.is_some_and(|leg| leg.to > Self::EPSILON)
+    }
+
+    /// The box's eased depth in `0.0..=1.0` — the drawers' own rule: the
+    /// active leg's timeline through the pinned OPEN/CLOSE curve,
+    /// settled targets exact.
+    pub fn eased(&self) -> f32 {
+        match self.leg {
+            Some(leg) if leg.to != leg.from => {
+                let q = ((self.progress - leg.from) / (leg.to - leg.from)).clamp(0.0, 1.0);
+                leg.from + (leg.to - leg.from) * drawer::eased(q, leg.to > leg.from)
+            }
+            _ => self.progress,
+        }
+    }
+
+    /// The next instant this state must be driven: the earliest
+    /// animation-frame deadline or armed grace deadline. `None` means
+    /// settled — driving this state would be a wasted wakeup.
+    pub fn next_wakeup(&self) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        if let Some(leg) = self.leg {
+            let at = leg.start + leg.duration;
+            if earliest.is_none_or(|current| at < current) {
+                earliest = Some(at);
+            }
+        }
+        if let Some(at) = self.leave {
+            if earliest.is_none_or(|current| at < current) {
+                earliest = Some(at);
+            }
+        }
+        earliest
+    }
+
+    // -- Events ----------------------------------------------------------
+
+    /// The pointer moved onto a rail item whose popout is `popout` (the
+    /// reference's `checkPopout` setting `currentName`): a different
+    /// popout switches the box in place (the animation continues from
+    /// its current depth, the content and the center change at once);
+    /// the same popout only refreshes the center and cancels an armed
+    /// grace. Refusal is the caller's job (a modal drawer suppresses
+    /// popouts), so the event stays honest here.
+    pub fn focus(&mut self, popout: Popout, center: f32, now: Duration) {
+        self.center = center;
+        self.leave = None;
+        if self.current.as_ref() != Some(&popout) {
+            self.current = Some(popout);
+            // A box already opening (or open) keeps its leg: hopping
+            // between rail items switches the content and the center,
+            // never restarts the growth. A closing box reverses from
+            // its live depth.
+            let opening =
+                self.leg.map_or(self.progress >= 1.0 - Self::EPSILON, |leg| leg.to > Self::EPSILON);
+            if !opening {
+                self.set_target(true, now);
+            }
+        }
+    }
+
+    /// The pointer is back on the rail item of the CURRENT popout (the
+    /// crossing-out-and-back): the armed grace cancels and the center
+    /// refreshes — the box follows its item.
+    pub fn keep(&mut self, center: f32, _now: Duration) {
+        if self.current.is_some() {
+            self.center = center;
+            self.leave = None;
+        }
+    }
+
+    /// The pointer moved onto the rail with no popout under it (an item
+    /// without a popout, or blank rail): arms the leave grace so the
+    /// pointer can still cross into the box, closing the popout only
+    /// when the grace expires. A closed popout arms nothing.
+    pub fn blank_rail(&mut self, now: Duration) {
+        self.arm_leave(now);
+    }
+
+    /// The pointer entered or left the box: entering cancels the grace,
+    /// leaving a still-open popout arms it.
+    pub fn set_hover(&mut self, hovering: bool, now: Duration) {
+        self.hovered = hovering;
+        if hovering {
+            self.leave = None;
+        } else {
+            self.arm_leave(now);
+        }
+    }
+
+    /// A direct close (a drawer opened over it — the drawers'
+    /// `close_all` path): the box animates shut from its current depth.
+    pub fn close(&mut self, now: Duration) {
+        self.set_target(false, now);
+    }
+
+    /// Fires the grace deadline when it has come due.
+    pub fn expire_due_leave(&mut self, now: Duration) {
+        let due = matches!(self.leave, Some(at) if at <= now);
+        if due {
+            self.leave = None;
+            self.set_target(false, now);
+        }
+    }
+
+    /// Advances the in-flight animation to `now`.
+    pub fn tick(&mut self, now: Duration) {
+        if let Some(leg) = self.leg {
+            let elapsed = now.saturating_sub(leg.start);
+            if elapsed >= leg.duration {
+                self.progress = leg.to;
+                self.leg = None;
+            } else {
+                let fraction = elapsed.as_secs_f32() / leg.duration.as_secs_f32();
+                self.progress = leg.from + (leg.to - leg.from) * fraction;
+            }
+        }
+    }
+
+    /// Whether a box open/close leg is in flight (the pace timer's
+    /// bounded-cadence signal; graces wait for their exact deadline).
+    pub fn is_animating(&self) -> bool {
+        self.leg.is_some()
+    }
+
+    /// Adopts reloaded motion timings, preserving every bit of state.
+    pub fn reload_motion(&mut self, motion: MotionConfig) {
+        self.motion = motion;
+    }
+
+    // -- Internals ---------------------------------------------------------
+
+    /// Arms the `leave_ms` grace — but only while something can close.
+    fn arm_leave(&mut self, now: Duration) {
+        if self.active() {
+            self.leave = Some(now + Duration::from_millis(self.motion.leave_ms as u64));
+        }
+    }
+
+    /// Retargets the box's depth. A flip mid-flight restarts from the
+    /// CURRENT depth over the new target's duration; a retarget that
+    /// would not cross the epsilon is a snap that arms no wakeup.
+    fn set_target(&mut self, open: bool, now: Duration) {
+        let to = if open { 1.0 } else { 0.0 };
+        let from = self.progress;
+        if (to - from).abs() <= Self::EPSILON {
+            self.progress = to;
+            self.leg = None;
+            return;
+        }
+        let ms = if open { self.motion.open_ms } else { self.motion.close_ms } as u64;
+        self.leg = Some(Leg { from, to, start: now, duration: Duration::from_millis(ms) });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pointer routing (the Interactions.qml rules, pure)
+// ---------------------------------------------------------------------------
+
+/// What the pointer is over, in popout terms — the rail-hover half of the
+/// routing decision, decided by the caller (which rail item, whether the
+/// box contains the point).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PopoutPointerHit {
+    /// A rail item whose popout is `Popout`.
+    Rail(Popout),
+    /// The rail under the pointer carries no popout (an item without
+    /// one, or blank rail).
+    RailBlank,
+    /// The shown popout box.
+    Box,
+}
+
+/// One decided popout pointer transition; the caller applies it onto
+/// [`PopoutState`] at its own instant.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PopoutPointerEvent {
+    /// Open (or switch to) this popout.
+    Open(Popout),
+    /// Re-assert the current popout: an armed grace cancels, the center
+    /// refreshes.
+    Keep,
+    /// The box hover entered or left.
+    Hover(bool),
+    /// Arm the leave grace (a rail without a popout, or off both rail
+    /// and box).
+    Blank,
+}
+
+/// The popout routing decision, mirroring `drawer_pointer_events`'s
+/// rules: an identical re-hit decides nothing; entering the box sets the
+/// hover (cancels the grace); moving onto a rail item opens or re-asserts
+/// its popout; a rail without a popout — and leaving both rail and box —
+/// arms the grace exactly once (a redundant leave never resets it; a
+/// hover leave already armed it, so it carries alone).
+pub fn popout_pointer_events(
+    state: &PopoutState,
+    prev: Option<PopoutPointerHit>,
+    next: Option<PopoutPointerHit>,
+) -> Vec<PopoutPointerEvent> {
+    // An identical re-hit decides nothing — a resting pointer, a wiggle
+    // or a repeated leave never re-fires, re-arms or resets a grace.
+    if prev == next {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    // The hover delta first: entering the box cancels the grace, leaving
+    // it arms one (the drawer routing's conditional-leave rule).
+    let next_hover = next.as_ref().is_some_and(|hit| matches!(hit, PopoutPointerHit::Box));
+    if next_hover != state.hovered() {
+        events.push(PopoutPointerEvent::Hover(next_hover));
+    }
+    // The focus delta: a rail item opens or re-asserts its popout.
+    if let Some(PopoutPointerHit::Rail(popout)) = &next {
+        if state.current().map(|current| current != popout).unwrap_or(true) {
+            events.push(PopoutPointerEvent::Open(popout.clone()));
+        } else {
+            events.push(PopoutPointerEvent::Keep);
+        }
+    }
+    // The blank arm: rail without a popout, or off both surfaces — but
+    // only on fresh evidence (a leave that already armed, or a blank
+    // that stayed blank across the strip boundary, never resets it).
+    let blank = matches!(next, None | Some(PopoutPointerHit::RailBlank));
+    let hover_armed = events.contains(&PopoutPointerEvent::Hover(false));
+    // Only a blank hit that ALREADY routed resets nothing; a fresh None
+    // (no memory — the first motion on the strip, or after a leave) is
+    // new evidence and arms like any other blank.
+    let already_blank = matches!(prev, Some(PopoutPointerHit::RailBlank));
+    if blank && !hover_armed && !already_blank {
+        events.push(PopoutPointerEvent::Blank);
+    }
+    events
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Ink motion: open 420 ms, close 240 ms, leave 220 ms.
+    fn motion() -> MotionConfig {
+        MotionConfig { open_ms: 420, close_ms: 240, leave_ms: 220 }
+    }
+
+    fn state() -> PopoutState {
+        PopoutState::new(motion())
+    }
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    fn audio() -> Popout {
+        Popout::Audio { device: Device::Output }
+    }
+
+    fn mic() -> Popout {
+        Popout::Audio { device: Device::Mic }
+    }
+
+    fn close_to(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-4, "progress {actual} != {expected}");
+    }
+
+    #[test]
+    fn a_fresh_popout_is_idle_and_arms_nothing() {
+        let s = state();
+        assert_eq!(s.current(), None);
+        assert!(!s.showing());
+        assert!(!s.active());
+        assert!(!s.hovered());
+        assert_eq!(s.eased(), 0.0);
+        assert_eq!(s.next_wakeup(), None, "idle state must not wake up");
+        // A blank rail with nothing open arms nothing either.
+        let mut s = state();
+        s.blank_rail(ms(0));
+        assert_eq!(s.next_wakeup(), None, "nothing open, no grace");
+    }
+
+    #[test]
+    fn focusing_a_rail_item_opens_its_popout_at_the_configured_pace() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        assert_eq!(s.current(), Some(&audio()));
+        assert_eq!(s.center(), 300.0);
+        assert_eq!(s.next_wakeup(), Some(ms(420)), "the open leg's deadline");
+        s.tick(ms(210));
+        close_to(s.progress, 0.5);
+        assert!(s.showing());
+        s.tick(ms(420));
+        close_to(s.eased(), 1.0);
+        assert_eq!(s.next_wakeup(), None, "settled open arms nothing");
+    }
+
+    #[test]
+    fn focusing_another_item_switches_the_box_without_resetting() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(105)); // a quarter open
+        s.focus(Popout::ActiveWindow, 500.0, ms(105));
+        assert_eq!(s.current(), Some(&Popout::ActiveWindow));
+        assert_eq!(s.center(), 500.0);
+        close_to(s.progress, 0.25);
+        // The open leg continues: the same deadline completes it.
+        assert_eq!(s.next_wakeup(), Some(ms(420)));
+        s.tick(ms(420));
+        close_to(s.progress, 1.0);
+    }
+
+    #[test]
+    fn speaker_and_mic_are_different_popouts_and_switch() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(420));
+        s.focus(mic(), 340.0, ms(420));
+        assert_eq!(s.current(), Some(&mic()));
+        assert_eq!(s.center(), 340.0);
+    }
+
+    #[test]
+    fn re_focusing_the_same_popout_cancels_an_armed_grace() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(420));
+        s.blank_rail(ms(420));
+        assert_eq!(s.next_wakeup(), Some(ms(640)), "the grace armed");
+        s.focus(audio(), 300.0, ms(500));
+        assert_eq!(s.next_wakeup(), None, "back on the item: grace cancelled");
+        // And keep() does the same for the crossing-back case.
+        s.blank_rail(ms(500));
+        s.keep(300.0, ms(510));
+        assert_eq!(s.next_wakeup(), None);
+    }
+
+    #[test]
+    fn a_rail_item_without_a_popout_arms_the_grace_which_closes() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(420));
+        s.blank_rail(ms(420));
+        assert_eq!(s.next_wakeup(), Some(ms(640)));
+        s.tick(ms(639));
+        s.expire_due_leave(ms(639));
+        assert!(s.showing(), "one millisecond early");
+        s.expire_due_leave(ms(640));
+        assert_eq!(
+            s.next_wakeup(),
+            Some(ms(640 + 240)),
+            "the popout closes through its close leg"
+        );
+        s.tick(ms(640 + 240));
+        close_to(s.progress, 0.0);
+        assert!(!s.showing());
+        assert_eq!(s.next_wakeup(), None);
+    }
+
+    #[test]
+    fn crossing_into_the_box_cancels_the_grace_and_leaving_rearms_it() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(420));
+        s.blank_rail(ms(420));
+        s.set_hover(true, ms(430));
+        assert_eq!(s.next_wakeup(), None, "hover cancelled the grace");
+        s.tick(ms(5_000));
+        s.expire_due_leave(ms(5_000));
+        assert!(s.showing(), "a hovered box never self-closes");
+        s.set_hover(false, ms(5_000));
+        assert_eq!(s.next_wakeup(), Some(ms(5_220)), "leaving re-arms");
+    }
+
+    #[test]
+    fn hover_leaving_a_closed_popout_arms_nothing() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(420));
+        s.close(ms(420));
+        s.tick(ms(660));
+        assert!(!s.active());
+        s.set_hover(false, ms(700));
+        assert_eq!(s.next_wakeup(), None, "nothing showing, no grace");
+    }
+
+    #[test]
+    fn a_direct_close_animates_shut_from_the_current_depth() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(210)); // half open
+        s.close(ms(210));
+        assert_eq!(s.next_wakeup(), Some(ms(210 + 240)), "the close leg's deadline");
+        s.tick(ms(210 + 240));
+        close_to(s.progress, 0.0);
+        // The box still names its popout while closed: the next focus
+        // re-opens it without a switch.
+        assert_eq!(s.current(), Some(&audio()));
+    }
+
+    #[test]
+    fn a_motion_reload_adopts_new_timings_and_preserves_state() {
+        let mut s = PopoutState::new(MotionConfig { open_ms: 420, close_ms: 240, leave_ms: 220 });
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(100));
+        s.reload_motion(MotionConfig { open_ms: 100, close_ms: 50, leave_ms: 30 });
+        close_to(s.progress, 100.0 / 420.0);
+        s.tick(ms(420)); // the recorded leg completes
+        close_to(s.progress, 1.0);
+        s.set_hover(false, ms(420));
+        assert_eq!(s.next_wakeup(), Some(ms(450)), "the new leave_ms");
+    }
+
+    // -- Router -----------------------------------------------------------
+
+    use PopoutPointerHit::{Box, Rail, RailBlank};
+
+    #[test]
+    fn repeated_hits_decide_nothing() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        let events = popout_pointer_events(&s, Some(Rail(audio())), Some(Rail(audio())));
+        assert!(events.is_empty(), "a resting pointer re-fires nothing");
+    }
+
+    #[test]
+    fn moving_between_items_opens_then_switches() {
+        let mut s = state();
+        let open = popout_pointer_events(&s, None, Some(Rail(audio())));
+        assert_eq!(open, vec![PopoutPointerEvent::Open(audio())]);
+        s.focus(audio(), 300.0, ms(0));
+        let switch = popout_pointer_events(&s, Some(Rail(audio())), Some(Rail(mic())));
+        assert_eq!(switch, vec![PopoutPointerEvent::Open(mic())]);
+    }
+
+    #[test]
+    fn a_rail_without_a_popout_arms_exactly_once_and_off_strip_never_resets() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        let armed = popout_pointer_events(&s, Some(Rail(audio())), Some(RailBlank));
+        assert_eq!(armed, vec![PopoutPointerEvent::Blank]);
+        // A rail blank that stays blank across the strip boundary decides
+        // nothing more: the armed grace is never reset.
+        let again = popout_pointer_events(&s, Some(RailBlank), None);
+        assert!(again.is_empty(), "off both rail and box: already armed");
+        let same = popout_pointer_events(&s, Some(RailBlank), Some(RailBlank));
+        assert!(same.is_empty());
+    }
+
+    #[test]
+    fn a_fresh_rail_blank_still_reports_blank() {
+        let mut s = state();
+        let events = popout_pointer_events(&s, None, Some(RailBlank));
+        assert_eq!(events, vec![PopoutPointerEvent::Blank]);
+    }
+
+    #[test]
+    fn box_hover_hands_off_and_returning_to_the_item_reasserts() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        let enter = popout_pointer_events(&s, Some(Rail(audio())), Some(Box));
+        assert_eq!(enter, vec![PopoutPointerEvent::Hover(true)]);
+        s.set_hover(true, ms(0));
+        // Cross back to the same item: hover clears and the popout
+        // re-asserts (the grace the hover-leave armed cancels again).
+        let back = popout_pointer_events(&s, Some(Box), Some(Rail(audio())));
+        assert_eq!(
+            back,
+            vec![PopoutPointerEvent::Hover(false), PopoutPointerEvent::Keep]
+        );
+    }
+
+    #[test]
+    fn leaving_the_box_off_both_surfaces_arms_through_the_hover_delta() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.set_hover(true, ms(0));
+        let events = popout_pointer_events(&s, Some(Box), None);
+        assert_eq!(events, vec![PopoutPointerEvent::Hover(false)]);
+        // The hover-leave arms; a second leave decides nothing more.
+        s.set_hover(false, ms(0));
+        let again = popout_pointer_events(&s, None, None);
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn moving_between_two_popout_items_never_flaps_through_blank() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        let events =
+            popout_pointer_events(&s, Some(Rail(audio())), Some(Rail(Popout::ActiveWindow)));
+        assert_eq!(events, vec![PopoutPointerEvent::Open(Popout::ActiveWindow)]);
+    }
+}

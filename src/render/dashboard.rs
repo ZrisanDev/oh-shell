@@ -1642,7 +1642,7 @@ mod tests {
     }
 
     fn audio() -> AudioState {
-        AudioState { output: device(0.75, false), mic: device(0.5, true) }
+        AudioState { output: device(0.75, false), mic: device(0.5, true), ..Default::default() }
     }
 
     fn player(identity: &str, status: PlaybackStatus) -> PlayerState {

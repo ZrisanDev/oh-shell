@@ -148,6 +148,11 @@ pub struct FrameGeometry {
     /// inward — the session's smaller neighbor on the same edge, never
     /// shown beside it (the geometry carries whichever box is live).
     pub osd: Span,
+    /// F16 T3 (S1): the rail popout — `from..to` down the LEFT edge,
+    /// `depth` inward from the screen's left edge: the controls drawer's
+    /// smaller neighbor, never shown beside it (the geometry carries
+    /// whichever box is live).
+    pub popout: Span,
     /// How far the drawer scrim is pulled over the wallpaper, `0.0..=1.0`
     /// (F16 S4): the reference dims ONLY while the session drawer is
     /// open (`ContentWindow.qml`'s `screenState.session && enabled`
@@ -178,6 +183,7 @@ impl FrameGeometry {
             bottom: Span::CLOSED,
             corner: Span::CLOSED,
             osd: Span::CLOSED,
+            popout: Span::CLOSED,
             scrim: 0.0,
         })
     }
@@ -260,6 +266,12 @@ impl FrameGeometry {
         push_corner(&mut p, l, b, r_scr);
         if let Some(s) = self.drawn(self.left, (t, b), w - self.border, self.rail) {
             push_notch(&mut p, l, s.to, s.depth, s.to, s.depth, s.from, l, s.from, radius_of(s, r_dr));
+        } else if let Some(s) = self.drawn(self.popout, (t, b), w - self.border, self.rail) {
+            // F16 T3: the popout carves the left edge's notch when the
+            // controls drawer does not — the two boxes share the edge
+            // and never show together, so one notch position serves both
+            // (the session/osd rule).
+            push_notch(&mut p, l, s.to, s.depth, s.to, s.depth, s.from, l, s.from, radius_of(s, r_dr));
         }
         p
     }
@@ -283,6 +295,7 @@ impl FrameGeometry {
             self.drawn(self.corner, (self.rail, w - self.border), h - self.border, self.border),
         );
         let osd = self.drawn(self.osd, (self.border, h - self.border), w - self.rail, self.border);
+        let popout = self.drawn(self.popout, (self.border, h - self.border), w - self.border, self.rail);
         let band_h = self.border + self.screen_radius.max(s) + 1.0;
         // The corner grows out of the TOP edge: its carved body paints in
         // the top strip, so that strip deepens over the body (+ shadow
@@ -294,6 +307,7 @@ impl FrameGeometry {
             .min(w);
         let left_w = (self.rail + self.screen_radius + 1.0)
             .max(left.map_or(0.0, |d| d.depth + s + 1.0))
+            .max(popout.map_or(0.0, |d| d.depth + s + 1.0))
             .min((w - right_w).max(0.0));
         let bottom_h = band_h.max(bottom.map_or(0.0, |d| d.depth + s + 1.0)).min(h);
         let top_h = band_h
@@ -358,6 +372,9 @@ impl FrameGeometry {
             // The OSD panel interacts like a right drawer — it IS the
             // right drawer whenever the session is not.
             (Edge::Right, osd),
+            // The popout interacts like a left drawer — it IS the left
+            // drawer whenever the controls page is not (F16 T3).
+            (Edge::Left, popout),
         ] {
             if let Some(d) = d {
                 self.push_drawer_rects(&mut candidates, edge, d);

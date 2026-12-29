@@ -69,11 +69,13 @@
 
 use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState};
 use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
+use crate::desktop::popout::PopoutPointerHit;
 use crate::desktop::DesktopConfig;
 use crate::render::controls::{self, ControlTarget, ControlsLayout, Panel, PanelHole, SliderKind};
 use crate::render::dashboard::{self, DashLayout, DashTab, DashTarget};
 use crate::render::launcher::{self, LauncherEntry, LauncherItem, LauncherLayout, LauncherTarget};
-use crate::render::rail::{self, RailItem, RailLayout};
+use crate::render::popout::{self as render_popout, PopoutLayout, PopoutRow};
+use crate::render::rail::{self, RailLayout};
 use crate::render::{BarConfig, BarModel, Rect, TextEngine};
 use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -128,6 +130,7 @@ pub fn measured_sizes(model: &BarModel) -> DrawerSizes {
             model.notif_center.is_some(),
         ),
         controls_height: controls::controls_panel_height(model),
+        popout: drawer::DrawerSizes::reference().popout,
     }
 }
 
@@ -275,12 +278,14 @@ pub fn apply_drawer_spans(
     logical.bottom = spans.bottom;
     logical.left = spans.left;
     logical.osd = spans.osd;
+    logical.popout = spans.popout;
     logical.corner = corner_span(logical.width, spans.corner);
     device.top = scale_span(spans.top, scale);
     device.right = scale_span(spans.right, scale);
     device.bottom = scale_span(spans.bottom, scale);
     device.left = scale_span(spans.left, scale);
     device.osd = scale_span(spans.osd, scale);
+    device.popout = scale_span(spans.popout, scale);
     device.corner = corner_span(device.width, (spans.corner.0 * scale.max(1) as f32, spans.corner.1 * scale.max(1) as f32));
     // F16 S4: the drawer scrim rides the SESSION alone (the reference's
     // ContentWindow.qml dims for `screenState.session` and nothing
@@ -739,6 +744,32 @@ fn osd_slot_in(layout: &ControlsLayout, x: f32, y: f32) -> Option<(SliderKind, f
     Some((slider.kind, layout.slider_value_at(slider.kind, x, y)?))
 }
 
+/// F16 T3: one popout page press's slot. `Row` carries the drawn row's
+/// own slot (device radio, menu leaf, Back); `Volume` is a slider press
+/// with the groove fraction resolved from the published groove.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PopoutSlot {
+    Row(render_popout::Slot),
+    Volume(f64),
+}
+
+/// The slot under a point in one PUBLISHED popout layout — pure so the
+/// frame method and the offline rehearsals share it. Rows first (they
+/// tile the page above the slider), then the slider band.
+fn popout_slot_in(layout: &PopoutLayout, x: f32, y: f32) -> Option<PopoutSlot> {
+    for row in &layout.rows {
+        if crate::render::rect_contains(row.rect, x, y) {
+            return Some(PopoutSlot::Row(row.slot.clone()));
+        }
+    }
+    let (groove, band) = layout.slider.as_ref()?;
+    if crate::render::rect_contains(*band, x, y) {
+        let fraction = ((x - groove.0) / groove.2.max(1.0)).clamp(0.0, 1.0) as f64;
+        return Some(PopoutSlot::Volume(fraction));
+    }
+    None
+}
+
 /// F16 S7: the drag fraction for one OSD slider at any pointer point —
 /// the column's clamped fraction, band containment included. Steering
 /// rides THIS (a drag that strays outside the panel still lands on the
@@ -913,6 +944,71 @@ fn paint_launcher_page(
         Some(&mask),
     );
     Some(translate_launcher_layout(&layout, origin))
+}
+
+/// F16 T3: paints the popout page into a strip pixmap — the edge pages'
+/// scratch-and-mask convention: the page lands on a scratch at its
+/// measured box, composites masked to the eased shown box, and the
+/// published layout comes back already strip-local. `None` with nothing
+/// shown or any allocation failed — fail-closed: the caller publishes
+/// only what this returns.
+#[allow(clippy::too_many_arguments)]
+fn paint_popout_page(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    content: &render_popout::Content,
+    config: &BarConfig,
+    origin: (f32, f32),
+    shown: (f32, f32),
+    scale: f32,
+) -> Option<PopoutLayout> {
+    if shown.0 <= 0.0 || shown.1 <= 0.0 {
+        return None;
+    }
+    let (page_w, page_h) = render_popout::page_size(content);
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return None;
+    }
+    let mut page = tiny_skia::Pixmap::new(
+        (page_w * scale).ceil() as u32,
+        (page_h * scale).ceil() as u32,
+    )?;
+    let layout = render_popout::paint_popout(&mut page, engine, content, config, scale);
+    // The shown-box mask: the same rounded clip paint_controls would
+    // draw through, at the page's strip-local origin.
+    let radius = config.document.desktop.frame.drawer_radius as f32 * scale;
+    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+    let path = shown_box_path(
+        origin.0 * scale,
+        origin.1 * scale,
+        shown.0 * scale,
+        shown.1 * scale,
+        radius,
+    )?;
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+    pixmap.draw_pixmap(
+        (origin.0 * scale).round() as i32,
+        (origin.1 * scale).round() as i32,
+        page.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        Some(&mask),
+    );
+    Some(translate_popout_layout(&layout, origin))
+}
+
+/// F16 T3: translates a page-local painted popout layout (the scratch's
+/// origin) into strip-local coordinates. Pure.
+fn translate_popout_layout(layout: &PopoutLayout, origin: (f32, f32)) -> PopoutLayout {
+    let off = |r: Rect| (r.0 + origin.0, r.1 + origin.1, r.2, r.3);
+    PopoutLayout {
+        rows: layout
+            .rows
+            .iter()
+            .map(|row: &PopoutRow| PopoutRow { rect: off(row.rect), slot: row.slot.clone() })
+            .collect(),
+        slider: layout.slider.map(|(groove, band)| (off(groove), off(band))),
+    }
 }
 
 /// F15 T7: paints one edge page (the controls beside the bar, the
@@ -1263,6 +1359,25 @@ pub struct DesktopFrame {
     /// right-strip draw — the session layout's own fail-closed rule; the
     /// two never publish together (the panel yields to the session).
     osd_layout: Option<ControlsLayout>,
+    /// F16 T3 (S1): the popout page's PUBLISHED hit layout of the last
+    /// committed left-strip draw — the pages' own fail-closed rule; the
+    /// controls page and the popout never publish together (the popout
+    /// yields to the controls drawer).
+    popout_layout: Option<PopoutLayout>,
+    /// F16 T3: the tray menu tree the worker fetched for the currently
+    /// open tray-menu popout (the popout's rows render from it). `None`
+    /// while no menu popout is open or before the tree arrives.
+    tray_menu: Option<crate::menu::MenuTree>,
+    /// The tray item key the stored tree belongs to (a switched popout
+    /// never renders the previous item's menu).
+    tray_menu_key: Option<String>,
+    /// The menu view path: the ids of the opened submenu levels (the
+    /// reference TrayMenu's StackView, as a plain id stack).
+    tray_menu_path: Vec<u32>,
+    /// F16 T3: the popout half of the pointer-routing memory — the hit
+    /// the last left-strip motion routed (the drawer router's own rule,
+    /// mirrored).
+    popout_hit: Option<PopoutPointerHit>,
     /// F15 T8: the launcher page's entries — the F12 catalog's apps, fed
     /// by the wiring once per process — and the PUBLISHED hit-test layout
     /// of the last committed bottom-strip draw (strip-local logical px),
@@ -1328,6 +1443,11 @@ impl DesktopFrame {
                     notes_layout: None,
                     session_layout: None,
                     osd_layout: None,
+                    popout_layout: None,
+                    tray_menu: None,
+                    tray_menu_key: None,
+                    tray_menu_path: Vec::new(),
+                    popout_hit: None,
                     launcher_entries: Vec::new(),
                     launcher_layout: None,
                     compositor: compositor.clone(),
@@ -1361,6 +1481,11 @@ impl DesktopFrame {
             notes_layout: None,
             session_layout: None,
             osd_layout: None,
+            popout_layout: None,
+            tray_menu: None,
+            tray_menu_key: None,
+            tray_menu_path: Vec::new(),
+            popout_hit: None,
             launcher_entries: Vec::new(),
             launcher_layout: None,
             compositor: compositor.clone(),
@@ -1640,6 +1765,203 @@ impl DesktopFrame {
             return None;
         }
         launcher_slot_in(self.launcher_layout.as_ref()?, x as f32, y as f32)
+    }
+
+    /// F16 T3: the rail popout's hit layout, or `None` when no popout
+    /// shows or no content can render (a tray menu before its tree
+    /// arrives, an active window behind a "Desktop" rail) — the caller
+    /// keeps the previous measured box in that case, exactly the
+    /// launcher's keep-last rule.
+    fn popout_content(&self, model: &BarModel) -> Option<render_popout::Content> {
+        match self.drawers.popout().current()? {
+            crate::desktop::popout::Popout::Audio { .. } => {
+                Some(render_popout::Content::Audio {
+                    sinks: model.audio.sinks.clone(),
+                    sources: model.audio.sources.clone(),
+                    default_sink: model.audio.output.name.clone(),
+                    default_source: model.audio.mic.name.clone(),
+                    volume: model.audio.output.volume,
+                    muted: model.audio.output.muted,
+                    available: model.audio.output.available,
+                })
+            }
+            crate::desktop::popout::Popout::ActiveWindow => {
+                // "Desktop" shows no popout (the reference's rule): a
+                // focused window carries the full title over its app id.
+                (!model.focused_app.is_empty()).then(|| render_popout::Content::ActiveWindow {
+                    icon: model.focused_app_icon.clone(),
+                    title: if model.focused_app_title.is_empty() {
+                        model.focused_app.clone()
+                    } else {
+                        model.focused_app_title.clone()
+                    },
+                    app_id: model.focused_app.clone(),
+                })
+            }
+            crate::desktop::popout::Popout::TrayMenu { key } => {
+                let tree = self.tray_menu.as_ref()?;
+                (self.tray_menu_key.as_deref() == Some(key.as_str())).then(|| {
+                    render_popout::Content::Menu {
+                        tree: tree.clone(),
+                        path: self.tray_menu_path.clone(),
+                    }
+                })
+            }
+        }
+    }
+
+    /// F16 T3: whether the stored tray menu belongs to `key` (the
+    /// wiring checks before re-requesting a fetch).
+    pub fn has_tray_menu(&self, key: &str) -> bool {
+        self.tray_menu_key.as_deref() == Some(key)
+    }
+
+    /// F16 T3: the stored tray menu tree, cloned for the press decision
+    /// (a submenu row's expansion resolves against the drawn tree).
+    pub fn tray_menu_tree(&self) -> Option<crate::menu::MenuTree> {
+        self.tray_menu.clone()
+    }
+
+    /// F16 T3: stores the fetched menu tree for `key` (the wiring calls
+    /// this when the worker's layout event lands for an open tray-menu
+    /// popout) and marks the frame dirty. Returns whether the tree was
+    /// adopted — a popout that switched away first rejects it.
+    pub fn set_tray_menu(&mut self, key: &str, tree: crate::menu::MenuTree) -> bool {
+        let matches_current =
+            matches!(&self.drawers.popout().current(), Some(crate::desktop::popout::Popout::TrayMenu { key: current }) if current == key);
+        if !matches_current {
+            return false;
+        }
+        self.tray_menu = Some(tree);
+        self.tray_menu_key = Some(key.to_string());
+        self.tray_menu_path = Vec::new();
+        self.mark_dirty();
+        true
+    }
+
+    /// F16 T3: pushes a submenu level (a parent row's press) and marks
+    /// the frame dirty. Returns whether the row actually opens a submenu
+    /// in the stored tree (fail-closed: an unknown id decides nothing).
+    pub fn push_tray_menu_path(&mut self, id: u32) -> bool {
+        let Some(tree) = self.tray_menu.as_ref() else {
+            return false;
+        };
+        let opens = tree.find(id).is_some_and(|node| node.opens_submenu());
+        if opens {
+            self.tray_menu_path.push(id);
+            self.mark_dirty();
+        }
+        opens
+    }
+
+    /// F16 T3: pops one submenu level (the Back row's press); a root
+    /// view has nothing to pop. Marks the frame dirty when it popped.
+    pub fn pop_tray_menu_path(&mut self) -> bool {
+        if self.tray_menu_path.pop().is_some() {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// F16 T3: clears the stored tray menu (the popout closed or
+    /// switched away). Marks the frame dirty when a menu was stored.
+    pub fn clear_tray_menu(&mut self) {
+        if self.tray_menu.take().is_some() || self.tray_menu_key.take().is_some() {
+            self.tray_menu_path = Vec::new();
+            self.mark_dirty();
+        }
+    }
+
+    /// F16 T3: whether the popout's shown box contains an output-space
+    /// `point` (logical px) — the popout hover's containment half, the
+    /// [`drawer_at`](crate::desktop::drawer::drawer_at) rule for the
+    /// popout's own span. `false` with an off desktop.
+    pub fn popout_contains(&self, desktop: &DesktopConfig, point: (f32, f32)) -> bool {
+        let Some(spans) = drawer::frame_spans(desktop, self.screen, &self.drawer_sizes, &self.drawers)
+        else {
+            return false;
+        };
+        let span = spans.popout;
+        span != frame::Span::CLOSED
+            && point.0 <= span.depth
+            && point.1 >= span.from
+            && point.1 <= span.to
+    }
+
+    /// F16 T3: forgets the popout's routing memory (a modal drawer's
+    /// open/close or an announcement invalidates it, so the next motion
+    /// re-decides instead of trusting a hit the state refused).
+    pub fn reset_popout_routing(&mut self) {
+        self.popout_hit = None;
+    }
+
+    /// F16 T3: routes one pointer position through the popout router —
+    /// the frame's routed memory decides the transitions (an identical
+    /// re-hit decides nothing) and returns them for the caller to apply
+    /// at its own instant.
+    pub fn route_popout_hit(
+        &mut self,
+        hit: Option<PopoutPointerHit>,
+    ) -> Vec<crate::desktop::popout::PopoutPointerEvent> {
+        let events = crate::desktop::popout::popout_pointer_events(self.drawers.popout(), self.popout_hit.take(), hit.clone());
+        self.popout_hit = hit;
+        events
+    }
+
+    /// F16 T3: the pointer left this frame's left strip — off both rail
+    /// and box (the box lives on the strip): the routed memory alone
+    /// decides, and the hit is forgotten.
+    pub fn route_popout_leave(&mut self) -> Vec<crate::desktop::popout::PopoutPointerEvent> {
+        let events = crate::desktop::popout::popout_pointer_events(self.drawers.popout(), self.popout_hit.take(), None);
+        self.popout_hit = None;
+        events
+    }
+
+    /// F16 T3: the popout slot a pointer press on this frame's left
+    /// strip resolves to: a row or the volume slider off the PUBLISHED
+    /// page layout, fail-closed like every page — only a committed popout
+    /// draw routes, and a closed popout has no published layout to hit.
+    pub fn popout_slot_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<PopoutSlot> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Left {
+            return None;
+        }
+        popout_slot_in(self.popout_layout.as_ref()?, x as f32, y as f32)
+    }
+
+    /// F16 T3: the clamped drag fraction for the popout's volume slider
+    /// at a surface point. Steering rides THIS (a drag that strays
+    /// outside the box still lands on the groove's clamped ends), while
+    /// presses ride [`Self::popout_slot_at`]. `None` off the left strip
+    /// or without a committed popout draw.
+    pub fn popout_steering_fraction(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        _y: f64,
+    ) -> Option<f64> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Left {
+            return None;
+        }
+        let (groove, _) = self.popout_layout.as_ref()?.slider?;
+        let (gx, _, gw, _) = groove;
+        Some(((x as f32 - gx) / gw.max(1.0)).clamp(0.0, 1.0) as f64)
     }
 
     /// F15 T8: replaces the launcher page's entries (the wiring feeds the
@@ -1922,7 +2244,10 @@ impl DesktopFrame {
                 // The page surfaces are gone: no routable pages on a
                 // retired edge.
                 match edge {
-                    Edge::Left => self.controls_layout = None,
+                    Edge::Left => {
+                        self.controls_layout = None;
+                        self.popout_layout = None;
+                    }
                     Edge::Top => {
                         self.dash_layout = None;
                         self.notes_layout = None;
@@ -2094,6 +2419,13 @@ impl DesktopFrame {
         // constant rules only until then. The T7 re-measure contract
         // carries: the drawer resizes at its next driven instant.
         sizes.launcher_height = launcher::measured_height(&self.launcher_entries);
+        // F16 T3: the popout measures its live page the same way — the
+        // audio page's device rows, the menu's row count. Content that
+        // cannot render yet (a tray menu before its tree arrives) keeps
+        // the previous box, the launcher's keep-last rule.
+        if let Some(content) = self.popout_content(model) {
+            sizes.popout = render_popout::page_size(&content);
+        }
         if sizes != self.drawer_sizes {
             self.drawer_sizes = sizes;
         }
@@ -2109,6 +2441,9 @@ impl DesktopFrame {
         );
         let dash_hole = spans.as_ref().and_then(dashboard::dashboard_hole);
         let dash_scale = self.scale as f32;
+        // F16 T3: the popout's page content, decided once before the
+        // strip loop (the strip's mutable borrow lives through it).
+        let popout_content = self.popout_content(model);
         let mut drew = false;
         for index in 0..EDGES.len() {
             let edge = EDGES[index];
@@ -2118,6 +2453,7 @@ impl DesktopFrame {
             let mut painted_session = None;
             let mut painted_osd = None;
             let mut painted_launcher = None;
+            let mut painted_popout = None;
             let mut strip_draw = StripDrawOutcome::Skipped;
             let outcome = 'draw: {
                 let Some(strip) = self.strips[index].as_mut() else {
@@ -2209,6 +2545,27 @@ impl DesktopFrame {
                             origin,
                             shown,
                             page_size,
+                            dash_scale,
+                        )
+                    });
+                    // F16 T3: the popout rides the same edge with the
+                    // same convention — its page paints only when its own
+                    // span shows, and it never shows beside the controls
+                    // page's (the geometry carries whichever box is live).
+                    painted_popout = spans.as_ref().and_then(|spans| {
+                        if spans.popout == frame::Span::CLOSED {
+                            return None;
+                        }
+                        let content = popout_content.as_ref()?;
+                        let (origin, shown) =
+                            controls_page_placement(spans.popout, self.logical.rail);
+                        paint_popout_page(
+                            &mut pixmap,
+                            engine,
+                            content,
+                            config,
+                            origin,
+                            shown,
                             dash_scale,
                         )
                     });
@@ -2357,6 +2714,8 @@ impl DesktopFrame {
                 Edge::Left => {
                     self.controls_layout =
                         page_hits_after(strip_draw, painted_controls, self.controls_layout.take());
+                    self.popout_layout =
+                        page_hits_after(strip_draw, painted_popout, self.popout_layout.take());
                 }
                 Edge::Top => {
                     self.dash_layout =
@@ -2572,6 +2931,7 @@ fn drawer_pointer_events(
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    use crate::render::rail::RailItem;
     use std::time::Duration;
 
     /// The Ink preset's frame geometry for a 1920×1080 logical screen.
@@ -2725,6 +3085,7 @@ mod policy_tests {
             audio: AudioState {
                 output: dash_device(0.75, false),
                 mic: dash_device(0.5, true),
+                ..Default::default()
             },
             media: vec![PlayerState {
                 identity: "mpd".into(),
@@ -4167,6 +4528,7 @@ mod policy_tests {
             bottom_radius: 0.0,
             left: frame::Span::CLOSED,
             osd: frame::Span::CLOSED,
+            popout: frame::Span::CLOSED,
         }
     }
 
@@ -4632,4 +4994,153 @@ mod policy_tests {
         apply_drawer_spans(&mut after, &mut after_device, &session_spans(), 1);
         assert_eq!(after.plan(), before.plan(), "the re-apply restores the drawer");
     }
+    // -- F16 T3: the popout page on the left strip -------------------------
+
+    use crate::audio::DeviceEntry;
+    use crate::desktop::popout::{popout_pointer_events, Popout};
+
+    /// A model whose audio carries the popout's device lists and whose
+    /// rail has a focused window (an active window popout renders).
+    fn popout_model() -> BarModel {
+        let mut model = panels_model();
+        model.audio.sinks = vec![
+            DeviceEntry { name: "sink.a".into(), description: "Built-in Audio".into() },
+            DeviceEntry { name: "sink.b".into(), description: "Headset".into() },
+        ];
+        model.audio.sources =
+            vec![DeviceEntry { name: "src.a".into(), description: "Mono Fallback".into() }];
+        model.audio.output.name = Some("sink.b".into());
+        model.audio.mic.name = Some("src.a".into());
+        model
+    }
+
+    /// The popout's settled spans: the box open on the preset profile at
+    /// the item center 540.
+    fn popout_spans() -> DrawerSpans {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.focus_popout(
+            Popout::Audio { device: crate::audio::Device::Output },
+            540.0,
+            Duration::from_secs(0),
+        );
+        drawers.tick(Duration::from_secs(10));
+        drawer::frame_spans(&desktop, screen, &measured_sizes(&popout_model()), &drawers)
+            .expect("an open popout plans")
+    }
+
+    #[test]
+    fn the_popout_page_paints_into_the_left_strip_and_routes_presses() {
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let spans = popout_spans();
+        assert!(spans.popout != frame::Span::CLOSED, "the box shows");
+        assert_eq!(spans.left, frame::Span::CLOSED, "one left box at a time");
+        let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
+        let mut device = logical.clone();
+        apply_drawer_spans(&mut logical, &mut device, &spans, 1);
+        let plan = logical.plan();
+        let device_plan = device.plan();
+        let strip = plan_edge(&plan, Edge::Left);
+        let mut pixmap =
+            tiny_skia::Pixmap::new(strip.buffer.width, strip.buffer.height).expect("canvas");
+        let config = dash_config();
+        assert!(frame::paint_strip(
+            &mut pixmap,
+            &device,
+            plan_edge(&device_plan, Edge::Left),
+            config.theme.bg
+        ));
+        let model = popout_model();
+        let content = {
+            // The content builder is the frame's private half; the
+            // rehearsal builds the same audio page the frame would.
+            render_popout::Content::Audio {
+                sinks: model.audio.sinks.clone(),
+                sources: model.audio.sources.clone(),
+                default_sink: model.audio.output.name.clone(),
+                default_source: model.audio.mic.name.clone(),
+                volume: model.audio.output.volume,
+                muted: model.audio.output.muted,
+                available: model.audio.output.available,
+            }
+        };
+        let (origin, shown) = controls_page_placement(spans.popout, logical.rail);
+        let mut engine = TextEngine::new();
+        let layout = paint_popout_page(
+            &mut pixmap,
+            &mut engine,
+            &content,
+            &config,
+            origin,
+            shown,
+            1.0,
+        )
+        .expect("the shown popout paints and publishes");
+        // The published rows are page rows translated by the origin —
+        // the pages' strip-local convention.
+        let page_layout = render_popout::layout_popout(&content);
+        for (page_row, strip_row) in page_layout.rows.iter().zip(&layout.rows) {
+            assert_eq!(
+                strip_row.rect,
+                (
+                    page_row.rect.0 + origin.0,
+                    page_row.rect.1 + origin.1,
+                    page_row.rect.2,
+                    page_row.rect.3
+                )
+            );
+        }
+        // A press on the drawn Headset row resolves to its device slot;
+        // a press on the slider band resolves to the groove fraction.
+        let headset = &layout.rows[1];
+        let headset_slot = render_popout::Slot::Device {
+            device: crate::audio::Device::Output,
+            name: "sink.b".into(),
+        };
+        assert_eq!(headset.slot, headset_slot);
+        let (cx, cy) = (
+            headset.rect.0 + 40.0,
+            headset.rect.1 + headset.rect.3 / 2.0,
+        );
+        assert_eq!(
+            popout_slot_in(&layout, cx, cy),
+            Some(PopoutSlot::Row(headset_slot)),
+            "a row press resolves the drawn row's device"
+        );
+        let (groove, band) = layout.slider.expect("the audio page carries the slider");
+        let fraction_press = popout_slot_in(&layout, groove.0 + groove.2 * 0.25, band.1 + band.3 / 2.0);
+        assert!(
+            matches!(fraction_press, Some(PopoutSlot::Volume(f)) if (f - 0.25).abs() < 1e-3),
+            "a band press resolves the groove fraction: {fraction_press:?}"
+        );
+        // Off both rows and the band, the page answers nothing.
+        assert_eq!(popout_slot_in(&layout, origin.0 + 8.0, origin.1 - 4.0), None);
+    }
+
+    #[test]
+    fn popout_pointer_routing_rehearses_the_left_strip() {
+        // The rail hover → popout → rail blank → off-strip cycle, the
+        // pure router driven over the frame's own state.
+        let desktop = scale_one_config();
+        let screen = (1920u32, 1080u32);
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        let audio = Popout::Audio { device: crate::audio::Device::Output };
+        // Onto the speaker: the box opens.
+        let events = popout_pointer_events(drawers.popout(), None, Some(PopoutPointerHit::Rail(audio.clone())));
+        assert_eq!(events.len(), 1);
+        drawers.focus_popout(audio.clone(), 540.0, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        // Into the box: hover cancels nothing (never armed) but sets the hover.
+        let events = popout_pointer_events(drawers.popout(), Some(PopoutPointerHit::Rail(audio.clone())), Some(PopoutPointerHit::Box));
+        assert_eq!(events, vec![crate::desktop::popout::PopoutPointerEvent::Hover(true)]);
+        drawers.popout_hover(true, Duration::from_secs(10));
+        // Off both: the hover leave arms the shared grace.
+        let events = popout_pointer_events(drawers.popout(), Some(PopoutPointerHit::Box), None);
+        assert_eq!(events, vec![crate::desktop::popout::PopoutPointerEvent::Hover(false)]);
+        drawers.popout_hover(false, Duration::from_secs(10));
+        assert_eq!(drawers.next_wakeup(), Some(Duration::from_secs(10) + Duration::from_millis(220)));
+    }
+
 }

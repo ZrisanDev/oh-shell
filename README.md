@@ -458,8 +458,43 @@ hover-opened drawers dim nothing: the wallpaper scrim — the frame
 band's own darkening around an open drawer — rides the session alone
 (the reference dims only for its session panel), fading with the
 drawer's own animation; the thin drop shadow at the frame edge stays,
-like the reference's panel shadow. Rail popouts (hover-opened) and
-launcher typing stay open work.
+like the reference's panel shadow.
+
+**The rail's hover popouts (F16 T3)** replace the hover gap the
+reference fills with `popouts/`: resting the pointer on the status
+pill's speaker or mic opens the audio popout — the output devices and
+input devices as radio rows (the checked row is the default device,
+resolved from the model's own name), a `Volume (54%)` / `Volume
+(muted)` title and the live volume slider, all through the shell's
+existing audio paths (press/drag steers the shared volume drag machine,
+wheel steps send one `SetVolume` per notch, and a device row switches
+the default via `pactl set-default-sink|source`, resyncing through the
+same backend burst). Resting on the active-window column opens its
+popout — the app icon, the full window title over the app id (the
+reference's live screencast preview stays a gap; a rail showing
+"Desktop" opens nothing). Resting on a tray item with a menu opens that
+menu in place, rendered level-at-a-time like the reference TrayMenu
+(a parent row expands, a Back row pops, a leaf sends the DBusMenu click
+and closes the popout; items without a menu open nothing, and a click
+on the tray icon itself keeps activating the SNI item). Moving to
+another popout-bearing item switches the box in place; moving onto a
+click-only item — the logo and the power button included — or off both
+rail and box closes it after the ordinary leave grace, so the pointer
+can cross into the box. The box is attached to the rail and vertically
+centred on the hovered item, clamped into the screen, growing out of
+the rail with the frame's own concave joins; popouts and drawers never
+overlap (a modal drawer suppresses them — opening the session or the
+OSD announcement closes the popout), and idle stays at zero wakeups:
+the box's animation and grace ride the drawers' own pace timer.
+
+The logo got its slot back: when the configured icon name does not
+resolve in the icon theme (the preset's `distributor-logo-symbolic` is
+missing from many themes), the rail falls back to the distro logo from
+os-release `LOGO`, and when nothing resolves it draws the built-in
+prompt glyph — never a blank slot. The logo toggles the bottom launcher
+drawer on click; hover does nothing. The power button keeps opening the
+session on click only, and the speaker/mic presses keep toggling mute.
+Launcher typing stays open work.
 
 The controls, notifications and session panels (F15 T7) restate the
 reference's `control.rs` + `side.rs` the same way — pure geometry,

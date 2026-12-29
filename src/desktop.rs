@@ -28,6 +28,10 @@ pub mod profile;
 /// Frame geometry, edge reservations and thin-strip rendering (F15 T2).
 pub mod frame;
 
+/// F16 T3 (S1): the rail popouts' pure state — hover-opened boxes
+/// attached to the rail (audio, active window, tray menus).
+pub mod popout;
+
 /// The framed desktop's Wayland surfaces and redraw lifecycle (F15 T4).
 pub mod window;
 
