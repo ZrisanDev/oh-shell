@@ -2110,6 +2110,10 @@ fn create_bar(
     } else {
         bar_height
     };
+    // The one layer-surface rule: a zero height without top+bottom anchors is
+    // a protocol error. A zero bar height is a degenerate config; request one
+    // pixel instead of killing the client.
+    let initial_h = initial_h.max(1);
     layer.set_size(0, initial_h); // width 0 = full output width
     layer.set_exclusive_zone(bar_height as i32);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -3744,6 +3748,14 @@ impl BannerConfigure {
         self.configured = None;
         self.requested = None;
     }
+
+    /// The size a hide commit may unmap at, if any: a banner that was never
+    /// shown still holds (0,0) against its top-right anchor, and committing
+    /// that is a protocol error.
+    fn hide_commit(&self) -> Option<(u32, u32)> {
+        let size = self.requested.or(self.configured)?;
+        desktop::window::layer_request(Anchor::TOP | Anchor::RIGHT, size).map(|(_, size)| size)
+    }
 }
 
 impl Shell {
@@ -4552,6 +4564,16 @@ impl Shell {
             &self.bar_config.theme,
         );
         let size = (layout.width, layout.height);
+        // The one layer-surface rule: a zero-sized banner has nothing to
+        // paint and must not commit a zero dimension against its top-right
+        // anchor (the live-crash class).
+        let Some((_, size)) =
+            desktop::window::layer_request(Anchor::TOP | Anchor::RIGHT, size)
+        else {
+            self.banner = None;
+            self.banner_configure.hide();
+            return;
+        };
         self.banner = Some(BannerState { notification, size });
 
         let action = self.banner_configure.show(size);
@@ -4569,8 +4591,13 @@ impl Shell {
     /// Unmaps the banner (null buffer) and forgets the displayed notification.
     fn hide_banner(&mut self) {
         if let Some(layer) = &self.banner_layer {
-            layer.wl_surface().attach(None, 0, 0);
-            layer.commit();
+            // Never unmap a banner that was never shown: it holds (0,0)
+            // against a top-right anchor, and that commit is a protocol
+            // error.
+            if self.banner_configure.hide_commit().is_some() {
+                layer.wl_surface().attach(None, 0, 0);
+                layer.commit();
+            }
         }
         self.banner = None;
         self.banner_configure.hide();
@@ -5074,12 +5101,20 @@ impl Shell {
         }
         if let Some((target, exclusive)) = apply {
             if let Some(bar) = self.bars.get_mut(idx) {
-                bar.layer.set_size(0, target);
-                bar.layer.set_exclusive_zone(exclusive);
-                bar.layer.commit();
-                // Record the request so the next decision compares both
-                // halves against it; bar.height stays with the configure.
-                bar.requested.record(target, exclusive);
+                // The one layer-surface rule: never commit a zero height
+                // without top+bottom anchors. The bar is top-anchored, so a
+                // degenerate target keeps the strip's last height instead.
+                if let Some((_, (width, height))) = desktop::window::layer_request(
+                    Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+                    (0, target),
+                ) {
+                    bar.layer.set_size(width, height);
+                    bar.layer.set_exclusive_zone(exclusive);
+                    bar.layer.commit();
+                    // Record the request so the next decision compares both
+                    // halves against it; bar.height stays with the configure.
+                    bar.requested.record(target, exclusive);
+                }
             }
         }
     }
@@ -10658,6 +10693,25 @@ mod tests {
             BannerConfigureAction::Reconfigure,
             "after an unmap the same size still needs a new configure"
         );
+    }
+
+    #[test]
+    fn hiding_a_never_shown_banner_commits_nothing() {
+        // The surface holds (0,0) against a top-right anchor: committing it
+        // would be a layer-shell protocol error.
+        let banner = BannerConfigure::default();
+        assert_eq!(banner.hide_commit(), None);
+    }
+
+    #[test]
+    fn hiding_a_shown_banner_unmaps_at_its_size_once() {
+        let mut banner = BannerConfigure::default();
+        banner.show((200, 60));
+        assert_eq!(banner.hide_commit(), Some((200, 60)), "the request was already sent");
+        banner.configure((200, 60));
+        assert_eq!(banner.hide_commit(), Some((200, 60)));
+        banner.hide();
+        assert_eq!(banner.hide_commit(), None, "a second hide commits nothing");
     }
 
     #[test]

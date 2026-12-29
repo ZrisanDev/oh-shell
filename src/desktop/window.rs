@@ -88,7 +88,7 @@ use crate::render::rail::{self, RailLayout};
 use crate::render::{BarConfig, BarModel, Rect, TextEngine};
 use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
 use smithay_client_toolkit::shell::wlr_layer::{
-    Layer, LayerShell, LayerSurface, LayerSurfaceData,
+    Anchor, Layer, LayerShell, LayerSurface, LayerSurfaceData,
 };
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
@@ -169,22 +169,27 @@ pub struct Placement {
 /// reservation. Strips (zone −1) anchor all four edges and fill exactly
 /// the rect via margins against the FULL screen area, immune to every
 /// other surface's reservation (no double offsets).
+///
+/// A rail with zero width has no zone to accumulate, and its explicit-width
+/// form would carry a zero width without the RIGHT anchor — the layer-shell
+/// protocol error that killed the live client. It takes the fill idiom
+/// instead: with the same margins a fill surface is exactly that zero-width
+/// rect, and every zero dimension then has both matching anchors.
 pub fn placement(rect: PixelRect, screen: (u32, u32), exclusive_zone: i32) -> Placement {
     let right = (screen.0 as i32 - rect.x - rect.width as i32).max(0);
     let bottom = (screen.1 as i32 - rect.y - rect.height as i32).max(0);
     // SCTK/protocol margin order: (top, right, bottom, left).
     let margins = (rect.y, right, bottom, rect.x);
-    let (anchor, size) = if exclusive_zone >= 0 {
+    let (anchor, size) = if exclusive_zone >= 0 && rect.width > 0 {
         // The rail: wlroots accumulates an exclusive zone only for an axis
         // anchored to a single edge, so anchor LEFT + TOP + BOTTOM with an
         // explicit width; margins 0 keep the reserve exactly the zone.
-        use smithay_client_toolkit::shell::wlr_layer::Anchor;
         (Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, (rect.width, 0))
     } else {
-        // The frame strips: fill between margins against the FULL screen
-        // area (zone −1 ignores other surfaces' reservations — no double
-        // offsets, and immune to displacement).
-        (smithay_client_toolkit::shell::wlr_layer::Anchor::all(), (0, 0))
+        // The frame strips (and a degenerate rail): fill between margins
+        // against the FULL screen area (zone −1 ignores other surfaces'
+        // reservations — no double offsets, and immune to displacement).
+        (Anchor::all(), (0, 0))
     };
     Placement { anchor, margins, size, exclusive_zone }
 }
@@ -1812,6 +1817,14 @@ impl DesktopFrame {
             + 'static,
     {
         let edge = EDGES[index];
+        // The one rule: a placement with a zero dimension and a missing
+        // matching anchor is never committed (it would kill the client).
+        if layer_request(placement.anchor, placement.size).is_none() {
+            return Err(format!(
+                "refusing a {}-wide {}-high placement without matching anchors",
+                placement.size.0, placement.size.1
+            ));
+        }
         let device_rect = scale_rect(plan_edge(&self.plan, edge).buffer, self.scale);
         let pool = SlotPool::new(strip_pool_bytes(device_rect), shm)
             .map_err(|err| format!("cannot create the pool ({err})"))?;
@@ -3025,10 +3038,15 @@ impl DesktopFrame {
             match self.strips[index].as_mut() {
                 Some(strip) => {
                     if strip.placement != strip_placement {
-                        apply_placement(&strip.layer, &strip_placement);
-                        strip.placement = strip_placement;
-                        strip.layer.commit();
-                        self.lifecycle[index].on_request();
+                        if apply_placement(&strip.layer, &strip_placement) {
+                            strip.placement = strip_placement;
+                            strip.layer.commit();
+                            self.lifecycle[index].on_request();
+                        } else {
+                            eprintln!(
+                                "oh-shell desktop: refusing a zero-sized {edge:?} placement"
+                            );
+                        }
                     }
                     // The input rects may have moved with the plan.
                     if let Some(region) = build_region(&self.compositor, strip_plan) {
@@ -3551,13 +3569,31 @@ impl LauncherSnapshot {
 /// requests are double-buffered surface state, applied on commit).
 /// Keyboard interactivity is deliberately absent: the one grab reconciler
 /// owns it, so a placement re-assert can never silently drop or steal it.
-fn apply_placement(layer: &LayerSurface, placement: &Placement) {
-    layer.set_anchor(placement.anchor);
+/// Returns false, sending nothing, when the request violates the one
+/// layer-surface rule ([`layer_request`]).
+fn apply_placement(layer: &LayerSurface, placement: &Placement) -> bool {
+    let Some((anchor, size)) = layer_request(placement.anchor, placement.size) else {
+        return false;
+    };
+    layer.set_anchor(anchor);
     // SCTK order: (top, right, bottom, left).
     let (top, right, bottom, left) = placement.margins;
     layer.set_margin(top, right, bottom, left);
-    layer.set_size(placement.size.0, placement.size.1);
+    layer.set_size(size.0, size.1);
     layer.set_exclusive_zone(placement.exclusive_zone);
+    true
+}
+
+/// The one layer-surface commit rule (F16 live crash): a size with a zero
+/// dimension is only ever committed with BOTH matching anchors, and a
+/// zero-sized request is never committed against a partial anchor set.
+/// Returns the request a commit may carry, or `None` when it must be
+/// skipped. [`placement`] is safe by construction; this is the commit-site
+/// backstop for every strip creation, drawer re-plan and recreation.
+pub fn layer_request(anchor: Anchor, size: (u32, u32)) -> Option<(Anchor, (u32, u32))> {
+    let width_ok = size.0 > 0 || anchor.contains(Anchor::LEFT | Anchor::RIGHT);
+    let height_ok = size.1 > 0 || anchor.contains(Anchor::TOP | Anchor::BOTTOM);
+    (width_ok && height_ok).then_some((anchor, size))
 }
 
 /// Builds a strip's input region from its surface-local rects.
@@ -3765,6 +3801,48 @@ mod policy_tests {
                 "{edge:?}: bottom inset"
             );
             assert_eq!(p.exclusive_zone, -1, "{edge:?}: strips never reserve");
+        }
+    }
+
+    #[test]
+    fn a_degenerate_rail_falls_back_to_the_fill_idiom() {
+        // F16 live crash class: a zero-width rail with a bottom-only anchor
+        // is a layer-shell protocol error at commit. With no width there is
+        // no exclusive zone to accumulate either, so the fill idiom (all
+        // anchors, zero size, margins carrying the rect) is both valid and
+        // exact: the margins still describe the same rect.
+        use smithay_client_toolkit::shell::wlr_layer::Anchor;
+        for rect in [
+            PixelRect { x: 0, y: 0, width: 0, height: 0 },
+            PixelRect { x: 0, y: 120, width: 0, height: 800 },
+        ] {
+            let p = placement(rect, (1920, 1080), 60);
+            assert_eq!(p.anchor, Anchor::all(), "{rect:?}: every zero axis is anchored");
+            assert_eq!(p.size, (0, 0), "{rect:?}: fill between margins");
+        }
+    }
+
+    #[test]
+    fn a_commit_request_never_carries_an_unanchored_zero_axis() {
+        use smithay_client_toolkit::shell::wlr_layer::Anchor;
+        assert_eq!(layer_request(Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, (0, 0)), None);
+        assert_eq!(layer_request(Anchor::all(), (0, 0)), Some((Anchor::all(), (0, 0))));
+        assert_eq!(
+            layer_request(Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, (60, 0)),
+            Some((Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, (60, 0))),
+            "the rail's explicit width fills vertically between top and bottom"
+        );
+        // Every production placement satisfies the rule by construction.
+        for edge_rect in [
+            PixelRect { x: 0, y: 0, width: 0, height: 0 },
+            PixelRect { x: 0, y: 100, width: 0, height: 800 },
+            PixelRect { x: 0, y: 0, width: 60, height: 1080 },
+            PixelRect { x: 60, y: 0, width: 1200, height: 40 },
+        ] {
+            for zone in [-1, 60] {
+                let p = placement(edge_rect, (1920, 1080), zone);
+                assert!(layer_request(p.anchor, p.size).is_some(), "{p:?} violates the rule");
+            }
         }
     }
 

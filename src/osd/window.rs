@@ -156,6 +156,15 @@ impl OsdConfigure {
         OsdConfigureAction::Draw
     }
 
+    /// The size a hide commit may unmap at, if any. A surface that was never
+    /// shown still holds the compositor default (0,0) against the pill's
+    /// bottom-only anchor; committing that is the protocol error that killed
+    /// the live client while the brightness OSD expired in framed mode.
+    pub fn hide_commit(&self) -> Option<(u32, u32)> {
+        let size = self.requested.or(self.configured)?;
+        layer_request(Anchor::BOTTOM, size).map(|(_, size)| size)
+    }
+
     /// The OSD was hidden: the surface unmaps and the ack is forgotten.
     pub fn hide(&mut self) {
         self.visible = false;
@@ -266,8 +275,13 @@ impl OsdOverlay {
         match self.configure.show(g.logical) {
             OsdConfigureAction::Draw => self.draw(),
             OsdConfigureAction::Reconfigure => {
-                layer.set_size(g.logical.0, g.logical.1);
-                layer.commit();
+                // The one rule: never commit a zero dimension without both
+                // matching anchors (the pill is bottom-anchored, so its
+                // size must be real).
+                if let Some((_, size)) = layer_request(Anchor::BOTTOM, g.logical) {
+                    layer.set_size(size.0, size.1);
+                    layer.commit();
+                }
             }
             OsdConfigureAction::Ignore => {}
         }
@@ -277,8 +291,13 @@ impl OsdOverlay {
     /// configure state — the shown frame is discarded, not kept alive.
     pub fn hide(&mut self) {
         if let Some(layer) = self.layer.as_ref() {
-            layer.wl_surface().attach(None, 0, 0);
-            layer.commit();
+            // Only a sized surface can be unmapped: a never-shown overlay
+            // holds (0,0) against a bottom-only anchor, and committing that
+            // is a protocol error (F16 live crash, framed-mode brightness).
+            if self.configure.hide_commit().is_some() {
+                layer.wl_surface().attach(None, 0, 0);
+                layer.commit();
+            }
         }
         self.pending = None;
         self.configure.hide();
@@ -348,6 +367,17 @@ fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
         d[2] = s[0];
         d[3] = s[3];
     }
+}
+
+/// The one layer-surface commit rule (F16 live crash): a size with a zero
+/// dimension is only ever committed with BOTH matching anchors, and a
+/// surface that was never sized (the compositor default 0×0) is never
+/// committed against a partial anchor set. Returns the request a commit may
+/// carry, or `None` when the commit must be skipped entirely.
+fn layer_request(anchor: Anchor, size: (u32, u32)) -> Option<(Anchor, (u32, u32))> {
+    let width_ok = size.0 > 0 || anchor.contains(Anchor::LEFT | Anchor::RIGHT);
+    let height_ok = size.1 > 0 || anchor.contains(Anchor::TOP | Anchor::BOTTOM);
+    (width_ok && height_ok).then_some((anchor, size))
 }
 
 /// The passive-HUD surface state, re-asserted on creation and on every
@@ -484,6 +514,55 @@ mod lifecycle_tests {
         // A changed size must supersede the outstanding request.
         assert_eq!(lc.show((336, 88)), super::OsdConfigureAction::Reconfigure);
         assert_eq!(lc.configure((336, 88)), super::OsdConfigureAction::Draw);
+    }
+
+    #[test]
+    fn hiding_a_never_shown_overlay_commits_nothing() {
+        // F16 live crash: framed mode never shows the pill, but the
+        // brightness window still expires and hides it. The surface holds
+        // the compositor default (0,0) against a bottom-only anchor, and
+        // committing that is a protocol error that kills the client.
+        let lc = OsdConfigure::default();
+        assert_eq!(lc.hide_commit(), None);
+    }
+
+    #[test]
+    fn hiding_a_shown_overlay_unmaps_at_its_size_once() {
+        let mut lc = show_configure_then_redraw();
+        assert_eq!(lc.hide_commit(), Some((168, 44)));
+        lc.hide();
+        assert_eq!(lc.hide_commit(), None, "a second hide commits nothing");
+    }
+
+    #[test]
+    fn hiding_while_a_configure_is_outstanding_uses_the_request() {
+        let mut lc = OsdConfigure::default();
+        assert_eq!(lc.show((168, 44)), super::OsdConfigureAction::Reconfigure);
+        // The size was already sent; unmapping at it is valid.
+        assert_eq!(lc.hide_commit(), Some((168, 44)));
+    }
+
+    #[test]
+    fn a_zero_dimension_commits_only_with_both_matching_anchors() {
+        use smithay_client_toolkit::shell::wlr_layer::Anchor;
+        assert_eq!(super::layer_request(Anchor::BOTTOM, (0, 0)), None);
+        assert_eq!(super::layer_request(Anchor::BOTTOM, (168, 44)), Some((Anchor::BOTTOM, (168, 44))));
+        assert_eq!(super::layer_request(Anchor::TOP | Anchor::RIGHT, (0, 44)), None);
+        assert_eq!(
+            super::layer_request(Anchor::LEFT | Anchor::RIGHT, (0, 44)),
+            Some((Anchor::LEFT | Anchor::RIGHT, (0, 44))),
+            "a zero width is legal with both horizontal anchors"
+        );
+        assert_eq!(
+            super::layer_request(Anchor::TOP | Anchor::BOTTOM, (168, 0)),
+            Some((Anchor::TOP | Anchor::BOTTOM, (168, 0))),
+            "a zero height is legal with both vertical anchors"
+        );
+        assert_eq!(
+            super::layer_request(Anchor::all(), (0, 0)),
+            Some((Anchor::all(), (0, 0))),
+            "the fill idiom: every zero axis is anchored"
+        );
     }
 }
 

@@ -672,7 +672,10 @@ speaker, microphone or a sun for the shell's software brightness, each with
 a meter and the exact percent. It is **passive** — no keyboard focus, an
 empty pointer input region (clicks pass through) — and hides itself ~1.5 s
 after the last change (the deadline is checked on a shared 500 ms timer, so
-it lands within 2 s); there is no config to set up.
+it lands within 2 s); there is no config to set up. Its surface is only
+ever committed with a real size: a pill that was never shown (framed mode,
+where the OSD panel replaces it) commits nothing on expiry, never a
+zero-sized request against its bottom-only anchor.
 
 Volume and mic react to **any** source — media keys, external apps or the
 shell's own sliders all move the same audio state the backend watches, so
