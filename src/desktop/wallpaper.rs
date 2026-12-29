@@ -158,7 +158,16 @@ pub fn scan_wallpaper_dir(dir: &Path) -> Vec<PathBuf> {
 /// header-first size caps — no new image crate). `Err` on anything that
 /// is not a decodable image: the carousel shows its placeholder.
 pub fn decode_thumbnail_file(path: &Path) -> Result<tiny_skia::Pixmap, crate::artwork::ArtworkError> {
-    crate::artwork::read_local_image(path)
+    // F17 T11 S15: the carousel's own bounds, looser than the network
+    // cover path — the real wallpapers folder holds 4K/8K PNGs and large
+    // JPEGs the cover caps reject wholesale (the placeholder painted for
+    // most of the carousel). Still bounded: see `THUMB_MAX_PIXELS`.
+    crate::artwork::read_local_image_bounded(
+        path,
+        crate::artwork::THUMB_MAX_BYTES,
+        crate::artwork::THUMB_MAX_DIMENSION,
+        crate::artwork::THUMB_MAX_PIXELS,
+    )
         .map(|pixmap| crate::artwork::fit_pixmap_into(pixmap, THUMB_BOX))
 }
 
@@ -1426,6 +1435,199 @@ mod tests {
         assert!(thumb.width().max(thumb.height()) <= THUMB_BOX, "bounded to the box");
         assert_eq!((thumb.width(), thumb.height()), (THUMB_BOX, 432), "16:9 aspect kept");
         cleanup(&dir);
+    }
+
+    #[test]
+    fn real_wallpaper_sizes_decode_for_the_carousel() {
+        // F17 T11 S15: the caps are tuned for REMOTE cover art (4 MiB, 4 MP)
+        // but the thumbnails decode the USER's own folder — the real
+        // ~/Pictures/Wallpapers holds 4K/8K PNGs and multi-megabyte JPEGs
+        // that painted the placeholder for most of the carousel. Hermetic
+        // stand-ins at the same sizes: a 3840x2160 (8.3 MP) PNG and a
+        // >4 MiB PNG decode now; the thumbnail stays bounded.
+        let dir = temp_dir("real-size");
+        let mut four_k = tiny_skia::Pixmap::new(3840, 2160).expect("4k pixmap");
+        for pixel in four_k.pixels_mut() {
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(10, 20, 30, 255).expect("opaque");
+        }
+        let path = dir.join("four-k.png");
+        std::fs::write(&path, four_k.encode_png().expect("encode")).expect("write");
+        let thumb = decode_thumbnail_file(&path).expect("a 4K PNG decodes");
+        assert_eq!((thumb.width(), thumb.height()), (THUMB_BOX, THUMB_BOX * 9 / 16));
+        // Over the byte cap too: a noisy (incompressible) PNG at a small
+        // size — pixels tiny, bytes big, the old MAX_BYTES killed it.
+        let mut noisy = tiny_skia::Pixmap::new(1400, 1400).expect("pixmap");
+        let mut seed = 0x12345678u32;
+        for pixel in noisy.pixels_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let (r, g, b) = ((seed >> 16) as u8, (seed >> 8) as u8, seed as u8);
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, 255).expect("opaque");
+        }
+        let path = dir.join("five-mib.png");
+        std::fs::write(&path, noisy.encode_png().expect("encode")).expect("write");
+        let size = std::fs::metadata(&path).expect("meta").len();
+        assert!(
+            size > crate::artwork::MAX_BYTES as u64,
+            "fixture must exceed the cover byte cap (got {size})"
+        );
+        let thumb = decode_thumbnail_file(&path).expect("a >4MiB PNG decodes");
+        assert_eq!((thumb.width(), thumb.height()), (THUMB_BOX, THUMB_BOX));
+        cleanup(&dir);
+    }
+
+    /// The cover path keeps its tight caps: `decode_artwork` is the
+    /// NETWORK path and must not loosen with the carousel's.
+    #[test]
+    fn the_cover_path_keeps_its_tight_caps() {
+        let mut pixmap = tiny_skia::Pixmap::new(3000, 3000).expect("pixmap");
+        for pixel in pixmap.pixels_mut() {
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(1, 2, 3, 255).expect("opaque");
+        }
+        let bytes = pixmap.encode_png().expect("encode");
+        assert!(
+            matches!(
+                crate::artwork::decode_artwork(&bytes),
+                Err(crate::artwork::ArtworkError::BadDimensions)
+            ),
+            "9 MP stays over the cover path's 4 MP budget"
+        );
+    }
+
+    /// F17 T11 S15: the offscreen render diagnostic over the REAL folder.
+    /// Read-only; runs with `cargo test -- --ignored real_wallpaper`
+    /// (documented in the README). Soft-skips on a machine without the
+    /// folder; on the F17 laptop it decodes every listed file and
+    /// offscreen-renders the carousel, pinning: every decodable file
+    /// yields a thumbnail (never the placeholder), every slot shows ITS
+    /// OWN image (mean-color correspondence per slot), and the crop keeps
+    /// the thumbnail's colors across scales 1 and 2.
+    #[test]
+    #[ignore = "reads the live ~/Pictures/Wallpapers (read-only diagnostic)"]
+    fn real_wallpaper_corpus_renders_offscreen() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            eprintln!("diagnostic skip: no HOME");
+            return;
+        };
+        let dir = home.join("Pictures").join("Wallpapers");
+        if !dir.is_dir() {
+            eprintln!("diagnostic skip: no {dir:?}");
+            return;
+        }
+        let paths = scan_wallpaper_dir(&dir);
+        eprintln!("diagnostic: {} files listed from {dir:?}", paths.len());
+        assert!(!paths.is_empty(), "the real folder lists some images");
+
+        // 1. Every listed file decodes (the old caps failed 20+ of the
+        //    real 60 with TooLarge/BadDimensions).
+        let mut entries = Vec::new();
+        for path in &paths {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match decode_thumbnail_file(path) {
+                Ok(pixmap) => {
+                    assert!(
+                        pixmap.width() <= THUMB_BOX && pixmap.height() <= THUMB_BOX,
+                        "{name}: thumb exceeds the box"
+                    );
+                    entries.push(crate::render::launcher::WallpaperThumb {
+                        path: path.clone(),
+                        name: name.clone(),
+                        thumb: Some(std::sync::Arc::new(pixmap)),
+                    });
+                }
+                Err(err) => panic!("{name}: the real file must decode, got {err}"),
+            }
+        }
+
+        // 2. Offscreen renders at scales 1 and 2: every slot paints its
+        //    own image (the mean color of the slot matches the mean of
+        //    ITS decoded thumbnail within a crop tolerance), and no
+        //    decodable slot shows the placeholder card.
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        let config = crate::render::BarConfig::new(doc).expect("the preset resolves");
+        let mut engine = crate::render::TextEngine::new();
+        for scale in [1.0, 2.0] {
+            // The page width fits the max visible path.
+            let width = crate::render::launcher::carousel_drawer_width(4096.0, entries.len());
+            let height = crate::render::launcher::measured_wallpaper_height();
+            let dir_label = dir.to_string_lossy().into_owned();
+            let page = crate::render::launcher::WallpaperPage {
+                entries: &entries,
+                query: ">wallpaper ",
+                selected: entries.len() / 2,
+                width,
+                dir: dir_label.as_str(),
+            };
+            let mut pixmap = tiny_skia::Pixmap::new(
+                (width * scale).ceil() as u32,
+                (height * scale).ceil() as u32,
+            )
+            .expect("page canvas");
+            let layout = crate::render::launcher::paint_wallpaper(
+                &mut pixmap,
+                &mut engine,
+                &page,
+                &config,
+                scale,
+            );
+            assert_eq!(layout.items.len(), entries.len().min(9), "the visible path renders");
+            for item in &layout.items {
+                let entry = &entries[item.row];
+                let thumb = entry.thumb.as_ref().expect("decoded above");
+                let inset = (item.rect.2
+                    - if item.row == page.selected {
+                        crate::render::launcher::WALL_ITEM
+                    } else {
+                        crate::render::launcher::WALL_ITEM * 0.8
+                    })
+                    / 2.0;
+                let image = (
+                    ((item.rect.0 + inset) * scale) as u32,
+                    ((crate::render::launcher::PAD + crate::render::launcher::WALL_TOP) * scale)
+                        as u32,
+                    ((item.rect.2 - 2.0 * inset) * scale) as u32,
+                    (crate::render::launcher::WALL_IMG_H * scale) as u32,
+                );
+                let slot_mean = mean_color(&pixmap, image);
+                let thumb_mean = mean_color(
+                    thumb,
+                    (0, 0, thumb.width(), thumb.height()),
+                );
+                let drift = |a: u8, b: u8| (i32::from(a) - i32::from(b)).unsigned_abs();
+                assert!(
+                    drift(slot_mean.0, thumb_mean.0) < 60
+                        && drift(slot_mean.1, thumb_mean.1) < 60
+                        && drift(slot_mean.2, thumb_mean.2) < 60,
+                    "scale {scale}: slot {} shows ITS image (slot {slot_mean:?} vs thumb {thumb_mean:?})",
+                    entry.name
+                );
+            }
+        }
+        eprintln!("diagnostic: {} files decode and render offscreen", entries.len());
+    }
+
+    /// The mean non-transparent color of one (x, y, w, h) rect in device px.
+    fn mean_color(
+        pixmap: &tiny_skia::Pixmap,
+        rect: (u32, u32, u32, u32),
+    ) -> (u8, u8, u8) {
+        let (x0, y0, w, h) = rect;
+        let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+        for y in y0..(y0 + h).min(pixmap.height()) {
+            for x in x0..(x0 + w).min(pixmap.width()) {
+                let Some(color) = pixmap.pixel(x, y) else { continue };
+                if color.alpha() < 128 {
+                    continue;
+                }
+                r += u64::from(color.red());
+                g += u64::from(color.green());
+                b += u64::from(color.blue());
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return (0, 0, 0);
+        }
+        ((r / n) as u8, (g / n) as u8, (b / n) as u8)
     }
 
     #[test]

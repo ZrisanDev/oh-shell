@@ -73,7 +73,7 @@ use std::time::Duration;
 use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState};
 use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
 use crate::desktop::launcher::{
-    LauncherInput, LauncherKeyOutcome, LauncherMode, LauncherMods, ThumbCache, ACTIONS,
+    LauncherInput, LauncherKeyOutcome, LauncherMode, LauncherMods, ThumbCache, WheelSteps, ACTIONS,
 };
 use crate::desktop::popout::PopoutPointerHit;
 use crate::desktop::DesktopConfig;
@@ -1747,6 +1747,9 @@ pub struct DesktopFrame {
     /// placeholder, in-flight marks for dedupe). Clears with the drawer
     /// (the idle-memory rule); its eviction never drops a wanted thumb.
     wallpaper_cache: ThumbCache,
+    /// S15b: the carousel wheel's step accumulator — one step per notch;
+    /// a touchpad's pixel deltas ride the same budget (no runaway).
+    wallpaper_wheel: WheelSteps,
     /// The scan state: requested-but-unfulfilled dir, and the dir the
     /// current listing came from (one scan per drawer session; a config
     /// change mid-session re-requests).
@@ -1828,6 +1831,7 @@ impl DesktopFrame {
                     launcher_dirty: false,
                     launcher_layout: None,
                     wallpaper_cache: ThumbCache::new(),
+                    wallpaper_wheel: WheelSteps::default(),
                     wallpaper_scan_requested: None,
                     wallpaper_scan_have: None,
                     compositor: compositor.clone(),
@@ -1878,6 +1882,7 @@ impl DesktopFrame {
             launcher_dirty: false,
             launcher_layout: None,
             wallpaper_cache: ThumbCache::new(),
+            wallpaper_wheel: WheelSteps::default(),
             wallpaper_scan_requested: None,
             wallpaper_scan_have: None,
             compositor: compositor.clone(),
@@ -2506,6 +2511,7 @@ impl DesktopFrame {
         self.launcher_input.rank_over(&self.launcher_catalog);
         self.launcher_rows_rebuild();
         self.wallpaper_cache.clear();
+        self.wallpaper_wheel = WheelSteps::default();
         self.wallpaper_scan_requested = None;
         self.wallpaper_scan_have = None;
         self.launcher_dirty = false;
@@ -2536,6 +2542,18 @@ impl DesktopFrame {
         self.refresh_launcher_size();
         self.launcher_dirty = true;
         true
+    }
+
+    /// F17 T11 S15b: one axis event against the carousel wheel's step
+    /// accumulator — a wheel notch (`value120` ±120) steps once; a
+    /// touchpad's pixel deltas accumulate into the same budget, so a
+    /// glide steps at the notch's pace, never per event. Inert while the
+    /// launcher is closed (the carry resets with the drawer's caches).
+    pub fn launcher_axis(&mut self, value120: i32, absolute: f64, border: u32) -> bool {
+        let Some(up) = self.wallpaper_wheel.step(value120, absolute) else {
+            return false;
+        };
+        self.launcher_wheel(up, border)
     }
 
     /// F16 T5: whether this frame's open carousel still needs the scan

@@ -542,10 +542,20 @@ fn png_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 /// premultiplied pixels — the same representation the tray's raster icons
 /// use, so T4 draws it through the usual path.
 pub fn decode_artwork(bytes: &[u8]) -> Result<Pixmap, ArtworkError> {
+    decode_image_bounded(bytes, MAX_DIMENSION, MAX_PIXELS)
+}
+
+/// The bounded decode with explicit bounds (the thumbnail path's looser
+/// local caps; the cover path keeps [`MAX_DIMENSION`]/[`MAX_PIXELS`]).
+fn decode_image_bounded(
+    bytes: &[u8],
+    max_dimension: u32,
+    max_pixels: u64,
+) -> Result<Pixmap, ArtworkError> {
     if is_png(bytes) {
-        decode_png(bytes)
+        decode_png_bounded(bytes, max_dimension, max_pixels)
     } else if is_jpeg(bytes) {
-        decode_jpeg(bytes)
+        decode_jpeg_bounded(bytes, max_dimension, max_pixels)
     } else {
         Err(ArtworkError::UnsupportedFormat)
     }
@@ -553,12 +563,20 @@ pub fn decode_artwork(bytes: &[u8]) -> Result<Pixmap, ArtworkError> {
 
 /// Bounded PNG decode (the repository's existing tiny-skia facility).
 fn decode_png(bytes: &[u8]) -> Result<Pixmap, ArtworkError> {
+    decode_png_bounded(bytes, MAX_DIMENSION, MAX_PIXELS)
+}
+
+fn decode_png_bounded(
+    bytes: &[u8],
+    max_dimension: u32,
+    max_pixels: u64,
+) -> Result<Pixmap, ArtworkError> {
     let (width, height) = png_header_dimensions(bytes).ok_or(ArtworkError::DecodeFailed("header"))?;
     if width == 0
         || height == 0
-        || width > MAX_DIMENSION
-        || height > MAX_DIMENSION
-        || (width as u64) * (height as u64) > MAX_PIXELS
+        || width > max_dimension
+        || height > max_dimension
+        || (width as u64) * (height as u64) > max_pixels
     {
         return Err(ArtworkError::BadDimensions);
     }
@@ -589,6 +607,21 @@ fn map_jpeg_header_error(err: zune_jpeg::errors::DecodeErrors) -> ArtworkError {
 /// forced to RGB and converted to opaque premultiplied RGBA (covers are
 /// opaque, so premultiplied == straight).
 fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, ArtworkError> {
+    decode_jpeg_bounded(bytes, MAX_DIMENSION, MAX_PIXELS)
+}
+
+/// Bounded JPEG decode through zune-jpeg (minimal dependency, zero deps of
+/// its own; the `scaled` feature is disabled in the manifest).
+///
+/// Header-first: `decode_headers` reads the SOF dimensions without decoding
+/// pixels; the bounds are enforced BEFORE `decode` may allocate. Output is
+/// forced to RGB and converted to opaque premultiplied RGBA (covers are
+/// opaque, so premultiplied == straight).
+fn decode_jpeg_bounded(
+    bytes: &[u8],
+    max_dimension: u32,
+    max_pixels: u64,
+) -> Result<Pixmap, ArtworkError> {
     // No decoder-level dimension caps: the loader's header-first check
     // below is the single authority and runs before any decode allocation.
     let options = DecoderOptions::new_safe().jpeg_set_out_colorspace(ColorSpace::RGB);
@@ -606,9 +639,9 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, ArtworkError> {
     };
     if width == 0
         || height == 0
-        || width > MAX_DIMENSION
-        || height > MAX_DIMENSION
-        || (width as u64) * (height as u64) > MAX_PIXELS
+        || width > max_dimension
+        || height > max_dimension
+        || (width as u64) * (height as u64) > max_pixels
     {
         return Err(ArtworkError::BadDimensions);
     }
@@ -718,17 +751,44 @@ fn halve_pixmap(pixmap: &Pixmap) -> Pixmap {
 /// see `open_local_file`. Only files that DECODE as images are accepted;
 /// raw bytes are never handed to anyone.
 fn load_local_file(path: &Path) -> Result<Pixmap, ArtworkError> {
-    let (file, len) = open_local_file(path)?;
+    load_local_file_bounded(path, MAX_BYTES, MAX_DIMENSION, MAX_PIXELS)
+}
+
+/// The same bounded pipeline with explicit bounds: the wallpaper
+/// thumbnails decode through LOOSER caps than the network cover path
+/// (F17 T11 S15 — the real ~/Pictures/Wallpapers holds 4K/8K PNGs and
+/// multi-megabyte JPEGs the cover caps reject wholesale, which painted
+/// the placeholder for most of the carousel). The bounds stay real: one
+/// decode at a time on the worker thread, the pixel budget still caps
+/// the transient decode buffer, and the thumbnail is refitted to
+/// `THUMB_BOX` before anything is retained.
+/// The thumbnail decode's byte cap: local files the user owns, but still
+/// bounded (64 MiB covers any realistic wallpaper; a hostile swap-in
+/// cannot allocate past it).
+pub(crate) const THUMB_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The thumbnail decode's pixel budget: a 7680x4320 (8K) wallpaper fits;
+/// its worst-case RGBA decode buffer is 132 MB, transient, worker-side.
+pub(crate) const THUMB_MAX_PIXELS: u64 = 33_177_600;
+/// The thumbnail decode's per-side cap (the same 8K bound).
+pub(crate) const THUMB_MAX_DIMENSION: u32 = 7680;
+
+fn load_local_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+    max_dimension: u32,
+    max_pixels: u64,
+) -> Result<Pixmap, ArtworkError> {
+    let (file, len) = open_local_file_bounded(path, max_bytes)?;
     let mut bytes = Vec::with_capacity(len);
     // take() bounds the read even if the file grows behind the fstat.
-    let mut bounded = file.take(MAX_BYTES as u64 + 1);
+    let mut bounded = file.take(max_bytes as u64 + 1);
     bounded
         .read_to_end(&mut bytes)
         .map_err(|err| ArtworkError::ReadFailed(bounded_reason(err.to_string())))?;
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() > max_bytes {
         return Err(ArtworkError::TooLarge);
     }
-    decode_artwork(&bytes)
+    decode_image_bounded(&bytes, max_dimension, max_pixels)
 }
 
 /// Reads and decodes a LOCAL image file by path through the same bounded
@@ -738,6 +798,17 @@ fn load_local_file(path: &Path) -> Result<Pixmap, ArtworkError> {
 /// the function.
 pub(crate) fn read_local_image(path: &Path) -> Result<Pixmap, ArtworkError> {
     load_local_file(path)
+}
+
+/// [`read_local_image`] with explicit bounds — the wallpaper carousel's
+/// looser local caps (`crate::desktop::wallpaper::decode_thumbnail_file`).
+pub(crate) fn read_local_image_bounded(
+    path: &Path,
+    max_bytes: usize,
+    max_dimension: u32,
+    max_pixels: u64,
+) -> Result<Pixmap, ArtworkError> {
+    load_local_file_bounded(path, max_bytes, max_dimension, max_pixels)
 }
 
 /// Opens a local source without blocking and without path re-resolution:
@@ -753,6 +824,10 @@ pub(crate) fn read_local_image(path: &Path) -> Result<Pixmap, ArtworkError> {
 /// Returns the file plus the fstat size (a capacity hint, not a trust
 /// anchor — the read is bounded separately).
 fn open_local_file(path: &Path) -> Result<(File, usize), ArtworkError> {
+    open_local_file_bounded(path, MAX_BYTES)
+}
+
+fn open_local_file_bounded(path: &Path, max_bytes: usize) -> Result<(File, usize), ArtworkError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -766,10 +841,10 @@ fn open_local_file(path: &Path) -> Result<(File, usize), ArtworkError> {
     if !meta.is_file() {
         return Err(ArtworkError::ReadFailed("not a regular file".to_string()));
     }
-    if meta.len() > MAX_BYTES as u64 {
+    if meta.len() > max_bytes as u64 {
         return Err(ArtworkError::TooLarge);
     }
-    Ok((file, meta.len().min(MAX_BYTES as u64) as usize))
+    Ok((file, meta.len().min(max_bytes as u64) as usize))
 }
 
 /// The full load pipeline for one validated source.

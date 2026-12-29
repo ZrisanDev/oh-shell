@@ -715,9 +715,11 @@ pub const WALL_MAX_SHOWN: usize = 9;
 /// branch).
 pub const WALL_EMPTY_TITLE: &str = "No wallpapers found";
 /// The cache window: decodes are requested for the selection plus this
-/// many neighbors on each side (the reference's `cacheItemCount: 4`
-/// spirit, halved — bounded count, and the carousel shows ≤ 9).
-pub const WALL_CACHE_WINDOW: usize = 3;
+/// many neighbors on each side — exactly half of [`WALL_MAX_SHOWN`], so
+/// every visible slot decodes (F17 T11 S15: the old ±3 slit left the
+/// outermost shown thumbnails painting placeholders that were never
+/// requested on a wide screen).
+pub const WALL_CACHE_WINDOW: usize = WALL_MAX_SHOWN / 2;
 
 /// The wallpaper carousel's band height for a page: the item box plus
 /// the page's own padding (the chrome — border, padding, gap, field —

@@ -6336,16 +6336,19 @@ impl Shell {
 
     /// F16 T5: the wheel over the open launcher walks the list (in the
     /// carousel, the path) through the same selection state the keys
-    /// move; the decode window follows the new selection.
+    /// move; the decode window follows the new selection. S15b: the raw
+    /// axis rides the frame's step accumulator — one step per notch, and
+    /// touchpad pixel deltas accumulate instead of stepping per event.
     fn desktop_launcher_axis(&mut self, vertical: AxisScroll) {
-        let Some(up) = wheel_direction(vertical) else {
-            return;
-        };
         let Some(index) = self.launcher_owner else {
             return;
         };
         let border = self.bar_config.document.desktop.frame.border;
-        if self.desktop_frames[index].launcher_wheel(up, border) {
+        if self.desktop_frames[index].launcher_axis(
+            vertical.value120,
+            vertical.absolute,
+            border,
+        ) {
             self.sync_wallpaper_needs();
             self.apply_desktop_drawers();
         }

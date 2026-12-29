@@ -419,8 +419,13 @@ impl LauncherInput {
     /// Pointer hover on one absolute row: selects it when different and
     /// keeps the scroll honest. Deliberately NOT a touch — mouse-only
     /// browsing never engages the drawer (an untouched peek still closes
-    /// on leave). Returns whether the page changed.
+    /// on leave). Returns whether the page changed. S15b: the carousel
+    /// never follows the pointer — it moves only with the arrows and the
+    /// wheel — so wallpaper-mode hover decides nothing.
     pub fn hover_row(&mut self, row: usize, viewport: usize) -> bool {
+        if self.mode() == LauncherMode::Wallpaper {
+            return false;
+        }
         if row >= self.results.len() || row == self.selected {
             return false;
         }
@@ -518,8 +523,13 @@ impl LauncherInput {
             (Keysym::k | Keysym::K | Keysym::p | Keysym::P, m) if m.ctrl && !m.alt => {
                 self.move_selection(-1, viewport)
             }
-            // Tab cycles the selection (Shift+Tab goes back).
-            (Keysym::Tab, m) if !m.ctrl && !m.alt => {
+            // Tab cycles the APP LIST selection (Shift+Tab goes back).
+            // S15b: the carousel moves only with the arrows and the wheel,
+            // so Tab is inert in wallpaper mode (the reference's Tab
+            // belongs to the field focus cycle, never the path).
+            (Keysym::Tab, m)
+                if !m.ctrl && !m.alt && self.mode() != LauncherMode::Wallpaper =>
+            {
                 let delta = if m.shift { -1 } else { 1 };
                 self.move_selection(delta, viewport)
             }
@@ -680,11 +690,61 @@ fn visible_wallpaper_paths(input: &LauncherInput) -> Vec<PathBuf> {
     if input.mode() != LauncherMode::Wallpaper {
         return Vec::new();
     }
-    let window = crate::render::launcher::WALL_CACHE_WINDOW as isize;
+    // The whole VISIBLE path decodes (F17 T11 S15), and it mirrors the
+    // layout's own window exactly (`layout_wallpaper`): centered on the
+    // selection, CLAMPED at the list ends — at the first entry the path
+    // shows slots 0..8, so a ±4 slit around the selection would starve
+    // the outermost shown slots (placeholders that are never requested).
+    let visible = crate::render::launcher::WALL_MAX_SHOWN;
+    let count = input.results_len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let half = (visible / 2) as isize;
     let selected = input.selected() as isize;
-    ((selected - window).max(0)..=(selected + window))
+    let last_first = (count as isize - visible as isize).max(0);
+    let first = (selected - half).clamp(0, last_first);
+    (first..(first + visible as isize).min(count as isize))
         .filter_map(|row| input.wallpaper_at(row as usize).cloned())
         .collect()
+}
+
+/// One carousel wheel step per notch (F17 T11 S15b): `value120` is exact
+/// (a wheel notch reports 120), and a touchpad's pixel stream rides the
+/// same 120 budget — small deltas accumulate and step exactly once when
+/// the budget fills, so a glide cannot run away. A direction flip drops
+/// the stale remainder so the reverse notch answers at once. Pure so
+/// tests pin it.
+#[derive(Debug, Default)]
+pub struct WheelSteps {
+    carried: f64,
+}
+
+/// The step budget in `value120` units; touchpad pixels ride the same
+/// scale (120 px ≈ one notch of glide).
+const WHEEL_STEP_BUDGET: f64 = 120.0;
+
+impl WheelSteps {
+    /// Folds one axis event (`value120` when the device reports it,
+    /// else the touchpad's pixel delta); returns a step direction once
+    /// the budget fills, `None` while it accumulates.
+    pub fn step(&mut self, value120: i32, absolute: f64) -> Option<bool> {
+        let delta = if value120 != 0 { f64::from(value120) } else { absolute };
+        if delta == 0.0 {
+            return None;
+        }
+        if self.carried * delta < 0.0 {
+            self.carried = 0.0;
+        }
+        self.carried += delta;
+        if self.carried.abs() >= WHEEL_STEP_BUDGET {
+            let up = self.carried > 0.0;
+            self.carried -= if up { WHEEL_STEP_BUDGET } else { -WHEEL_STEP_BUDGET };
+            Some(up)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1134,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn left_right_up_down_and_tab_move_the_wallpaper_selection_clamped() {
+    fn left_right_and_up_down_move_the_wallpaper_selection_clamped() {
         let mut input = typed(">wallpaper ");
         input.set_wallpapers(wallpapers());
         key(&mut input, Keysym::Right, None, LauncherMods::default());
@@ -1147,22 +1207,68 @@ mod tests {
         assert_eq!(input.selected(), 0, "Left and Up both step back");
         key(&mut input, Keysym::Left, None, LauncherMods::default());
         assert_eq!(input.selected(), 0, "the first image clamps");
+        // S15b: the carousel moves ONLY with the arrows (and the wheel) —
+        // the reference's Tab belongs to the field focus cycle, never the
+        // path; Shift+Tab is inert the same way.
         key(&mut input, Keysym::Tab, Some("\t"), LauncherMods::default());
         key(&mut input, Keysym::Tab, Some("\t"), LauncherMods::default());
-        assert_eq!(input.selected(), 2, "Tab steps forward like the reference");
+        assert_eq!(input.selected(), 0, "Tab is inert in the carousel");
         key(&mut input, Keysym::Tab, Some("\t"), LauncherMods { shift: true, ..Default::default() });
-        assert_eq!(input.selected(), 1, "Shift+Tab steps back");
+        assert_eq!(input.selected(), 0, "Shift+Tab is inert in the carousel too");
     }
 
     #[test]
-    fn hover_moves_the_wallpaper_selection_without_touching_it() {
+    fn tab_still_cycles_the_app_list_selection() {
+        // S15b removed Tab from the carousel only: the vertical app list
+        // keeps its cycle (the catalog harness's own selection).
+        let mut input = typed("");
+        input.rank_over(&catalog());
+        assert!(input.results_len() > 1, "the catalog has rows to cycle");
+        key(&mut input, Keysym::Tab, Some("\t"), LauncherMods::default());
+        assert_eq!(input.selected(), 1, "Tab steps the app list");
+        key(&mut input, Keysym::Tab, Some("\t"), LauncherMods { shift: true, ..Default::default() });
+        assert_eq!(input.selected(), 0, "Shift+Tab steps back");
+    }
+
+    #[test]
+    fn hover_no_longer_moves_the_wallpaper_selection() {
+        // S15b: the carousel moves only with the arrows and the wheel —
+        // hovering a thumbnail decides nothing (the app list keeps its
+        // hover select; `mouse-only browsing never engages the drawer"
+        // stays true here too).
         let mut input = typed(">wallpaper ");
         input.set_wallpapers(wallpapers());
-        // Typing already engaged the drawer; hover must not CHANGE the bit.
         let touched = input.touched();
-        assert!(input.hover_row(2, 7), "hovering a thumbnail selects it");
-        assert_eq!(input.selected(), 2);
+        assert!(!input.hover_row(2, 7), "hovering a thumbnail decides nothing");
+        assert_eq!(input.selected(), 0, "the selection never follows the pointer");
         assert_eq!(input.touched(), touched, "hover never engages the drawer");
+    }
+
+    #[test]
+    fn one_wheel_notch_steps_once_and_touchpad_pixels_accumulate() {
+        // S15b: one wheel notch = one step (value120 is exact); a touchpad's
+        // pixel stream rides the same 120 budget — small deltas step nothing
+        // until the budget fills, then exactly ONE step, so a glide cannot
+        // run away.
+        let mut wheel = WheelSteps::default();
+        assert_eq!(wheel.step(120, 120.0), Some(true), "one notch, one step");
+        assert_eq!(wheel.step(120, 120.0), Some(true), "the next notch steps again");
+        assert_eq!(wheel.step(-120, -120.0), Some(false), "the reverse notch steps back");
+        assert_eq!(wheel.step(0, 0.0), None, "a zero delta steps nothing");
+
+        let mut wheel = WheelSteps::default();
+        for _ in 0..11 {
+            assert_eq!(wheel.step(0, 10.0), None, "10px never steps alone");
+        }
+        assert_eq!(wheel.step(0, 10.0), Some(true), "120px of glide = one step");
+        assert_eq!(wheel.step(0, 5.0), None, "a fresh glide accumulates");
+        assert_eq!(wheel.step(0, 115.0), Some(true), "…and completes the budget");
+
+        // A direction flip drops the stale remainder: the reverse notch
+        // answers at once instead of after the old budget.
+        let mut wheel = WheelSteps::default();
+        assert_eq!(wheel.step(0, 100.0), None);
+        assert_eq!(wheel.step(-120, -120.0), Some(false), "the flip resets the carry");
     }
 
     #[test]
@@ -1234,7 +1340,7 @@ mod tests {
         for step in 0..60 {
             let missing = cache.missing(&input);
             assert!(
-                missing.len() <= 2 * crate::render::launcher::WALL_CACHE_WINDOW + 1,
+                missing.len() <= crate::render::launcher::WALL_CACHE_WINDOW * 2 + 1,
                 "the decode window stays bounded at step {step}"
             );
             for path in missing {
@@ -1248,6 +1354,36 @@ mod tests {
             assert!(cache.cached_len() <= WALL_CACHE_MAX, "the cache stays bounded");
             input.move_selection(1, 10);
         }
+    }
+
+    #[test]
+    fn the_decode_window_covers_every_visible_slot() {
+        // F17 T11 S15: the carousel can show 9 items (the reference's
+        // maxWallpapers) but the decode window walked only ±3 around the
+        // selection — on a wide screen the outermost shown slots painted
+        // placeholders that never got a decode request. The window now
+        // mirrors the layout's own clamped window (first..first+visible).
+        let mut input = typed(">wallpaper ");
+        let walls: Vec<PathBuf> =
+            (0..20).map(|index| PathBuf::from(format!("/walls/w{index:02}.png"))).collect();
+        input.set_wallpapers(walls);
+        input.move_selection(5, 10); // select 5, viewport big enough to skip clamps
+        let paths = visible_wallpaper_paths(&input);
+        assert_eq!(paths.len(), 9, "the whole visible path decodes: {paths:?}");
+        assert_eq!(paths.first(), Some(&PathBuf::from("/walls/w01.png")));
+        assert_eq!(paths.last(), Some(&PathBuf::from("/walls/w09.png")));
+        // At the ends the layout clamps the WINDOW (not the selection):
+        // select 0 still shows slots 0..8, so all nine decode.
+        input.move_selection(-10, 10); // select 0
+        let paths = visible_wallpaper_paths(&input);
+        assert_eq!(paths.first(), Some(&PathBuf::from("/walls/w00.png")));
+        assert_eq!(paths.len(), 9, "the clamped window decodes whole: {paths:?}");
+        assert_eq!(paths.last(), Some(&PathBuf::from("/walls/w08.png")));
+        // And the last entry's window shows the tail nine.
+        input.move_selection(30, 10); // clamp to 19
+        let paths = visible_wallpaper_paths(&input);
+        assert_eq!(paths.first(), Some(&PathBuf::from("/walls/w11.png")));
+        assert_eq!(paths.last(), Some(&PathBuf::from("/walls/w19.png")));
     }
 
     #[test]
