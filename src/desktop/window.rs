@@ -88,7 +88,7 @@ use crate::render::rail::{self, RailLayout};
 use crate::render::{BarConfig, BarModel, Rect, TextEngine};
 use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
 use smithay_client_toolkit::shell::wlr_layer::{
-    KeyboardInteractivity, Layer, LayerShell, LayerSurface, LayerSurfaceData,
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerSurface, LayerSurfaceData,
 };
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
@@ -106,6 +106,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 pub const POOL_SLOTS: usize = 2;
 /// Layer-shell namespace of every desktop strip surface.
 pub const NAMESPACE: &str = "oh-shell-desktop";
+/// Layer-shell namespace of the outside-click catcher.
+pub const CATCHER_NAMESPACE: &str = "oh-shell-launcher-catcher";
 /// Screen edges in canonical order ([`FramePlan`] field order).
 pub const EDGES: [Edge; 4] = [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom];
 
@@ -787,6 +789,14 @@ impl LauncherPublished {
         }
     }
 
+    /// The page's whole drawn box (page-local, the strip's surface space).
+    fn hole(&self) -> Rect {
+        match self {
+            LauncherPublished::Apps(layout) => layout.hole,
+            LauncherPublished::Wallpaper(layout) => layout.hole,
+        }
+    }
+
     /// The routable slot under a point, whichever page published.
     fn slot_at(&self, x: f32, y: f32) -> Option<LauncherSlot> {
         match self {
@@ -848,6 +858,99 @@ fn strip_keyboard_grab(edge: Edge, owns_launcher: bool, paintable: bool) -> Keyb
     } else {
         KeyboardGrab::Free
     }
+}
+
+/// What one frame must hold right now: the keyboard decision of every
+/// strip plus whether its outside-click catcher is up. [`DesktopFrame::grab_desire`]
+/// fills it from live state; the reconciler compares it with
+/// [`GrabApplied`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrabDesire {
+    pub strips: [KeyboardGrab; EDGES.len()],
+    pub catcher: bool,
+}
+
+/// What one frame last committed: per strip the interactivity actually sent
+/// to the live surface (`None` = never committed, the protocol default
+/// holds), and whether the catcher is mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrabApplied {
+    pub strips: [Option<KeyboardGrab>; EDGES.len()],
+    pub catcher: bool,
+}
+
+/// One ordered commitment of the one grab rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrabStep {
+    Strip { index: usize, grab: KeyboardGrab },
+    Catcher { up: bool },
+}
+
+/// The whole shell's ordered grab commitments: every RELEASE (a strip giving
+/// up the keyboard, the catcher unmapping) before every ACQUIRE, across all
+/// frames. That ordering is the invariant an owner transfer needs: the old
+/// strip is None before the new one is Exclusive, whichever output index
+/// wins. A frame already holding what it wants commits nothing, so pool
+/// growth, placement re-asserts, reload, resize, surface recreation and draw
+/// failure all reconcile idempotently. Pure so the transition table is
+/// pinned without Wayland.
+pub fn grab_steps(desired: &[GrabDesire], applied: &[GrabApplied]) -> Vec<(usize, GrabStep)> {
+    let mut steps = Vec::new();
+    for (frame, (want, have)) in desired.iter().zip(applied).enumerate() {
+        for index in 0..EDGES.len() {
+            if have.strips[index] == Some(KeyboardGrab::Launcher)
+                && want.strips[index] != KeyboardGrab::Launcher
+            {
+                steps.push((frame, GrabStep::Strip { index, grab: KeyboardGrab::Free }));
+            }
+        }
+        if have.catcher && !want.catcher {
+            steps.push((frame, GrabStep::Catcher { up: false }));
+        }
+    }
+    for (frame, (want, have)) in desired.iter().zip(applied).enumerate() {
+        for index in 0..EDGES.len() {
+            if want.strips[index] == KeyboardGrab::Launcher
+                && have.strips[index] != Some(KeyboardGrab::Launcher)
+            {
+                steps.push((frame, GrabStep::Strip { index, grab: KeyboardGrab::Launcher }));
+            }
+        }
+        if want.catcher && !have.catcher {
+            steps.push((frame, GrabStep::Catcher { up: true }));
+        }
+    }
+    steps
+}
+
+/// The catcher's input region: the whole output minus the launcher page. Up
+/// to four bands (above, below, left, right of the hole), clamped to the
+/// screen and emptied of degenerate rects. `None` hole covers everything
+/// (nothing the launcher owns was published yet). Pure so the subtraction is
+/// pinned without Wayland.
+pub fn outside_rects(
+    screen: (u32, u32),
+    hole: Option<(i32, i32, u32, u32)>,
+) -> Vec<(i32, i32, u32, u32)> {
+    let (w, h) = (screen.0 as i32, screen.1 as i32);
+    let Some((hx, hy, hw, hh)) = hole else {
+        return vec![(0, 0, screen.0, screen.1)];
+    };
+    let x0 = hx.max(0).min(w);
+    let y0 = hy.max(0).min(h);
+    let x1 = (hx.saturating_add(hw as i32)).max(0).min(w);
+    let y1 = (hy.saturating_add(hh as i32)).max(0).min(h);
+    let mut out = Vec::new();
+    let mut push = |x: i32, y: i32, rw: i32, rh: i32| {
+        if rw > 0 && rh > 0 {
+            out.push((x, y, rw as u32, rh as u32));
+        }
+    };
+    push(0, 0, w, y0);
+    push(0, y1, w, h - y1);
+    push(0, y0, x0, y1 - y0);
+    push(x1, y0, w - x1, y1 - y0);
+    out
 }
 
 /// F16 T4: whether a launcher keystroke must schedule a repaint. A key
@@ -1531,6 +1634,32 @@ struct Strip {
     placement: Placement,
 }
 
+/// F16 T4 (S5, L12 b): the outside-click catcher. A zero-alpha overlay
+/// covering the output while the launcher is engaged; its input region
+/// excludes the launcher page, so a click anywhere else closes the
+/// launcher and is consumed. Created lazily, unmapped (never destroyed)
+/// when the launcher disengages: a stuck catcher blocks every click, so
+/// its unmapping is as critical as releasing the keyboard.
+///
+/// Memory: the layer-shell protocol gives no way to scale a buffer, so a
+/// fullscreen input region needs a fullscreen surface, hence a fullscreen
+/// buffer. It is zero-alpha (the compositor has nothing to composite),
+/// allocated at logical resolution with `buffer_scale = 1` (not device
+/// resolution: transparency carries no detail), only while engaged, one
+/// per output, and its pool drops the moment it unmaps.
+struct ClickCatcher {
+    layer: LayerSurface,
+    pool: Option<SlotPool>,
+    configured: bool,
+    mapped: bool,
+    /// The configured surface size (logical px, the input-region space).
+    size: (u32, u32),
+    /// The committed input-region rects, to skip no-op commits.
+    rects: Vec<(i32, i32, u32, u32)>,
+    /// The live wl_region behind the committed input region.
+    region: Option<Region>,
+}
+
 /// The framed desktop of one output: the rail strip plus the three frame
 /// strips, their shared plan and the rail's hit-test layout. Created by
 /// the shell instead of a horizontal bar whenever `desktop.enabled` —
@@ -1611,13 +1740,18 @@ pub struct DesktopFrame {
     /// the mapped ranked rows the painter renders — plus the PUBLISHED
     /// hit-test layout of the last committed bottom-strip draw
     /// (strip-local logical px), the same fail-closed publish rule as
-    /// every page. `grab_applied` mirrors the keyboard interactivity the
-    /// strips last asserted (the grab decision is the drawers'
-    /// [`DrawerState::keyboard_grab`]).
+    /// every page. `grab_applied` mirrors, per strip, the keyboard
+    /// interactivity the surface last committed (`None` = the surface is
+    /// new/absent and the protocol default holds). Only the reconciler
+    /// writes it, and only after committing to a live surface.
     launcher_catalog: Catalog,
     launcher_input: LauncherInput,
     launcher_rows: Vec<LauncherEntry>,
-    grab_applied: KeyboardGrab,
+    grab_applied: [Option<KeyboardGrab>; EDGES.len()],
+    /// F16 T4 (S5, L12 b): the outside-click catcher while the launcher is
+    /// engaged. One transparent overlay per output, mapped only then; its
+    /// input region is the whole output minus the launcher page.
+    catcher: Option<ClickCatcher>,
     /// F16 T4 (S5): whether THIS output owns the whole shell's one open
     /// launcher. The shell arbitrates across outputs (at most one strip
     /// in the whole shell may hold the keyboard); a frame that does not
@@ -1701,7 +1835,8 @@ impl DesktopFrame {
                     launcher_catalog: Catalog { entries: Vec::new() },
                     launcher_input: LauncherInput::fresh(),
                     launcher_rows: Vec::new(),
-                    grab_applied: KeyboardGrab::Free,
+                    grab_applied: [None; EDGES.len()],
+                    catcher: None,
                     keyboard_owner: false,
                     launcher_layout: None,
                     wallpaper_cache: ThumbCache::new(),
@@ -1746,7 +1881,8 @@ impl DesktopFrame {
             launcher_catalog: Catalog { entries: Vec::new() },
             launcher_input: LauncherInput::fresh(),
             launcher_rows: Vec::new(),
-            grab_applied: KeyboardGrab::Free,
+            grab_applied: [None; EDGES.len()],
+            catcher: None,
             keyboard_owner: false,
             launcher_layout: None,
             wallpaper_cache: ThumbCache::new(),
@@ -1802,14 +1938,11 @@ impl DesktopFrame {
             Some(NAMESPACE),
             self.output.as_ref(),
         );
-        // F16 T4: a strip mapped while the launcher drawer is already
-        // open asserts the grab with its placement. A fresh surface has no
-        // configure yet, so it cannot receive keys or be painted: it
-        // commits the None reservation and the first committed draw
-        // re-asserts the grab (see `apply_keyboard_grab`).
-        let grab = strip_keyboard_grab(edge, self.keyboard_owner, false);
-        apply_placement(&layer, &placement, grab);
-        self.grab_applied = grab;
+        // F16 T4 (S5): a fresh surface holds no grab yet. Its keyboard
+        // interactivity is the protocol default (None) until the one
+        // reconciler decides otherwise; the placement request never touches it.
+        apply_placement(&layer, &placement);
+        self.grab_applied[index] = None;
         // Initial commit without a buffer; the compositor answers with a
         // configure (the bar's first-commit convention).
         layer.commit();
@@ -1821,10 +1954,12 @@ impl DesktopFrame {
 
     /// Whether this frame owns `layer` (configure/closed routing).
     pub fn owns(&self, layer: &LayerSurface) -> bool {
-        self.strips
-            .iter()
-            .flatten()
-            .any(|strip| strip.layer == *layer)
+        self.owns_catcher(layer)
+            || self
+                .strips
+                .iter()
+                .flatten()
+                .any(|strip| strip.layer == *layer)
     }
 
     /// The edge of the strip behind `surface` — the routing unit routes
@@ -2328,6 +2463,8 @@ impl DesktopFrame {
         self.launcher_input.set_wallpapers(paths.to_vec());
         self.launcher_rows_rebuild();
         self.drawers.set_engaged(true);
+        // The page changed: mark its strip so the handler's draw is not a no-op.
+        self.mark_edge_dirty(Edge::Bottom);
         true
     }
 
@@ -2348,8 +2485,20 @@ impl DesktopFrame {
         path: PathBuf,
         thumb: Option<Arc<tiny_skia::Pixmap>>,
     ) -> bool {
-        self.wallpaper_cache
-            .accept(&self.launcher_input, path, thumb)
+        let accepted = self
+            .wallpaper_cache
+            .accept(&self.launcher_input, path, thumb);
+        if accepted {
+            // A landed thumbnail changes pixels: mark the page's strip.
+            self.mark_edge_dirty(Edge::Bottom);
+        }
+        accepted
+    }
+
+    /// Forgets in-flight thumbnail marks without dropping cached thumbs
+    /// (an output removal shifts the worker's per-frame origins).
+    pub fn launcher_forget_preview_requests(&mut self) {
+        self.wallpaper_cache.forget_requests();
     }
 
     /// F16 T4: whether the typed state still holds anything (the
@@ -2609,31 +2758,273 @@ impl DesktopFrame {
     /// carry the same decision so a re-planned strip never drops the
     /// grab. Returns whether the interactivity changed (the caller has
     /// already committed through this method).
-    pub fn apply_keyboard_grab(&mut self) -> bool {
-        let wants = self.drawers.keyboard_grab();
-        // The strips ride the EDGES order; the grab lives on the bottom
-        // one (the launcher page's own strip).
-        let index =
-            EDGES.iter().position(|edge| *edge == Edge::Bottom).expect("the bottom edge exists");
-        let decision = match wants {
-            KeyboardGrab::Launcher => strip_keyboard_grab(
-                Edge::Bottom,
-                self.keyboard_owner,
-                self.strip_paintable(index),
-            ),
-            KeyboardGrab::Free => KeyboardGrab::Free,
+    /// F16 T4 (S5): whether this frame's launcher is engaged (typed into,
+    /// or opened by click/logo) — the one fact the catcher rides.
+    pub fn launcher_engaged(&self) -> bool {
+        self.drawers.is_open(drawer::Drawer::Launcher) && self.drawers.engaged()
+    }
+
+    /// What this frame should hold now: each strip's keyboard decision from
+    /// the one rule, plus the catcher flag the shell arbitrated.
+    pub fn grab_desire(&self, holder: bool, catcher: bool) -> GrabDesire {
+        GrabDesire {
+            strips: std::array::from_fn(|index| {
+                strip_keyboard_grab(EDGES[index], holder, self.strip_paintable(index))
+            }),
+            catcher,
+        }
+    }
+
+    /// What this frame last committed (the mirror the reconciler diffs).
+    pub fn grab_applied_state(&self) -> GrabApplied {
+        GrabApplied {
+            strips: self.grab_applied,
+            catcher: self.catcher.as_ref().is_some_and(|catcher| catcher.mapped),
+        }
+    }
+
+    /// Commits one strip's keyboard interactivity. The ONLY writer of the
+    /// layer-shell request: the mirror records exactly what the live surface
+    /// was sent, and a missing surface records nothing (an invisible grab is
+    /// worse than none). Returns whether a live surface took it.
+    pub fn commit_strip_grab(&mut self, index: usize, grab: KeyboardGrab) -> bool {
+        let Some(strip) = self.strips[index].as_ref() else {
+            self.grab_applied[index] = None;
+            return false;
         };
-        if decision == self.grab_applied {
+        strip.layer.set_keyboard_interactivity(keyboard_interactivity(grab));
+        strip.layer.commit();
+        self.grab_applied[index] = Some(grab);
+        true
+    }
+
+    /// Records the protocol default for live strips the reconciler never
+    /// had to commit (a fresh surface is None): the mirror then matches the
+    /// live state without a no-op commit.
+    pub fn settle_grab_mirror(&mut self) {
+        for index in 0..EDGES.len() {
+            if self.grab_applied[index].is_none() && self.strips[index].is_some() {
+                self.grab_applied[index] = Some(KeyboardGrab::Free);
+            }
+        }
+    }
+
+    /// Reconciles ONE frame's strips (draw failure, reload, configure): the
+    /// same ordered rule, releases before acquires. The shell's cross-output
+    /// reconciler is the normal caller; this exists for frame-local events
+    /// that must settle the grab before returning.
+    pub fn reconcile_strips(&mut self, holder: bool) -> bool {
+        let desire = self.grab_desire(holder, self.grab_applied_state().catcher);
+        let applied = self.grab_applied_state();
+        let steps = grab_steps(&[desire], &[applied]);
+        let changed = !steps.is_empty();
+        for (_, step) in steps {
+            if let GrabStep::Strip { index, grab } = step {
+                self.commit_strip_grab(index, grab);
+            }
+        }
+        self.settle_grab_mirror();
+        changed
+    }
+
+    /// Creates the catcher's layer surface on first need (sctk cannot
+    /// destroy layer surfaces, so it is reused for the frame's life). Its
+    /// first commit is bufferless; the configure decides its size.
+    pub fn ensure_catcher<D>(&mut self, layer_shell: &LayerShell, qh: &QueueHandle<D>)
+    where
+        D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
+        if self.catcher.is_some() {
+            return;
+        }
+        let surface = self.compositor.create_surface(qh);
+        let layer = layer_shell.create_layer_surface(
+            qh,
+            surface,
+            // Above the strips, so the region sees the click first; the
+            // launcher's own hole stays excluded from it.
+            Layer::Overlay,
+            Some(CATCHER_NAMESPACE),
+            self.output.as_ref(),
+        );
+        layer.set_anchor(Anchor::all());
+        layer.set_margin(0, 0, 0, 0);
+        layer.set_size(0, 0);
+        layer.set_exclusive_zone(-1);
+        // Input-only: the keyboard stays with the launcher's Exclusive strip.
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+        self.catcher = Some(ClickCatcher {
+            layer,
+            pool: None,
+            configured: false,
+            mapped: false,
+            size: (0, 0),
+            rects: Vec::new(),
+            region: None,
+        });
+    }
+
+    /// Whether `layer` is this frame's catcher (input routing).
+    pub fn owns_catcher(&self, layer: &LayerSurface) -> bool {
+        self.catcher.as_ref().is_some_and(|catcher| catcher.layer == *layer)
+    }
+
+    /// The catcher's wl_surface, while it exists (pointer routing).
+    pub fn catcher_surface(&self) -> Option<&wl_surface::WlSurface> {
+        self.catcher.as_ref().map(|catcher| catcher.layer.wl_surface())
+    }
+
+    /// The catcher's configure: remembers the surface size and forces a
+    /// remap when it changed (a resized output). Returns whether it was
+    /// the catcher.
+    fn configure_catcher(&mut self, new_size: (u32, u32)) -> bool {
+        let Some(catcher) = self.catcher.as_mut() else {
+            return false;
+        };
+        let size = (new_size.0.max(1), new_size.1.max(1));
+        catcher.configured = true;
+        if catcher.size != size {
+            if catcher.mapped {
+                catcher.layer.wl_surface().attach(None, 0, 0);
+                catcher.layer.commit();
+            }
+            catcher.size = size;
+            catcher.mapped = false;
+            catcher.pool = None;
+            catcher.rects.clear();
+            catcher.region = None;
+        }
+        true
+    }
+
+    /// Unmaps the catcher (and drops its buffer's memory). Every exit path
+    /// funnels here: a stuck catcher blocks every click, exactly like a
+    /// stuck keyboard.
+    fn unmap_catcher(&mut self) {
+        let Some(catcher) = self.catcher.as_mut() else {
+            return;
+        };
+        if catcher.mapped {
+            catcher.layer.wl_surface().attach(None, 0, 0);
+            catcher.layer.commit();
+        }
+        catcher.mapped = false;
+        catcher.pool = None;
+        catcher.rects.clear();
+        catcher.region = None;
+    }
+
+    /// The launcher page's drawn box in output coordinates (the bottom strip's
+    /// surface origin plus the published page-local hole). `None` until a
+    /// committed bottom draw published it: the catcher then refuses to map
+    /// rather than cover the launcher it protects.
+    fn launcher_hole_rect(&self) -> Option<(i32, i32, u32, u32)> {
+        let layout = self.launcher_layout.as_ref()?;
+        let (x, y, width, height) = layout.hole();
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let buffer = plan_edge(&self.plan, Edge::Bottom).buffer;
+        Some((
+            buffer.x + x as i32,
+            buffer.y + y as i32,
+            width as u32,
+            height as u32,
+        ))
+    }
+
+    /// Reconciles the outside-click catcher while `up`: on the launcher's
+    /// output its input region is the output minus the page (`protect`); on
+    /// every other output there is no page to protect, so it covers the whole
+    /// output. Unmaps it otherwise. Returns whether the mapped state or the
+    /// input region changed.
+    pub fn sync_catcher(&mut self, up: bool, protect: bool, shm: &Shm) -> bool {
+        if !up {
+            let changed = self.catcher.as_ref().is_some_and(|catcher| catcher.mapped);
+            self.unmap_catcher();
+            return changed;
+        }
+        let Some(size) = self.catcher.as_ref().filter(|catcher| catcher.configured).map(|catcher| catcher.size)
+        else {
+            return false;
+        };
+        let hole = if protect {
+            let Some(hole) = self.launcher_hole_rect() else {
+                // No published page: never cover the launcher blindly.
+                let changed = self.catcher.as_ref().is_some_and(|catcher| catcher.mapped);
+                self.unmap_catcher();
+                return changed;
+            };
+            Some(hole)
+        } else {
+            // No launcher page lives on this output: catch everywhere.
+            None
+        };
+        let rects = outside_rects(size, hole);
+        let Some(region) = build_catcher_region(&self.compositor, &rects) else {
+            return false;
+        };
+        let Some(catcher) = self.catcher.as_mut() else {
+            return false;
+        };
+        let bytes = (size.0 as usize).saturating_mul(size.1 as usize).saturating_mul(4);
+        if bytes == 0 {
             return false;
         }
-        if let Some(strip) = &self.strips[index] {
-            strip
-                .layer
-                .set_keyboard_interactivity(keyboard_interactivity(decision));
-            strip.layer.commit();
+        if !catcher.mapped {
+            if catcher.pool.as_ref().is_none_or(|pool| pool.len() < bytes) {
+                match SlotPool::new(bytes, shm) {
+                    Ok(pool) => catcher.pool = Some(pool),
+                    Err(err) => {
+                        eprintln!("oh-shell desktop: cannot create the catcher pool: {err}");
+                        return false;
+                    }
+                }
+            }
+            let pool = catcher.pool.as_mut().expect("the catcher pool was just ensured");
+            let (buffer, canvas) = match pool.create_buffer(
+                size.0 as i32,
+                size.1 as i32,
+                (size.0 * 4) as i32,
+                wl_shm::Format::Argb8888,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("oh-shell desktop: cannot create the catcher buffer: {err}");
+                    return false;
+                }
+            };
+            // Fully transparent: the catcher must be invisible.
+            canvas.fill(0);
+            let surface = catcher.layer.wl_surface();
+            // Logical-resolution buffer: transparency carries no detail, so
+            // a hidpi output costs no extra memory.
+            surface.set_buffer_scale(1);
+            surface.set_input_region(Some(region.wl_region()));
+            surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+            if let Err(err) = buffer.attach_to(surface) {
+                eprintln!("oh-shell desktop: cannot attach the catcher buffer: {err}");
+                return false;
+            }
+            catcher.layer.commit();
+            catcher.mapped = true;
+            catcher.rects = rects;
+            catcher.region = Some(region);
+            true
+        } else if catcher.rects != rects {
+            let surface = catcher.layer.wl_surface();
+            surface.set_input_region(Some(region.wl_region()));
+            // The attached buffer stays; the region applies on commit.
+            catcher.layer.commit();
+            catcher.rects = rects;
+            catcher.region = Some(region);
+            true
+        } else {
+            false
         }
-        self.grab_applied = decision;
-        true
     }
 
     /// F16 T4 (S5): whether strip `index` can receive keys and is painted
@@ -2796,6 +3187,9 @@ impl DesktopFrame {
             + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
             + 'static,
     {
+        if self.configure_catcher(new_size) {
+            return true;
+        }
         let Some(index) = self.strip_index(layer) else {
             return false;
         };
@@ -2858,6 +3252,9 @@ impl DesktopFrame {
         let device_plan = scale_plan(&plan, scale);
         let left_inputs_before = self.swap_plan(logical, device, plan, device_plan);
         self.sync_strips(zones, &left_inputs_before, layer_shell, shm, qh);
+        // A reload/resize/surface recreation is a grab transition too: the
+        // same ordered rule settles it (releases before acquires).
+        self.reconcile_strips(self.keyboard_owner);
     }
 
     /// Replaces the frame's geometries and plans: returns the rail
@@ -2923,6 +3320,7 @@ impl DesktopFrame {
                     strip.layer.wl_surface().attach(None, 0, 0);
                     strip.layer.commit();
                 }
+                self.grab_applied[index] = None;
                 self.lifecycle[index] = StripLifecycle::new();
                 // The page surfaces are gone: no routable pages on a
                 // retired edge.
@@ -2944,16 +3342,10 @@ impl DesktopFrame {
                 continue;
             }
             let strip_placement = placement(strip_plan.buffer, self.screen, zones[index]);
-            // F16 T4 (S5): a re-planned strip (the drawer growing under a
-            // typed query, a reload, a resize) re-asserts only the grab
-            // THIS strip may hold: the one launcher-owning bottom strip,
-            // while it is paintable. Every other strip commits None, so a
-            // moved rail/top/right strip can never steal the keyboard.
-            let grab = strip_keyboard_grab(edge, self.keyboard_owner, self.strip_paintable(index));
             match self.strips[index].as_mut() {
                 Some(strip) => {
                     if strip.placement != strip_placement {
-                        apply_placement(&strip.layer, &strip_placement, grab);
+                        apply_placement(&strip.layer, &strip_placement);
                         strip.placement = strip_placement;
                         strip.layer.commit();
                         self.lifecycle[index].on_request();
@@ -3037,11 +3429,9 @@ impl DesktopFrame {
                 }
             }
         }
-        // F16 T4 (S5): the placement re-asserts above carried each
-        // strip's own decision; re-assert the settled one now (a pool
-        // growth just succeeded, or a failure parked the strip) so the
-        // mirror always matches what the surfaces hold.
-        self.apply_keyboard_grab();
+        // F16 T4 (S5): the placement re-asserts above carry geometry only;
+        // the shell's one reconciler settles the keyboard after the whole
+        // strip loop (pool growth and draw failure included).
         // Retired left edge, moved rail input rects, or a rail parked by
         // a failed pool growth: the old published layout no longer
         // describes what a click hits. An unchanged, live, unparked
@@ -3083,7 +3473,8 @@ impl DesktopFrame {
         // asserted any more — the next remap re-asserts from the live
         // grab decision, and the typed state retires with the unmapped
         // drawer (a profile-off reload must not leave a query behind).
-        self.grab_applied = KeyboardGrab::Free;
+        self.grab_applied = [None; EDGES.len()];
+        self.unmap_catcher();
         self.launcher_reset();
     }
 
@@ -3472,7 +3863,7 @@ impl DesktopFrame {
         // A failed bottom draw parks the strip: release the grab with it
         // (a successful draw re-asserts the one the owner may hold). The
         // no-op case commits nothing.
-        self.apply_keyboard_grab();
+        self.reconcile_strips(self.keyboard_owner);
         drew
     }
 
@@ -3546,22 +3937,15 @@ impl LauncherSnapshot {
 
 /// Re-asserts a placement request on the layer surface (all `set_*`
 /// requests are double-buffered surface state, applied on commit).
-fn apply_placement(
-    layer: &LayerSurface,
-    placement: &Placement,
-    grab: KeyboardGrab,
-) {
+/// Keyboard interactivity is deliberately absent: the one grab reconciler
+/// owns it, so a placement re-assert can never silently drop or steal it.
+fn apply_placement(layer: &LayerSurface, placement: &Placement) {
     layer.set_anchor(placement.anchor);
     // SCTK order: (top, right, bottom, left).
     let (top, right, bottom, left) = placement.margins;
     layer.set_margin(top, right, bottom, left);
     layer.set_size(placement.size.0, placement.size.1);
     layer.set_exclusive_zone(placement.exclusive_zone);
-    // F16 T4: the launcher drawer's open target is the ONLY interactivity
-    // any desktop strip ever asserts — the bottom strip takes the
-    // keyboard while it holds, everything else keeps the F15 None
-    // reservation (see `keyboard_interactivity`).
-    layer.set_keyboard_interactivity(keyboard_interactivity(grab));
 }
 
 /// Builds a strip's input region from its surface-local rects.
@@ -3569,6 +3953,18 @@ fn build_region(compositor: &CompositorState, strip: &StripPlan) -> Option<Regio
     let region = Region::new(compositor).ok()?;
     for (x, y, width, height) in surface_local_inputs(strip) {
         region.add(x, y, width, height);
+    }
+    Some(region)
+}
+
+/// Builds the catcher's input region from output-space rects.
+fn build_catcher_region(
+    compositor: &CompositorState,
+    rects: &[(i32, i32, u32, u32)],
+) -> Option<Region> {
+    let region = Region::new(compositor).ok()?;
+    for &(x, y, width, height) in rects {
+        region.add(x, y, width as i32, height as i32);
     }
     Some(region)
 }
@@ -4701,6 +5097,80 @@ mod policy_tests {
             assert_eq!(strip_keyboard_grab(edge, false, true), KeyboardGrab::Free, "{edge:?} does not own");
             assert_eq!(strip_keyboard_grab(edge, true, false), KeyboardGrab::Free, "{edge:?} cannot paint");
         }
+    }
+
+    #[test]
+    fn a_matching_live_state_commits_nothing_and_a_lost_one_reconciles() {
+        // L12 a: the mirror is what the surface committed, so pool growth
+        // (same decision) is a no-op, while a parked strip releases and a
+        // recreated surface re-acquires.
+        let bottom = EDGES.iter().position(|edge| *edge == Edge::Bottom).unwrap();
+        let free = [KeyboardGrab::Free; 4];
+        let mut held = free;
+        held[bottom] = KeyboardGrab::Launcher;
+        let applied = GrabApplied { strips: held.map(Some), catcher: true };
+        assert!(
+            grab_steps(&[GrabDesire { strips: held, catcher: true }], &[applied]).is_empty(),
+            "a grown pool with the same decision drops nothing"
+        );
+        assert_eq!(
+            grab_steps(&[GrabDesire { strips: free, catcher: false }], &[applied]),
+            vec![
+                (0, GrabStep::Strip { index: bottom, grab: KeyboardGrab::Free }),
+                (0, GrabStep::Catcher { up: false }),
+            ],
+            "a failed draw or close releases the keyboard and the catcher"
+        );
+        assert_eq!(
+            grab_steps(
+                &[GrabDesire { strips: held, catcher: false }],
+                &[GrabApplied { strips: [None; 4], catcher: false }],
+            ),
+            vec![(0, GrabStep::Strip { index: bottom, grab: KeyboardGrab::Launcher })],
+            "a recreated surface acquires again"
+        );
+    }
+
+    #[test]
+    fn an_owner_transfer_releases_before_it_acquires() {
+        // L12 c: whichever output index wins, the old Exclusive is None
+        // before the new one is Exclusive.
+        let bottom = EDGES.iter().position(|edge| *edge == Edge::Bottom).unwrap();
+        let free = [KeyboardGrab::Free; 4];
+        let mut held = free;
+        held[bottom] = KeyboardGrab::Launcher;
+        let steps = grab_steps(
+            &[
+                GrabDesire { strips: held, catcher: false },
+                GrabDesire { strips: free, catcher: false },
+            ],
+            &[
+                GrabApplied { strips: [None; 4], catcher: false },
+                GrabApplied { strips: held.map(Some), catcher: false },
+            ],
+        );
+        assert_eq!(
+            steps,
+            vec![
+                (1, GrabStep::Strip { index: bottom, grab: KeyboardGrab::Free }),
+                (0, GrabStep::Strip { index: bottom, grab: KeyboardGrab::Launcher }),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_catcher_region_is_the_output_minus_the_launcher_page() {
+        // L12 b: a real outside click needs an input region around the page.
+        assert_eq!(
+            outside_rects((100, 100), Some((10, 20, 30, 40))),
+            vec![(0, 0, 100, 20), (0, 60, 100, 40), (0, 20, 10, 40), (40, 20, 60, 40)]
+        );
+        assert_eq!(outside_rects((100, 100), Some((0, 0, 100, 100))), Vec::new());
+        assert_eq!(outside_rects((100, 100), None), vec![(0, 0, 100, 100)]);
+        assert_eq!(
+            outside_rects((100, 100), Some((-10, -10, 20, 20))),
+            vec![(0, 10, 100, 90), (10, 0, 90, 10)]
+        );
     }
 
     #[test]
@@ -5839,6 +6309,23 @@ mod policy_tests {
         assert_eq!(state.peeked(), Some(drawer::Drawer::Launcher));
         state.tick(ms(5_000));
         assert!(state.is_open(drawer::Drawer::Launcher));
+    }
+
+    #[test]
+    fn a_direct_close_lets_the_hot_edge_reopen() {
+        // L12 d: Escape/owner transfer closed the drawer but kept the peek,
+        // so the pointer's next edge transition was KeepPeek (a no-op) and
+        // the hot edge could never reopen it.
+        let mut state = router_state();
+        let enter = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Launcher)));
+        apply(&mut state, &enter, ms(0));
+        state.tick(ms(1_000));
+        state.close_direct(drawer::Drawer::Launcher, ms(1_000));
+        assert_eq!(state.peeked(), None, "the direct close retires the peek");
+        let leave = drawer_pointer_events(&state, Some(DrawerHit::Edge(drawer::Drawer::Launcher)), None);
+        apply(&mut state, &leave, ms(1_000));
+        let back = drawer_pointer_events(&state, None, Some(DrawerHit::Edge(drawer::Drawer::Launcher)));
+        assert_eq!(back, vec![DrawerPointerEvent::EdgeEnter(drawer::Drawer::Launcher)]);
     }
 
     #[test]

@@ -598,6 +598,13 @@ impl ThumbCache {
         self.requested.clear();
     }
 
+    /// Forgets the in-flight marks without dropping cached thumbs (an
+    /// output removal shifts the worker's per-frame origins; the surviving
+    /// frames re-request what they still need).
+    pub fn forget_requests(&mut self) {
+        self.requested.clear();
+    }
+
     pub fn thumb(&self, path: &Path) -> Option<&Arc<tiny_skia::Pixmap>> {
         self.thumbs.get(path)
     }
@@ -1241,6 +1248,28 @@ mod tests {
             assert!(cache.cached_len() <= WALL_CACHE_MAX, "the cache stays bounded");
             input.move_selection(1, 10);
         }
+    }
+
+    #[test]
+    fn forgetting_in_flight_marks_keeps_cached_thumbs_and_reasks() {
+        // L12 e (an output removal shifts the worker's per-frame origins):
+        // forgetting the marks must not drop decoded thumbs, and the next
+        // probe re-requests only what is still missing.
+        let mut input = typed(">wallpaper ");
+        input.set_wallpapers(vec![
+            PathBuf::from("/tmp/oh-f16-test/walls/a.png"),
+            PathBuf::from("/tmp/oh-f16-test/walls/b.png"),
+        ]);
+        let mut cache = ThumbCache::new();
+        let first = cache.missing(&input);
+        assert!(!first.is_empty());
+        cache.forget_requests();
+        assert_eq!(cache.missing(&input), first, "forgotten marks are requested again");
+        let path = first[0].clone();
+        assert!(cache.accept(&input, path.clone(), Some(Arc::new(tiny_skia::Pixmap::new(1, 1).expect("pixmap")))));
+        cache.forget_requests();
+        assert!(cache.thumb(&path).is_some(), "the decoded thumb survives");
+        assert!(!cache.missing(&input).contains(&path), "a cached thumb is never re-requested");
     }
 
     #[test]

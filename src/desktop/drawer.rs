@@ -263,6 +263,7 @@ impl DrawerState {
     /// F16 T4 (S5): the keyboard grab the strips assert right now — the
     /// launcher drawer's target open, no other drawer ever (the F15
     /// `KeyboardInteractivity::None` reservation elsewhere).
+    #[allow(dead_code)] // the model's query surface, pinned by the drawer tests
     pub fn keyboard_grab(&self) -> KeyboardGrab {
         if self.open[Drawer::Launcher.index()] {
             KeyboardGrab::Launcher
@@ -462,6 +463,13 @@ impl DrawerState {
     /// this target; other drawers and an armed peek stay as they are.
     pub fn close_direct(&mut self, drawer: Drawer, now: Duration) {
         self.set_target(drawer, false, now);
+        // F16 T4 (S5, L12 d): a direct close retires the peek memory too.
+        // Keeping it left `keep_peek` as the pointer's next transition, so
+        // the hot edge could never reopen after Escape or an owner transfer.
+        if self.peek == Some(drawer) {
+            self.peek = None;
+            self.leave = None;
+        }
     }
 
     /// Adopts reloaded motion timings (a live `[desktop.motion]` config

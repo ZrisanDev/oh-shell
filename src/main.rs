@@ -2454,6 +2454,14 @@ fn keyboard_capability_plan(
     }
 }
 
+/// Whether a synthesized repeat still belongs to the key currently held. A
+/// repeat is only a repeat while the held snapshot matches: after a close, a
+/// focus loss or a capability removal the snapshot is cleared, and a late
+/// timer tick must act on nothing.
+fn repeat_belongs_to_held_key(held: Option<u32>, event: u32) -> bool {
+    held == Some(event)
+}
+
 /// F16 T4 (S5): the one output that may hold the launcher's keyboard grab.
 /// The recorded owner wins while its launcher is still open; a stale record
 /// falls back to the first open frame, and every other open launcher is
@@ -2462,6 +2470,33 @@ fn arbitrate_launcher_owner(recorded: Option<usize>, open: &[usize]) -> Option<u
     recorded
         .filter(|index| open.contains(index))
         .or_else(|| open.first().copied())
+}
+
+/// The one grab decision for the whole shell: the single strip owner and
+/// whether the outside-click catcher rides it. The catcher covers the rest
+/// of every output only while the launcher is ENGAGED (typed into, or opened
+/// by click/logo) — an untouched hover peek catches nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GrabPlan {
+    holder: Option<usize>,
+    catcher: bool,
+}
+
+fn grab_plan(recorded: Option<usize>, open: &[usize], engaged: &[bool]) -> GrabPlan {
+    let holder = arbitrate_launcher_owner(recorded, open);
+    let catcher = holder.is_some_and(|index| engaged.get(index).copied().unwrap_or(false));
+    GrabPlan { holder, catcher }
+}
+
+/// The launcher owner after frame `removed` leaves the list: a removed owner
+/// releases the record, a later owner shifts down with its frame. Pure so the
+/// rebase is pinned without Wayland.
+fn rebase_launcher_owner(owner: Option<usize>, removed: usize) -> Option<usize> {
+    match owner {
+        Some(index) if index == removed => None,
+        Some(index) if index > removed => Some(index - 1),
+        other => other,
+    }
 }
 
 /// F15 T5: the model events the drawer bridge rides. The drawers'
@@ -2543,18 +2578,9 @@ fn patch_workspace_urgency(workspaces: &mut [NiriWorkspace], id: u64, urgent: bo
 
 /// F7 S3: one place sets the global focused app + its window title (the
 /// app-island hover swap reads the title; the icon resolves from app_id).
-/// F16 T4 (S5): a real focus move while the launcher is engaged is the
-/// niri-event half of the click-inside-an-application dismissal (defect 4
-/// of the L8 review): the click never reaches the strips, but the window it
-/// focused does.
 fn set_focused_app(state: &mut Shell, app: Option<String>, title: Option<String>) {
-    let next = app.unwrap_or_default();
-    let changed = next != state.focused_app;
-    state.focused_app = next;
+    state.focused_app = app.unwrap_or_default();
     state.focused_app_title = title.unwrap_or_default();
-    if changed {
-        state.dismiss_launchers_on_focus_change();
-    }
 }
 
 /// F7 S3: icon size (px) resolved for the focused-app chip.
@@ -5134,13 +5160,6 @@ impl Shell {
         output_name: Option<String>,
         target: render::rail::RailTarget,
     ) {
-        // F16 T4 (S5): a rail press while the launcher is engaged is an
-        // outside press: the rail is a different strip, so the launcher's
-        // grab retires first (the L8 review's "routed rail presses bypass
-        // outside dismissal"; the launcher's own icon keeps its toggle).
-        if target != render::rail::RailTarget::Launcher {
-            self.dismiss_launchers_on_focus_change();
-        }
         match target {
             render::rail::RailTarget::Workspace { index } => {
                 // F7 S2's gate: the knob exists to disable click-switch.
@@ -5218,6 +5237,12 @@ impl Shell {
                 drawers.open_direct(drawer, now);
                 if drawer == desktop::drawer::Drawer::Notifications {
                     self.notif_unseen = 0;
+                }
+                // A launcher opened by click/logo is engaged from the first
+                // instant: the outside-click catcher rides it (an untouched
+                // hover peek never does).
+                if drawer == desktop::drawer::Drawer::Launcher {
+                    drawers.set_engaged(true);
                 }
             }
             opened_launcher =
@@ -5453,6 +5478,27 @@ impl Shell {
         }
     }
 
+    /// F16 T4 (S5, L12 b): a real outside click landed on the catcher. Every
+    /// open launcher closes (the click is consumed by the caller); the
+    /// catcher itself unmaps in the same drive, so no exit path leaves it
+    /// stuck over the desktop.
+    fn dismiss_caught_launcher(&mut self) {
+        let now = self.desktop_now();
+        let mut closed = false;
+        for frame in &mut self.desktop_frames {
+            if frame.drawers().is_open(desktop::drawer::Drawer::Launcher) {
+                frame
+                    .drawers_mut()
+                    .close_direct(desktop::drawer::Drawer::Launcher, now);
+                closed = true;
+            }
+        }
+        if closed {
+            self.stop_launcher_repeat();
+            self.apply_desktop_drawers();
+        }
+    }
+
     /// F16 T4: pointer hover over the launcher page — a row under the
     /// pointer selects (the reference's StateLayer behavior; hover
     /// never engages the drawer). Repaints only the bottom strip when
@@ -5501,6 +5547,8 @@ impl Shell {
         if self.desktop_frames[index].launcher_wheel(up, border) {
             self.sync_wallpaper_needs();
             self.desktop_frames[index].mark_edge_dirty(desktop::frame::Edge::Bottom);
+            // A wheel step engages like a key: settle the grab/catcher first.
+            self.reconcile_desktop_grabs();
             self.draw_desktop();
         }
     }
@@ -5614,6 +5662,8 @@ impl Shell {
                 }
                 if changed {
                     self.sync_wallpaper_needs();
+                    // The scan engages the carousel: the catcher follows.
+                    self.reconcile_desktop_grabs();
                     self.draw_desktop();
                 }
             }
@@ -5630,6 +5680,9 @@ impl Shell {
                 }
                 if changed {
                     self.sync_wallpaper_needs();
+                    // A landed thumb redraws the page; the catcher's hole is
+                    // refreshed against the draw.
+                    self.reconcile_desktop_grabs();
                     self.draw_desktop();
                 }
             }
@@ -5733,72 +5786,22 @@ impl Shell {
     /// blocked repeat (double activation/dismiss, modifier combos) acts
     /// on nothing and repaints nothing.
     fn launcher_repeat_key(&mut self, event: &KeyEvent) {
-        let utf8 = match self.launcher_held_key.as_ref() {
-            Some(held) if held.raw_code == event.raw_code => {
-                event.utf8.clone().or_else(|| held.utf8.clone())
-            }
-            _ => event.utf8.clone(),
+        // Only the held key repeats: a cleared snapshot (close, focus loss,
+        // capability removal) turns every late synthesized repeat into a
+        // no-op, even before the compositor's leave/release stops the timer.
+        let Some(held) = self
+            .launcher_held_key
+            .as_ref()
+            .filter(|held| repeat_belongs_to_held_key(Some(held.raw_code), event.raw_code))
+        else {
+            return;
         };
+        let utf8 = event.utf8.clone().or_else(|| held.utf8.clone());
         let mods = self.launcher_mods;
         if !desktop::launcher::LauncherInput::repeatable(event.keysym, utf8.as_deref(), mods) {
             return;
         }
         self.desktop_launcher_key(event.keysym, utf8.as_deref(), mods);
-    }
-
-    /// F16 T4: keyboard focus left the launcher strip — a click outside
-    /// (an app window or another surface took focus) or the drawer
-    /// closing. The open launcher on the frame that owned the surface
-    /// closes (the same dismissal the reference's focus grab fires);
-    /// every other frame's drawer is untouched.
-    fn desktop_launcher_focus_lost(&mut self, surface: &wl_surface::WlSurface) {
-        if !self.desktop_enabled() {
-            return;
-        }
-        let now = self.desktop_now();
-        let mut closed = false;
-        for frame in &mut self.desktop_frames {
-            if frame.owns_surface(surface)
-                && frame.drawers().is_open(desktop::drawer::Drawer::Launcher)
-            {
-                frame
-                    .drawers_mut()
-                    .close_direct(desktop::drawer::Drawer::Launcher, now);
-                closed = true;
-            }
-        }
-        if closed {
-            self.stop_launcher_repeat();
-            self.apply_desktop_drawers();
-        }
-    }
-
-    /// F16 T4 (S5, defect 4 of the L8 review): niri focused another
-    /// application while a launcher was engaged. The click that did it
-    /// never reached the shell's strips (an app interior is outside their
-    /// input regions), but the compositor's focus event is the shell's own
-    /// evidence: retire the launcher's Exclusive grab exactly like the
-    /// reference's focus grab's `onCleared` does. This keeps the exclusive
-    /// interactivity (so typing still works without an extra click) while
-    /// still dismissing when the user turns to another window.
-    fn dismiss_launchers_on_focus_change(&mut self) {
-        if !self.desktop_enabled() {
-            return;
-        }
-        let now = self.desktop_now();
-        let mut closed = false;
-        for frame in &mut self.desktop_frames {
-            if frame.drawers().is_open(desktop::drawer::Drawer::Launcher) {
-                frame
-                    .drawers_mut()
-                    .close_direct(desktop::drawer::Drawer::Launcher, now);
-                closed = true;
-            }
-        }
-        if closed {
-            self.stop_launcher_repeat();
-            self.apply_desktop_drawers();
-        }
     }
 
     /// F16 S7: the OSD panel's slider under a press on a desktop strip —
@@ -6445,31 +6448,29 @@ impl Shell {
         self.apply_desktop_drawers();
     }
 
-    /// F15 T5: bridges every frame's drawer state into its geometry and
-    /// redraws the strips that re-planned, then arms the pace timer
-    /// while any frame still owes a wakeup. An idle bridge re-plans
-    /// nothing and the timer stays dropped — no idle wakes.
-    fn apply_desktop_drawers(&mut self) {
-        // F16 T3: the tray-menu popout's worker state follows its popout
-        // (a close, a switch or a modal suppression stops the fetch); a
-        // cleared tree marks its frame dirty for the draw below.
-        self.sync_popout_menu_state();
-        // F16 T4 (S5): the whole shell arbitrates ONE launcher owner. If
-        // more than one output's launcher is open (a hot edge on another
-        // output while one is engaged), the recorded owner wins; the
-        // others close instead of asserting a second Exclusive grab
-        // (defect 5 of the L8 review). Every frame is then told whether
-        // it owns the grab before it re-plans.
-        let open_launchers: Vec<usize> = (0..self.desktop_frames.len())
+    /// The shell's current grab plan from live state (no mutation).
+    fn desktop_grab_plan(&self) -> GrabPlan {
+        let open: Vec<usize> = (0..self.desktop_frames.len())
             .filter(|index| {
                 self.desktop_frames[*index]
                     .drawers()
                     .is_open(desktop::drawer::Drawer::Launcher)
             })
             .collect();
-        let owner = arbitrate_launcher_owner(self.launcher_owner, &open_launchers);
-        self.launcher_owner = owner;
-        if let Some(owner) = owner {
+        let engaged: Vec<bool> = self
+            .desktop_frames
+            .iter()
+            .map(|frame| frame.launcher_engaged())
+            .collect();
+        grab_plan(self.launcher_owner, &open, &engaged)
+    }
+
+    /// Arbitrates the one launcher owner (closing every other open launcher)
+    /// and mirrors ownership onto the frames. Returns the plan.
+    fn arbitrate_desktop_launchers(&mut self) -> GrabPlan {
+        let plan = self.desktop_grab_plan();
+        self.launcher_owner = plan.holder;
+        if let Some(owner) = plan.holder {
             let now = self.desktop_now();
             for index in 0..self.desktop_frames.len() {
                 if index != owner
@@ -6483,24 +6484,136 @@ impl Shell {
                 }
             }
         }
+        for index in 0..self.desktop_frames.len() {
+            self.desktop_frames[index].set_keyboard_owner(plan.holder == Some(index));
+        }
+        plan
+    }
+
+    /// Commits the one grab rule: every release before every acquire, then
+    /// the catcher, then the mirror settles. The only place the shell turns
+    /// the plan into surface requests.
+    fn commit_desktop_grabs(&mut self, plan: GrabPlan) {
+        let desired: Vec<desktop::window::GrabDesire> = (0..self.desktop_frames.len())
+            .map(|index| {
+                self.desktop_frames[index]
+                    .grab_desire(plan.holder == Some(index), plan.catcher)
+            })
+            .collect();
+        let applied: Vec<desktop::window::GrabApplied> = self
+            .desktop_frames
+            .iter()
+            .map(|frame| frame.grab_applied_state())
+            .collect();
+        let steps = desktop::window::grab_steps(&desired, &applied);
+        if let Some(layer_shell) = self.layer_shell.as_ref() {
+            for (frame, step) in &steps {
+                if matches!(step, desktop::window::GrabStep::Catcher { up: true }) {
+                    self.desktop_frames[*frame].ensure_catcher(layer_shell, &self.qh);
+                }
+            }
+        }
+        for (frame, step) in steps {
+            match step {
+                desktop::window::GrabStep::Strip { index, grab } => {
+                    self.desktop_frames[frame].commit_strip_grab(index, grab);
+                }
+                desktop::window::GrabStep::Catcher { up } => {
+                    let protect = plan.holder == Some(frame);
+                    self.desktop_frames[frame].sync_catcher(up, protect, &self.shm);
+                }
+            }
+        }
+        for frame in &mut self.desktop_frames {
+            frame.settle_grab_mirror();
+        }
+    }
+
+    /// Recomputes and commits the grab without a draw (events that opened
+    /// or closed a launcher outside the drawer drive).
+    fn reconcile_desktop_grabs(&mut self) {
+        if !self.desktop_enabled() {
+            return;
+        }
+        let plan = self.arbitrate_desktop_launchers();
+        self.commit_desktop_grabs(plan);
+    }
+
+    /// Refreshes every catcher's input region against the page the draw just
+    /// published (a moved/resized launcher must never leave a stale hole or
+    /// a stale cover).
+    fn refresh_desktop_catchers(&mut self, plan: GrabPlan) {
+        if plan.catcher {
+            if let Some(layer_shell) = self.layer_shell.as_ref() {
+                for frame in &mut self.desktop_frames {
+                    frame.ensure_catcher(layer_shell, &self.qh);
+                }
+            }
+        }
+        for (index, frame) in self.desktop_frames.iter_mut().enumerate() {
+            frame.sync_catcher(plan.catcher, plan.holder == Some(index), &self.shm);
+        }
+    }
+
+    /// Removes one desktop frame and rebases every index that referenced it
+    /// (the launcher owner, the wallpaper worker's per-frame origins). Its
+    /// strips and catcher are unmapped first: a dropped proxy must never
+    /// leave a stuck input surface behind.
+    fn remove_desktop_frame(&mut self, pos: usize) {
+        if pos >= self.desktop_frames.len() {
+            return;
+        }
+        // Queued previews carry frame indices: cancel this frame's and every
+        // shifted one, then let the survivors forget their in-flight marks
+        // and re-request what they still need.
+        for origin in pos..self.desktop_frames.len() {
+            self.wallpaper_worker.cancel_previews(origin);
+        }
+        for frame in self.desktop_frames[pos..].iter_mut() {
+            frame.launcher_forget_preview_requests();
+        }
+        if let Some(frame) = self.desktop_frames.get_mut(pos) {
+            frame.hide();
+        }
+        self.desktop_frames.remove(pos);
+        self.launcher_owner = rebase_launcher_owner(self.launcher_owner, pos);
+        if !self.desktop_frames.is_empty() {
+            self.sync_wallpaper_needs();
+        }
+    }
+
+    /// F15 T5: bridges every frame's drawer state into its geometry and
+    /// redraws the strips that re-planned, then arms the pace timer
+    /// while any frame still owes a wakeup. An idle bridge re-plans
+    /// nothing and the timer stays dropped — no idle wakes.
+    fn apply_desktop_drawers(&mut self) {
+        // F16 T3: the tray-menu popout's worker state follows its popout
+        // (a close, a switch or a modal suppression stops the fetch); a
+        // cleared tree marks its frame dirty for the draw below.
+        self.sync_popout_menu_state();
+        // F16 T4 (S5): the whole shell arbitrates ONE launcher owner and
+        // one grab. The plan is applied before the strips re-plan (so a
+        // losing launcher closes at this drive) and committed after it
+        // (so pool growth and parking are already known).
+        self.arbitrate_desktop_launchers();
         let layer_shell = self.layer_shell.as_ref();
         let mut closed_frames: Vec<usize> = Vec::new();
         for index in 0..self.desktop_frames.len() {
-            self.desktop_frames[index].set_keyboard_owner(Some(index) == owner);
             self.desktop_frames[index]
                 .apply_drawers(&self.bar_config, layer_shell, &self.shm, &self.qh);
             // F16 T4: the one close choke point — every drawer drive
             // retires the typed state when the launcher's target is no
             // longer open (Escape, launch, another drawer, the leave
-            // grace, a reload, the profile hiding), and re-asserts the
-            // keyboard grab the strips hold (Exclusive while the
-            // launcher's target is open, None the moment it closes).
+            // grace, a reload, the profile hiding).
             if self.desktop_frames[index].sync_launcher_closed() {
                 self.desktop_frames[index].mark_dirty();
                 closed_frames.push(index);
             }
-            self.desktop_frames[index].apply_keyboard_grab();
         }
+        // A close may have changed the owner or the engagement: plan again
+        // from the settled state, then commit releases before acquires.
+        let plan = self.arbitrate_desktop_launchers();
+        self.commit_desktop_grabs(plan);
         if !closed_frames.is_empty() {
             // A closed launcher stops any synthesized repeat with its grab
             // (the compositor's leave/release also stops SCTK's timer).
@@ -6515,6 +6628,8 @@ impl Shell {
             }
         }
         self.draw_desktop();
+        // The draw publishes the launcher page: the catcher's hole rides it.
+        self.refresh_desktop_catchers(plan);
         self.arm_drawer_pace();
     }
 
@@ -7040,10 +7155,7 @@ impl Shell {
                 let name =
                     self.desktop_frames.get(i).and_then(|frame| frame.output_name().map(str::to_string));
                 if !output_in_reload(name.as_deref(), pin.as_deref(), &doc_outputs) {
-                    if let Some(frame) = self.desktop_frames.get_mut(i) {
-                        frame.hide();
-                    }
-                    self.desktop_frames.remove(i);
+                    self.remove_desktop_frame(i);
                 }
             }
             for output in &enabled_outputs {
@@ -7072,10 +7184,14 @@ impl Shell {
                 // The profile switched off live: unmap the strips (their
                 // proxies cannot be destroyed) and hand the screen back to
                 // the bar path — the reconciliation below recreates bars.
+                for origin in 0..self.desktop_frames.len() {
+                    self.wallpaper_worker.cancel_previews(origin);
+                }
                 for frame in &mut self.desktop_frames {
                     frame.hide();
                 }
                 self.desktop_frames.clear();
+                self.launcher_owner = None;
             }
             let mut i = self.bars.len();
             while i > 0 {
@@ -8001,6 +8117,9 @@ impl SeatHandler for Shell {
             // repeat through a dead seat).
             self.keyboard_pending = None;
             self.stop_launcher_repeat();
+            // Focus memory dies with the seat: a later key must not route
+            // through a keyboard that no longer exists.
+            self.launcher_focus = None;
             if let Some(keyboard) = self.keyboard.take() {
                 if keyboard.version() >= 3 {
                     keyboard.release();
@@ -8045,22 +8164,14 @@ impl KeyboardHandler for Shell {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
-        surface: &wl_surface::WlSurface,
+        _surface: &wl_surface::WlSurface,
         _serial: u32,
     ) {
-        // Focus moved off the strip (the user clicked an app window, or
-        // the drawer closed and the compositor restored focus): the held
-        // key stops repeating, and the click-outside rule fires — an
-        // open launcher on that frame closes.
+        // Focus moved off the strip: the held key stops repeating and the
+        // focus memory retires. The click-outside dismissal belongs to the
+        // catcher's protocol route, never to a focus heuristic.
         self.launcher_held_key = None;
-        let was_launcher = self
-            .launcher_focus
-            .as_ref()
-            .is_some_and(|focused| focused.id() == surface.id());
         self.launcher_focus = None;
-        if was_launcher {
-            self.desktop_launcher_focus_lost(surface);
-        }
     }
 
     fn press_key(
@@ -8175,6 +8286,21 @@ impl PointerHandler for Shell {
             // leave grace); presses keep the rail's real actions and
             // open the drawer-bound targets.
             if self.desktop_enabled() {
+                // F16 T4 (S5, L12 b): the outside-click catcher owns every
+                // event on its surface. A left press closes the launcher and
+                // is consumed; nothing else reaches the strips through it.
+                if self.desktop_frames.iter().any(|frame| {
+                    frame
+                        .catcher_surface()
+                        .is_some_and(|catcher| catcher.id() == event.surface.id())
+                }) {
+                    if let PointerEventKind::Press { button, .. } = event.kind {
+                        if button == BTN_LEFT {
+                            self.dismiss_caught_launcher();
+                        }
+                    }
+                    continue;
+                }
                 match event.kind {
                     PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                         // F16 S7: the OSD panel's sliders route first — its
@@ -8461,9 +8587,11 @@ impl OutputHandler for Shell {
             .iter()
             .position(|frame| frame.output_matches(&output))
         {
-            self.desktop_frames.remove(pos);
+            self.remove_desktop_frame(pos);
             if self.desktop_frames.is_empty() && self.desktop_enabled() {
                 self.exit_requested = true;
+            } else {
+                self.reconcile_desktop_grabs();
             }
         }
     }
@@ -8498,9 +8626,11 @@ impl LayerShellHandler for Shell {
         // F15 T4: the desktop strip's output died. Removing the last frame
         // leaves nothing to render — exit, like the last bar's death.
         if let Some(pos) = self.desktop_frames.iter().position(|frame| frame.owns(layer)) {
-            self.desktop_frames.remove(pos);
+            self.remove_desktop_frame(pos);
             if self.desktop_frames.is_empty() && self.desktop_enabled() {
                 self.exit_requested = true;
+            } else {
+                self.reconcile_desktop_grabs();
             }
             return;
         }
@@ -8579,6 +8709,10 @@ impl LayerShellHandler for Shell {
                 ours = true;
             }
             if ours {
+                // A catcher configure is the moment its buffer can map; a
+                // strip configure may have re-planned. Both settle through
+                // the one rule before the draw.
+                self.reconcile_desktop_grabs();
                 self.draw_desktop();
                 return;
             }
@@ -12534,5 +12668,45 @@ mod osd_pipeline {
         assert_eq!(arbitrate_launcher_owner(Some(3), &[0, 1]), Some(0), "stale record");
         assert_eq!(arbitrate_launcher_owner(None, &[2]), Some(2));
         assert_eq!(arbitrate_launcher_owner(Some(0), &[]), None);
+    }
+
+    #[test]
+    fn the_catcher_rides_only_an_engaged_owned_launcher() {
+        // L12 b: an untouched hover peek catches nothing; typing (or a
+        // click/logo open) engages it; only the owner's engagement counts.
+        assert_eq!(grab_plan(None, &[], &[]), GrabPlan { holder: None, catcher: false });
+        assert_eq!(
+            grab_plan(None, &[0], &[false]),
+            GrabPlan { holder: Some(0), catcher: false },
+            "an untouched peek catches nothing"
+        );
+        assert_eq!(
+            grab_plan(None, &[0], &[true]),
+            GrabPlan { holder: Some(0), catcher: true }
+        );
+        assert_eq!(
+            grab_plan(Some(1), &[0, 1], &[true, false]),
+            GrabPlan { holder: Some(1), catcher: false },
+            "a non-owner's engagement never raises the catcher"
+        );
+    }
+
+    #[test]
+    fn a_repeat_without_its_held_key_acts_on_nothing() {
+        // L12 f: a synthesized repeat after the held key was cleared must
+        // not apply its text.
+        assert!(!repeat_belongs_to_held_key(None, 30));
+        assert!(repeat_belongs_to_held_key(Some(30), 30));
+        assert!(!repeat_belongs_to_held_key(Some(30), 31));
+    }
+
+    #[test]
+    fn the_launcher_owner_rebases_when_an_output_leaves() {
+        // L12 g: a removed owner releases the record; a later owner shifts
+        // down with its frame; an earlier one is untouched.
+        assert_eq!(rebase_launcher_owner(Some(1), 1), None);
+        assert_eq!(rebase_launcher_owner(Some(2), 1), Some(1));
+        assert_eq!(rebase_launcher_owner(Some(0), 1), Some(0));
+        assert_eq!(rebase_launcher_owner(None, 1), None);
     }
 }
