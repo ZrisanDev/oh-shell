@@ -19,12 +19,11 @@
 //! card and page (the exact player `panel_player` displays — title,
 //! album, artists, cover art, progress ring and slider from
 //! `position_micros` / `length_micros`, the player chip, "now playing"/
-//! "quiet") and the transport. The user card shows the reference's own
-//! no-user fallback initial with a no-data dash per row. Nothing is
-//! invented.
+//! "quiet") and the transport. The user card shows the real distro,
+//! compositor and uptime when the machine answers and a no-data dash
+//! per row when it does not. Nothing is invented.
 //!
-//! F16 S12 removed the weather card and the performance tab/page (the
-//! shell had no backend for either); F17 T6 S8 brought the performance
+//! F17 T6 S8 brought the performance
 //! tab back on real machine samples ([`crate::stats::SystemStats`] —
 //! CPU load and temperature, memory, root-filesystem usage and amdgpu
 //! load and temperature where the hardware exposes them), and F17 T8
@@ -38,11 +37,24 @@
 //! geometry, arc sectors (45°..220° / 230°..360°), 90°C temp scale and
 //! figure formats (ceil °C, trimmed-decimal GiB, floored storage) port
 //! the upstream caelestia dial row at ×0.9 to the shell's 800px page.
-//! The weather card stays gone (the user asked only for the
-//! performance tab back). The Dashboard page keeps its F16 reflow (user
-//! card across the left column, clock + calendar beneath it, the media
-//! card down the right), and the header carries the reference's three
-//! tabs.
+//!
+//! F17 T12 (S16-S17) rebuilt the Dashboard tab to the user's reference
+//! image (ref/4.png, only that tab): the weather card is back —
+//! Open-Meteo through [`crate::weather`] (city from the config or the
+//! system timezone, never IP geolocation; the fetch is worker-side,
+//! TTL-gated and bounded; an offline machine sees the honest
+//! placeholder) — with the user card beside it (real distro,
+//! compositor and uptime through [`crate::sysinfo`], plus the `~/.face`
+//! avatar), the stacked clock, the month calendar (adjacent-month days
+//! dimmed, today on its accent disc), the CPU/memory/storage vertical
+//! bars (the sampler's own data, one bar per resource with its icon),
+//! and the media card extended with the bongo cat: the upstream
+//! caelestia asset embedded verbatim ([`crate::gif::BONGO_ASSET`],
+//! GPL-3, see `assets/bongocat.LICENSE`), decoded lazily, animated at
+//! its native 10 fps only while this tab is visible AND media is
+//! playing, disable-able through the settings toggle and freed with the
+//! drawer. When the toggle is off (or the asset undecodable) the card
+//! keeps its cinnabar name seal. The other two tabs are untouched.
 //!
 //! Deliberate divergences, all documented:
 //!
@@ -89,7 +101,7 @@ use crate::theme::Rgba;
 use tiny_skia::PathBuilder;
 
 use super::{
-    calendar_grid, dimmed, draw_next_glyph, draw_note_placeholder, draw_pause_glyph,
+    dimmed, draw_next_glyph, draw_note_placeholder, draw_pause_glyph,
     draw_play_glyph, draw_previous_glyph, rgba, rounded_rect, BarConfig, BarModel, Rect,
     TextEngine, TextSpec,
 };
@@ -110,10 +122,17 @@ pub const CARD_RADIUS: f32 = 18.0;
 /// The cards' row gap (`gap(13)`).
 const BODY_GAP: f32 = 13.0;
 
-// Dashboard tab cards: (width, height) pairs, pinned.
-const USER_SIZE: (f32, f32) = (568.0, 104.0);
+// Dashboard tab cards: (width, height) pairs, pinned to ref/4.png's
+// proportions (F17 T12). Row one: weather + user across the left
+// column (224 + 13 + 331 = 568 = DASH_BODY_W). Row two: clock +
+// calendar + resources (96 + 13 + 350 + 13 + 96 = 568). The media
+// card runs down the right for both rows; 104 + 13 + 247 = 364 closes
+// the page exactly as before.
+const WEATHER_SIZE: (f32, f32) = (224.0, 104.0);
+const USER_SIZE: (f32, f32) = (331.0, 104.0);
 const CLOCK_SIZE_CARD: (f32, f32) = (96.0, 247.0);
-const CALENDAR_SIZE: (f32, f32) = (459.0, 247.0);
+const CALENDAR_SIZE: (f32, f32) = (350.0, 247.0);
+const RESOURCES_SIZE: (f32, f32) = (96.0, 247.0);
 const MEDIA_CARD_SIZE: (f32, f32) = (187.0, 364.0);
 /// The dashboard tab's left column (`dash_body`).
 const DASH_BODY_W: f32 = 568.0;
@@ -661,21 +680,35 @@ fn transport_items(player: Option<&crate::media::PlayerState>, row: [(f32, f32, 
     ]
 }
 
-/// The pinned card grid, page-local. Row one: the user card across the
-/// left column; row two: clock + calendar filling it exactly. The media
-/// card runs down the right for both rows. The gaps are the reference's
-/// 13, and 104 + 13 + 247 = 364 matches the media card's height, so the
-/// page closes with no empty hole.
+/// The pinned card grid, page-local (F17 T12, ref/4.png). Row one: the
+/// weather card + the user card across the left column; row two: clock
+/// + calendar + resource bars filling it exactly. The media card runs
+/// down the right for both rows. The gaps are the reference's 13, and
+/// 104 + 13 + 247 = 364 matches the media card's height, so the page
+/// closes with no empty hole.
 fn dashboard_cards() -> Vec<DashCard> {
+    let (ww, wh) = WEATHER_SIZE;
     let (uw, uh) = USER_SIZE;
     let (cw, ch) = CLOCK_SIZE_CARD;
     let (kw, kh) = CALENDAR_SIZE;
+    let (rw, rh) = RESOURCES_SIZE;
     let (mw, mh) = MEDIA_CARD_SIZE;
     let row2 = BODY_TOP + uh + BODY_GAP;
     vec![
-        DashCard { name: "user", rect: (PAD, BODY_TOP, uw, uh) },
+        DashCard { name: "weather", rect: (PAD, BODY_TOP, ww, wh) },
+        DashCard {
+            name: "user",
+            rect: (PAD + ww + BODY_GAP, BODY_TOP, uw, uh),
+        },
         DashCard { name: "clock", rect: (PAD, row2, cw, ch) },
-        DashCard { name: "calendar", rect: (PAD + cw + BODY_GAP, row2, kw, kh) },
+        DashCard {
+            name: "calendar",
+            rect: (PAD + cw + BODY_GAP, row2, kw, kh),
+        },
+        DashCard {
+            name: "resources",
+            rect: (PAD + cw + BODY_GAP + kw + BODY_GAP, row2, rw, rh),
+        },
         DashCard {
             name: "media",
             rect: (PAD + DASH_BODY_W + BODY_GAP, BODY_TOP, mw, mh),
@@ -810,6 +843,74 @@ impl<'a> Page<'a> {
                 Some(self.mask),
             );
         }
+    }
+
+    /// A rounded rect whose rounding sits on the BOTTOM corners (the
+    /// resource bars' bottom-anchored fill: the track is a full rounded
+    /// rect, the fill grows from its flat-topped base).
+    fn fill_bottom_rounded(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: [u8; 4]) {
+        let r = r.min(w * 0.5).min(h);
+        const K: f32 = 0.552_284_75;
+        let k = r * (1.0 - K);
+        let mut pb = PathBuilder::new();
+        pb.move_to(self.dx(x), self.dy(y));
+        pb.line_to(self.dx(x + w), self.dy(y));
+        pb.line_to(self.dx(x + w), self.dy(y + h - r));
+        pb.cubic_to(
+            self.dx(x + w),
+            self.dy(y + h - k),
+            self.dx(x + w - k),
+            self.dy(y + h),
+            self.dx(x + w - r),
+            self.dy(y + h),
+        );
+        pb.line_to(self.dx(x + r), self.dy(y + h));
+        pb.cubic_to(
+            self.dx(x + k),
+            self.dy(y + h),
+            self.dx(x),
+            self.dy(y + h - k),
+            self.dx(x),
+            self.dy(y + h - r),
+        );
+        pb.close();
+        if let Some(path) = pb.finish() {
+            self.pixmap.fill_path(
+                &path,
+                &solid_paint(color),
+                tiny_skia::FillRule::Winding,
+                tiny_skia::Transform::identity(),
+                Some(self.mask),
+            );
+        }
+    }
+
+    /// Draws a pixmap ASPECT-FITTED and centered inside a page-local
+    /// rect, bilinear, through the hole mask (the bongo cat frames:
+    /// transparency preserved, never letterboxed with painted bands —
+    /// the fit leaves the card background visible around the frame).
+    /// Whole-box only: a frame the shown hole cuts waits until it fits
+    /// (the glyph painters' own rule).
+    fn blit_fitted(&mut self, art: &tiny_skia::Pixmap, x: f32, y: f32, w: f32, h: f32) {
+        if !self.fits(x, y, w, h) || art.width() == 0 || art.height() == 0 {
+            return;
+        }
+        let box_w = w * self.s;
+        let box_h = h * self.s;
+        let scale = (box_w / art.width() as f32).min(box_h / art.height() as f32);
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let draw_w = art.width() as f32 * scale;
+        let draw_h = art.height() as f32 * scale;
+        let dx = (self.dx(x) + (box_w - draw_w) / 2.0).round();
+        let dy = (self.dy(y) + (box_h - draw_h) / 2.0).round();
+        let paint = tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..tiny_skia::PixmapPaint::default()
+        };
+        let transform = tiny_skia::Transform::from_translate(dx, dy).pre_scale(scale, scale);
+        self.pixmap.draw_pixmap(0, 0, art.as_ref(), &paint, transform, Some(self.mask));
     }
 
     fn stroke_arc(&mut self, cx: f32, cy: f32, r: f32, start: f32, end: f32, width: f32, color: [u8; 4]) {
@@ -1207,53 +1308,290 @@ fn draw_dashboard_tab(
         let (x, y, w, h) = card.rect;
         p.fill_rounded(x, y, w, h, CARD_RADIUS, rgba(pal.card));
     }
-    draw_user_placeholder(p, config);
+    draw_weather_card(p, config, model);
+    draw_user_card(p, config, model);
     draw_clock_card(p, config, model);
     draw_calendar_card(p, config, model);
+    draw_resources_card(p, config, model);
     draw_media_card(p, config, model, card_model.as_ref());
 }
 
-/// The user card with the shell's honest no-data rows: the avatar keeps
-/// the reference's own no-user fallback initial, and each line carries
-/// the reference's no-data dash. Icons wait for real state like the
-/// values do.
-fn draw_user_placeholder(p: &mut Page, config: &BarConfig) {
+/// The weather card (F17 T12 S16-S17): the condition glyph, the big
+/// temperature and the one-line description — Open-Meteo's snapshot
+/// from the model. Nothing loaded (disabled, offline, no city) draws
+/// the honest placeholder: a dash, "Sin datos", the unknown glyph.
+fn draw_weather_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
     let pal = p.palette;
+    let (wx, wy, ww, _) = {
+        let (w, h) = WEATHER_SIZE;
+        (PAD, BODY_TOP, w, h)
+    };
+    let snapshot = model.weather;
+    let icon_cx = wx + 44.0;
+    let icon_cy = wy + 50.0;
+    draw_weather_icon(p, snapshot.map(|s| s.icon()), icon_cx, icon_cy, rgba(pal.accent));
+    let text_x = wx + 86.0;
+    let text_w = ww - 86.0 - 10.0;
+    let temp = snapshot
+        .and_then(|s| s.temp_c)
+        .map(|c| format!("{}°C", c.round() as i32))
+        .unwrap_or_else(|| "—".to_string());
+    p.centered(&temp, text_x, text_w, wy + 20.0, sans_spec(config, 30.0), rgba(pal.accent_deep));
+    let description = snapshot.map_or("Sin datos", |s| s.description());
+    let description = p.elide(description, sans_spec(config, 14.0), text_w);
+    p.centered(&description, text_x, text_w, wy + 64.0, sans_spec(config, 14.0), rgba(pal.muted));
+}
+
+/// The weather card's hand-drawn glyphs (the rail's deterministic-glyph
+/// rule): sun, cloud families, precipitation and the unknown dash.
+fn draw_weather_icon(p: &mut Page, icon: Option<crate::weather::Icon>, cx: f32, cy: f32, color: [u8; 4]) {
+    use crate::weather::Icon;
+    let cloud = |p: &mut Page, cx: f32, cy: f32, color: [u8; 4]| {
+        // One puffy outline: left bump, top bump, right bump, flat base.
+        p.stroke_arc(cx - 5.5, cy + 2.0, 4.5, 90.0, 305.0, 2.0, color);
+        p.stroke_arc(cx + 1.5, cy - 1.5, 5.5, 200.0, 360.0, 2.0, color);
+        p.stroke_arc(cx + 6.5, cy + 2.5, 3.8, 215.0, 90.0, 2.0, color);
+        p.stroke_polyline(&[(cx - 10.0, cy + 6.5), (cx + 10.0, cy + 6.5)], 2.0, color);
+    };
+    match icon {
+        Some(Icon::Clear) => {
+            p.fill_circle(cx, cy, 6.5, color);
+            for angle in (0..8).map(|i| i as f32 * 45.0) {
+                let rad = angle.to_radians();
+                let (cos, sin) = (rad.cos(), rad.sin());
+                p.stroke_polyline(
+                    &[(cx + cos * 9.5, cy + sin * 9.5), (cx + cos * 13.0, cy + sin * 13.0)],
+                    2.0,
+                    color,
+                );
+            }
+        }
+        Some(Icon::PartlyCloudy) => {
+            // Small sun peeking over the cloud's left shoulder.
+            p.fill_circle(cx - 4.0, cy - 6.0, 4.5, color);
+            p.stroke_polyline(&[(cx - 11.0, cy - 6.0), (cx - 13.5, cy - 6.0)], 1.8, color);
+            p.stroke_polyline(&[(cx - 4.0, cy - 13.0), (cx - 4.0, cy - 15.0)], 1.8, color);
+            cloud(p, cx + 2.0, cy + 4.0, color);
+        }
+        Some(Icon::Cloudy) => cloud(p, cx, cy, color),
+        Some(Icon::Fog) => {
+            for (offset, width) in [(-4.0, 20.0), (0.0, 24.0), (4.0, 18.0)] {
+                p.stroke_polyline(
+                    &[(cx - width / 2.0, cy + offset), (cx + width / 2.0, cy + offset)],
+                    2.0,
+                    color,
+                );
+            }
+        }
+        Some(Icon::Drizzle) => {
+            cloud(p, cx, cy - 3.0, color);
+            for (dx, dy) in [(-4.0, 8.0), (2.0, 8.0)] {
+                p.stroke_polyline(&[(cx + dx, cy + dy), (cx + dx, cy + dy + 3.0)], 2.0, color);
+            }
+        }
+        Some(Icon::Rain) => {
+            cloud(p, cx, cy - 3.0, color);
+            for dx in [-5.0, 0.0, 5.0] {
+                p.stroke_polyline(
+                    &[(cx + dx, cy + 8.0), (cx + dx - 1.5, cy + 13.0)],
+                    2.0,
+                    color,
+                );
+            }
+        }
+        Some(Icon::Snow) => {
+            cloud(p, cx, cy - 3.0, color);
+            for dx in [-4.0, 3.0] {
+                let (sx, sy) = (cx + dx, cy + 10.5);
+                for angle in (0..3).map(|i| i as f32 * 60.0) {
+                    let rad = angle.to_radians();
+                    p.stroke_polyline(
+                        &[
+                            (sx - rad.cos() * 2.8, sy - rad.sin() * 2.8),
+                            (sx + rad.cos() * 2.8, sy + rad.sin() * 2.8),
+                        ],
+                        1.4,
+                        color,
+                    );
+                }
+            }
+        }
+        Some(Icon::Thunder) => {
+            cloud(p, cx, cy - 3.0, color);
+            p.stroke_polyline(
+                &[
+                    (cx + 1.0, cy + 6.5),
+                    (cx - 2.5, cy + 10.5),
+                    (cx + 0.5, cy + 10.5),
+                    (cx - 3.0, cy + 15.0),
+                ],
+                2.0,
+                color,
+            );
+        }
+        _ => {
+            // No observation: the honest unknown — one short dash.
+            p.stroke_polyline(&[(cx - 8.0, cy), (cx + 8.0, cy)], 2.4, color);
+        }
+    }
+}
+
+/// The user card (F17 T12): the `~/.face` avatar in its disc (the
+/// reference's initial fallback when the face is missing), then the
+/// three real rows — distro, compositor, uptime. A row whose value the
+/// machine did not answer keeps the no-data dash; nothing is invented.
+fn draw_user_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
+    let pal = p.palette;
+    let ux = PAD + WEATHER_SIZE.0 + BODY_GAP;
+    let uy = BODY_TOP;
     let avatar_r = 38.0;
+    let avatar_cx = ux + 14.0 + avatar_r;
+    let avatar_cy = uy + 14.0 + avatar_r;
+    p.fill_circle(avatar_cx, avatar_cy, avatar_r, rgba(pal.accent));
+    match model.avatar.as_deref() {
+        Some(face) => {
+            // The photo covers the disc with the art path's circular
+            // clip and aspect-preserving crop (the media cover's rule).
+            p.art(face, avatar_cx, avatar_cy, avatar_r * 2.0);
+        }
+        None => {
+            // The fallback initial: the login name's first letter, or
+            // the reference's own "i" when even that is unknown.
+            let initial = std::env::var("USER")
+                .ok()
+                .and_then(|user| user.chars().next())
+                .map(|c| c.to_lowercase().to_string())
+                .unwrap_or_else(|| "i".to_string());
+            let size = 34.0;
+            p.centered(
+                &initial,
+                avatar_cx - avatar_r,
+                avatar_r * 2.0,
+                avatar_cy - line_height(size) / 2.0,
+                sans_spec(config, size),
+                rgba(pal.on_accent),
+            );
+        }
+    }
     let sans16 = sans_spec(config, 16.0);
     let sans15 = sans_spec(config, 15.0);
     let colon = p.engine.measure(":", sans16, p.s) / p.s;
-    let dash = p.engine.measure("\u{2014}", sans15, p.s) / p.s;
-    // The card spans the whole left column now; center the avatar + rows
-    // group so the wider card reads as one balanced block.
-    let rows_w = 24.0 + colon + 8.0 + dash;
-    let group_w = 14.0 + avatar_r * 2.0 + 16.0 + rows_w;
-    let x0 = PAD + (DASH_BODY_W - group_w) / 2.0;
-    let avatar_cx = x0 + 14.0 + avatar_r;
-    let avatar_cy = BODY_TOP + 14.0 + avatar_r;
-    p.fill_circle(avatar_cx, avatar_cy, avatar_r, rgba(pal.accent));
-    let sans34 = sans_spec(config, 34.0);
-    p.centered(
-        "i",
-        x0 + 14.0,
-        avatar_r * 2.0,
-        avatar_cy - line_height(34.0) / 2.0,
-        sans34,
-        rgba(pal.on_accent),
-    );
-    let rows_x = x0 + 14.0 + avatar_r * 2.0 + 16.0;
-    for (row, (tint, glyph)) in [
-        (rgba(pal.accent), Glyph16::Ring),
-        (rgba(pal.accent), Glyph16::Multitask),
-        (rgba(pal.olive), Glyph16::Alarm),
+    let rows_x = ux + 14.0 + avatar_r * 2.0 + 16.0;
+    let values_max = ux + USER_SIZE.0 - 12.0 - (rows_x + 24.0 + colon + 8.0);
+    for (row, (tint, glyph, value)) in [
+        (rgba(pal.accent), Glyph16::Flag, model.user.distro.as_str()),
+        (rgba(pal.accent), Glyph16::Multitask, model.user.compositor.as_str()),
+        (rgba(pal.olive), Glyph16::Alarm, model.user.uptime.as_str()),
     ]
     .into_iter()
     .enumerate()
     {
-        let top = BODY_TOP + 20.0 + row as f32 * 24.0;
-        draw_glyph16(p, glyph, rows_x + 8.0, top + 8.0, tint);
-        p.text(":", rows_x + 24.0, top - 1.5, sans16, rgba(pal.ink));
-        p.text("\u{2014}", rows_x + 24.0 + colon + 8.0, top - 1.0, sans15, rgba(pal.ink));
+        let top = uy + 16.0 + row as f32 * 27.0;
+        draw_glyph16(p, glyph, rows_x + 8.0, top + 9.0, tint);
+        p.text(":", rows_x + 24.0, top - 0.5, sans16, rgba(pal.ink));
+        let value = if value.is_empty() { "—" } else { value };
+        let value = p.elide(value, sans15, values_max);
+        p.text(value.as_str(), rows_x + 24.0 + colon + 8.0, top, sans15, rgba(pal.ink));
+    }
+}
+
+/// The resource bars card (F17 T12, ref/4.png): CPU, memory and root
+/// storage as three vertical tracks filling bottom-up, each with its
+/// icon below. The bars read the stats sampler's latest snapshot — the
+/// same source the Performance dials use. A missing sample keeps an
+/// empty track plus a small dash: honest no-data, never a fake 0%.
+fn draw_resources_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
+    let pal = p.palette;
+    let rx = PAD + CLOCK_SIZE_CARD.0 + BODY_GAP + CALENDAR_SIZE.0 + BODY_GAP;
+    let ry = BODY_TOP + USER_SIZE.1 + BODY_GAP;
+    let centers = [rx + 21.0, rx + 48.0, rx + 75.0];
+    let (bar_top, bar_bottom, bar_w) = (ry + 22.0, ry + 168.0, 13.0);
+    let fractions = model.system.map(|stats| {
+        [stats.cpu_load, stats.memory_fraction, stats.disk_fraction]
+    });
+    let fills = [rgba(pal.accent), rgba(pal.olive), rgba(pal.umber)];
+    let icons = [ResourceGlyph::Cpu, ResourceGlyph::Memory, ResourceGlyph::Disk];
+    for (index, &cx) in centers.iter().enumerate() {
+        let track_top = bar_top;
+        let track_h = bar_bottom - bar_top;
+        p.fill_rounded(cx - bar_w / 2.0, track_top, bar_w, track_h, bar_w / 2.0, rgba(pal.track));
+        let fraction = fractions.and_then(|f| f[index]);
+        if let Some(fraction) = fraction {
+            let clamped = fraction.clamp(0.0, 1.0);
+            let fill_h = (track_h * clamped).max(bar_w);
+            p.fill_bottom_rounded(
+                cx - bar_w / 2.0,
+                bar_bottom - fill_h,
+                bar_w,
+                fill_h,
+                bar_w / 2.0,
+                fills[index],
+            );
+        } else {
+            // No sample yet: a centered dash inside the track.
+            p.stroke_polyline(
+                &[(cx - 4.0, (track_top + bar_bottom) / 2.0), (cx + 4.0, (track_top + bar_bottom) / 2.0)],
+                2.0,
+                rgba(pal.muted),
+            );
+        }
+        draw_resource_glyph(p, icons[index], cx, ry + 194.0, rgba(pal.ink));
+    }
+    let _ = config;
+}
+
+/// The resource card's hand-drawn 16px icons: a gear (CPU), a RAM chip
+/// (memory) and a disk drive (storage).
+fn draw_resource_glyph(p: &mut Page, glyph: ResourceGlyph, cx: f32, cy: f32, color: [u8; 4]) {
+    match glyph {
+        ResourceGlyph::Cpu => {
+            // Gear: rim, eight teeth, hub dot.
+            p.stroke_arc(cx, cy, 5.0, 0.0, 360.0, 2.0, color);
+            for angle in (0..8).map(|i| i as f32 * 45.0) {
+                let rad = angle.to_radians();
+                let (cos, sin) = (rad.cos(), rad.sin());
+                p.stroke_polyline(
+                    &[(cx + cos * 6.0, cy + sin * 6.0), (cx + cos * 8.0, cy + sin * 8.0)],
+                    2.0,
+                    color,
+                );
+            }
+            p.fill_circle(cx, cy, 1.6, color);
+        }
+        ResourceGlyph::Memory => {
+            // Chip: body, notch, three pins.
+            p.stroke_polyline(
+                &[
+                    (cx - 7.0, cy - 4.5),
+                    (cx + 7.0, cy - 4.5),
+                    (cx + 7.0, cy + 2.5),
+                    (cx - 7.0, cy + 2.5),
+                    (cx - 7.0, cy - 4.5),
+                ],
+                1.6,
+                color,
+            );
+            p.stroke_polyline(&[(cx - 4.0, cy - 1.0), (cx + 4.0, cy - 1.0)], 1.4, color);
+            for dx in [-4.0, 0.0, 4.0] {
+                p.stroke_polyline(&[(cx + dx, cy + 2.5), (cx + dx, cy + 6.0)], 1.6, color);
+            }
+        }
+        ResourceGlyph::Disk => {
+            // Drive: body, activity dot, slot line.
+            p.stroke_polyline(
+                &[
+                    (cx - 8.0, cy - 4.0),
+                    (cx + 8.0, cy - 4.0),
+                    (cx + 8.0, cy + 4.0),
+                    (cx - 8.0, cy + 4.0),
+                    (cx - 8.0, cy - 4.0),
+                ],
+                1.6,
+                color,
+            );
+            p.fill_circle(cx + 4.5, cy, 1.6, color);
+            p.stroke_polyline(&[(cx - 5.0, cy), (cx + 1.0, cy)], 1.4, color);
+        }
     }
 }
 
@@ -1291,9 +1629,9 @@ fn draw_clock_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
     }
 }
 
-/// The month calendar: Mon-first weekday headers over a 42-cell grid (the
-/// shell's own `calendar_grid`), today on its accent disc. Without a
-/// known day only the headers draw — no month is invented.
+/// The month calendar: Mon-first weekday headers over a 42-cell grid,
+/// adjacent-month days dimmed (ref/4.png), today on its accent disc.
+/// Without a known day only the headers draw — no month is invented.
 fn draw_calendar_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
     let pal = p.palette;
     let x0 = PAD + CLOCK_SIZE_CARD.0 + BODY_GAP;
@@ -1314,26 +1652,61 @@ fn draw_calendar_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
     let Some((year, month, day)) = model.today else { return };
     // The centered grid: headers 29, six 31px rows.
     let rows0 = card_y + (CALENDAR_SIZE.1 - (29.0 + 6.0 * 31.0)) / 2.0 + 29.0 + 1.0;
-    for (row, week) in calendar_grid(year, month).iter().enumerate() {
-        for (col_i, cell_day) in week.iter().enumerate() {
-            let Some(cell_day) = cell_day else { continue };
-            // calendar_grid blanks the adjacent-month cells, so every
-            // numbered cell is in this month; the model's day is today.
-            let today = *cell_day == day;
+    for (row, week) in month_cells(year, month).iter().enumerate() {
+        for (col_i, (cell_day, in_month)) in week.iter().enumerate() {
             let cell_x = x0 + 12.0 + col_i as f32 * col + (col - 30.0) / 2.0;
             let cell_y = rows0 + row as f32 * 31.0;
-            let color = if today {
-                rgba(pal.accent)
+            let today = *in_month && *cell_day == day;
+            let (color, text_color) = if today {
+                (rgba(pal.accent), rgba(pal.on_accent))
+            } else if *in_month {
+                (rgba(pal.ink), rgba(pal.ink))
             } else {
-                rgba(pal.ink)
+                // Adjacent-month days read dimmed, like the image.
+                (rgba(pal.muted), rgba(pal.muted))
             };
-            let text_color = if today { rgba(pal.on_accent) } else { color };
             if today {
                 p.fill_circle(cell_x + 15.0, cell_y + 15.0, 15.0, color);
             }
             p.centered(&cell_day.to_string(), cell_x, 30.0, cell_y + 6.0, sans15, text_color);
         }
     }
+}
+
+/// Six Monday-first weeks of (day, in_current_month) cells for the
+/// month grid — the shell's `calendar_grid` shape widened with the
+/// adjacent-month tail days the reference dims. Pure chrono math.
+fn month_cells(year: i32, month: u32) -> Vec<Vec<(u32, bool)>> {
+    use chrono::Datelike;
+    let first_this = chrono::NaiveDate::from_ymd_opt(year, month, 1).expect("valid month");
+    let first_prev = if month == 1 {
+        chrono::NaiveDate::from_ymd_opt(year - 1, 12, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(year, month - 1, 1)
+    }
+    .expect("valid previous month");
+    let first_next = if month == 12 {
+        chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .expect("valid next month");
+    let prev_days = (first_this - first_prev).num_days() as u32;
+    let days_in_month = (first_next - first_this).num_days() as u32;
+    let lead = first_this.weekday().num_days_from_monday() as u32;
+    let mut cells: Vec<(u32, bool)> = Vec::with_capacity(42);
+    for day in (prev_days - lead + 1)..=prev_days {
+        cells.push((day, false));
+    }
+    for day in 1..=days_in_month {
+        cells.push((day, true));
+    }
+    let mut next_day = 1u32;
+    while cells.len() < 42 {
+        cells.push((next_day, false));
+        next_day += 1;
+    }
+    cells.chunks(7).map(|chunk| chunk.to_vec()).collect()
 }
 
 /// The dashboard tab's media card: the progress ring around the art disc,
@@ -1393,7 +1766,22 @@ fn draw_media_card(
     draw_transport_button(p, card, row[0], super::MediaGlyph::Previous, DashButton::Previous, 20.0);
     draw_transport_button(p, card, row[1], middle, DashButton::PlayPause, 20.0);
     draw_transport_button(p, card, row[2], super::MediaGlyph::Next, DashButton::Next, 20.0);
-    draw_seal(p, x0 + 12.0 + (163.0 - 46.0) / 2.0, 358.0, 46.0);
+    // The card's foot: the bongo cat when the toggle is on and the
+    // frames decoded (frozen at the pace's frame when paused — the
+    // upstream AnimatedImage's rule); otherwise the cinnabar name seal
+    // (the toggle off, an undecodable asset) keeps the card dressed.
+    let bongo_enabled = config.document.dashboard.bongo_cat;
+    match (bongo_enabled, model.bongo.as_deref()) {
+        (true, Some(frames)) => {
+            let frame = frames.get(model.bongo_frame % frames.len().max(1));
+            if let Some(frame) = frame {
+                let bx = x0 + 12.0;
+                let by = 338.0;
+                p.blit_fitted(frame, bx, by, 163.0, 82.0);
+            }
+        }
+        _ => draw_seal(p, x0 + 12.0 + (163.0 - 46.0) / 2.0, 358.0, 46.0),
+    }
 }
 
 /// One art disc: the CARD circle with the loaded cover, or the reference's
@@ -1702,6 +2090,9 @@ enum Glyph16 {
     Ring,
     Multitask,
     Alarm,
+    /// A small pennant — the distro row's stand-in (the theme-lookup
+    /// alternative would make pixels depend on the icon theme).
+    Flag,
 }
 
 fn draw_glyph16(p: &mut Page, glyph: Glyph16, cx: f32, cy: f32, color: [u8; 4]) {
@@ -1724,7 +2115,27 @@ fn draw_glyph16(p: &mut Page, glyph: Glyph16, cx: f32, cy: f32, color: [u8; 4]) 
             p.stroke_polyline(&[(cx, cy), (cx, cy - 3.6)], 1.6, color);
             p.stroke_polyline(&[(cx, cy), (cx + 3.2, cy + 1.6)], 1.6, color);
         }
+        Glyph16::Flag => {
+            p.stroke_polyline(&[(cx - 4.5, cy - 6.5), (cx - 4.5, cy + 6.5)], 1.6, color);
+            p.stroke_polyline(
+                &[
+                    (cx - 4.5, cy - 6.0),
+                    (cx + 5.5, cy - 3.5),
+                    (cx - 4.5, cy - 1.0),
+                ],
+                1.6,
+                color,
+            );
+        }
     }
+}
+
+/// The resource card's three icon kinds.
+#[derive(Clone, Copy)]
+enum ResourceGlyph {
+    Cpu,
+    Memory,
+    Disk,
 }
 
 // =========================================================================
@@ -1740,6 +2151,7 @@ mod tests {
     use crate::desktop::profile;
     use crate::desktop::{drawer::DrawerState, DesktopConfig};
     use crate::media::{PlayerState, TrackMeta};
+    use crate::render::UserInfo;
 
     const PAGE_W: f32 = 800.0;
     const PAGE_H: f32 = 446.0;
@@ -1790,7 +2202,12 @@ mod tests {
     /// can show from real state at once.
     fn full_model() -> BarModel {
         BarModel {
-system: None,
+            system: None,
+            weather: None,
+            user: UserInfo::default(),
+            avatar: None,
+            bongo: None,
+            bongo_frame: 0,
             workspaces: Vec::new(),
             focused_app: String::new(),
             focused_app_title: String::new(),
@@ -1813,6 +2230,7 @@ system: None,
             audio_panel: None,
             output_bars: Vec::new(),
             settings: None,
+            ..Default::default()
         }
     }
 
@@ -2034,13 +2452,15 @@ system: None,
     // -----------------------------------------------------------------
 
     #[test]
-    fn dashboard_tab_cards_match_the_pinned_grid() {
+    fn dashboard_tab_cards_match_the_f17_t12_grid() {
         let config = config();
         let layout = layout_dashboard(&config, &quiet_model(), DashTab::Dashboard);
-        let expected: [(&str, Rect); 4] = [
-            ("user", (16.0, 68.0, 568.0, 104.0)),
+        let expected: [(&str, Rect); 6] = [
+            ("weather", (16.0, 68.0, 224.0, 104.0)),
+            ("user", (253.0, 68.0, 331.0, 104.0)),
             ("clock", (16.0, 185.0, 96.0, 247.0)),
-            ("calendar", (125.0, 185.0, 459.0, 247.0)),
+            ("calendar", (125.0, 185.0, 350.0, 247.0)),
+            ("resources", (488.0, 185.0, 96.0, 247.0)),
             ("media", (597.0, 68.0, 187.0, 364.0)),
         ];
         for (name, rect) in expected {
@@ -2938,10 +3358,282 @@ system: None,
             DashHole::full(PAGE_W, PAGE_H),
             2.0,
         );
-        // The user card's surface at logical (50, 120) sits at (100, 240).
+        // The weather card's surface at logical (50, 120) sits at (100, 240).
         assert_eq!(px(&pixmap, 100, 240), rgba(config.theme.card));
         // And its surface sits exactly at 2 * the card's interior.
         assert_eq!(px(&pixmap, 2 * 16 + 14, 2 * 68 + 14), rgba(config.theme.card));
+    }
+
+    // -----------------------------------------------------------------
+    // F17 T12 (S16-S17): the rebuilt Dashboard tab (ref/4.png)
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn month_cells_cover_six_monday_first_weeks_with_adjacent_tails() {
+        // December 2026 starts on a Tuesday: one leading day (Nov 30).
+        let cells = month_cells(2026, 12);
+        assert_eq!(cells.len(), 6);
+        assert_eq!(cells[0][0], (30, false));
+        assert_eq!(cells[0][1], (1, true));
+        assert_eq!(cells[0][6], (6, true));
+        assert_eq!(cells[1][0], (7, true));
+        // 31 days + 1 lead → the 42-cell grid tail fills January 1..=10.
+        assert_eq!(cells[5], vec![(4, false), (5, false), (6, false), (7, false), (8, false), (9, false), (10, false)]);
+
+        // A Monday-starting 28-day February (2021): no leading days,
+        // four exact weeks then a two-week March tail.
+        let cells = month_cells(2021, 2);
+        assert_eq!(cells[0][0], (1, true));
+        assert_eq!(cells[3][6], (28, true));
+        assert_eq!(cells[4][0], (1, false));
+        assert_eq!(cells[5][0], (8, false));
+        assert_eq!(cells[5][6], (14, false));
+        // Year roll: January leads with December's tail.
+        let cells = month_cells(2027, 1);
+        assert_eq!(cells[0][0], (28, false));
+        assert_eq!(cells[0][4], (1, true));
+    }
+
+    #[test]
+    fn the_weather_card_draws_the_snapshot_and_the_honest_placeholder() {
+        use crate::weather::Snapshot;
+        let config = config();
+        let pal = DashPalette::of(&config);
+
+        // Loaded: 15°C + Despejado in the card's text column, the sun
+        // glyph's rays in accent around (60, 118).
+        let mut model = full_model();
+        model.weather = Some(Snapshot { temp_c: Some(15.4), code: Some(0) });
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        let temp_zone = (102.0, 88.0, 122.0, 44.0);
+        let deep = rgba(pal.accent_deep);
+        let temp_ink = count_where(temp_zone, &pixmap, |p| {
+            p[3] > 0 && p[0].abs_diff(deep[0]) <= 40 && p[1].abs_diff(deep[1]) <= 40 && p[2].abs_diff(deep[2]) <= 40
+        });
+        assert!(temp_ink > 60, "the 15°C figure draws, got {temp_ink}");
+        // The card never invents: rounded 15.4 → 15 (probe the glyph's
+        // left edge existence is enough above; the placeholder below
+        // proves the alternative).
+
+        // Nothing loaded: the dash placeholder replaces the figure.
+        let quiet = full_model();
+        let (pixmap, _) = paint_page(&quiet, &config, DashTab::Dashboard);
+        let temp_ink = count_where(temp_zone, &pixmap, |p| {
+            p[3] > 0 && p[0].abs_diff(deep[0]) <= 40 && p[1].abs_diff(deep[1]) <= 40 && p[2].abs_diff(deep[2]) <= 40
+        });
+        assert!(temp_ink > 0, "the — placeholder draws");
+        // …and the unknown glyph is a dash (no sun disc in the icon box).
+        let sun_zone = (44.0, 98.0, 32.0, 32.0);
+        let disc = count_where(sun_zone, &pixmap, |p| p == rgba(pal.accent));
+        // The placeholder's own dash has ~30 core pixels; the sun's disc
+        // plus eight rays would clear 100.
+        assert!(disc < 80, "no sun disc on the placeholder, got {disc}");
+    }
+
+    #[test]
+    fn the_user_card_draws_the_real_rows_and_the_no_data_dash() {
+        let config = config();
+        let mut model = full_model();
+        model.user = UserInfo {
+            distro: "CachyOS Linux".into(),
+            compositor: "niri".into(),
+            uptime: "up 1 hour, 23 minutes".into(),
+        };
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        // The three value texts live right of the avatar (x ≥ 385) in
+        // the card's three row bands.
+        let rows_zone = (385.0, 76.0, 190.0, 88.0);
+        let ink = rgba(DashPalette::of(&config).ink);
+        let text = count_where(rows_zone, &pixmap, |p| {
+            p[3] > 0 && p[0].abs_diff(ink[0]) <= 60 && p[1].abs_diff(ink[1]) <= 60 && p[2].abs_diff(ink[2]) <= 60
+        });
+        assert!(text > 400, "the real rows draw, got {text}");
+
+        // Empty fields keep the no-data dash — never invented names.
+        let quiet = full_model();
+        let (pixmap, _) = paint_page(&quiet, &config, DashTab::Dashboard);
+        let text = count_where(rows_zone, &pixmap, |p| p[3] > 0 && p != rgba(DashPalette::of(&config).card));
+        assert!(text > 0, "the dash rows draw");
+        assert!(text < 400, "the dash rows stay sparse, got {text}");
+    }
+
+    #[test]
+    fn the_resource_bars_fill_bottom_up_from_the_sampler_fractions() {
+        use crate::stats::SystemStats;
+        let config = config();
+        let pal = DashPalette::of(&config);
+        let mut model = full_model();
+        model.system = Some(SystemStats {
+            cpu_load: Some(1.0),
+            cpu_temp: None,
+            gpu_temp: None,
+            gpu_load: None,
+            memory_fraction: Some(0.5),
+            memory_used_gib: None,
+            disk_fraction: Some(0.25),
+            disk_used_gib: None,
+        });
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        // Column centers: 509 (CPU), 536 (mem), 563 (disk); tracks run
+        // y 207..353. A full CPU bar paints accent at BOTH ends.
+        let accent = rgba(pal.accent);
+        let near = |p: [u8; 4], target: [u8; 4]| p[3] > 0 && (0..3).all(|i| p[i].abs_diff(target[i]) <= 40);
+        assert!(near(px(&pixmap, 509, 350), accent), "cpu bottom filled, got {:?}", px(&pixmap, 509, 350));
+        assert!(near(px(&pixmap, 509, 212), accent), "cpu top filled at 100%, got {:?}", px(&pixmap, 509, 212));
+        // Memory at 50%: the bottom is olive, the top stays track.
+        let olive = rgba(pal.olive);
+        let track = rgba(pal.track);
+        assert!(near(px(&pixmap, 536, 350), olive), "mem bottom filled, got {:?}", px(&pixmap, 536, 350));
+        assert!(near(px(&pixmap, 536, 212), track), "mem top empty at 50%, got {:?}", px(&pixmap, 536, 212));
+        // Disk at 25%: bottom umber, top track.
+        let umber = rgba(pal.umber);
+        assert!(near(px(&pixmap, 563, 350), umber), "disk bottom filled, got {:?}", px(&pixmap, 563, 350));
+        assert!(near(px(&pixmap, 563, 212), track), "disk top empty at 25%, got {:?}", px(&pixmap, 563, 212));
+
+        // No sample yet: all tracks stay empty with the centered dash.
+        let quiet = full_model(); // system: None
+        let (pixmap, _) = paint_page(&quiet, &config, DashTab::Dashboard);
+        assert!(near(px(&pixmap, 509, 350), track), "no sample keeps the track empty");
+        let muted = rgba(pal.muted);
+        let dash = count_ring((501.0, 272.0, 16.0, 16.0), &pixmap, 509.0, 280.0, 0.0, 10.0, 0.0, 360.0, |p| near(p, muted));
+        assert!(dash > 8, "the no-data dash draws inside the track, got {dash}");
+    }
+
+    #[test]
+    fn the_bongo_frames_draw_and_the_seal_waits_when_disabled() {
+        let config = config();
+        let mut model = full_model();
+        // Two distinct frames: opaque green and opaque blue.
+        let mut a = tiny_skia::Pixmap::new(200, 126).expect("frame a");
+        a.fill(tiny_skia::Color::from_rgba8(10, 200, 10, 255));
+        let mut b = tiny_skia::Pixmap::new(200, 126).expect("frame b");
+        b.fill(tiny_skia::Color::from_rgba8(10, 10, 200, 255));
+        model.bongo = Some(std::sync::Arc::from(vec![a, b].into_boxed_slice()));
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        // The card's foot (609..772 × 338..420) carries the fitted frame.
+        let green = count_where((640.0, 350.0, 100.0, 60.0), &pixmap, |p| p[1] > 120 && p[0] < 100 && p[2] < 100);
+        assert!(green > 3000, "the bongo frame draws in the card's foot, got {green}");
+
+        // The pace's frame index selects the frame (frame 1 → blue).
+        model.bongo_frame = 1;
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        let blue = count_where((640.0, 350.0, 100.0, 60.0), &pixmap, |p| p[2] > 120 && p[0] < 100 && p[1] < 100);
+        assert!(blue > 3000, "the advanced frame draws, got {blue}");
+
+        // Toggle off: the seal returns even with frames loaded.
+        let mut doc = profile::document().expect("the Ink preset parses");
+        doc.dashboard.bongo_cat = false;
+        let off_config = BarConfig::new(doc).expect("the preset resolves");
+        let (pixmap, _) = paint_page(&model, &off_config, DashTab::Dashboard);
+        let seal_zone = (640.0, 350.0, 100.0, 60.0);
+        let green_off = count_where(seal_zone, &pixmap, |p| p[1] > 120 && p[0] < 100 && p[2] < 100);
+        assert_eq!(green_off, 0, "the toggle keeps the bongo off");
+        let accent_off = rgba(DashPalette::of(&off_config).accent);
+        let seal = count_where(seal_zone, &pixmap, |p| (0..3).all(|i| p[i].abs_diff(accent_off[i]) <= 30) && p[3] > 0);
+        assert!(seal > 500, "the seal returns when disabled, got {seal}");
+
+        // Undecodable frames (None) land on the same seal branch.
+        let mut no_frames = full_model();
+        no_frames.bongo = None;
+        let (pixmap, _) = paint_page(&no_frames, &config, DashTab::Dashboard);
+        let seal_zone = (640.0, 350.0, 100.0, 60.0);
+        let green = count_where(seal_zone, &pixmap, |p| p[1] > 120 && p[0] < 100 && p[2] < 100);
+        assert_eq!(green, 0, "no bongo without frames");
+        let accent = rgba(DashPalette::of(&config).accent);
+        let seal = count_where(seal_zone, &pixmap, |p| (0..3).all(|i| p[i].abs_diff(accent[i]) <= 30) && p[3] > 0);
+        assert!(seal > 500, "the seal keeps the card dressed, got {seal}");
+    }
+
+    #[test]
+    fn the_calendar_dims_adjacent_month_days_and_discs_today() {
+        let config = config();
+        let pal = DashPalette::of(&config);
+        // full_model's today: 2026-12-04 (a Friday) — first cell Nov 30.
+        let model = full_model();
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        let muted = rgba(pal.muted);
+        let near = |p: [u8; 4], target: [u8; 4]| p[3] > 0 && (0..3).all(|i| p[i].abs_diff(target[i]) <= 40);
+        // Grid rows0 = 231 → row 0 cell centers at y 246. The first cell
+        // (Nov 30) is dimmed muted; today's disc (Dec 4, Friday = col 4)
+        // is accent at its cell center.
+        let col_w = (CALENDAR_SIZE.0 - 24.0) / 7.0;
+        let cell_cx = |col: f32| 125.0 + 12.0 + col * col_w + (col_w - 30.0) / 2.0 + 15.0;
+        let dimmed = count_ring((cell_cx(0.0) - 15.0, 234.0, 30.0, 24.0), &pixmap, cell_cx(0.0), 246.0, 0.0, 15.0, 0.0, 360.0, |p| near(p, muted));
+        assert!(dimmed > 8, "the leading Nov 30 draws dimmed, got {dimmed}");
+        assert!(near(px(&pixmap, cell_cx(4.0) as i32, 246), rgba(pal.accent)), "today's disc, got {:?}", px(&pixmap, cell_cx(4.0) as i32, 246));
+    }
+
+    #[test]
+    fn the_avatar_covers_its_disc_and_the_initial_falls_back() {
+        let config = config();
+        let mut model = full_model();
+        let mut face = tiny_skia::Pixmap::new(64, 64).expect("face");
+        face.fill(tiny_skia::Color::from_rgba8(200, 40, 40, 255));
+        model.avatar = Some(std::sync::Arc::new(face));
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        // The avatar disc center: (305, 120), r 38 — red inside.
+        let red = count_ring((275.0, 90.0, 60.0, 60.0), &pixmap, 305.0, 120.0, 0.0, 36.0, 0.0, 360.0, |p| p[0] > 120 && p[1] < 100 && p[2] < 100);
+        assert!(red > 3000, "the face covers the disc, got {red}");
+
+        // No face: the accent disc keeps the initial (on-accent ink).
+        let quiet = full_model();
+        let (pixmap, _) = paint_page(&quiet, &config, DashTab::Dashboard);
+        let on_accent = rgba(DashPalette::of(&config).on_accent);
+        let initial = count_ring((275.0, 90.0, 60.0, 60.0), &pixmap, 305.0, 120.0, 0.0, 36.0, 0.0, 360.0, |p| (0..3).all(|i| p[i].abs_diff(on_accent[i]) <= 60) && p[3] > 0);
+        assert!(initial > 30, "the fallback initial draws, got {initial}");
+    }
+
+    /// F17 T12 fixture (offscreen only — never a screenshot): renders
+    /// the rebuilt Dashboard tab to PNGs under a temp dir so a human
+    /// eye can compare against ref/4.png. Run with:
+    /// `cargo test -- --ignored render_t12_dashboard --nocapture
+    ///  ` (OH_SHELL_T12_OUT overrides the destination).
+    #[test]
+    #[ignore]
+    fn render_t12_dashboard() {
+        let config = config();
+        let out = std::path::PathBuf::from(
+            std::env::var("OH_SHELL_T12_OUT").unwrap_or_else(|_| std::env::temp_dir().display().to_string()),
+        );
+        std::fs::create_dir_all(&out).expect("fixture dir");
+
+        // The everything-loaded card: weather, user rows, sampler data,
+        // avatar and bongo frames — the ref/4.png shape.
+        use crate::stats::SystemStats;
+        let mut model = full_model();
+        model.weather = Some(crate::weather::Snapshot { temp_c: Some(15.4), code: Some(0) });
+        model.user = UserInfo {
+            distro: "CachyOS Linux".into(),
+            compositor: "niri".into(),
+            uptime: "up 1 hour, 23 minutes".into(),
+        };
+        model.system = Some(SystemStats {
+            cpu_load: Some(0.42),
+            cpu_temp: Some(52.0),
+            gpu_temp: None,
+            gpu_load: None,
+            memory_fraction: Some(0.61),
+            memory_used_gib: Some(9.3),
+            disk_fraction: Some(0.55),
+            disk_used_gib: Some(130.0),
+        });
+        let mut face = tiny_skia::Pixmap::new(64, 64).expect("face");
+        face.fill(tiny_skia::Color::from_rgba8(180, 60, 90, 255));
+        model.avatar = Some(std::sync::Arc::new(face));
+        let bytes = crate::gif::decode(crate::gif::BONGO_ASSET).expect("the asset decodes");
+        let frames: Vec<tiny_skia::Pixmap> = bytes.frames.into_iter().map(|f| f.pixmap).collect();
+        model.bongo = Some(std::sync::Arc::from(frames.into_boxed_slice()));
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        std::fs::write(out.join("t12-dashboard.png"), pixmap.encode_png().expect("png"))
+            .expect("write dashboard");
+
+        // The offline placeholder: no weather, no sample, no face, no
+        // bongo (seal) — the honest degraded card.
+        let quiet = quiet_model();
+        let (pixmap, _) = paint_page(&quiet, &config, DashTab::Dashboard);
+        std::fs::write(out.join("t12-dashboard-quiet.png"), pixmap.encode_png().expect("png"))
+            .expect("write quiet");
+        println!("t12 fixtures under {}", out.display());
     }
 }
 

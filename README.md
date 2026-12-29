@@ -136,6 +136,9 @@ keep their existing sliders in the same section.
 The panel's **Comportamiento** section leads with **Estilo: Escritorio
 Caelestia** — the shell style switch. On, the shell swaps the classic
 horizontal bar for the framed Caelestia desktop; off, back to the bar.
+The same section carries the **Gato bongo** toggle (F17 T12): the
+dashboard media card's bongo cat, on by default, persisted through
+`[dashboard] bongo_cat` (see the `[dashboard]` section).
 The switch is live: the write goes through the same live reload as any
 other edit, retiring or recreating the surfaces in place, and the
 choice persists in your config without losing comments.
@@ -356,6 +359,41 @@ live in the settings panel: auto-hide is not there (edit the file),
 the click switch is the **Cambio por click** toggle under
 **Comportamiento**.
 
+### Dashboard tab (`[dashboard]`)
+
+The framed desktop's Dashboard tab (F17 T12): the weather card and the
+media card's bongo cat.
+
+```toml
+[dashboard]
+weather = true                  # the Open-Meteo weather card; false = the module
+                                # is inert: no thread, no request, no DNS
+weather_city = "Lima"           # optional; absent = the city of the system
+                                # timezone (/etc/localtime, e.g.
+                                # America/Lima -> "Lima"). NEVER IP geolocation.
+bongo_cat = true                # the media card's bongo cat (the settings
+                                # panel's «Gato bongo» toggle)
+```
+
+**Weather privacy — exactly what leaves the machine**: the city NAME
+(the config value, or the timezone fallback) goes to
+`geocoding-api.open-meteo.com` as a query parameter, and the
+coordinates Open-Meteo itself returned go to `api.open-meteo.com` for
+the current conditions. Nothing else: no IP geolocation runs, no
+identifiers beyond the `User-Agent: oh-shell` header, no cookies, no
+ambient proxy is read, HTTPS only, redirects never followed, and every
+request is bounded (8 s per call, 64 KiB per body). The fetch runs on
+its own short-lived thread, only while a Dashboard tab is visible and
+the in-memory cache is older than ~30 minutes (a city change
+invalidates the cache immediately), and never two at a time. Offline,
+rate-limited or an unknown city all land on the same honest placeholder
+(the card draws «—» and "Sin datos", and one log line per distinct
+reason); the last good snapshot keeps showing until its TTL expires.
+
+The bongo cat asset is the upstream caelestia shell's `bongocat.gif`
+(GPL-3) embedded verbatim; see `assets/bongocat.LICENSE` for the
+provenance and the license note.
+
 ### Desktop profile (`[desktop]`)
 
 An optional table that configures the framed desktop: a vertical rail on
@@ -499,11 +537,22 @@ bar behaves exactly as before.
 The dashboard drawer (F15 T6) draws the reference's tabbed page inside
 its top-edge hole: the reference's three-tab header — Dashboard · Media ·
 Performance, each tab's icon stacked above its label with the active
-tab's accent underline — and the pinned card grid under it. The weather
-card stays gone (F16 S12; nothing backs it) and the Dashboard page keeps
-that reflow — the user card across the left column, the clock and
-Monday-first month calendar beneath it (today on its accent disc), and
-the media card down the right. The **Performance tab is back (F17) and
+tab's accent underline — and the pinned card grid under it. The
+**Dashboard tab was rebuilt to the user's reference image (F17 T12)**:
+the **weather card** (condition glyph, big temperature, one-line
+description) fed by Open-Meteo — see the `[dashboard]` section below —
+with the **user card** beside it (the `~/.face` avatar in its disc, the
+first-letter fallback when there is no face, and three real rows:
+distro from `/etc/os-release`'s `PRETTY_NAME`, compositor from the same
+environment rule the IPC backend uses — `SWAYSOCK` means sway,
+`NIRI_SOCKET` means niri — and uptime from `/proc/uptime`, "up 1 hour,
+23 minutes"-style), the stacked clock, the Monday-first month calendar
+(today on its accent disc, adjacent-month days dimmed), the
+**CPU/memory/storage vertical bars** (bottom-anchored fills with a
+gear, RAM-chip and disk icon below, reading the same one-per-second
+sampler the Performance dials use — the sampler now runs while either
+tab shows and stops when both hide), and the media card down the right.
+The **Performance tab is back (F17) and
 matches the user's reference image**: three circular dials in a row —
 GPU temp · CPU temp (the larger primary) · Memory — each drawing a
 bottom arc (temperature or memory fraction in the accent over its
@@ -534,7 +583,9 @@ open. Cover art loads while the dashboard (or the audio panel) is open and
 is cancelled when both close; a player that exposes no art borrows it from
 an identical playback (same declared length and status) that does. What
 the shell doesn't track yet degrades the way the reference itself does:
-the user card shows the no-data dash. The **Media tab's cover fills its
+a missing avatar keeps the initial disc, a machine with no answer for a
+user-card row keeps that row's no-data dash, and an offline machine's
+weather card keeps its placeholder. The **Media tab's cover fills its
 circle completely (F17 S11)** — any aspect ratio center-crops into the
 disc behind an anti-aliased circular clip, with no ring of background
 around it, on both the Media tab and the Dashboard page's small media
@@ -551,7 +602,19 @@ a new frame actually arrived — measured overhead: well under 1% of a core
 for `cava` plus ~0.7–1.6 ms per repaint for the crown (see the module
 comment in `src/spectrum.rs`). Without `cava` — or if it dies — the crown
 draws a static bar profile (one log line, per session, says so) and the
-shell never exits over it. Pages paint strictly inside the
+shell never exits over it. The media card's foot carries the
+**bongo cat (F17 T12)**: the upstream caelestia asset embedded verbatim
+(`assets/bongocat.gif`, GPL-3 — see `assets/bongocat.LICENSE` for
+provenance and the license note; oh-shell ships no GIF dependency, the
+frame decoding is a strict in-tree reader in `src/gif.rs`). It decodes
+lazily on the first dashboard open, animates at its native 10 fps only
+while the Dashboard tab is visible AND media is playing (a paused
+player freezes the current frame; no idle timers exist otherwise), and
+the decoded frames drop when the drawer closes. The settings panel's
+**«Gato bongo» toggle** (Comportamiento section) turns it off — the
+card keeps its cinnabar name seal — and the choice persists through
+`[dashboard] bongo_cat` with the file's comments intact.
+Pages paint strictly inside the
 planned drawer spans — a mid-animation reveal clips at the shown box — and the
 click APIs (`DashLayout::hit_at`, `transport_press`) are the routed
 press surface: the wiring is live (tab presses and media presses

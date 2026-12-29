@@ -397,6 +397,25 @@ impl Default for BehaviorConfig {
     }
 }
 
+/// `[dashboard]` — the framed desktop's dashboard tab (F17 T12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DashboardConfig {
+    /// The Open-Meteo weather card. Off = the module is inert: no
+    /// thread, no request, no DNS, nothing (S16's disable option).
+    pub weather: bool,
+    /// The weather city. `None` falls back to the system timezone's
+    /// city (S17: `America/Lima` → "Lima"), never IP geolocation.
+    pub weather_city: Option<String>,
+    /// The media card's bongo cat (the settings panel's toggle).
+    pub bongo_cat: bool,
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self { weather: true, weather_city: None, bongo_cat: true }
+    }
+}
+
 /// `[output."NAME"]` per-output settings: whether that monitor shows a
 /// bar. Absent name = enabled (F6, per-output visibility).
 #[derive(Clone, Debug, PartialEq)]
@@ -425,6 +444,8 @@ pub struct Document {
     pub notifications: NotificationsConfig,
     /// Shell behavior switches; default off.
     pub behavior: BehaviorConfig,
+    /// Dashboard tab knobs (F17 T12): weather, city, bongo cat.
+    pub dashboard: DashboardConfig,
     /// Per-output bar settings, keyed by output name.
     pub outputs: BTreeMap<String, OutputConfig>,
     /// Optional framed-desktop profile (F15); absent table = disabled, so
@@ -542,12 +563,13 @@ impl Document {
                 "bar" => doc.bar = parse_bar(value)?,
                 "notifications" => doc.notifications = parse_notifications(value)?,
                 "behavior" => doc.behavior = parse_behavior(value)?,
+                "dashboard" => doc.dashboard = parse_dashboard(value)?,
                 "output" => doc.outputs = parse_output_tables(value)?,
                 "desktop" => doc.desktop = desktop::parse_desktop_table(value)?,
                 other => {
                     return Err(ConfigError::new(format!(
                         "unknown top-level key `{other}` \
-                         (valid: tokens, module, slot, bar, notifications, behavior, output, desktop)"
+                         (valid: tokens, module, slot, bar, notifications, behavior, dashboard, output, desktop)"
                     ))
                     .at_path(other));
                 }
@@ -809,6 +831,57 @@ fn parse_notifications(value: &toml::Value) -> Result<NotificationsConfig, Confi
             other => {
                 return Err(ConfigError::new(format!(
                     "unknown notifications key `{other}` (valid: enabled)"
+                ))
+                .at_path(path));
+            }
+        }
+    }
+    Ok(config)
+}
+
+fn parse_dashboard(value: &toml::Value) -> Result<DashboardConfig, ConfigError> {
+    let table = value.as_table().ok_or_else(|| {
+        ConfigError::new(format!(
+            "`dashboard` must be a table, found {}",
+            value.type_str()
+        ))
+        .at_path("dashboard")
+    })?;
+    let mut config = DashboardConfig::default();
+    for (key, value) in table {
+        let path = format!("dashboard.{key}");
+        match key.as_str() {
+            "weather" => {
+                config.weather = value.as_bool().ok_or_else(|| {
+                    ConfigError::new(format!(
+                        "`weather` must be a boolean, found {}",
+                        value.type_str()
+                    ))
+                    .at_path(&path)
+                })?;
+            }
+            "weather_city" => {
+                let city = value.as_str().ok_or_else(|| {
+                    ConfigError::new(format!(
+                        "`weather_city` must be a string, found {}",
+                        value.type_str()
+                    ))
+                    .at_path(&path)
+                })?;
+                config.weather_city = Some(city.to_string());
+            }
+            "bongo_cat" => {
+                config.bongo_cat = value.as_bool().ok_or_else(|| {
+                    ConfigError::new(format!(
+                        "`bongo_cat` must be a boolean, found {}",
+                        value.type_str()
+                    ))
+                    .at_path(&path)
+                })?;
+            }
+            other => {
+                return Err(ConfigError::new(format!(
+                    "unknown dashboard key `{other}` (valid: weather, weather_city, bongo_cat)"
                 ))
                 .at_path(path));
             }
@@ -1986,6 +2059,33 @@ enabled = true
 
         let doc = parse_ok("[notifications]\nenabled = false\n");
         assert!(!doc.notifications.enabled);
+    }
+
+    #[test]
+    fn the_dashboard_table_parses_and_defaults_honestly() {
+        // Absent table: weather on (city = timezone fallback), bongo on.
+        let doc = parse_ok("[bar]\nheight = 40\n");
+        assert!(doc.dashboard.weather);
+        assert_eq!(doc.dashboard.weather_city, None);
+        assert!(doc.dashboard.bongo_cat);
+
+        // Explicit values land as written.
+        let doc = parse_ok(
+            "[dashboard]\nweather = false\nweather_city = \"Lima\"\nbongo_cat = false\n",
+        );
+        assert!(!doc.dashboard.weather);
+        assert_eq!(doc.dashboard.weather_city.as_deref(), Some("Lima"));
+        assert!(!doc.dashboard.bongo_cat);
+
+        // Wrong types are path-attributed errors, never silent defaults.
+        let err = parse_err("[dashboard]\nweather = \"yes\"\n");
+        assert!(err.problem.contains("boolean"), "{err}");
+        assert_eq!(err.path.as_deref(), Some("dashboard.weather"));
+        let err = parse_err("[dashboard]\nweather_city = 5\n");
+        assert_eq!(err.path.as_deref(), Some("dashboard.weather_city"));
+        // Unknown keys name the valid set.
+        let err = parse_err("[dashboard]\nbongo = true\n");
+        assert!(err.problem.contains("bongo_cat"), "{err}");
     }
 
     #[test]

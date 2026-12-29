@@ -104,3 +104,9 @@ enabled = false
 
 # [output."HDMI-A-2"]
 # enabled = false  # per-output bars: absent output = enabled
+
+# [dashboard]
+# The framed desktop's Dashboard tab (F17 T12).
+# weather = true             # the Open-Meteo weather card; false = no network at all
+# weather_city = "Lima"      # absent = the system timezone's city (e.g. America/Lima -> Lima)
+# bongo_cat = true           # the media card's bongo cat (settings: «Gato bongo»)

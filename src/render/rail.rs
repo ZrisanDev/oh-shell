@@ -1775,6 +1775,7 @@ system: None,
             audio_panel: None,
             output_bars: Vec::new(),
             settings: None,
+            ..Default::default()
         }
     }
 

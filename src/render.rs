@@ -187,6 +187,23 @@ pub struct BarModel {
     /// shared with the loader (an `Arc` clone per frame). `None` draws the
     /// reference's folder-music fallback.
     pub media_art: Option<crate::media_panel::SharedArt>,
+    /// F17 T12 S16: the Dashboard tab's weather card (Open-Meteo via the
+    /// on-demand worker). `None` draws the honest no-data placeholder.
+    pub weather: Option<crate::weather::Snapshot>,
+    /// F17 T12 S16: the user card's real rows — distro, compositor,
+    /// uptime (the F16 placeholder drew dashes for all three).
+    pub user: UserInfo,
+    /// F17 T12 S16: the decoded `~/.face` avatar, loaded lazily on the
+    /// first dashboard open and freed when the last dashboard closes.
+    /// `None` keeps the reference's initial-disc fallback.
+    pub avatar: Option<crate::media_panel::SharedArt>,
+    /// F17 T12 S16: the bongo cat's decoded frames, decoded lazily and
+    /// freed with the avatar. `None` (disabled config, decode failure,
+    /// dashboard closed) draws the name seal instead.
+    pub bongo: Option<std::sync::Arc<[tiny_skia::Pixmap]>>,
+    /// The frame the pace timer is showing (advanced only while the
+    /// dashboard tab is visible AND media is playing).
+    pub bongo_frame: usize,
     /// F17 T9 S11: the live spectrum frame from the optional cava
     /// process while a Media tab is visible and playing. `None` draws
     /// the crown's static profile (absent or dying cava).
@@ -203,6 +220,41 @@ pub struct BarModel {
     /// Settings panel state; `Some` while the panel is open, so the bar grows
     /// to [`BAR_HEIGHT_SETTINGS`] and the panel draws inside the bar canvas.
     pub settings: Option<SettingsModel>,
+}
+
+impl Default for BarModel {
+    fn default() -> Self {
+        Self {
+            workspaces: Vec::new(),
+            system: None,
+            weather: None,
+            user: UserInfo::default(),
+            avatar: None,
+            bongo: None,
+            bongo_frame: 0,
+            focused_app: String::new(),
+            focused_app_title: String::new(),
+            focused_app_icon: None,
+            today: None,
+            notif_unseen: 0,
+            notif_center: None,
+            time_text: String::new(),
+            date_text: String::new(),
+            popup_open: false,
+            brightness: 100.0,
+            hover_hora: false,
+            hover_button: None,
+            tray: Vec::new(),
+            audio: audio::AudioState::default(),
+            media: Vec::new(),
+            media_art: None,
+            spectrum: None,
+            audio_mic_stale: false,
+            audio_panel: None,
+            output_bars: Vec::new(),
+            settings: None,
+        }
+    }
 }
 
 /// One tray icon to draw: the SNI item identity plus its icon sources.
@@ -225,6 +277,18 @@ pub struct WsChip {
 
 /// Rect in logical pixels: (x, y, w, h).
 pub type Rect = (f32, f32, f32, f32);
+
+/// F17 T12: the user card's real rows (the dashboard draws the dash for
+/// any empty field — nothing is invented).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UserInfo {
+    /// `/etc/os-release` PRETTY_NAME (NAME fallback).
+    pub distro: String,
+    /// "sway" / "niri" / "Sesión" (the IPC backend's own rule).
+    pub compositor: String,
+    /// "up 1 hour, 23 minutes" ([`crate::sysinfo::format_uptime`]).
+    pub uptime: String,
+}
 
 pub fn rect_contains(r: Rect, px: f32, py: f32) -> bool {
     px >= r.0 && px < r.0 + r.2 && py >= r.1 && py < r.1 + r.3
@@ -2138,8 +2202,10 @@ pub const SETTINGS_PANEL_HEIGHT: f32 = 552.0;
 
 /// Total panel height with the "Monitores" section for `output_count`
 /// connected outputs (F6): the fixed v1 panel plus one toggle row per
-/// output and its section header. F17 T2 adds the "Estilo" lead row (a
-/// whole extra section would break the pinned 720px budget).
+/// output and its section header. F17 T2 added the "Estilo" lead row
+/// and F17 T12 the "Gato bongo" row; the swatch/toggle metrics above
+/// were trimmed so the panel still fits a 720px screen with two
+/// outputs (the `t2_panel_fits_a_720px_screen_with_outputs` bound).
 pub fn settings_panel_height(output_count: usize) -> f32 {
     let monitores = if output_count == 0 {
         0.0
@@ -2171,11 +2237,18 @@ const PANEL_HEADER_HEIGHT: f32 = 18.0;
 const PANEL_HEADER_GAP: f32 = 8.0;
 const PANEL_SWATCH_COLUMNS: usize = 2;
 const PANEL_SWATCH_GAP: f32 = 8.0;
-const PANEL_SWATCH_HEIGHT: f32 = 36.0;
+/// F17 T12: 36→30 — one toggle row (the bongo cat) joined the
+/// Comportamiento section, and the pinned 720px/two-outputs budget had
+/// zero headroom (the panel bottom landed on exactly 720). The reclaimed
+/// 24px (4 rows) plus the toggle-gap trim below keep the whole sheet
+/// inside the same bound; a 30px chip still carries its dots and label.
+const PANEL_SWATCH_HEIGHT: f32 = 30.0;
 const PANEL_SWATCH_RADIUS: f32 = 8.0;
-const PANEL_SLIDER_HEIGHT: f32 = 24.0;
+/// F17 T12: 24→22 (track up 16→14) — the last of the 720px-budget
+/// reclamation that paid for the "Gato bongo" row (7 rows × 2px).
+const PANEL_SLIDER_HEIGHT: f32 = 22.0;
 const PANEL_SLIDER_GAP: f32 = 0.0;
-const PANEL_SLIDER_TRACK_Y: f32 = 16.0;
+const PANEL_SLIDER_TRACK_Y: f32 = 14.0;
 const PANEL_SLIDER_TRACK_H: f32 = 4.0;
 const PANEL_SLIDER_THUMB_R: f32 = 7.0;
 
@@ -2186,7 +2259,10 @@ const PANEL_SLIDER_THUMB_R: f32 = 7.0;
 /// y+16 in every slider row, at every theme setting.
 const SETTINGS_TEXT_LINE: f32 = 14.0;
 const PANEL_TOGGLE_HEIGHT: f32 = 30.0;
-const PANEL_TOGGLE_GAP: f32 = 6.0;
+/// F17 T12: 6→4 — part of the 720px-budget reclamation that paid for
+/// the "Gato bongo" row (2px × the 5 behavior gaps + the Monitores
+/// gaps across two outputs).
+const PANEL_TOGGLE_GAP: f32 = 4.0;
 const PANEL_SWITCH_W: f32 = 40.0;
 const PANEL_SWITCH_H: f32 = 20.0;
 
@@ -2315,23 +2391,26 @@ pub enum ToggleControl {
     ClickSwitch,
     /// F7: always show the focused window's page title (vs icon-only).
     ShowTitle,
+    /// F17 T12 (S16): the media card's bongo cat. SECOND-TO-LAST so the
+    /// rows rendered before it keep their historical indices.
+    BongoCat,
     /// F17 T2 (S3): the "Estilo" selector — the framed Caelestia desktop
     /// vs the classic bar. It renders as the Comportamiento section's LEAD
-    /// row (a whole extra section would push the panel past the pinned
-    /// 720px/two-outputs budget) and writes through the preset-aware
-    /// writer [`crate::settings::set_desktop_enabled`], never plain
-    /// `set_bool`: turning on must splice the real Caelestia layout, not
-    /// a bare flag. LAST in `ALL`: the rows rendered before it keep their
-    /// historical indices.
+    /// row and writes through the preset-aware writer
+    /// [`crate::settings::set_desktop_enabled`], never plain `set_bool`:
+    /// turning on must splice the real Caelestia layout, not a bare flag.
+    /// LAST in `ALL`: the rows rendered before it keep their historical
+    /// indices.
     DesktopStyle,
 }
 
 impl ToggleControl {
-    pub const ALL: [ToggleControl; 5] = [
+    pub const ALL: [ToggleControl; 6] = [
         ToggleControl::Notifications,
         ToggleControl::TrayMenu,
         ToggleControl::ClickSwitch,
         ToggleControl::ShowTitle,
+        ToggleControl::BongoCat,
         ToggleControl::DesktopStyle,
     ];
 
@@ -2341,6 +2420,7 @@ impl ToggleControl {
             ToggleControl::TrayMenu => "Menú del tray",
             ToggleControl::ClickSwitch => "Cambio por click",
             ToggleControl::ShowTitle => "Título de la página",
+            ToggleControl::BongoCat => "Gato bongo",
             ToggleControl::DesktopStyle => "Estilo: Escritorio Caelestia",
         }
     }
@@ -2354,6 +2434,7 @@ impl ToggleControl {
             ToggleControl::TrayMenu => "module.tray",
             ToggleControl::ClickSwitch => "behavior",
             ToggleControl::ShowTitle => "module.focused_app",
+            ToggleControl::BongoCat => "dashboard",
             ToggleControl::DesktopStyle => "desktop",
         }
     }
@@ -2365,6 +2446,7 @@ impl ToggleControl {
             ToggleControl::TrayMenu => "menu",
             ToggleControl::ClickSwitch => "workspace_click_switch",
             ToggleControl::ShowTitle => "show_title",
+            ToggleControl::BongoCat => "bongo_cat",
             ToggleControl::DesktopStyle => "enabled",
         }
     }
@@ -2375,6 +2457,7 @@ impl ToggleControl {
             ToggleControl::TrayMenu => state.tray_menu,
             ToggleControl::ClickSwitch => state.workspace_click_switch,
             ToggleControl::ShowTitle => state.show_title,
+            ToggleControl::BongoCat => state.bongo_cat,
             ToggleControl::DesktopStyle => state.desktop_enabled,
         }
     }
@@ -2385,6 +2468,7 @@ impl ToggleControl {
             ToggleControl::TrayMenu => state.tray_menu = value,
             ToggleControl::ClickSwitch => state.workspace_click_switch = value,
             ToggleControl::ShowTitle => state.show_title = value,
+            ToggleControl::BongoCat => state.bongo_cat = value,
             ToggleControl::DesktopStyle => state.desktop_enabled = value,
         }
     }
@@ -3782,6 +3866,7 @@ system: None,
             audio_panel: None,
             output_bars: Vec::new(),
             settings: None,
+            ..Default::default()
         }
     }
 
@@ -6061,6 +6146,38 @@ system: None,
                 }
             }
         }
+    }
+
+    /// F17 T12 fixture (offscreen only — never a screenshot): renders
+    /// the settings panel with the «Gato bongo» row to a PNG under a
+    /// temp dir. Run with:
+    /// `OH_SHELL_T12_OUT=... cargo test -- --ignored render_t12_settings_panel --nocapture`
+    #[test]
+    #[ignore]
+    fn render_t12_settings_panel() {
+        let out = std::path::PathBuf::from(
+            std::env::var("OH_SHELL_T12_OUT").unwrap_or_else(|_| std::env::temp_dir().display().to_string()),
+        );
+        std::fs::create_dir_all(&out).expect("fixture dir");
+        let theme = crate::theme::default_theme().expect("theme");
+        let mut model = SettingsModel {
+            state: SettingsState::default(),
+            selected_theme: Some(0),
+            hover_swatch: None,
+            output_bars: vec![("DP-2".into(), true), ("HDMI-A-1".into(), true)],
+        };
+        model.state.bongo_cat = true;
+        model.state.desktop_enabled = true;
+        let layout = layout_settings_panel((1280.0, 720.0), &model.output_bars);
+        let w = 1280u32;
+        let h = BAR_HEIGHT + settings_panel_height(model.output_bars.len()) as u32;
+        let mut pixmap = Pixmap::new(w, h).expect("canvas");
+        pixmap.fill(tiny_skia::Color::from_rgba8(26, 27, 38, 255));
+        let mut engine = TextEngine::new();
+        draw_settings_panel(&mut pixmap, &mut engine, &layout, &model, &theme, 1.0);
+        let path = out.join("t12-settings-panel.png");
+        pixmap.save_png(path.to_str().expect("path")).expect("panel PNG");
+        println!("panel fixture under {}", out.display());
     }
 
     #[test]

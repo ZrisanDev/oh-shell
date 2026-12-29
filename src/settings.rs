@@ -68,6 +68,8 @@ pub struct SettingsState {
     /// `[desktop] enabled` (F17 T2): the framed Caelestia desktop vs the
     /// classic bar — the "Estilo" selector's read view.
     pub desktop_enabled: bool,
+    /// `[dashboard] bongo_cat` (F17 T12): the media card's bongo cat.
+    pub bongo_cat: bool,
 }
 
 impl Default for SettingsState {
@@ -122,6 +124,7 @@ pub fn settings_from_document(document: &Document) -> SettingsState {
         line_height: token_number("line_height", DEFAULT_LINE_HEIGHT),
         bar_gap: f64::from(document.bar.gap),
         desktop_enabled: document.desktop.enabled,
+        bongo_cat: document.dashboard.bongo_cat,
     }
 }
 
@@ -190,6 +193,7 @@ const BOOL_CONTROLS: &[(&str, &str)] = &[
     ("module.tray", "menu"),
     ("behavior", "workspace_click_switch"),
     ("module.focused_app", "show_title"),
+    ("dashboard", "bongo_cat"),
 ];
 
 /// The v1 numeric controls: bar height/gap, tray icon size, font size and
@@ -932,6 +936,7 @@ enabled = false # daemon off
                 line_height: 16.0,
                 bar_gap: 10.0,
                 desktop_enabled: false,
+                bongo_cat: true,
             }
         );
     }
@@ -1038,6 +1043,21 @@ enabled = false # daemon off
             set_bool(&out, "module.focused_app", "show_title", false).expect("edit applies");
         assert!(again.contains("hide_empty = true"));
         assert!(!settings_from_document(&parse(&again)).show_title);
+    }
+
+    #[test]
+    fn set_bool_writes_the_bongo_cat_toggle_and_document_reads_it() {
+        // The panel's "Gato bongo" toggle round-trips through
+        // [dashboard] bongo_cat; comments survive the edit.
+        let text = "# mi config\n[bar]\nheight = 40\n";
+        let out = set_bool(text, "dashboard", "bongo_cat", false).expect("edit applies");
+        assert!(out.contains("bongo_cat = false"));
+        assert!(out.contains("# mi config"));
+        assert!(!settings_from_document(&parse(&out)).bongo_cat);
+        let again = set_bool(&out, "dashboard", "bongo_cat", true).expect("edit applies");
+        assert!(settings_from_document(&parse(&again)).bongo_cat);
+        // Absent table reads on (matches DashboardConfig::default).
+        assert!(settings_from_document(&parse(text)).bongo_cat);
     }
 
     #[test]
@@ -1475,6 +1495,7 @@ font_size = 12
                 line_height: 19.0,
                 bar_gap: 6.0,
                 desktop_enabled: false,
+                bongo_cat: true,
             }
         );
     }

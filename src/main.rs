@@ -41,13 +41,16 @@ mod launcher_catalog;
 #[path = "bin/oh-launcher/launch.rs"]
 mod launcher_launch;
 
+mod gif;
 mod raster;
 mod settings;
 mod stats;
 mod spectrum;
+mod sysinfo;
 mod theme;
 mod trace;
 mod themes;
+mod weather;
 mod tray;
 mod watch;
 
@@ -430,6 +433,21 @@ fn main() -> Result<()> {
         settings_configured: None,
         settings_parked: false,
         stats_sampler: None,
+        weather_cache: None,
+        weather_fetched_at: None,
+        weather_city_used: None,
+        weather_inflight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        weather_feed: None,
+        weather_last_failure: None,
+        user_info: render::UserInfo::default(),
+        bongo_decode_logged: false,
+        avatar_requested: false,
+        bongo_decode_attempted: false,
+        avatar: None,
+        avatar_feed: None,
+        bongo_frames: None,
+        bongo_frame: 0,
+        bongo_pace: None,
         visualizer: None,
         visualizer_pace: None,
         visualizer_logged_absent: false,
@@ -667,6 +685,10 @@ fn main() -> Result<()> {
     // F16 T4 (S5): a keyboard capability delivered by the initial roundtrip
     // could not register its repeat source yet; register it now, once.
     state.register_pending_keyboard(&qh);
+    // F17 T12: the user card's static rows — distro and compositor once
+    // (the file and the sockets do not change mid-session); the uptime
+    // line refreshes on the dashboard tick.
+    state.seed_user_info();
 
     // Push feed: typed compositor events update state in place — no
     // subprocess re-query (niri child, or the sway i3-IPC thread; a
@@ -746,6 +768,30 @@ fn main() -> Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("failed to register wallpaper feed: {e}"))?;
+    // F17 T12: the weather + avatar workers, mirrored the same way —
+    // short-lived threads whose answers the loop alone consumes.
+    let (weather_tx, weather_rx) = channel::<weather::WeatherEvent>();
+    state.weather_feed = Some(weather_tx);
+    let weather_mirror = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(weather_rx, move |event, (), _state| {
+            if let Event::Msg(weather_event) = event {
+                let _ = weather_mirror.send(FeedMsg::WeatherEvent(weather_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register weather feed: {e}"))?;
+    let (avatar_tx, avatar_rx) = channel::<Option<tiny_skia::Pixmap>>();
+    state.avatar_feed = Some(avatar_tx);
+    let avatar_mirror = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(avatar_rx, move |event, (), _state| {
+            if let Event::Msg(avatar) = event {
+                let _ = avatar_mirror.send(FeedMsg::AvatarLoaded(avatar));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register avatar feed: {e}"))?;
 
     // F16 T5: the startup pin is a worker task, not a second thread: the
     // restore and every user pick are one FIFO pipeline, so the newest
@@ -774,6 +820,10 @@ fn main() -> Result<()> {
             Event::Msg(FeedMsg::WallpaperEvent(wallpaper_event)) => {
                 state.handle_wallpaper_event(wallpaper_event)
             }
+            Event::Msg(FeedMsg::WeatherEvent(weather_event)) => {
+                state.handle_weather_event(weather_event)
+            }
+            Event::Msg(FeedMsg::AvatarLoaded(avatar)) => state.handle_avatar_loaded(avatar),
             Event::Msg(FeedMsg::EventStreamEnded) => { /* compositor gone; keep last frame */ }
             Event::Closed => {}
         })
@@ -1054,6 +1104,13 @@ enum FeedMsg {
     /// thumbnails, pick reports. One worker thread, one channel; the
     /// event loop only consumes.
     WallpaperEvent(desktop::wallpaper::WallpaperEvent),
+    /// F17 T12: the weather worker's answer (loaded snapshot or honest
+    /// failure). One short-lived thread per lookup; the loop only
+    /// consumes.
+    WeatherEvent(weather::WeatherEvent),
+    /// F17 T12: the avatar worker's answer — the decoded `~/.face` or
+    /// None (missing/undecodable). One short-lived thread per request.
+    AvatarLoaded(Option<tiny_skia::Pixmap>),
 }
 
 /// F10: whether an audio event may apply. A snapshot carries the
@@ -4055,8 +4112,49 @@ struct Shell {
     settings_frame_index: Option<usize>,
     /// The Performance tab's sampler (F17 T6 S8): alive while — and only
     /// while — the tab is visible on some frame; dropping it stops the
-    /// thread, so a hidden tab adds no idle CPU.
+    /// thread, so a hidden tab adds no idle CPU. F17 T12: the Dashboard
+    /// tab keeps it alive too (the resource bars read the same samples).
     stats_sampler: Option<stats::Sampler>,
+    /// F17 T12: the weather card's cache + fetch gate. The cache lives
+    /// for [`weather::CACHE_TTL`]; the fetch runs on its own one-shot
+    /// thread only while a Dashboard tab is visible and the cache is
+    /// stale, and never two at a time.
+    weather_cache: Option<weather::Snapshot>,
+    weather_fetched_at: Option<std::time::Instant>,
+    /// The city the current cache was fetched for: a config change
+    /// invalidates the cache even inside its TTL.
+    weather_city_used: Option<String>,
+    weather_inflight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The calloop feed the worker reports to (`None` until the loop is
+    /// up; a sync before that just defers to the next draw).
+    weather_feed: Option<calloop::channel::Sender<weather::WeatherEvent>>,
+    /// The last fetch failure line — logged when it CHANGES, so an
+    /// offline machine prints one line per distinct reason, not one per
+    /// open.
+    weather_last_failure: Option<String>,
+    /// F17 T12: the user card's rows — distro and compositor cached at
+    /// startup, uptime refreshed on the dashboard tick (one /proc read).
+    user_info: render::UserInfo,
+    /// F17 T12: one-log-per-session flag for an undecodable bongo asset.
+    bongo_decode_logged: bool,
+    /// The avatar load request latch: one worker read per dashboard
+    /// open — a missing `~/.face` answers None once and the latch holds
+    /// until the drawer closes (never a per-frame spawn).
+    avatar_requested: bool,
+    /// The bongo decode latch: the embedded asset decodes once per
+    /// session even on failure (the log line is the same latch's twin).
+    bongo_decode_attempted: bool,
+    /// F17 T12: the decoded `~/.face` avatar (worker-loaded) and the
+    /// bongo cat's frames (decoded from the embedded asset on the first
+    /// dashboard open). Both drop when the last dashboard closes.
+    avatar: Option<crate::media_panel::SharedArt>,
+    avatar_feed: Option<calloop::channel::Sender<Option<tiny_skia::Pixmap>>>,
+    bongo_frames: Option<std::sync::Arc<[tiny_skia::Pixmap]>>,
+    bongo_frame: usize,
+    /// The ~100 ms one-shot pace advancing the bongo frames — armed only
+    /// while the Dashboard tab is visible AND media is playing (no idle
+    /// timers), dropped at each tick for the tick to re-arm.
+    bongo_pace: Option<calloop::RegistrationToken>,
     /// F17 T9 S11: the optional cava process feeding the Media tab's
     /// spectrum crown. Exists exactly while a Media tab is visible AND
     /// its displayed player is playing — hidden, paused or dead, the
@@ -4346,6 +4444,13 @@ impl Shell {
             .collect();
         let mut model = render::BarModel {
             system: self.stats_sampler.as_ref().and_then(|sampler| sampler.latest()),
+            // F17 T12: the weather card's snapshot (None = placeholder).
+            weather: self.weather_cache,
+            // F17 T12: the user card's rows (uptime refreshed on the tick).
+            user: self.user_info.clone(),
+            avatar: self.avatar.clone(),
+            bongo: self.bongo_frames.clone(),
+            bongo_frame: self.bongo_frame,
             // F17 T9 S11: the live spectrum frame while a Media tab is
             // visible and playing (None draws the static profile).
             spectrum: self
@@ -5146,6 +5251,9 @@ impl Shell {
         // pause kills cava, a play (with the Media tab visible) respawns
         // it. The draw tail below repaints either way.
         self.sync_visualizer();
+        // F17 T12: the bongo pace follows too — a pause disarms the
+        // 100ms timer, a play (Dashboard tab visible) arms it.
+        self.sync_bongo_pace();
         self.dirty_all();
         if !self.any_frame_pending() {
             self.draw();
@@ -5411,8 +5519,10 @@ impl Shell {
         }
         // F17 T9 S11: the spectrum crown's process rides the same sync
         // points — every desktop draw covers open/close/tab-switch, and
-        // media events cover pause/play/player switches.
+        // media events cover pause/play/player switches. F17 T12: the
+        // bongo pace rides them the same way.
         self.sync_visualizer();
+        self.sync_bongo_pace();
         for idx in 0..self.desktop_frames.len() {
             if !self.desktop_frames[idx].any_dirty() {
                 continue;
@@ -6073,7 +6183,10 @@ impl Shell {
                 }
                 // F17 T6 S8: the sampler follows the newly active tab (a
                 // switch onto Performance starts it, off stops it).
+                // F17 T12: the Dashboard tab's assets follow the same
+                // switch (weather sync, avatar, bongo frames + pace).
                 self.sync_stats_sampler();
+                self.sync_dashboard_state();
                 self.draw_desktop();
             }
             DashPress::Command(command) => {
@@ -6832,7 +6945,7 @@ impl Shell {
     }
 
     /// F17 T6 S8: whether any output shows the dashboard drawer with the
-    /// Performance tab active — the sampler runs exactly then.
+    /// Performance tab active.
     fn performance_tab_visible(&self) -> bool {
         self.desktop_frames.iter().any(|frame| {
             frame.drawers().is_open(desktop::drawer::Drawer::Dashboard)
@@ -6840,18 +6953,232 @@ impl Shell {
         })
     }
 
-    /// F17 T6 S8: starts the sampler when a Performance tab shows and
-    /// stops it (dropping the handle joins the thread) when the last one
-    /// hides. The UI only ever reads the latest sample off the handle —
-    /// the sampling itself lives on the sampler's thread.
+    /// F17 T12: whether any output shows the drawer with the Dashboard
+    /// tab active (weather sync, avatar/bongo assets, bongo pace).
+    fn dashboard_tab_visible(&self) -> bool {
+        self.desktop_frames.iter().any(|frame| {
+            frame.drawers().is_open(desktop::drawer::Drawer::Dashboard)
+                && frame.dash_tab() == render::dashboard::DashTab::Dashboard
+        })
+    }
+
+    /// F17 T12: the stats sampler serves both tabs that draw live
+    /// machine data — Performance's dials AND the Dashboard tab's
+    /// resource bars — so it runs while either shows.
+    fn stats_tab_visible(&self) -> bool {
+        self.performance_tab_visible() || self.dashboard_tab_visible()
+    }
+
+    /// F17 T6 S8: starts the sampler when a stats tab shows and stops it
+    /// (dropping the handle joins the thread) when the last one hides.
+    /// The UI only ever reads the latest sample off the handle — the
+    /// sampling itself lives on the sampler's thread.
     fn sync_stats_sampler(&mut self) {
-        if self.performance_tab_visible() {
+        if self.stats_tab_visible() {
             if self.stats_sampler.is_none() {
                 self.stats_sampler = Some(stats::Sampler::start());
             }
         } else {
             self.stats_sampler = None;
         }
+    }
+
+    /// F17 T12: the Dashboard tab's lazy assets, all through this one
+    /// sync point (the same choke point as the sampler):
+    ///
+    /// * the weather fetch — only while a Dashboard tab is visible, the
+    ///   card is enabled, the city resolves, the cache is stale and no
+    ///   fetch is in flight;
+    /// * the avatar — one bounded worker read of `~/.face` while none
+    ///   is loaded (a missing face answers None once per open, and no
+    ///   file IO ever runs on the UI thread);
+    /// * the bongo frames — decoded from the embedded asset the first
+    ///   time a Dashboard tab opens with the toggle on (the 7 KB stream
+    ///   decodes in ~1 ms; the frames live for the drawer's lifetime);
+    /// * the bongo pace timer — armed only while the tab is visible AND
+    ///   media is playing.
+    ///
+    /// A closed dashboard drops the avatar, the frames and the pace
+    /// (memory freed on close); the weather cache survives with its TTL.
+    fn sync_dashboard_state(&mut self) {
+        if !self.dashboard_open() {
+            // Freed on close: no drawer, no decoded pixels, no timer, and
+            // the request latches reset for the next open.
+            self.avatar = None;
+            self.avatar_requested = false;
+            self.bongo_frames = None;
+            self.bongo_frame = 0;
+            self.disarm_bongo_pace();
+            return;
+        }
+        if self.dashboard_tab_visible() {
+            self.sync_weather();
+            if self.avatar.is_none() && !self.avatar_requested {
+                if let Some(feed) = self.avatar_feed.clone() {
+                    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+                    if let Some(home) = home {
+                        self.avatar_requested = true;
+                        sysinfo::spawn_avatar_load(home, feed);
+                    }
+                }
+            }
+            if self.bar_config.document.dashboard.bongo_cat
+                && self.bongo_frames.is_none()
+                && !self.bongo_decode_attempted
+            {
+                self.bongo_decode_attempted = true;
+                match crate::gif::decode(crate::gif::BONGO_ASSET) {
+                    Ok(gif) => {
+                        let frames: Vec<tiny_skia::Pixmap> = gif
+                            .frames
+                            .into_iter()
+                            .map(|frame| frame.pixmap)
+                            .collect();
+                        self.bongo_frame = 0;
+                        self.bongo_frames = Some(std::sync::Arc::from(frames.into_boxed_slice()));
+                    }
+                    Err(err) => {
+                        // One line per session: the card keeps the seal.
+                        if !self.bongo_decode_logged {
+                            self.bongo_decode_logged = true;
+                            eprintln!("oh-shell: bongo asset undecodable ({err}) — the media card keeps its seal");
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_bongo_pace();
+    }
+
+    /// F17 T12: the weather fetch gate (see [`Self::sync_dashboard_state`]).
+    fn sync_weather(&mut self) {
+        let dashboard_cfg = &self.bar_config.document.dashboard;
+        if !dashboard_cfg.weather {
+            return; // disabled = no network at all, by construction
+        }
+        let city = dashboard_cfg
+            .weather_city
+            .clone()
+            .or_else(crate::weather::default_city);
+        let Some(city) = city else {
+            return; // no configured city, none derivable: the placeholder stays
+        };
+        // A config change invalidates the cache even inside its TTL.
+        if self.weather_city_used.as_deref() != Some(city.as_str()) {
+            self.weather_cache = None;
+            self.weather_fetched_at = None;
+        }
+        let fresh = self
+            .weather_fetched_at
+            .is_some_and(|at| at.elapsed() < crate::weather::CACHE_TTL);
+        if fresh || self.weather_inflight.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some(feed) = self.weather_feed.clone() else {
+            return; // loop not up yet; the next draw syncs again
+        };
+        self.weather_city_used = Some(city.clone());
+        self.weather_inflight
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::weather::spawn_lookup(feed, city, std::sync::Arc::clone(&self.weather_inflight));
+    }
+
+    /// F17 T12: one weather worker event — cache it (success) or log the
+    /// failure once per distinct reason (both mark the open card dirty).
+    fn handle_weather_event(&mut self, event: weather::WeatherEvent) {
+        match event {
+            weather::WeatherEvent::Loaded(snapshot) => {
+                self.weather_last_failure = None;
+                self.weather_cache = Some(snapshot);
+            }
+            weather::WeatherEvent::Failed(reason) => {
+                if self.weather_last_failure.as_deref() != Some(reason.as_str()) {
+                    self.weather_last_failure = Some(reason.clone());
+                    eprintln!("oh-shell: weather unavailable ({reason}) — the card shows its placeholder");
+                }
+            }
+        }
+        if self.dashboard_tab_visible() {
+            self.dirty_all();
+            self.draw();
+        }
+    }
+
+    /// F17 T12: the avatar worker answered. A `None` (no `.face`, bad
+    /// decode) is remembered as an unavailing Some-empty marker so the
+    /// next dashboard open retries exactly once — not per frame.
+    fn handle_avatar_loaded(&mut self, pixmap: Option<tiny_skia::Pixmap>) {
+        self.avatar = pixmap.map(std::sync::Arc::new);
+        if self.dashboard_tab_visible() {
+            self.dirty_all();
+            self.draw();
+        }
+    }
+
+    /// F17 T12: the bongo pace's wanted state — the tab visible, the
+    /// toggle on, frames decoded and a displayed player PLAYING.
+    fn bongo_wanted(&self) -> bool {
+        self.dashboard_tab_visible()
+            && self.bar_config.document.dashboard.bongo_cat
+            && self.bongo_frames.is_some()
+            && media_panel::panel_player(&self.media.players)
+                .is_some_and(|player| player.status == media::PlaybackStatus::Playing)
+    }
+
+    /// F17 T12: keeps exactly one pace timer alive while the bongo is
+    /// wanted and none while it is not (the visualizer pace's rule: no
+    /// idle wakes, no timer while hidden or paused).
+    fn sync_bongo_pace(&mut self) {
+        if self.bongo_wanted() {
+            if self.bongo_pace.is_none() {
+                self.arm_bongo_pace();
+            }
+        } else {
+            self.disarm_bongo_pace();
+        }
+    }
+
+    fn disarm_bongo_pace(&mut self) {
+        if let Some(token) = self.bongo_pace.take() {
+            if let Some(handle) = &self.loop_handle {
+                handle.remove(token);
+            }
+        }
+    }
+
+    fn arm_bongo_pace(&mut self) {
+        let Some(handle) = &self.loop_handle else {
+            return;
+        };
+        if let Some(token) = self.bongo_pace.take() {
+            handle.remove(token);
+        }
+        let pace = handle.insert_source(
+            Timer::from_duration(Duration::from_millis(crate::gif::BONGO_PACE_MS)),
+            |_, (), state: &mut Shell| {
+                state.bongo_pace = None;
+                state.bongo_pace_tick();
+                // One-shot: the tick re-arms while the bongo is wanted.
+                TimeoutAction::Drop
+            },
+        );
+        self.bongo_pace = pace.ok();
+    }
+
+    /// F17 T12: one pace tick — advance the frame, repaint the Dashboard
+    /// tab, re-arm while still wanted. Pausing, hiding the tab or
+    /// closing the drawer lands here with `bongo_wanted()` false and
+    /// drops the timer (no idle wakes).
+    fn bongo_pace_tick(&mut self) {
+        if !self.bongo_wanted() {
+            return;
+        }
+        if let Some(frames) = &self.bongo_frames {
+            self.bongo_frame = (self.bongo_frame + 1) % frames.len().max(1);
+        }
+        self.dirty_all();
+        self.draw();
+        self.sync_bongo_pace();
     }
 
     /// F17 T9 S11: whether any output shows the dashboard drawer with the
@@ -6986,11 +7313,19 @@ impl Shell {
         if !open {
             return;
         }
+        // F17 T12: the user card's uptime line refreshes on the tick
+        // (minute granularity, one /proc read per half second while the
+        // drawer is open — the clock's own cadence).
+        if self.dashboard_tab_visible() {
+            self.user_info.uptime = crate::sysinfo::read_uptime()
+                .map_or_else(String::new, crate::sysinfo::format_uptime);
+        }
         // F17 T6 S8: a visible Performance tab repaints on the tick — the
         // sampler's thread lands a fresh snapshot every second and the
         // dials converge to it; hidden, the sampler is gone and this
-        // never runs.
-        if self.performance_tab_visible() {
+        // never runs. F17 T12: the Dashboard tab rides the same tick for
+        // the resource bars, uptime and clock.
+        if self.stats_tab_visible() {
             self.dirty_all();
             self.draw();
             return;
@@ -7864,6 +8199,24 @@ impl Shell {
         }
     }
 
+    /// F17 T12: the user card's static rows. The distro name comes from
+    /// `/etc/os-release`, the compositor from the same environment rule
+    /// the IPC backend uses; the uptime starts from one immediate read
+    /// and refreshes on the dashboard tick.
+    fn seed_user_info(&mut self) {
+        let distro = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|contents| crate::sysinfo::distro_name(&contents))
+            .unwrap_or_default();
+        let compositor = crate::sysinfo::compositor_name(
+            std::env::var("SWAYSOCK").ok().as_deref(),
+            std::env::var("NIRI_SOCKET").ok().as_deref(),
+        );
+        let uptime = crate::sysinfo::read_uptime()
+            .map_or_else(String::new, crate::sysinfo::format_uptime);
+        self.user_info = render::UserInfo { distro, compositor, uptime };
+    }
+
     /// F15 T5: bridges every frame's drawer state into its geometry and
     /// redraws the strips that re-planned, then arms the pace timer
     /// while any frame still owes a wakeup. An idle bridge re-plans
@@ -7871,7 +8224,10 @@ impl Shell {
     fn apply_desktop_drawers(&mut self) {
         // F17 T6 S8: the sampler follows the Performance tab's visibility
         // through the one choke point every drawer drive runs through.
+        // F17 T12: the Dashboard tab's own lazy assets (weather, avatar,
+        // bongo frames, pace) follow the drawer through the same point.
         self.sync_stats_sampler();
+        self.sync_dashboard_state();
         // F16 T3: the tray-menu popout's worker state follows its popout
         // (a close, a switch or a modal suppression stops the fetch); a
         // cleared tree marks its frame dirty for the draw below.
@@ -11400,6 +11756,7 @@ mod tests {
             audio_panel: None,
             output_bars: Vec::new(),
             settings: None,
+            ..Default::default()
         }
     }
 
@@ -13297,6 +13654,7 @@ mod audio_pipeline {
                 }),
                 output_bars: Vec::new(),
                 settings: None,
+                ..Default::default()
             }
         }
     }
@@ -14166,6 +14524,7 @@ mod media_pipeline {
             audio_panel: None,
             output_bars: Vec::new(),
             settings: None,
+            ..Default::default()
         }
     }
 
