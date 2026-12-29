@@ -428,15 +428,19 @@ keyboard-layout state lands. The clock block draws the reference's
 calendar icon over the stacked hour and minutes, with the date lines
 only when `show_date` is on. A configured `focused_app` module draws
 the reference's active-window entry: the app icon above the rotated
-window title — rotated to read bottom-to-top (the title's first letter
-at the bottom, the glyphs' tops facing the screen edge — the direction
-the user asked for: "mirar hacia la derecha"), both in the accent
+app label — the desktop entry's human `Name=` (the launcher catalog's
+own discovery), falling back to the capitalized app id — rotated to
+read top to bottom (90° clockwise: the first letter at the top, the
+glyphs' tops facing right, "mirando hacia la derecha" and matching the
+reference image's rail), both in the accent
 colour, showing exactly "Desktop" over a desktop glyph when nothing is
-focused (`hide_empty` stays a
+focused. The window title never rides the rail (F17 S10); it shows in
+the hover popout instead, over the icon and the app name.
+(`hide_empty` stays a
 horizontal-bar knob — the rail's column never hides). The now-playing
 media column only renders where a config declares the `media` module;
 the shipped preset keeps it in the dashboard. On short screens the rail
-compacts in a fixed order — the rotated window title shrinks, then the
+compacts in a fixed order — the rotated app label shrinks, then the
 media title and note go with it, then tray chips drop one by one, then
 the optional slots yield (the settings gear before the status pill;
 power always stays) — so content never
@@ -566,7 +570,8 @@ existing audio paths (press/drag steers the shared volume drag machine,
 wheel steps send one `SetVolume` per notch, and a device row switches
 the default via `pactl set-default-sink|source`, resyncing through the
 same backend burst). Resting on the active-window column opens its
-popout — the app icon, the full window title over the app id (the
+popout — the app icon, the full window title over the app's name (the
+rail shows only the name; the title lives here — F17 S10; the
 reference's live screencast preview stays a gap; a rail showing
 "Desktop" opens nothing). Resting on a tray item with a menu opens that
 menu in place, rendered level-at-a-time like the reference TrayMenu
@@ -575,7 +580,12 @@ and closes the popout); resting on a tray item **without** a menu —
 the updater applets that ship no DBusMenu, like this machine's
 Cachy-Update — opens a hover tip with the item's own Title, so every
 tray icon answers a hover (a click on the tray icon itself keeps
-activating the SNI item). Moving to
+activating the SNI item). Every popout answers every hover, not just
+the first (F17 S9): the leave grace used to keep the closed box's
+identity while every later re-hover only re-asserted it, so the
+updater's tip showed once and never again — the re-hover now re-opens
+the box (and a tray menu's tree re-fetches), from the live depth when
+the pointer returns mid-close. Moving to
 another popout-bearing item switches the box in place; moving onto a
 click-only item — the logo and the power button included — or off both
 rail and box closes it after the ordinary leave grace, so the pointer

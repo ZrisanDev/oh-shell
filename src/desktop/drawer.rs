@@ -239,8 +239,14 @@ impl DrawerState {
     }
 
     /// F16 T3: the pointer is back on the current popout's rail item —
-    /// an armed grace cancels, the center refreshes.
+    /// an armed grace cancels, the center refreshes. S9: `keep` now
+    /// re-opens a closed or closing popout, so it refuses under a
+    /// modal drawer exactly like [`Self::focus_popout`] does — the
+    /// box never lifts back over an open drawer.
     pub fn keep_popout(&mut self, center: f32, now: Duration) {
+        if self.is_modal() {
+            return;
+        }
         self.popout.keep(center, now);
     }
 
@@ -2193,6 +2199,25 @@ mod tests {
         s.tick(ms(1_000 + 240));
         close_to(s.popout().eased(), 0.0);
         assert!(!s.popout().showing());
+    }
+
+    #[test]
+    fn a_modal_drawer_refuses_popout_keep_too() {
+        // S9: a re-assert (`keep`) re-opens a closed or closing popout
+        // now — so it must refuse under a modal drawer exactly like
+        // `focus` does, or hovering the rail would lift the box back
+        // over the open drawer.
+        let mut s = focused();
+        s.blank_popout_rail(ms(1_000));
+        s.tick(ms(1_220));
+        s.expire_due_leave(ms(1_220));
+        s.tick(ms(1_460)); // fully closed, identity kept
+        assert!(!s.popout().showing());
+        s.open_direct(Drawer::Session, ms(1_500));
+        assert!(s.is_modal());
+        s.keep_popout(540.0, ms(1_600));
+        s.tick(ms(2_020));
+        assert!(!s.popout().showing(), "a modal drawer keeps the popout shut");
     }
 
     #[test]

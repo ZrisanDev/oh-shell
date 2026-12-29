@@ -2731,6 +2731,15 @@ fn launcher_catalog() -> &'static launcher_catalog::Catalog {
     LAUNCHER_CATALOG.get_or_init(|| launcher_catalog::Catalog::from_env())
 }
 
+/// S10: the desktop-entry names behind the rail's app label, built once
+/// from the launcher catalog (the same discovery the launcher page
+/// ranks) and keyed by the app-id shapes [`app_name_map`] pins.
+static APP_NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
+
+fn app_names() -> &'static std::collections::HashMap<String, String> {
+    APP_NAMES.get_or_init(|| app_name_map(&launcher_catalog().entries))
+}
+
 /// F15 T8: one launcher page press's decision, pure so tests pin it —
 /// the page routes through EXISTING paths only. An entry row resolves
 /// against the catalog the page was drawn from and launches that
@@ -3821,6 +3830,31 @@ fn pretty_app(app: &str) -> String {
     }
 }
 
+/// S10: the app_id → desktop-entry `Name=` map, keyed by each entry id
+/// in both its native (`org-foo-App`) and dotted app-id (`org.foo.app`)
+/// shapes, lowercased. Pure so tests pin the shapes.
+fn app_name_map(entries: &[launcher_catalog::AppEntry]) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for entry in entries {
+        map.insert(entry.id.to_lowercase(), entry.name.clone());
+        map.insert(entry.id.replace('-', ".").to_lowercase(), entry.name.clone());
+    }
+    map
+}
+
+/// S10: one app id's human name — the desktop entry's `Name=` when the
+/// catalog knows the id (either shape, any case), the capitalized app
+/// id otherwise. Never the window title: that is the hover popout's
+/// line, not the rail's label.
+fn human_app_name(
+    map: &std::collections::HashMap<String, String>,
+    app_id: &str,
+) -> String {
+    map.get(&app_id.to_lowercase())
+        .cloned()
+        .unwrap_or_else(|| pretty_app(app_id))
+}
+
 /// Power actions, button order: logout, moon, reboot, power (shell.qml).
 /// The logout arm is backend-selected (F17 T1): sway gets the i3 `exit`
 /// command on its own thread (bounded, off the UI loop), niri keeps the
@@ -4278,10 +4312,12 @@ impl Shell {
             workspaces: local,
             // Per-output focused app (T4): this output's focused workspace's
             // active window. A compositor-choice bar (output unknown yet)
-            // keeps the global focused app.
+            // keeps the global focused app. S10: the label carries the
+            // desktop entry's human name (app-id fallback), never the
+            // window title — the popout shows the title on hover.
             focused_app: raw_app
                 .as_deref()
-                .map(pretty_app)
+                .map(|app| human_app_name(app_names(), app))
                 .unwrap_or_default(),
             focused_app_title: title,
             focused_app_icon,
@@ -11127,6 +11163,33 @@ mod tests {
                 keywords: Vec::new(),
             },
         ]
+    }
+
+    #[test]
+    fn human_app_names_resolve_the_desktop_entry_or_fall_back() {
+        // S10: the rail labels the focused window with the desktop
+        // entry's human `Name=`, keyed by the app id in both its native
+        // and dotted shapes, falling back to the capitalized app id
+        // when no entry matches (and never to the window title).
+        let mut entries = launcher_test_apps();
+        entries.push(launcher_catalog::AppEntry {
+            id: "org-foo-App".into(),
+            name: "Foo App".into(),
+            icon: String::new(),
+            desktop_path: PathBuf::from("/usr/share/applications/org/foo/App.desktop"),
+            generic: None,
+            keywords: Vec::new(),
+        });
+        let map = app_name_map(&entries);
+        // Exact id match (the flat desktop file's stem).
+        assert_eq!(human_app_name(&map, "firefox"), "Firefox");
+        // The dotted app-id shape of a nested desktop file's id.
+        assert_eq!(human_app_name(&map, "org.foo.App"), "Foo App");
+        // Case differences never break the match.
+        assert_eq!(human_app_name(&map, "Firefox"), "Firefox");
+        // No entry: the capitalized app id stands in (pretty_app),
+        // still never the window title.
+        assert_eq!(human_app_name(&map, "unknown.proc"), "Unknown.proc");
     }
 
     #[test]

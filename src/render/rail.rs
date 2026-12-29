@@ -922,12 +922,12 @@ fn focused_app(
     model: &BarModel,
     state: &RailState,
 ) {
-    // The full window title when the model has it (it flows through from
-    // niri), the pretty app name as the fallback, "Desktop" otherwise.
+    // S10: the label is the app's human name (the model resolves the
+    // desktop entry's Name= and falls back to the app id; main.rs's
+    // human_app_name), never the window title — the title shows only
+    // in the hover popout. "Desktop" stands when nothing is focused.
     let title_text = if model.focused_app.is_empty() {
         "Desktop".to_string()
-    } else if !model.focused_app_title.is_empty() {
-        model.focused_app_title.clone()
     } else {
         model.focused_app.clone()
     };
@@ -1610,13 +1610,13 @@ fn fit_title(engine: &mut TextEngine, text: &str, spec: TextSpec, scale: f32, ma
     fitted
 }
 
-/// Draws the title reading upward (F17 T6 S7 — the reference's
-/// `rotate_layout(Quarter::Clockwise)` flipped per the live report
-/// «debe de mirar hacia la derecha, ahora mira a la izquierda»: the
-/// user reads the vertical title by its baseline, so the line runs
-/// bottom-to-top with the glyphs' tops facing the rail's outer left
-/// edge). The line renders into a scratch pixmap and lands rotated 90°
-/// counter-clockwise, bottom-aligned in its box.
+/// Draws the title reading downward (S10 — the reference's
+/// `rotate_layout(Quarter::Clockwise)`, restored over T6's
+/// counter-clockwise read: the label is the app name and the
+/// reference image's rail reads it top to bottom). The line renders
+/// into a scratch pixmap and lands rotated 90° clockwise,
+/// top-aligned in its box: the first letter at the top, the glyphs'
+/// tops facing the column's right edge.
 fn draw_rotated_title(
     pixmap: &mut tiny_skia::Pixmap,
     engine: &mut TextEngine,
@@ -1638,18 +1638,18 @@ fn draw_rotated_title(
     };
     engine.draw_text(&mut scratch, &fitted, 0.0, 0.0, spec, s, color);
     // The line's height becomes the column: center the line box in the
-    // 20px column; the reading start sits at the box's bottom edge.
+    // 20px column, top-aligned so the title starts at the box's top.
     let dx = ((rect.0 + (rect.2 - spec.line_height * s) / 2.0) * s).round() as i32;
     let dy = (rect.1 * s).round() as i32;
-    blit_rotated_ccw(pixmap, &scratch, dx, dy);
+    blit_rotated_cw(pixmap, &scratch, dx, dy);
 }
 
 /// Alpha-over blits `src` into `dst` at (`dx`, `dy`), rotated 90°
-/// counter-clockwise: source pixel (x, y) lands at (dx + y, dy + w - 1
-/// - x), so the line's start reads from the bottom up and the glyphs'
-/// tops face left. Both pixmaps hold premultiplied RGBA, the standard
-/// over operator per channel.
-fn blit_rotated_ccw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32, dy: i32) {
+/// clockwise: source pixel (x, y) lands at (dx + sh - 1 - y, dy + x),
+/// so the line reads top to bottom and the glyphs' tops face right.
+/// Both pixmaps hold premultiplied RGBA, the standard over operator per
+/// channel.
+fn blit_rotated_cw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32, dy: i32) {
     let (sw, sh) = (src.width() as i32, src.height() as i32);
     let (dw, dh) = (dst.width() as i32, dst.height() as i32);
     let source = src.data();
@@ -1661,8 +1661,8 @@ fn blit_rotated_ccw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i3
             if alpha == 0 {
                 continue;
             }
-            let px = dx + sy;
-            let py = dy + (sw - 1 - sx);
+            let px = dx + (sh - 1 - sy);
+            let py = dy + sx;
             if px < 0 || py < 0 || px >= dw || py >= dh {
                 continue;
             }
@@ -1681,7 +1681,7 @@ fn blit_rotated_ccw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i3
 
 #[cfg(test)]
 mod tests {
-    use super::{blit_rotated_ccw, fit_title, layout_rail, logo_candidates, paint_rail, parse_os_release_logo, plan, rgba, sans_spec, Block, RailItem, RailLayout, RailTarget, TITLE_SIZE};
+    use super::{blit_rotated_cw, fit_title, layout_rail, logo_candidates, paint_rail, parse_os_release_logo, plan, rgba, sans_spec, Block, RailItem, RailLayout, RailTarget, TITLE_SIZE};
     use crate::audio::{AudioState, Device, DeviceState};
     use crate::desktop::profile;
     use crate::icons::IconPixmap;
@@ -2488,31 +2488,22 @@ system: None,
     }
 
     #[test]
-    fn the_rotated_title_reads_bottom_to_top_facing_right() {
-        // S7 («el texto del medio ... debe de mirar hacia la derecha,
-        // ahora mira a la izquierda»): the user reads the rail's vertical
-        // title by its baseline — today it "looks left", so the title
-        // must run bottom-to-top with the glyphs' tops facing the rail's
-        // outer (left) edge: rotate the line 90° counter-clockwise. The
-        // first letter lands in the box's lower half, the last in its
-        // upper half, and the glyphs' vertical strokes hug the column's
-        // left side (the tops) rather than its right (the current
-        // clockwise render the user rejected).
+    fn the_rotated_title_reads_top_to_bottom_facing_right() {
+        // S10 (superseding T6's S7 read): the label must read TOP to
+        // BOTTOM — rotated 90° clockwise, exactly the pre-T6 render and
+        // the reference image's rail ("Desktop" with the D at the top).
+        // The user reads it tilting the head clockwise: the glyphs'
+        // tops face the column's right edge, and the line's start sits
+        // at the box's top edge.
         let config = config();
         let mut model = full_model();
-        model.focused_app = "test.app".into();
-        // "_" is the direction probe: its ink sits strictly at the
-        // glyph's BOTTOM (sy near the line's end). Under the 90°
-        // counter-clockwise rotation sy maps to the column's RIGHT
-        // (dx + sy), so the underscore draws in the right half; the
-        // clockwise render the user rejected drew it on the left.
-        model.focused_app_title = "_".into();
+        // "_" is the direction probe and S10 makes it the LABEL: the
+        // rail draws focused_app, so the probe rides the app name (the
+        // title stays empty — it must not reach the rail at all).
+        model.focused_app = "_".into();
+        model.focused_app_title = String::new();
         let layout = layout_rail(&config, &model, 1080.0);
         let app = rect_of(&layout, "focused_app", 0);
-        let (pixmap, _) = painted_with(&config, &model, 1080);
-        let x0 = app.0 as u32;
-        let y0 = (app.1 + 26.0) as u32;
-        let h = 150u32;
         let (pixmap, _) = painted_with(&config, &model, 1080);
         let x0 = app.0 as u32;
         let y0 = (app.1 + 26.0) as u32;
@@ -2530,45 +2521,47 @@ system: None,
             }
         }
         assert!(
-            right_ink > 0 && left_ink == 0,
-            "the underscore (glyph-bottom ink) must land in the column's right half under the counter-clockwise rotation: left {left_ink} vs right {right_ink}"
+            left_ink > 0 && right_ink == 0,
+            "the underscore (glyph-bottom ink) must land in the column's left half under the clockwise rotation: left {left_ink} vs right {right_ink}"
         );
     }
 
     #[test]
-    fn the_title_blit_maps_the_counter_clockwise_corners() {
+    fn the_title_blit_maps_the_clockwise_corners() {
         // The rotation primitive itself: source (x, y) lands at
-        // (dx + y, dy + w - 1 - x). Pin all three asymmetric corners so
-        // a mirror or a flip can never pass for the real thing.
+        // (dx + sh - 1 - y, dy + x). The line's reading axis (source x)
+        // runs DOWN the column — top to bottom, the S10 direction — and
+        // the glyphs' tops (source y = 0) face the column's right edge.
+        // Pin all three asymmetric corners so a mirror or a flip can
+        // never pass for the real thing.
         let mut src = tiny_skia::Pixmap::new(4, 3).expect("src");
         let mut dst = tiny_skia::Pixmap::new(3, 4).expect("dst");
         let paint = |p: &mut tiny_skia::Pixmap, x: u32, y: u32| {
             p.data_mut()[(y * 4 + x) as usize * 4 + 3] = 255;
         };
-        // One pixel per corner region: (0,0), (3,0), (0,2).
-        paint(&mut src, 0, 0);
-        let (dx, dy) = (0, 0);
-        blit_rotated_ccw(&mut dst, &src, dx, dy);
         let alpha_at = |p: &tiny_skia::Pixmap, x: u32, y: u32| p.pixel(x, y).map_or(0, |c| c.alpha());
-        // src (0,0) -> dst (0, 3): top-left lands bottom-left.
-        assert_eq!(alpha_at(&dst, 0, 3), 255, "src top-left lands at dst bottom-left");
-        // src (3,0) -> dst (0, 0): top-right lands top-left.
+        // src (0,0) -> dst (2, 0): the line's start lands top-RIGHT.
         paint(&mut src, 0, 0);
+        blit_rotated_cw(&mut dst, &src, 0, 0);
+        assert_eq!(alpha_at(&dst, 2, 0), 255, "src top-left lands at dst top-right");
+        // src (3,0) -> dst (2, 3): the line's END lands bottom-right
+        // (the reading axis runs top to bottom).
         src.data_mut().fill(0);
         paint(&mut src, 3, 0);
         let mut dst2 = tiny_skia::Pixmap::new(3, 4).expect("dst2");
-        blit_rotated_ccw(&mut dst2, &src, 0, 0);
-        assert_eq!(alpha_at(&dst2, 0, 0), 255, "src top-right lands at dst top-left");
-        // src (0,2) -> dst (2, 3): bottom-left lands bottom-right.
+        blit_rotated_cw(&mut dst2, &src, 0, 0);
+        assert_eq!(alpha_at(&dst2, 2, 3), 255, "src top-right lands at dst bottom-right");
+        // src (0,2) -> dst (0, 0): a glyph's TOP lands top-left (tops
+        // face the column's right edge overall).
         src.data_mut().fill(0);
         paint(&mut src, 0, 2);
         let mut dst3 = tiny_skia::Pixmap::new(3, 4).expect("dst3");
-        blit_rotated_ccw(&mut dst3, &src, 0, 0);
-        assert_eq!(alpha_at(&dst3, 2, 3), 255, "src bottom-left lands at dst bottom-right");
+        blit_rotated_cw(&mut dst3, &src, 0, 0);
+        assert_eq!(alpha_at(&dst3, 0, 0), 255, "src bottom-left lands at dst top-left");
     }
 
     #[test]
-    fn the_active_window_column_shows_desktop_or_the_window_title() {
+    fn the_active_window_column_shows_desktop_or_the_app_name() {
         // S3: the preset's focused_app module keeps hide_empty = true
         // for the horizontal bar; the rail ignores it — the column always
         // stands, and with no focused window it shows exactly "Desktop"
@@ -2585,10 +2578,12 @@ system: None,
         let title_ink = count_where(&pixmap, title_box, is_red);
         assert!(title_ink > 10, "rotated Desktop title in accent, got {title_ink}");
 
-        // A focused window swaps in its full title (the model carries it
-        // through from niri) and its icon; the pixels follow.
+        // A focused window swaps in its app icon and — S10 — the APP
+        // NAME as the label, never the window title (the model's
+        // focused_app carries the human name; the title shows only in
+        // the hover popout). The pixels follow either way.
         let mut focused = full_model();
-        focused.focused_app = "dev.gentle-shell.gpui".into();
+        focused.focused_app = "Kitty".into();
         focused.focused_app_title = "Gentle Shell — oh-shell".into();
         let mut icon = tiny_skia::Pixmap::new(9, 9).expect("icon canvas");
         for px in icon.data_mut().chunks_exact_mut(4) {
@@ -2600,7 +2595,10 @@ system: None,
             _ => None,
         });
         let (_, title_text) = app_block.expect("the focused title renders");
-        assert_eq!(title_text, "Gentle Shell — oh-shell");
+        assert_eq!(
+            title_text, "Kitty",
+            "the rail labels the app, never the window title (S10)"
+        );
         let (pixmap2, layout2) = painted_with(&config, &focused, 1080);
         let app2 = rect_of(&layout2, "focused_app", 0);
         let mut icon_changed = false;

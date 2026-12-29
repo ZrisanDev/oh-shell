@@ -212,8 +212,10 @@ impl PopoutState {
     /// reference's `checkPopout` setting `currentName`): a different
     /// popout switches the box in place (the animation continues from
     /// its current depth, the content and the center change at once);
-    /// the same popout only refreshes the center and cancels an armed
-    /// grace. Refusal is the caller's job (a modal drawer suppresses
+    /// the same popout refreshes the center and cancels an armed grace
+    /// — and, S9, re-opens the box when the grace already closed it
+    /// (the identity survives the close exactly for this reopen).
+    /// Refusal is the caller's job (a modal drawer suppresses
     /// popouts), so the event stays honest here.
     pub fn focus(&mut self, popout: Popout, center: f32, now: Duration) {
         let was_active = self.active();
@@ -244,17 +246,27 @@ impl PopoutState {
                     duration: Duration::from_millis(CROSSFADE_MS),
                 });
             }
+        } else if !self.target_open {
+            // S9: the same popout, closed or closing (the leave grace
+            // already fired): re-open from the live depth instead of
+            // leaving the box shut under a resting hover.
+            self.set_target(true, now);
         }
         self.retarget_center(center, now, was_active);
     }
 
     /// The pointer is back on the rail item of the CURRENT popout (the
     /// crossing-out-and-back): the armed grace cancels and the center
-    /// refreshes — the box follows its item.
+    /// refreshes — the box follows its item. S9: a close already under
+    /// way (or finished) reverses from its live depth instead, so the
+    /// returning pointer never watches the box shut beneath it.
     pub fn keep(&mut self, center: f32, now: Duration) {
         if self.current.is_some() {
             let was_active = self.active();
             self.leave = None;
+            if !self.target_open {
+                self.set_target(true, now);
+            }
             self.retarget_center(center, now, was_active);
         }
     }
@@ -562,12 +574,18 @@ pub fn popout_pointer_events(
     if next_hover != state.hovered() {
         events.push(PopoutPointerEvent::Hover(next_hover));
     }
-    // The focus delta: a rail item opens or re-asserts its popout.
+    // The focus delta: a rail item opens or re-asserts its popout. A
+    // popout that still lives — open, opening, or waiting for its
+    // content — re-asserts. S9: a popout the grace already closed
+    // (identity kept for reopen) opens AGAIN: the box must come back,
+    // and a tray menu's cleared tree must re-fetch — a `Keep` here is
+    // exactly what made the updater's hover work once and never again.
     if let Some(PopoutPointerHit::Rail(popout)) = &next {
-        if state.current().map(|current| current != popout).unwrap_or(true) {
-            events.push(PopoutPointerEvent::Open(popout.clone()));
-        } else {
+        let live = state.current() == Some(popout) && state.wants_content();
+        if live {
             events.push(PopoutPointerEvent::Keep);
+        } else {
+            events.push(PopoutPointerEvent::Open(popout.clone()));
         }
     }
     // The blank arm: rail without a popout, or off both surfaces — but
@@ -917,5 +935,77 @@ mod tests {
         let events =
             popout_pointer_events(&s, Some(Rail(audio())), Some(Rail(Popout::ActiveWindow)));
         assert_eq!(events, vec![PopoutPointerEvent::Open(Popout::ActiveWindow)]);
+    }
+
+    /// The wiring's own event mapping (main.rs `apply_popout_events`):
+    /// the same decisions onto the same state, so the tests below run
+    /// the real hover → popout lifecycle instead of guessing at it.
+    fn apply(s: &mut PopoutState, event: PopoutPointerEvent, center: f32, now: Duration) {
+        match event {
+            PopoutPointerEvent::Open(popout) => s.focus(popout, center, now),
+            PopoutPointerEvent::Keep => s.keep(center, now),
+            PopoutPointerEvent::Hover(hovering) => s.set_hover(hovering, now),
+            PopoutPointerEvent::Blank => s.blank_rail(now),
+        }
+    }
+
+    #[test]
+    fn re_hovering_the_same_item_after_the_grace_closed_opens_again() {
+        // S9: the updater's tray hover showed once and then never again.
+        // The close keeps the popout's identity ("for reopen"), and
+        // every later hover of the SAME item decided `Keep`, which only
+        // cancels a grace — so the box stayed shut forever. The full
+        // event sequence decides it, not a guess:
+        let tip = Popout::TrayTip { key: "updater".into() };
+        let mut s = state();
+        // Hover 1: the fresh identity opens from zero.
+        for event in popout_pointer_events(&s, None, Some(Rail(tip.clone()))) {
+            apply(&mut s, event, 600.0, ms(0));
+        }
+        s.tick(ms(420));
+        assert!(s.showing(), "the first hover shows the box");
+        // The pointer sweeps off the rail: a fresh leave arms the grace.
+        let events = popout_pointer_events(&s, Some(Rail(tip.clone())), None);
+        assert_eq!(events, vec![PopoutPointerEvent::Blank]);
+        apply(&mut s, events[0].clone(), 600.0, ms(500));
+        // The grace expires and the box closes; the identity stays for
+        // reopen (a not-ready page would drop it instead).
+        s.tick(ms(720));
+        s.expire_due_leave(ms(720));
+        s.tick(ms(960));
+        assert!(!s.showing());
+        assert_eq!(s.current(), Some(&tip), "the closed popout keeps its identity");
+        // Hover 2 — the SAME item. The popout must open again.
+        let events = popout_pointer_events(&s, None, Some(Rail(tip.clone())));
+        assert_eq!(
+            events,
+            vec![PopoutPointerEvent::Open(tip.clone())],
+            "a shut box re-decides Open, never Keep"
+        );
+        for event in events {
+            apply(&mut s, event, 600.0, ms(1_000));
+        }
+        s.tick(ms(1_420));
+        assert!(s.showing(), "the same item's popout comes back");
+    }
+
+    #[test]
+    fn re_hovering_during_the_close_reverses_from_the_live_depth() {
+        // The pointer returns while the grace already started the close
+        // leg: the re-assert reverses the close from its live depth
+        // instead of finishing it under a resting hover.
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(420));
+        s.blank_rail(ms(420));
+        s.tick(ms(640));
+        s.expire_due_leave(ms(640));
+        s.tick(ms(760)); // halfway down the close leg
+        let mid = s.progress;
+        assert!(mid > 0.0 && mid < 1.0, "mid close, got {mid}");
+        s.keep(300.0, ms(760));
+        s.tick(ms(760 + 420));
+        assert!(s.showing(), "the returning pointer re-opens the box");
+        close_to(s.progress, 1.0);
     }
 }
