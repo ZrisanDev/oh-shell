@@ -434,13 +434,41 @@ the rail's clock/dashboard button opens the drawer, and the drawer
 hole stays the pinned Dashboard-tab box — per-tab drawer heights
 remain the documented divergence above.
 
+F16 closes the user's fidelity notes. **The right edge no longer opens
+the session buttons** — resting the pointer there, within the OSD
+panel's vertical extent centered on the screen, peeks the reference's
+own OSD panel instead: two vertical filled sliders (speaker volume,
+then brightness — the reference's microphone row stays off by
+default), the reference token sizes verbatim (30×150 columns, 12
+between, 16 of padding). The sliders are live through the shell's
+existing write paths only — press/drag steers the shared volume drag
+machine (paced tagged writes, the release commits the final value
+wherever the pointer is), wheel steps send one `SetVolume`/brightness
+percent per notch, and a control whose sink is unavailable draws
+dimmed and ignores input. The panel opens on device changes too (the
+reference's `show()`): it lingers `osd.hideDelay` (2 s) unless a
+pointer hovers it, and leaving closes it after the usual leave grace
+— in framed mode the floating pill never appears for these changes;
+the horizontal bar keeps it, untouched. The session drawer keeps its
+own opener: the rail's power button toggles it, and since a directly
+opened drawer is modal, hovering the right edge while it shows never
+replaces it — the two share the edge and their boxes never overlap
+(the panel yields the instant the session's box exists). And the
+hover-opened drawers dim nothing: the wallpaper scrim — the frame
+band's own darkening around an open drawer — rides the session alone
+(the reference dims only for its session panel), fading with the
+drawer's own animation; the thin drop shadow at the frame edge stays,
+like the reference's panel shadow. Rail popouts (hover-opened) and
+launcher typing stay open work.
+
 The controls, notifications and session panels (F15 T7) restate the
 reference's `control.rs` + `side.rs` the same way — pure geometry,
 pixels and press APIs (`render/controls.rs`) — with the wiring live:
 the strips own the spans, pointer routing presses the pages, and the
 rail Status target's reservation is complete (it maps to the controls
-drawer; since F16 the pill's own icons carry per-icon audio targets,
-with the drawer reachable from the right edge). The controls page draws the reference's
+drawer; since F16 the pill's own icons carry per-icon audio targets —
+the drawer's opener, now that the right edge peeks the OSD panel
+instead). The controls page draws the reference's
 percentage level rows — speaker and microphone bound to the real audio
 snapshot through the F10 panel's exact seams (an unavailable device
 draws a bare dimmed groove with no invented value and never retries; a
@@ -565,6 +593,21 @@ new colors on the next paint — while hidden, nothing appears until the
 next change. One caveat: the pill rides the first bar's output, and if
 that display disappears the overlay is dropped — shows become no-ops
 until the shell restarts.
+
+With the framed desktop (`[desktop]`) on, device changes surface through
+the right-edge OSD panel instead (F16 S7) — the reference's own panel:
+two vertical filled sliders, speaker volume and brightness (the
+reference's microphone row stays off by default), peeking from the right
+edge and reachable three ways: resting the pointer on the right edge
+within the panel's vertical extent, a device change anywhere (opens on
+change, lingers 2 s, hides unless hovered — the reference's
+`osd.hideDelay`), and drag/wheel on the sliders themselves. The sliders
+write through the exact paths the rest of the shell writes through — the
+shared volume drag machine (paced tagged writes, release commits the
+final value), `store_brightness` for the gamma rig — and an unavailable
+sink draws its column dimmed and ignores input. In this mode the
+floating pill stays hidden (the panel replaces it for these changes);
+the horizontal-bar profile keeps the pill exactly as above.
 
 Isolated end-to-end verification (virtual KWin, private session, protocol-
 level lifecycle evidence and timings) lives in `docs/f13-benchmark.md`.

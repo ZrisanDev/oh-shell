@@ -144,6 +144,16 @@ pub struct FrameGeometry {
     /// replaces the screen's top-right corner in the hole and widens the
     /// right strip.
     pub corner: Span,
+    /// The OSD panel (F16 S7): `from..to` down the right edge, `depth`
+    /// inward — the session's smaller neighbor on the same edge, never
+    /// shown beside it (the geometry carries whichever box is live).
+    pub osd: Span,
+    /// How far the drawer scrim is pulled over the wallpaper, `0.0..=1.0`
+    /// (F16 S4): the reference dims ONLY while the session drawer is
+    /// open (`ContentWindow.qml`'s `screenState.session && enabled`
+    /// scrim — never on hover), and its opacity fades with that drawer.
+    /// Every hover-opened drawer leaves this at 0: no scrim at all.
+    pub scrim: f32,
 }
 
 impl FrameGeometry {
@@ -167,6 +177,8 @@ impl FrameGeometry {
             right: Span::CLOSED,
             bottom: Span::CLOSED,
             corner: Span::CLOSED,
+            osd: Span::CLOSED,
+            scrim: 0.0,
         })
     }
 
@@ -235,6 +247,11 @@ impl FrameGeometry {
         }
         if let Some(s) = self.drawn(self.right, (t, b), w - self.rail, self.border) {
             push_notch(&mut p, r, s.from, w - s.depth, s.from, w - s.depth, s.to, r, s.to, radius_of(s, r_dr));
+        } else if let Some(s) = self.drawn(self.osd, (t, b), w - self.rail, self.border) {
+            // F16 S7: the OSD panel carves the right edge's notch when
+            // the session does not — the two boxes share the edge and
+            // never show together, so one notch position serves both.
+            push_notch(&mut p, r, s.from, w - s.depth, s.from, w - s.depth, s.to, r, s.to, radius_of(s, r_dr));
         }
         push_corner(&mut p, r, b, r_scr);
         if let Some(s) = self.drawn(self.bottom, (l, r), b, self.border) {
@@ -265,6 +282,7 @@ impl FrameGeometry {
             self.drawn(self.bottom, (self.rail, w - self.border), h - self.border, self.border),
             self.drawn(self.corner, (self.rail, w - self.border), h - self.border, self.border),
         );
+        let osd = self.drawn(self.osd, (self.border, h - self.border), w - self.rail, self.border);
         let band_h = self.border + self.screen_radius.max(s) + 1.0;
         // The corner grows out of the TOP edge: its carved body paints in
         // the top strip, so that strip deepens over the body (+ shadow
@@ -272,6 +290,7 @@ impl FrameGeometry {
         // thin band beside the body stays on the idle right strip.
         let right_w = (self.border + s + 1.0)
             .max(right.map_or(0.0, |d| d.depth + s + 1.0))
+            .max(osd.map_or(0.0, |d| d.depth + s + 1.0))
             .min(w);
         let left_w = (self.rail + self.screen_radius + 1.0)
             .max(left.map_or(0.0, |d| d.depth + s + 1.0))
@@ -336,6 +355,9 @@ impl FrameGeometry {
             // The corner box interacts like a top drawer hugging the
             // right edge: rounded inward corners, band sliver included.
             (Edge::Top, corner),
+            // The OSD panel interacts like a right drawer — it IS the
+            // right drawer whenever the session is not.
+            (Edge::Right, osd),
         ] {
             if let Some(d) = d {
                 self.push_drawer_rects(&mut candidates, edge, d);
@@ -473,9 +495,14 @@ fn paint_region(pixmap: &mut Pixmap, geometry: &FrameGeometry, region: PixelRect
     // bodies (carved bites) sit outside this path and stay lit. The
     // pixmap clips the fill to the region, so a strip's scrimmed pixels
     // match the same region of one full-screen painting byte for byte.
-    if shows_drawer(geometry) {
+    // F16 S4: the reference dims ONLY while the session drawer is open
+    // (ContentWindow.qml's session scrim — never on hover); the wiring
+    // expresses that as `scrim`, the session's eased depth fraction.
+    let scrim_alpha = ((DIM_ALPHA as f32 * geometry.scrim.clamp(0.0, 1.0)).round() as u8)
+        .min(DIM_ALPHA);
+    if scrim_alpha > 0 {
         if let Some(dim) = hole_path(&hole) {
-            pixmap.fill_path(&dim, &solid(SHADOW_INK, DIM_ALPHA), FillRule::EvenOdd, Transform::identity(), None);
+            pixmap.fill_path(&dim, &solid(SHADOW_INK, scrim_alpha), FillRule::EvenOdd, Transform::identity(), None);
         }
     }
     for (reach, alpha) in SHADOW_RINGS {
@@ -488,18 +515,6 @@ fn paint_region(pixmap: &mut Pixmap, geometry: &FrameGeometry, region: PixelRect
     };
     pixmap.fill_path(&paper, &solid((surface.r, surface.g, surface.b), 255), FillRule::EvenOdd, Transform::identity(), None);
     true
-}
-
-/// Whether any drawer body currently shows: a span passes its edge's
-/// activation threshold on any edge (the reference's `drawers` memo,
-/// read straight off the drawing geometry — no extra state).
-fn shows_drawer(g: &FrameGeometry) -> bool {
-    let (w, h) = (g.width, g.height);
-    g.drawn(g.left, (g.border, h - g.border), w - g.border, g.rail).is_some()
-        || g.drawn(g.top, (g.rail, w - g.border), h - g.border, g.border).is_some()
-        || g.drawn(g.right, (g.border, h - g.border), w - g.rail, g.border).is_some()
-        || g.drawn(g.bottom, (g.rail, w - g.border), h - g.border, g.border).is_some()
-        || g.drawn(g.corner, (g.rail, w - g.border), h - g.border, g.border).is_some()
 }
 
 /// The bare hole outline as one closed path (layer-local coordinates):
@@ -813,43 +828,133 @@ mod tests {
     }
 
     #[test]
-    fn an_open_drawer_dims_the_wallpaper_outside_its_body() {
+    fn a_session_open_dims_the_wallpaper_outside_its_body() {
+        // F16 S4: the reference dims ONLY while the session drawer is
+        // open (ContentWindow.qml's session scrim). The session box on
+        // the right edge with the scrim fraction at 1:
+        let mut g = ink_geometry(1920, 1080);
+        g.right = drawer(296.0, 784.0, 88.0);
+        g.scrim = 1.0;
+        let plan = g.plan();
+        let mut layer = Pixmap::new(plan.right.buffer.width, plan.right.buffer.height).expect("strip");
+        assert!(paint_strip(&mut layer, &g, &plan.right, SURFACE));
+        let dim = dim_bytes();
+        let strip_x = plan.right.buffer.x as u32;
+        let strip_y = plan.right.buffer.y as u32;
+        // The drawer body stays lit paper — the scrim never covers it.
+        assert_eq!(px(&layer, (1920 - 40) - strip_x, 540 - strip_y), [0xfc, 0xf5, 0xf3, 255]);
+        // The wallpaper above the body takes the flat scrim, exact tone
+        // (the pinned ink at 40%), well clear of every shadow ring.
+        assert_eq!(px(&layer, (1920 - 40) - strip_x, 280 - strip_y), dim, "scrim above the body");
+        assert_eq!(px(&layer, (1920 - 40) - strip_x, 800 - strip_y), dim, "scrim below the body");
+        // The frame band at the screen's edge never dims.
+        assert_eq!(px(&layer, (1920 - 3) - strip_x, 540 - strip_y), [0xfc, 0xf5, 0xf3, 255]);
+    }
+
+    #[test]
+    fn a_hover_drawer_never_dims_the_wallpaper() {
+        // F16 S4: a drawer opened by hover — the dashboard, the corner,
+        // the OSD panel — leaves the wallpaper's pixels untouched. The
+        // scrim fraction stays 0: the spans carve, nothing dims.
         let mut g = ink_geometry(1920, 1080);
         g.top = drawer(800.0, 1120.0, 90.0);
+        g.corner = Span { from: 1548.0, to: 1920.0, depth: 200.0, radius: 0.0 };
+        g.osd = drawer(296.0, 784.0, 62.0);
         let plan = g.plan();
         let mut layer = Pixmap::new(plan.top.buffer.width, plan.top.buffer.height).expect("strip");
         assert!(paint_strip(&mut layer, &g, &plan.top, SURFACE));
-        let dim = dim_bytes();
-        // The drawer body stays lit paper — the scrim never covers it.
-        assert_eq!(px(&layer, 960 - 73, 50), [0xfc, 0xf5, 0xf3, 255]);
-        // The wallpaper beside the body takes the flat scrim, exact tone
-        // (the pinned ink at 40%), well clear of every shadow ring.
-        assert_eq!(px(&layer, 700 - 73, 50), dim, "scrim west of the body");
-        assert_eq!(px(&layer, 1220 - 73, 50), dim, "scrim east of the body");
-        // The frame band above the drawer never dims.
-        assert_eq!(px(&layer, 960 - 73, 2), [0xfc, 0xf5, 0xf3, 255]);
-        // The stacked shadow rings keep falling onto the scrimmed
-        // wallpaper: more ink near the walls, thinning with distance.
-        let near = px(&layer, 960 - 73, 92);
-        let far = px(&layer, 960 - 73, 96);
-        assert!(near[3] > DIM_ALPHA, "rings stack over the scrim: {near:?}");
-        assert!(near[3] > far[3], "falloff preserved over the scrim");
-        assert!(near[0] < 60 && near[0] >= near[2], "dark ink tone: {near:?}");
+        // Wallpaper west of the dashboard body, beyond every shadow
+        // ring: exactly transparent, byte for byte.
+        assert_eq!(px(&layer, 700 - 73, 50), [0, 0, 0, 0], "hover drawer: no scrim");
+        // And the OSD panel's body paints lit paper, never a dimmed mix.
+        let mut right = Pixmap::new(plan.right.buffer.width, plan.right.buffer.height).expect("strip");
+        assert!(paint_strip(&mut right, &g, &plan.right, SURFACE));
+        let strip_x = plan.right.buffer.x as u32;
+        assert_eq!(px(&right, (1920 - 40) - strip_x, 540), [0xfc, 0xf5, 0xf3, 255]);
+    }
+
+    #[test]
+    fn the_scrim_alpha_follows_the_session_depth_fraction() {
+        // The wiring feeds the eased session depth fraction; the fill
+        // alpha scales with it — a fading drawer fades its scrim.
+        let mut g = ink_geometry(1920, 1080);
+        g.right = drawer(296.0, 784.0, 88.0);
+        g.scrim = 0.5;
+        let mut full = Pixmap::new(1920, 1080).expect("pixmap");
+        paint_region(&mut full, &g, PixelRect { x: 0, y: 0, width: 1920, height: 1080 }, SURFACE);
+        let half = [
+            premul(SHADOW_INK.0, DIM_ALPHA / 2),
+            premul(SHADOW_INK.1, DIM_ALPHA / 2),
+            premul(SHADOW_INK.2, DIM_ALPHA / 2),
+            DIM_ALPHA / 2,
+        ];
+        // Wallpaper west of the session box (depth 88 → wall at 1832),
+        // clear of the shadow reach.
+        assert_eq!(px(&full, 1700, 540), half, "half the session: half the scrim");
+        // Zero stays exactly zero — a hover drawer paints no residue.
+        let mut g = ink_geometry(1920, 1080);
+        g.right = drawer(296.0, 784.0, 88.0);
+        let mut full = Pixmap::new(1920, 1080).expect("pixmap");
+        paint_region(&mut full, &g, PixelRect { x: 0, y: 0, width: 1920, height: 1080 }, SURFACE);
+        assert_eq!(px(&full, 1700, 540), [0, 0, 0, 0], "scrim 0 paints nothing");
+    }
+
+    #[test]
+    fn the_osd_panel_carves_its_right_edge_notch_and_yields_to_the_session() {
+        let mut g = ink_geometry(1920, 1080);
+        g.osd = drawer(296.0, 784.0, 62.0);
+        let plan = g.plan();
+        // The right strip grows over the panel's box (+ shadow reach).
+        assert_eq!(plan.right.buffer.width, 62 + 9 + 1);
+        let mut layer = Pixmap::new(plan.right.buffer.width, plan.right.buffer.height).expect("strip");
+        assert!(paint_strip(&mut layer, &g, &plan.right, SURFACE));
+        let strip_x = plan.right.buffer.x as u32;
+        // The box interior is lit paper (the panel's body).
+        assert_eq!(px(&layer, (1920 - 40) - strip_x, 540), [0xfc, 0xf5, 0xf3, 255], "osd body paper");
+        // The box is interactive: an input rect covers its interior.
+        assert!(
+            plan.right.input.iter().any(|rect| {
+                let (x1, y1) = (rect.x + rect.width as i32, rect.y + rect.height as i32);
+                rect.x <= 1900 && 1900 < x1 && rect.y <= 540 && 540 < y1
+            }),
+            "the panel box is a pointer target"
+        );
+        // With the session showing instead, the deeper session box owns
+        // the carve: the OSD's shallower wall never cuts.
+        let mut g = ink_geometry(1920, 1080);
+        g.right = drawer(296.0, 784.0, 88.0);
+        g.osd = drawer(296.0, 784.0, 62.0);
+        let plan = g.plan();
+        let mut layer = Pixmap::new(plan.right.buffer.width, plan.right.buffer.height).expect("strip");
+        assert!(paint_strip(&mut layer, &g, &plan.right, SURFACE));
+        let strip_x = plan.right.buffer.x as u32;
+        // Depth 70 sits inside the session box (88 deep) but OUTSIDE
+        // the OSD's (62): the session's carve covers it.
+        assert_eq!(px(&layer, (1920 - 70) - strip_x, 540), [0xfc, 0xf5, 0xf3, 255], "session owns the carve");
     }
 
     #[test]
     fn the_body_keeps_rounded_inner_corners_over_the_dim() {
+        // F16 S4: the dimming drawer is the session (scrim 1.0).
         let mut g = ink_geometry(1920, 1080);
-        g.top = drawer(800.0, 1120.0, 90.0);
+        g.right = drawer(296.0, 784.0, 88.0);
+        g.scrim = 1.0;
         let plan = g.plan();
-        let mut layer = Pixmap::new(plan.top.buffer.width, plan.top.buffer.height).expect("strip");
-        assert!(paint_strip(&mut layer, &g, &plan.top, SURFACE));
-        // Inside the inner-left corner's arc (r 25 around (825, 65)) the
-        // body is lit paper; just outside the arc the scrimmed wallpaper
-        // carries the fillet's shadow — the rounded inner corner reads
-        // against the dim exactly like the reference's panel corners.
-        assert_eq!(px(&layer, 815 - 73, 75), [0xfc, 0xf5, 0xf3, 255], "paper inside the arc");
-        let outside = px(&layer, 803 - 73, 87);
+        let mut layer = Pixmap::new(plan.right.buffer.width, plan.right.buffer.height).expect("strip");
+        assert!(paint_strip(&mut layer, &g, &plan.right, SURFACE));
+        let strip_x = plan.right.buffer.x as u32;
+        let strip_y = plan.right.buffer.y as u32;
+        // Inside the inner corner's arc (r 25 around (1857, 321), the
+        // box's top-left inner corner) the body is lit paper; just
+        // outside the arc the scrimmed wallpaper carries the fillet's
+        // shadow — the rounded inner corner reads against the dim
+        // exactly like the reference's panel corners.
+        assert_eq!(
+            px(&layer, (1920 - 70) - strip_x, 330 - strip_y),
+            [0xfc, 0xf5, 0xf3, 255],
+            "paper inside the arc"
+        );
+        let outside = px(&layer, (1920 - 95) - strip_x, 318 - strip_y);
         assert!(outside[3] > DIM_ALPHA, "scrim and fillet shadow outside the arc: {outside:?}");
     }
 
@@ -858,6 +963,7 @@ mod tests {
         let mut g = ink_geometry(1920, 1080);
         g.top = drawer(800.0, 1120.0, 90.0);
         g.right = drawer(400.0, 560.0, 120.0);
+        g.scrim = 1.0;
         let plan = g.plan();
         let mut composed = Pixmap::new(1920, 1080).expect("canvas");
         for strip in [&plan.left, &plan.top, &plan.right, &plan.bottom] {
@@ -873,31 +979,29 @@ mod tests {
     }
 
     #[test]
-    fn the_scrim_tracks_the_activation_thresholds_and_the_corner() {
+    fn the_hover_drawer_threshold_keeps_the_wallpaper_transparent() {
+        // F16 S4, threshold half: an inert span carves nothing; past it
+        // the notch opens but the wallpaper still takes NO scrim (the
+        // scrim fraction only moves for the session drawer).
         let mut g = ink_geometry(1920, 1080);
-        // At the threshold the span is inert — no body, no scrim: the
-        // wallpaper in the (idle-thin) strips stays transparent past the
-        // idle shadow's reach.
         g.top = drawer(800.0, 1120.0, 6.0);
         let plan = g.plan();
         let mut layer = Pixmap::new(plan.top.buffer.width, plan.top.buffer.height).expect("strip");
         assert!(paint_strip(&mut layer, &g, &plan.top, SURFACE));
         assert_eq!(px(&layer, 700 - 73, 17), [0, 0, 0, 0], "inert span dims nothing");
-        // Half a pixel past it the notch opens and the scrim shows on
-        // the wallpaper beside the (still shallow) body.
         g.top.depth = 20.0;
         let plan = g.plan();
         let mut layer = Pixmap::new(plan.top.buffer.width, plan.top.buffer.height).expect("strip");
         assert!(paint_strip(&mut layer, &g, &plan.top, SURFACE));
-        assert_eq!(px(&layer, 700 - 73, 25), dim_bytes(), "an open notch brings the scrim");
-        // The notification corner alone — no edge notch — dims too: the
-        // corner body stays lit while its wallpaper dims.
+        assert_eq!(px(&layer, 700 - 73, 25), [0, 0, 0, 0], "an open hover notch brings NO scrim");
+        // The notification corner alone — no edge notch — dims not at
+        // all either: the corner body stays lit, its wallpaper clean.
         let mut g = ink_geometry(1920, 1080);
         g.corner = Span { from: 1548.0, to: 1920.0, depth: 200.0, radius: 0.0 };
         let mut full = Pixmap::new(1920, 1080).expect("pixmap");
         paint_region(&mut full, &g, PixelRect { x: 0, y: 0, width: 1920, height: 1080 }, SURFACE);
         assert_eq!(px(&full, 1700, 100), [0xfc, 0xf5, 0xf3, 255], "corner body lit");
-        assert_eq!(px(&full, 300, 540), dim_bytes(), "wallpaper scrimmed");
+        assert_eq!(px(&full, 300, 540), [0, 0, 0, 0], "wallpaper untouched");
     }
 
     #[test]
@@ -1089,12 +1193,13 @@ mod tests {
         assert!(px(&layer, x, 92)[3] > 10, "shadow under the drawer");
         let (near, far) = (px(&layer, x, 92)[3], px(&layer, x, 98)[3]);
         assert!(far > 0 && far < near, "falloff under the drawer");
-        // Past the shadow's reach the wallpaper no longer goes back to
-        // transparent: the drawer scrim holds (the reference's dimmed
-        // desktop) until the buffer ends.
-        assert!(
-            px(&layer, x, 99)[3] >= DIM_ALPHA,
-            "scrim holds past the shadow reach: {:?}",
+        // Past the shadow's reach the wallpaper returns to exactly
+        // transparent: a hover drawer dims nothing (F16 S4 — the
+        // scrim rides the session alone).
+        assert_eq!(
+            px(&layer, x, 99),
+            [0, 0, 0, 0],
+            "no scrim past the shadow reach: {:?}",
             px(&layer, x, 99)
         );
         // Concave fillet at the notch corner (800, 6): paper fills the
@@ -1253,14 +1358,16 @@ mod tests {
             p.data()[i..i + 4].try_into().expect("rgba")
         };
         let paper = [SURFACE.r, SURFACE.g, SURFACE.b, 255];
-        let dim = dim_bytes();
+        let clean = [0u8, 0, 0, 0];
         for (label, x, y, want) in [
             ("body center", 1700u32, 100u32, paper),
             ("body near its left edge", 1560, 50, paper),
             ("band above the body", 1700, 2, paper),
             ("band beside the body", 1917, 100, paper),
-            ("wallpaper west of the body", 1530, 100, dim),
-            ("wallpaper below the shadow", 1700, 215, dim),
+            // F16 S4: the corner is a hover drawer — its wallpaper
+            // takes NO scrim, only the thin shadow rings near the walls.
+            ("wallpaper west of the body", 1530, 100, clean),
+            ("wallpaper below the shadow", 1700, 215, clean),
         ] {
             assert_eq!(px(&full, x, y), want, "{label} at ({x},{y})");
         }

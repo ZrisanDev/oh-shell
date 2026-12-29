@@ -52,6 +52,10 @@ use crate::desktop::{DesktopConfig, MotionConfig};
 /// pinned `control::BODY`, imported verbatim so the geometry and the
 /// pixels can never disagree about the drawer's size.
 use crate::render::controls::BODY as CONTROLS_WIDTH;
+/// The OSD panel's `(depth, height)` — the render page's own pinned
+/// `osd::OSD_PAGE` (reference tokens: sliderWidth 30, sliderHeight 150,
+/// spacing.medium 12, padding.large 16), same verbatim rule.
+use crate::render::controls::OSD_PAGE as OSD_SIZE;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -69,17 +73,24 @@ pub enum Drawer {
     /// level rows the status pill opens — no hot edge of its own, the
     /// rail carries that edge.
     Controls,
+    /// The right-edge OSD panel (F16 S7, reference `modules/osd`): two
+    /// vertical filled sliders — volume and brightness — peeking from
+    /// the right edge. No direct opener: it peeks from its hot edge and
+    /// announces itself on device changes (the reference Wrapper's
+    /// `show()`); the session drawer owns the rail's power button.
+    Osd,
 }
 
 impl Drawer {
     /// Every drawer, in reference `Menu` order, the bar-side controls
-    /// appended last.
-    pub const ALL: [Drawer; 5] = [
+    /// appended, and F16's OSD panel last.
+    pub const ALL: [Drawer; 6] = [
         Drawer::Dashboard,
         Drawer::Launcher,
         Drawer::Session,
         Drawer::Notifications,
         Drawer::Controls,
+        Drawer::Osd,
     ];
 
     /// Index into the per-drawer state arrays.
@@ -90,6 +101,7 @@ impl Drawer {
             Drawer::Session => 2,
             Drawer::Notifications => 3,
             Drawer::Controls => 4,
+            Drawer::Osd => 5,
         }
     }
 }
@@ -239,6 +251,26 @@ impl DrawerState {
         self.close_all(now);
         self.set_target(drawer, true, now);
         self.peek = Some(drawer);
+    }
+
+    /// F16 S7: the change-triggered OSD open (the reference Wrapper's
+    /// `show()`): the panel peeks — never modal, the reference's OSD is
+    /// a passive surface — and the hideDelay deadline arms unless the
+    /// pointer already hovers the panel (the reference timer's own
+    /// hovered re-check at the trigger). Hover cancels the deadline;
+    /// leaving re-arms the ordinary leave grace; a re-fire restarts it
+    /// (the reference's `timer.restart()`); a modal drawer suppresses
+    /// the panel entirely (the reference's `!(screenState.utilities…)`).
+    pub fn announce(&mut self, drawer: Drawer, hide_delay_ms: u64, now: Duration) {
+        if self.is_modal() {
+            return;
+        }
+        self.close_all(now);
+        self.set_target(drawer, true, now);
+        self.peek = Some(drawer);
+        if !self.hovered[drawer.index()] {
+            self.leave = Some(Leave { drawer, at: now + Duration::from_millis(hide_delay_ms) });
+        }
     }
 
     /// A hot edge was left (the reference's `peek().1`): arms the
@@ -404,6 +436,12 @@ pub const OPEN_BEZIER: (f32, f32, f32, f32) = (0.05, 0.7, 0.1, 1.0);
 /// thins out on the way back.
 pub const CLOSE_BEZIER: (f32, f32, f32, f32) = (0.3, 0.0, 0.8, 0.15);
 
+/// The OSD panel's change-open linger (F16 S7): the reference
+/// `Config.osd.hideDelay` default. A device change announces the panel;
+/// this is how long it stays without a pointer on it (hover cancels,
+/// leaving re-arms the ordinary leave grace).
+pub const OSD_HIDE_DELAY_MS: u64 = 2_000;
+
 /// The dashboard drawer's full size, border band included (reference
 /// `Tab::Dashboard::size()`).
 pub const DASHBOARD_SIZE: (f32, f32) = (800.0, 446.0);
@@ -507,6 +545,10 @@ pub struct DrawerSpans {
     /// wall's distance from the SCREEN's left edge (the frame's left
     /// carve runs rail..depth and only opens past the rail band).
     pub left: frame::Span,
+    /// The OSD panel (F16 S7): `from..to` down the right edge, `depth`
+    /// inward like the session — its smaller neighbor, never shown
+    /// beside it (the two share the edge; the panel yields).
+    pub osd: frame::Span,
 }
 
 /// Maps drawer progress and the configured profile to the measured
@@ -611,6 +653,28 @@ pub fn frame_spans(
             right = frame::Span::CLOSED;
         }
     }
+    let right_shows = right != frame::Span::CLOSED;
+
+    // F16 S7: the OSD panel — the right edge's second box, centered on
+    // the screen like its big neighbor but only the panel's own size.
+    // It yields to the session box: the two share the edge and must
+    // never overlap (S7). The state machine already keeps them apart —
+    // a modal session blocks peeks and announcements, and opening the
+    // session closes the peek — so the clamp only ever bites on the
+    // crossfade instant (the session opening while the panel closes).
+    let osd = if right_shows {
+        frame::Span::CLOSED
+    } else {
+        centered_span(
+            side_run,
+            h / 2.0,
+            OSD_SIZE.1,
+            depth(Drawer::Osd) * OSD_SIZE.0,
+            0.0,
+            w - rail,
+            border,
+        )
+    };
 
     // Bottom (launcher, reference `Motion::bottom()`): centered on the
     // frame mid at its own 21/16 radius.
@@ -636,7 +700,6 @@ pub fn frame_spans(
     // of the session's right band. Tie: launcher yields. One clamp,
     // decided once — never a feedback loop.
     let bottom_shows = bottom != frame::Span::CLOSED;
-    let right_shows = right != frame::Span::CLOSED;
     if bottom_shows && right_shows
         && bottom.to > w - right.depth
         && right.to > h - bottom.depth
@@ -661,6 +724,7 @@ pub fn frame_spans(
         bottom,
         bottom_radius: LAUNCHER_RADIUS,
         left,
+        osd,
     })
 }
 
@@ -740,9 +804,12 @@ pub fn hot_edge_triggers(
         },
         EdgeTrigger {
             edge: frame::Edge::Right,
-            drawer: Drawer::Session,
-            offset: ((h - SESSION_SIZE.1) / 2.0) as u32,
-            extent: SESSION_SIZE.1 as u32,
+            // F16 S7: the right edge peeks the OSD panel — volume and
+            // brightness — never the session buttons; the session opens
+            // only from the rail's power button.
+            drawer: Drawer::Osd,
+            offset: ((h - OSD_SIZE.1) / 2.0) as u32,
+            extent: OSD_SIZE.1 as u32,
         },
     ]
 }
@@ -794,6 +861,13 @@ pub fn drawer_at(spans: &DrawerSpans, screen: (u32, u32), point: (f32, f32)) -> 
         && y <= spans.top.depth
     {
         return Some(Drawer::Dashboard);
+    }
+    if spans.osd != frame::Span::CLOSED
+        && x >= w - spans.osd.depth
+        && y >= spans.osd.from
+        && y <= spans.osd.to
+    {
+        return Some(Drawer::Osd);
     }
     if spans.right != frame::Span::CLOSED
         && x >= w - spans.right.depth
@@ -1125,6 +1199,119 @@ mod tests {
         s
     }
 
+    /// A drawer a hot edge peeked, settled open — the peek semantics,
+    /// not the modal `open_direct`.
+    fn open_peeked(drawer: Drawer) -> DrawerState {
+        let mut s = state();
+        s.edge_enter(drawer, ms(0));
+        s.tick(ms(1_000));
+        s
+    }
+
+    #[test]
+    fn an_osd_peek_opens_a_centered_right_edge_span() {
+        let spans = spans_on(&open_peeked(Drawer::Osd));
+        let (w, h) = (screen().0 as f32, screen().1 as f32);
+        assert!(spans.osd != frame::Span::CLOSED, "the panel shows");
+        assert_eq!(spans.osd.depth, OSD_SIZE.0, "the panel's full depth");
+        assert_eq!(spans.osd.to - spans.osd.from, OSD_SIZE.1, "the panel's full extent");
+        let center = (spans.osd.from + spans.osd.to) / 2.0;
+        assert!((center - h / 2.0).abs() < 0.5, "centered on the screen");
+        assert_eq!(spans.right, frame::Span::CLOSED, "the session stays shut");
+        // A short screen clamps the extent into the edge's run, still
+        // centered.
+        let tiny = (720_u32, 400_u32);
+        let spans =
+            frame_spans(&ink_profile(), tiny, &sizes(), &open_peeked(Drawer::Osd)).expect("spans");
+        assert!(spans.osd != frame::Span::CLOSED);
+        assert!(spans.osd.from >= 6.0 && spans.osd.to <= 394.0);
+    }
+
+    #[test]
+    fn the_osd_panel_and_the_session_never_overlap() {
+        // The session opens from the power button while the panel is
+        // peeked: the crossfade's whole run, sampled — at most one
+        // right-edge box at every instant (S7: they must never overlap).
+        let mut s = state();
+        s.edge_enter(Drawer::Osd, ms(0));
+        s.tick(ms(1_000));
+        s.toggle(Drawer::Session, ms(1_000));
+        for step in [1_u64, 15, 60, 120, 200, 300, 500] {
+            let mut mid = s.clone();
+            mid.tick(ms(1_000 + step));
+            let spans = frame_spans(&ink_profile(), screen(), &sizes(), &mid).expect("spans");
+            assert!(
+                !(spans.osd != frame::Span::CLOSED && spans.right != frame::Span::CLOSED),
+                "step {step}: both right-edge boxes show: {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_panel_box_contains_the_pointer_for_hover() {
+        let spans = spans_on(&open_peeked(Drawer::Osd));
+        let (w, h) = (screen().0 as f32, screen().1 as f32);
+        assert_eq!(drawer_at(&spans, screen(), (w - 30.0, h / 2.0)), Some(Drawer::Osd));
+        assert_eq!(
+            drawer_at(&spans, screen(), (w - 30.0, h / 2.0 - 200.0)),
+            None,
+            "outside the panel's extent contains nothing"
+        );
+    }
+
+    #[test]
+    fn a_change_announces_the_panel_and_arms_the_hide_delay() {
+        let mut s = state();
+        s.announce(Drawer::Osd, 2_000, ms(0));
+        assert_eq!(s.peeked(), Some(Drawer::Osd), "the panel peeks, never modal");
+        assert!(!s.is_modal());
+        // The next wakeup is the OPEN leg's own deadline; the hideDelay
+        // rides behind it and fires exactly there.
+        s.tick(ms(420));
+        assert_eq!(s.next_wakeup(), Some(ms(2_000)), "the reference hideDelay");
+        s.expire_due_leave(ms(2_000));
+        assert!(!s.is_open(Drawer::Osd), "the panel hides at its deadline");
+        s.tick(ms(2_240));
+        close_to(s.progress(Drawer::Osd), 0.0);
+        assert_eq!(s.next_wakeup(), None, "settled again");
+    }
+
+    #[test]
+    fn hovering_the_panel_cancels_the_announced_deadline() {
+        let mut s = state();
+        s.announce(Drawer::Osd, 2_000, ms(0));
+        s.tick(ms(420)); // settle the open first
+        s.set_hover(Drawer::Osd, true, ms(420));
+        assert_eq!(s.next_wakeup(), None, "hover cancels the hide");
+        s.tick(ms(5_000));
+        s.expire_due_leave(ms(5_000));
+        assert!(s.is_open(Drawer::Osd), "hovered panels never self-hide");
+        // Leaving re-arms the ordinary leave grace, not the hideDelay.
+        s.set_hover(Drawer::Osd, false, ms(5_000));
+        assert_eq!(s.next_wakeup(), Some(ms(5_220)));
+    }
+
+    #[test]
+    fn a_re_fire_restarts_the_announced_deadline() {
+        let mut s = state();
+        s.announce(Drawer::Osd, 2_000, ms(0));
+        s.tick(ms(1_500)); // the open settled long ago
+        s.announce(Drawer::Osd, 2_000, ms(1_500));
+        assert_eq!(s.next_wakeup(), Some(ms(3_500)), "the reference timer.restart()");
+    }
+
+    #[test]
+    fn a_modal_drawer_suppresses_the_announcement() {
+        let mut s = state();
+        s.open_direct(Drawer::Session, ms(0));
+        s.tick(ms(1_000)); // the session settled: a truly quiet state
+        assert_eq!(s.next_wakeup(), None);
+        s.announce(Drawer::Osd, 2_000, ms(1_000));
+        assert!(!s.is_open(Drawer::Osd), "the session owns the screen");
+        assert_eq!(s.peeked(), None);
+        assert_eq!(s.next_wakeup(), None, "no deadline armed either");
+    }
+
     #[test]
     fn the_pinned_transitions_carry_the_reference_bezier_curves() {
         assert_eq!(OPEN_BEZIER, (0.05, 0.7, 0.1, 1.0));
@@ -1233,8 +1420,21 @@ mod tests {
         assert_eq!(triggers[1], EdgeTrigger { edge: frame::Edge::Top, drawer: Drawer::Notifications, offset: (1920 - 372) as u32, extent: 372 });
         // Launcher: mid(683) on the bottom edge.
         assert_eq!(triggers[2], EdgeTrigger { edge: frame::Edge::Bottom, drawer: Drawer::Launcher, offset: 645, extent: 683 });
-        // Session: centered on the right edge.
-        assert_eq!(triggers[3], EdgeTrigger { edge: frame::Edge::Right, drawer: Drawer::Session, offset: ((1080.0 - 488.0) / 2.0) as u32, extent: 488 });
+        // F16 S7: the OSD panel — centered on the right edge, never the
+        // session buttons (S7 verbatim).
+        assert_eq!(
+            triggers[3],
+            EdgeTrigger {
+                edge: frame::Edge::Right,
+                drawer: Drawer::Osd,
+                offset: ((1080.0 - OSD_SIZE.1) / 2.0) as u32,
+                extent: OSD_SIZE.1 as u32,
+            }
+        );
+        assert!(
+            !triggers.iter().any(|trigger| trigger.drawer == Drawer::Session),
+            "the session drawer opens only from the rail's power button"
+        );
     }
 
     #[test]
@@ -1328,7 +1528,18 @@ mod tests {
             "the corner band picks the notification trigger"
         );
         assert_eq!(edge_drawer_at(&triggers, screen(), 6, (987.0, hf - 3.0)), Some(Drawer::Launcher));
-        assert_eq!(edge_drawer_at(&triggers, screen(), 6, (wf - 3.0, 540.0)), Some(Drawer::Session));
+        // F16 S7: the right band now peeks the OSD panel.
+        assert_eq!(edge_drawer_at(&triggers, screen(), 6, (wf - 3.0, 540.0)), Some(Drawer::Osd));
+        assert_eq!(
+            edge_drawer_at(&triggers, screen(), 6, (wf - 3.0, hf / 2.0 - OSD_SIZE.1 / 2.0 + 1.0)),
+            Some(Drawer::Osd),
+            "inside the panel's vertical extent"
+        );
+        assert_eq!(
+            edge_drawer_at(&triggers, screen(), 6, (wf - 3.0, 20.0)),
+            None,
+            "above the panel's extent the right band opens nothing"
+        );
         assert_eq!(edge_drawer_at(&triggers, screen(), 6, (987.0, 20.0)), None, "off the band");
         assert_eq!(edge_drawer_at(&triggers, screen(), 6, (100.0, 3.0)), None, "top band off both runs");
         assert_eq!(edge_drawer_at(&triggers, screen(), 6, (5.0, 540.0)), None, "the rail carries no edge");

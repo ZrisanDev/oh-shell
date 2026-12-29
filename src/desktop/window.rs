@@ -274,12 +274,24 @@ pub fn apply_drawer_spans(
     logical.right = spans.right;
     logical.bottom = spans.bottom;
     logical.left = spans.left;
+    logical.osd = spans.osd;
     logical.corner = corner_span(logical.width, spans.corner);
     device.top = scale_span(spans.top, scale);
     device.right = scale_span(spans.right, scale);
     device.bottom = scale_span(spans.bottom, scale);
     device.left = scale_span(spans.left, scale);
+    device.osd = scale_span(spans.osd, scale);
     device.corner = corner_span(device.width, (spans.corner.0 * scale.max(1) as f32, spans.corner.1 * scale.max(1) as f32));
+    // F16 S4: the drawer scrim rides the SESSION alone (the reference's
+    // ContentWindow.qml dims for `screenState.session` and nothing
+    // else): its eased depth fraction, so the scrim fades in and out
+    // with the drawer's own animation. Every hover-opened drawer — the
+    // OSD panel included — leaves the fraction at 0.
+    let session_fraction = (spans.right.depth / crate::desktop::drawer::SESSION_SIZE.0)
+        .clamp(0.0, 1.0)
+        * (spans.right != frame::Span::CLOSED) as u8 as f32;
+    logical.scrim = session_fraction;
+    device.scrim = session_fraction;
 }
 
 /// The whole plan lifted into device pixels: buffers for
@@ -714,8 +726,31 @@ fn panel_slot_in(layout: &ControlsLayout, x: f32, y: f32) -> Option<PanelSlot> {
     let slider = layout.slider_at(x, y)?;
     Some(PanelSlot::Slider(
         slider.kind,
-        layout.slider_value_at(slider.kind, x)?,
+        layout.slider_value_at(slider.kind, x, y)?,
     ))
+}
+
+/// F16 S7: the OSD panel's slider under a point in one PUBLISHED osd
+/// layout — pure like `panel_slot_in`. No items: the panel's page is
+/// only its two slider columns, and the fraction resolves down the
+/// column (top = full) for press and drag steering alike.
+fn osd_slot_in(layout: &ControlsLayout, x: f32, y: f32) -> Option<(SliderKind, f64)> {
+    let slider = layout.slider_at(x, y)?;
+    Some((slider.kind, layout.slider_value_at(slider.kind, x, y)?))
+}
+
+/// F16 S7: the drag fraction for one OSD slider at any pointer point —
+/// the column's clamped fraction, band containment included. Steering
+/// rides THIS (a drag that strays outside the panel still lands on the
+/// column's ends), while presses ride [`osd_slot_in`] (they must be
+/// inside to begin). Pure so tests pin the numbers without Wayland.
+pub fn osd_drag_fraction(
+    layout: &ControlsLayout,
+    kind: SliderKind,
+    x: f32,
+    y: f32,
+) -> Option<f64> {
+    layout.slider_value_at(kind, x, y)
 }
 
 /// F15 T7: the controls page's strip-local placement for one shown left
@@ -733,6 +768,28 @@ fn controls_page_placement(span: frame::Span, rail: f32) -> ((f32, f32), (f32, f
 /// (the page's content rides the edge, the corner page's own
 /// convention), y at the span's start. Pure.
 fn session_page_placement(
+    span: frame::Span,
+    strip_origin: (i32, i32),
+    screen_width: f32,
+    scale: u32,
+) -> ((f32, f32), (f32, f32)) {
+    edge_page_placement(span, strip_origin, screen_width, scale)
+}
+
+/// F16 S7: the OSD panel's strip-local placement — the session page's
+/// own convention (the content rides the edge inward, y at the span's
+/// start), the panel's smaller box. Pure.
+fn osd_page_placement(
+    span: frame::Span,
+    strip_origin: (i32, i32),
+    screen_width: f32,
+    scale: u32,
+) -> ((f32, f32), (f32, f32)) {
+    edge_page_placement(span, strip_origin, screen_width, scale)
+}
+
+/// The shared right-edge placement both right-edge pages speak.
+fn edge_page_placement(
     span: frame::Span,
     strip_origin: (i32, i32),
     screen_width: f32,
@@ -968,6 +1025,7 @@ fn translate_layout(layout: &ControlsLayout, origin: (f32, f32)) -> ControlsLayo
                 groove: off(slider.groove),
                 band: off(slider.band),
                 kind: slider.kind,
+                vertical: slider.vertical,
             })
             .collect(),
     }
@@ -1201,6 +1259,10 @@ pub struct DesktopFrame {
     controls_layout: Option<ControlsLayout>,
     notes_layout: Option<ControlsLayout>,
     session_layout: Option<ControlsLayout>,
+    /// F16 S7: the OSD page's PUBLISHED hit layout of the last committed
+    /// right-strip draw — the session layout's own fail-closed rule; the
+    /// two never publish together (the panel yields to the session).
+    osd_layout: Option<ControlsLayout>,
     /// F15 T8: the launcher page's entries — the F12 catalog's apps, fed
     /// by the wiring once per process — and the PUBLISHED hit-test layout
     /// of the last committed bottom-strip draw (strip-local logical px),
@@ -1265,6 +1327,7 @@ impl DesktopFrame {
                     controls_layout: None,
                     notes_layout: None,
                     session_layout: None,
+                    osd_layout: None,
                     launcher_entries: Vec::new(),
                     launcher_layout: None,
                     compositor: compositor.clone(),
@@ -1297,6 +1360,7 @@ impl DesktopFrame {
             controls_layout: None,
             notes_layout: None,
             session_layout: None,
+            osd_layout: None,
             launcher_entries: Vec::new(),
             launcher_layout: None,
             compositor: compositor.clone(),
@@ -1508,6 +1572,51 @@ impl DesktopFrame {
             Edge::Bottom => return None,
         };
         panel_slot_in(layout, x as f32, y as f32)
+    }
+
+    /// F16 S7: the OSD panel's slider under a pointer press on this
+    /// frame's right strip — fail-closed like every page: only a
+    /// committed OSD draw routes (a closed panel, a session showing in
+    /// its place, has no published layout to hit).
+    pub fn osd_slot_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<(SliderKind, f64)> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Right {
+            return None;
+        }
+        osd_slot_in(self.osd_layout.as_ref()?, x as f32, y as f32)
+    }
+
+    /// F16 S7: the clamped drag fraction for an in-flight OSD drag's
+    /// own slider at a surface point. Steering reads THIS, never the
+    /// contained slot: a drag that strays outside the panel still lands
+    /// on the column's clamped ends (the implicit pointer grab keeps
+    /// the motion arriving on the pressed surface). `None` off the
+    /// right strip or without a committed OSD draw.
+    pub fn osd_steering_fraction(
+        &self,
+        surface: &wl_surface::WlSurface,
+        kind: SliderKind,
+        x: f64,
+        y: f64,
+    ) -> Option<f64> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Right {
+            return None;
+        }
+        osd_drag_fraction(self.osd_layout.as_ref()?, kind, x as f32, y as f32)
     }
 
     /// F15 T8: the launcher slot a pointer press on this frame's strips
@@ -1818,7 +1927,10 @@ impl DesktopFrame {
                         self.dash_layout = None;
                         self.notes_layout = None;
                     }
-                    Edge::Right => self.session_layout = None,
+                    Edge::Right => {
+                        self.session_layout = None;
+                        self.osd_layout = None;
+                    }
                     Edge::Bottom => self.launcher_layout = None,
                 }
                 continue;
@@ -2004,6 +2116,7 @@ impl DesktopFrame {
             let mut painted_controls = None;
             let mut painted_notes = None;
             let mut painted_session = None;
+            let mut painted_osd = None;
             let mut painted_launcher = None;
             let mut strip_draw = StripDrawOutcome::Skipped;
             let outcome = 'draw: {
@@ -2125,6 +2238,33 @@ impl DesktopFrame {
                             dash_scale,
                         )
                     });
+                    // F16 S7: the OSD panel rides the same edge with the
+                    // same convention — its page paints only when its own
+                    // span shows, and it never shows beside the session's.
+                    painted_osd = spans.as_ref().and_then(|spans| {
+                        if spans.osd == frame::Span::CLOSED {
+                            return None;
+                        }
+                        let buffer = plan_edge(&self.plan, Edge::Right).buffer;
+                        let (origin, shown) = osd_page_placement(
+                            spans.osd,
+                            (buffer.x, buffer.y),
+                            self.screen.0 as f32,
+                            self.scale,
+                        );
+                        let page_size = controls::panel_size(model, Panel::Osd);
+                        paint_edge_page(
+                            &mut pixmap,
+                            engine,
+                            model,
+                            config,
+                            Panel::Osd,
+                            origin,
+                            shown,
+                            page_size,
+                            dash_scale,
+                        )
+                    });
                 }
                 // F15 T8: the launcher page over the carved bottom paper —
                 // the edge pages' scratch-and-mask convention, rounded
@@ -2227,6 +2367,8 @@ impl DesktopFrame {
                 Edge::Right => {
                     self.session_layout =
                         page_hits_after(strip_draw, painted_session, self.session_layout.take());
+                    self.osd_layout =
+                        page_hits_after(strip_draw, painted_osd, self.osd_layout.take());
                 }
                 Edge::Bottom => {
                     self.launcher_layout =
@@ -2752,6 +2894,77 @@ mod policy_tests {
         assert_eq!(hole.from, 1920.0 - 372.0 - 60.0);
         assert_eq!(hole.to, 1920.0 - 60.0);
         assert_eq!(hole.depth, 200.0);
+    }
+
+    // -----------------------------------------------------------------
+    // F16 S7: the OSD panel — span bridge, session-only scrim, slots
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn the_osd_span_bridges_into_both_geometries() {
+        let doc = scale_one_config();
+        let mut logical = FrameGeometry::from_config(&doc, 1920, 1080).expect("logical");
+        let mut device = device_geometry(&doc, (1920, 1080), 2).expect("device");
+        let spans = DrawerSpans {
+            osd: frame::Span { from: 368.0, to: 712.0, depth: 62.0, radius: 0.0 },
+            ..session_spans()
+        };
+        apply_drawer_spans(&mut logical, &mut device, &spans, 2);
+        assert_eq!(logical.osd, spans.osd, "logical lands verbatim");
+        assert_eq!(
+            device.osd,
+            frame::Span { from: 736.0, to: 1424.0, depth: 124.0, radius: 0.0 },
+            "device lifted exactly once"
+        );
+    }
+
+    #[test]
+    fn the_scrim_fraction_rides_the_session_depth_alone() {
+        let doc = scale_one_config();
+        let mut logical = FrameGeometry::from_config(&doc, 1920, 1080).expect("logical");
+        let mut device = device_geometry(&doc, (1920, 1080), 1).expect("device");
+        // Session at full depth: the scrim follows at 1.
+        apply_drawer_spans(&mut logical, &mut device, &session_spans(), 1);
+        assert_eq!(logical.scrim, 1.0);
+        // Half-eased session depth: half the scrim (the fade).
+        let mut half = session_spans();
+        half.right.depth = 44.0;
+        apply_drawer_spans(&mut logical, &mut device, &half, 1);
+        assert!((logical.scrim - 0.5).abs() < 1e-6);
+        // An OSD peek (the F16 panel) brings NONE: hover drawers never dim.
+        let mut peeked = session_spans();
+        peeked.right = frame::Span::CLOSED;
+        peeked.osd = frame::Span { from: 368.0, to: 712.0, depth: 62.0, radius: 0.0 };
+        apply_drawer_spans(&mut logical, &mut device, &peeked, 1);
+        assert_eq!(logical.scrim, 0.0, "the OSD panel never dims");
+        // The notification corner neither.
+        let mut corner = session_spans();
+        corner.right = frame::Span::CLOSED;
+        corner.corner = (372.0, 200.0);
+        apply_drawer_spans(&mut logical, &mut device, &corner, 1);
+        assert_eq!(logical.scrim, 0.0, "the corner never dims");
+    }
+
+    #[test]
+    fn the_osd_slot_resolves_vertical_fractions_and_steering_clamps() {
+        let config = dash_config();
+        let layout = controls::layout_controls(&config, &panels_model(), Panel::Osd);
+        // A press inside the volume column: the kind + the column fraction.
+        assert_eq!(
+            osd_slot_in(&layout, 31.0, 91.0),
+            Some((SliderKind::Volume, 0.5)),
+            "mid-column reads half"
+        );
+        assert_eq!(osd_slot_in(&layout, 31.0, 20.0).map(|(kind, _)| kind), Some(SliderKind::Volume));
+        assert_eq!(osd_slot_in(&layout, 31.0, 240.0).map(|(kind, _)| kind), Some(SliderKind::Brightness));
+        // Steering: the column's clamped fraction wherever the pointer
+        // strays — the drag never loses its axis.
+        assert_eq!(osd_drag_fraction(&layout, SliderKind::Volume, 31.0, 400.0), Some(0.0));
+        assert_eq!(osd_drag_fraction(&layout, SliderKind::Volume, 31.0, -50.0), Some(1.0));
+        assert_eq!(osd_drag_fraction(&layout, SliderKind::Brightness, 31.0, 400.0), Some(0.0));
+        // But a press outside every column routes nothing.
+        assert_eq!(osd_slot_in(&layout, 31.0, 400.0), None);
+        assert_eq!(osd_slot_in(&layout, 31.0, 5.0), None);
     }
 
     #[test]
@@ -3953,6 +4166,7 @@ mod policy_tests {
             bottom: frame::Span::CLOSED,
             bottom_radius: 0.0,
             left: frame::Span::CLOSED,
+            osd: frame::Span::CLOSED,
         }
     }
 
@@ -4105,7 +4319,16 @@ mod policy_tests {
         );
         assert_eq!(
             drawer_hit_at(&desktop, screen, &sizes, &state, (1917.0, 540.0)),
-            Some(DrawerHit::Edge(drawer::Drawer::Session))
+            Some(DrawerHit::Edge(drawer::Drawer::Osd)),
+            "F16 S7: the right band peeks the OSD panel"
+        );
+        // And never the session buttons: outside the panel's vertical
+        // extent the band opens nothing at all.
+        assert_eq!(drawer_hit_at(&desktop, screen, &sizes, &state, (1917.0, 100.0)), None);
+        assert_eq!(
+            drawer_hit_at(&desktop, screen, &sizes, &state, (1917.0, 1000.0)),
+            None,
+            "the session drawer has no hot edge of its own"
         );
         assert_eq!(
             drawer_hit_at(&desktop, screen, &sizes, &state, (987.0, 540.0)),

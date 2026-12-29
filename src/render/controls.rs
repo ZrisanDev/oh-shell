@@ -207,7 +207,8 @@ impl ControlsPalette {
 
 // --- model --------------------------------------------------------------
 
-/// The three panels the reference drives from the bar's edges.
+/// The three panels the reference drives from the bar's edges, plus
+/// F16's OSD panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     /// The level rows beside the bar (reference `control.rs`).
@@ -216,7 +217,26 @@ pub enum Panel {
     Notifications,
     /// The session menu on the right edge (reference `side::session`).
     Session,
+    /// The OSD panel on the right edge (F16 S7, reference
+    /// `modules/osd/Content.qml`): two vertical filled sliders —
+    /// speaker volume and brightness, the mic staying off by default —
+    /// wrapped in the reference's `Tokens.padding.large` with
+    /// `Tokens.spacing.medium` between them.
+    Osd,
 }
+
+/// The OSD page's pinned box `(width, height)` — the reference tokens
+/// verbatim: two `sizes.osd.sliderWidth × sliderHeight` (30×150)
+/// sliders, `spacing.medium` (12) apart, wrapped in `padding.large`
+/// (16) on every side: 62 × 344. The drawer geometry imports this, so
+/// the spans and the pixels can never disagree.
+pub const OSD_PAD: f32 = 16.0; // Tokens.padding.large
+pub const OSD_GAP: f32 = 12.0; // Tokens.spacing.medium
+pub const OSD_SLIDER: (f32, f32) = (30.0, 150.0); // Tokens.sizes.osd.slider
+pub const OSD_PAGE: (f32, f32) = (
+    OSD_SLIDER.0 + 2.0 * OSD_PAD,
+    2.0 * OSD_SLIDER.1 + OSD_GAP + 2.0 * OSD_PAD,
+);
 
 /// One session action (reference `side::Action`, its `ACTIONS` order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,12 +376,15 @@ pub enum ControlTarget {
 
 /// One level row's slider: the groove rect, its kind, and the full-row
 /// band a press may land in (a 12px groove is no pointer target; the
-/// reference Slider takes the whole row's input).
+/// reference Slider takes the whole row's input). `vertical` flips the
+/// value axis: the OSD panel's filled sliders resolve fractions down
+/// their columns (top = full, bottom = empty), the row sliders across.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlSlider {
     pub groove: Rect,
     pub band: Rect,
     pub kind: SliderKind,
+    pub vertical: bool,
 }
 
 /// Which state a level slider binds to.
@@ -419,10 +442,15 @@ impl ControlsLayout {
             .find(|slider| super::rect_contains(slider.band, x, y))
     }
 
-    /// The groove fraction (0.0..=1.0) for a pointer x over one slider's
-    /// groove, when the layout has that slider.
-    pub fn slider_value_at(&self, kind: SliderKind, x: f32) -> Option<f64> {
+    /// The groove fraction (0.0..=1.0) for a pointer over one slider,
+    /// when the layout has that slider: horizontal rows read `x`, the
+    /// OSD panel's vertical columns read `y` (top = full).
+    pub fn slider_value_at(&self, kind: SliderKind, x: f32, y: f32) -> Option<f64> {
         let slider = self.sliders.iter().find(|s| s.kind == kind)?;
+        if slider.vertical {
+            let (gy, gh) = (slider.groove.1, slider.groove.3);
+            return Some(((gy + gh - y) / gh.max(1.0)).clamp(0.0, 1.0) as f64);
+        }
         let (gx, gw) = (slider.groove.0, slider.groove.2);
         Some(((x - gx) / gw.max(1.0)).clamp(0.0, 1.0) as f64)
     }
@@ -553,6 +581,7 @@ pub fn panel_size(model: &BarModel, panel: Panel) -> (f32, f32) {
             ),
         ),
         Panel::Session => SESSION_SIZE,
+        Panel::Osd => OSD_PAGE,
     }
 }
 
@@ -615,6 +644,7 @@ fn plan_page(model: &BarModel, panel: Panel) -> PagePlan {
                     groove: (gx, row_y + 12.0, GROOVE_W, GROOVE_H),
                     band: (gx - 6.0, row_y, GROOVE_W + 12.0, LEVEL_H),
                     kind: *kind,
+                    vertical: false,
                 });
                 if state.mute_enabled {
                     let device = match kind {
@@ -670,6 +700,25 @@ fn plan_page(model: &BarModel, panel: Panel) -> PagePlan {
                 y += KEY + SESSION_GAP;
             }
         }
+        Panel::Osd => {
+            // F16 S7: two vertical filled sliders, reference order —
+            // speaker volume, then brightness (the mic row stays off,
+            // the reference default). The columns always plan: an
+            // unavailable sink still occupies its column (dimmed), and
+            // the press band is the whole slider box (the reference
+            // slider's own input area).
+            for (index, kind) in
+                [SliderKind::Volume, SliderKind::Brightness].into_iter().enumerate()
+            {
+                let y = OSD_PAD + index as f32 * (OSD_SLIDER.1 + OSD_GAP);
+                plan.sliders.push(ControlSlider {
+                    groove: (OSD_PAD, y, OSD_SLIDER.0, OSD_SLIDER.1),
+                    band: (OSD_PAD, y, OSD_SLIDER.0, OSD_SLIDER.1),
+                    kind,
+                    vertical: true,
+                });
+            }
+        }
     }
     plan
 }
@@ -710,6 +759,7 @@ pub fn paint_controls(
                 groove: offset_rect(slider.groove, hole.from),
                 band: offset_rect(slider.band, hole.from),
                 kind: slider.kind,
+                vertical: slider.vertical,
             })
             .collect(),
     };
@@ -749,8 +799,65 @@ pub fn paint_controls(
         Panel::Controls => draw_controls_page(&mut page, config, model),
         Panel::Notifications => draw_notifications_page(&mut page, config, model),
         Panel::Session => draw_session_page(&mut page, config),
+        Panel::Osd => draw_osd_page(&mut page, config, model),
     }
     layout
+}
+
+/// F16 S7: the OSD page — two vertical filled sliders (speaker volume,
+/// then brightness; the reference's mic row stays off by default), the
+/// same state seams as the level rows.
+fn draw_osd_page(p: &mut Page, config: &BarConfig, model: &BarModel) {
+    for (index, (kind, state)) in [
+        (SliderKind::Volume, volume_level(model)),
+        (SliderKind::Brightness, brightness_level(model)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = OSD_PAD + index as f32 * (OSD_SLIDER.1 + OSD_GAP);
+        draw_vertical_filled_slider(p, config, kind, state, OSD_PAD, y, OSD_SLIDER.0, OSD_SLIDER.1);
+    }
+}
+
+/// One vertical filled slider (the reference `FilledSlider`, vertical):
+/// the full-round track, the fill rising from the bottom to the value,
+/// and the handle disc riding the fill's top with the level icon. A
+/// control without a trustworthy value draws a bare dimmed track —
+/// never an invented fill, handle or icon (the F10 rows' rule).
+fn draw_vertical_filled_slider(
+    p: &mut Page,
+    config: &BarConfig,
+    kind: SliderKind,
+    state: LevelState,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    let radius = w / 2.0;
+    let track = if state.fraction.is_some() { rgba(p.palette.pill) } else { dimmed(p.palette.pill) };
+    p.fill_rounded(x, y, w, h, radius, track);
+    let Some(fraction) = state.fraction else { return };
+    let fill_h = h * fraction.clamp(0.0, 1.0);
+    if fill_h > 0.5 {
+        p.fill_rounded(
+            x,
+            y + h - fill_h,
+            w,
+            fill_h,
+            radius.min(fill_h / 2.0),
+            rgba(p.palette.accent),
+        );
+    }
+    let cy = y + h - fill_h;
+    // The disc rides the fill's top in full ink so it reads against both
+    // the pill track and the cinnabar fill (the reference's dark handle
+    // on its lighter secondary fill).
+    p.fill_circle(x + w / 2.0, cy, 12.0, rgba(p.palette.ink));
+    // The icon rides the disc in the paper tone (the reference's
+    // inverse-on-surface slot).
+    draw_level_icon(p, kind, x + w / 2.0, cy, state.muted, Some(fraction), rgba(config.theme.bg));
 }
 
 // --- painting -----------------------------------------------------------
@@ -1624,9 +1731,12 @@ mod tests {
         assert!(filled > 50, "fill up to the gamma value, got {filled}");
         // The fraction reads back from a pointer x, clamped at both ends.
         let mid = groove.0 + groove.2 * 0.5;
-        assert!((layout.slider_value_at(SliderKind::Brightness, mid).unwrap() - 0.5).abs() < 1e-6);
-        assert_eq!(layout.slider_value_at(SliderKind::Brightness, groove.0 - 50.0), Some(0.0));
-        assert_eq!(layout.slider_value_at(SliderKind::Brightness, groove.0 + 400.0), Some(1.0));
+        let mid_y = groove.1 + groove.3 / 2.0;
+        assert!(
+            (layout.slider_value_at(SliderKind::Brightness, mid, mid_y).unwrap() - 0.5).abs() < 1e-6
+        );
+        assert_eq!(layout.slider_value_at(SliderKind::Brightness, groove.0 - 50.0, mid_y), Some(0.0));
+        assert_eq!(layout.slider_value_at(SliderKind::Brightness, groove.0 + 400.0, mid_y), Some(1.0));
         // The row bands keep the sliders distinct: the same x lands on
         // the volume row up top and the brightness row below.
         assert_eq!(layout.slider_at(mid, 14.0).map(|s| s.kind), Some(SliderKind::Volume));
@@ -1990,4 +2100,96 @@ mod tests {
         // (2 * (18, 30)).
         assert_eq!(px(&pixmap, 36, 60), token(&config, "pill"));
     }
+
+    // -----------------------------------------------------------------
+    // F16 S7: the OSD panel's page (reference modules/osd/Content.qml)
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn the_osd_page_measures_the_reference_tokens() {
+        let model = full_model();
+        assert_eq!(panel_size(&model, Panel::Osd), OSD_PAGE);
+        assert_eq!(OSD_PAGE, (62.0, 344.0), "30 + 2·16 wide, 150·2 + 12 + 2·16 tall");
+    }
+
+    #[test]
+    fn the_osd_page_plans_two_vertical_slider_columns() {
+        let layout = layout_controls(&config(), &full_model(), Panel::Osd);
+        let volume = slider(&layout, SliderKind::Volume);
+        let bright = slider(&layout, SliderKind::Brightness);
+        // Volume tops the page; brightness follows after the spacing gap.
+        assert_eq!(volume.groove, (16.0, 16.0, 30.0, 150.0));
+        assert_eq!(bright.groove, (16.0, 178.0, 30.0, 150.0));
+        assert!(volume.vertical && bright.vertical, "the columns read down");
+        // The press band is the whole slider box (the reference slider's
+        // own input area).
+        assert_eq!(volume.band, volume.groove);
+        assert_eq!(bright.band, bright.groove);
+        // Fractions read down the column: top full, bottom empty,
+        // clamped past both ends.
+        let mid_x = 16.0 + 15.0;
+        assert_eq!(layout.slider_value_at(SliderKind::Volume, mid_x, 16.0), Some(1.0));
+        assert_eq!(layout.slider_value_at(SliderKind::Volume, mid_x, 166.0), Some(0.0));
+        assert!((layout.slider_value_at(SliderKind::Volume, mid_x, 91.0).unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(
+            layout.slider_value_at(SliderKind::Volume, mid_x, 400.0),
+            Some(0.0),
+            "clamped below the column"
+        );
+    }
+
+    #[test]
+    fn the_osd_page_paints_filled_sliders_from_the_bottom() {
+        let config = config();
+        let mut model = full_model();
+        model.audio.output = device(0.75, false); // 75% of the column
+        model.brightness = 60.0; // (60-20)/80 = 0.5 of the column
+        let (pixmap, _) = paint_page(&model, &config, Panel::Osd);
+        let pill = token(&config, "pill");
+        let umber = token(&config, "umber");
+        let accent_deep = token(&config, "accent_deep");
+        // Volume: bare track above the 75% line, fill below it.
+        let above = (16.0, 16.0, 30.0, 150.0 * 0.25 - 14.0);
+        assert!(count_where(above, &pixmap, |p| p == pill) > 100, "bare track above the fill");
+        let accent = token(&config, "accent");
+        let below = (16.0, 16.0 + 150.0 * 0.25 + 14.0, 30.0, 150.0 * 0.75 - 16.0);
+        assert!(count_where(below, &pixmap, |p| p == accent) > 500, "fill up to the value");
+        // The handle disc rides the fill's top (fill top at y = 53.5) in
+        // full ink, reading against both the track and the fill.
+        let ink = token(&config, "fg");
+        let disc = (16.0 + 15.0 - 11.0, 53.5 - 11.0, 22.0, 22.0);
+        assert!(count_where(disc, &pixmap, |p| p == ink) > 100, "the handle");
+        // Brightness at 50%: fill top at y = 253.
+        let disc = (16.0 + 15.0 - 11.0, 178.0 + 75.0 - 11.0, 22.0, 22.0);
+        assert!(count_where(disc, &pixmap, |p| p == ink) > 100, "the brightness handle");
+    }
+
+    #[test]
+    fn an_unavailable_sink_draws_the_osd_slider_dimmed() {
+        let config = config();
+        let mut model = full_model();
+        model.audio.output = DeviceState {
+            name: Some("gone".into()),
+            volume: None,
+            muted: false,
+            available: false,
+            reason: Some("sink died".into()),
+        };
+        let (pixmap, _) = paint_page(&model, &config, Panel::Osd);
+        let umber = token(&config, "umber");
+        let accent_deep = token(&config, "accent_deep");
+        let accent = token(&config, "accent");
+        let volume = (16.0, 16.0, 30.0, 150.0);
+        // No invented fill, no handle: the honest bare track only.
+        assert_eq!(count_where(volume, &pixmap, |p| p == umber), 0);
+        assert_eq!(count_where(volume, &pixmap, |p| p == accent), 0);
+        assert_eq!(count_where(volume, &pixmap, |p| p == token(&config, "fg")), 0);
+        // The track still draws — dimmed, never blank.
+        let dim_pill = count_where(volume, &pixmap, |p| p[3] > 0 && p[3] < 255);
+        assert!(dim_pill > 500, "a dimmed track still draws, got {dim_pill}");
+        // The brightness column stays live next to it (its cinnabar fill).
+        let below = (16.0, 178.0 + 75.0 + 14.0, 30.0, 61.0);
+        assert!(count_where(below, &pixmap, |p| p == accent) > 300, "brightness unaffected");
+    }
 }
+

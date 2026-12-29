@@ -70,7 +70,7 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -388,6 +388,9 @@ fn main() -> Result<()> {
         audio_panel_open: false,
         audio_panel_bar: 0,
         audio_drag: AudioDrag::new(),
+        // F16 S7: no panel drag in flight, no remembered desktop pointer.
+        osd_drag: None,
+        desktop_pointer: None,
         audio_status: None,
         audio_mic_stale: false,
         media_events: media_tx,
@@ -1492,6 +1495,109 @@ fn audio_drag_commit(drag: Option<f64>, output: &audio::DeviceState) -> Option<f
 /// one-in-flight slot already bounds the queue at the source; the pace
 /// only keeps a fast backend from spawning `wpctl` once per pointer event.
 const AUDIO_LIVE_PACE: Duration = Duration::from_millis(100);
+
+// --- F16 S7: the framed desktop's OSD panel -----------------------------
+
+/// The OSD panel wheel's volume step: the reference's `volumeStep`
+/// default (5%), in the slider's linear units — one `SetVolume` command
+/// per step through the existing channel.
+const OSD_WHEEL_VOLUME_STEP: f64 = 0.05;
+
+/// The OSD panel wheel's brightness step: the reference services'
+/// `brightnessIncrement` default (5), in the gamma rig's percent range —
+/// written through `store_brightness`, never a second path.
+const OSD_WHEEL_BRIGHTNESS_STEP: f32 = 5.0;
+
+/// What an OSD panel press means (F16 S7). The gate is the F10 panel's
+/// own drag-commit rule: an unavailable sink never retries, so its press
+/// consumes silently — no drag begins, the dimmed column just sits.
+/// Brightness is always live (the gamma rig owns it), and the panel has
+/// no mic column (the reference default).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OsdPress {
+    /// Begin a volume drag from this column fraction (linear 0..=1).
+    Volume(f64),
+    /// Begin a brightness drag from this column fraction.
+    Brightness(f64),
+    /// Consumed: a dimmed column or no routable column under the press.
+    Inert,
+}
+
+/// Pure so tests pin the routing without Wayland: a press on the panel
+/// begins a drag only when the control is live (an unavailable sink's
+/// column is inert — S2's never-retry rule, the F10 panel's verbatim).
+fn osd_press_decision(slot: Option<(render::controls::SliderKind, f64)>, output_available: bool) -> OsdPress {
+    use render::controls::SliderKind;
+    let Some((kind, fraction)) = slot else {
+        return OsdPress::Inert;
+    };
+    match kind {
+        SliderKind::Volume if output_available => OsdPress::Volume(fraction),
+        SliderKind::Volume => OsdPress::Inert,
+        SliderKind::Brightness => OsdPress::Brightness(fraction),
+        SliderKind::Mic => OsdPress::Inert,
+    }
+}
+
+/// F16 S7: the volume command one wheel step means — the existing
+/// `SetVolume` command at the stepped value, nothing from an unavailable
+/// sink (never retries). `up` scrolls louder; the backend clamps again.
+fn osd_wheel_volume(
+    volume: Option<f64>,
+    available: bool,
+    up: bool,
+) -> Option<audio::AudioCommand> {
+    if !available {
+        return None;
+    }
+    let current = volume.unwrap_or(0.0);
+    let next = if up {
+        current + OSD_WHEEL_VOLUME_STEP
+    } else {
+        current - OSD_WHEEL_VOLUME_STEP
+    };
+    Some(audio::AudioCommand::SetVolume(audio::Device::Output, next.clamp(0.0, 1.0)))
+}
+
+/// F16 S7: the brightness value one wheel step means, clamped into the
+/// gamma rig's 20..=100 range — the value `store_brightness` writes.
+fn osd_wheel_brightness(current: f32, up: bool) -> f32 {
+    let next = if up {
+        current + OSD_WHEEL_BRIGHTNESS_STEP
+    } else {
+        current - OSD_WHEEL_BRIGHTNESS_STEP
+    };
+    next.clamp(20.0, 100.0)
+}
+
+/// Which way one vertical axis event scrolls: toward more
+/// (`Some(true)`), toward less (`Some(false)`), or nothing measurable
+/// (`None`). The wheel reports whole steps in `value120`; a touchpad's
+/// continuous `absolute` falls back by sign.
+fn wheel_direction(vertical: AxisScroll) -> Option<bool> {
+    let step = if vertical.value120 != 0 {
+        f64::from(vertical.value120)
+    } else {
+        vertical.absolute
+    };
+    if step > 0.0 {
+        Some(true)
+    } else if step < 0.0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// F16 S7: one OSD panel drag in flight — which frame's panel and which
+/// slider. One pointer, so at most one at a time; the machines behind
+/// it are the shell's shared [`AudioDrag`] and brightness latch, never
+/// a second write path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OsdDrag {
+    frame: usize,
+    kind: render::controls::SliderKind,
+}
 
 /// T2 S3: the volume drag's write state machine — the ONE production
 /// implementation the Shell drives and the tests drive directly (no test
@@ -3319,6 +3425,11 @@ struct Shell {
     /// tagged in-flight write, one pending value, the held final until its
     /// post-snapshot settlement, and the rejection latch.
     audio_drag: AudioDrag,
+    /// F16 S7: the OSD panel's live drag in flight, if any.
+    osd_drag: Option<OsdDrag>,
+    /// F16 S7: the last desktop pointer position, per surface — the
+    /// wheel has no coordinates of its own, so it aims with this.
+    desktop_pointer: Option<(wl_surface::WlSurface, (f64, f64))>,
     audio_status: Option<String>,
     audio_mic_stale: bool,
     /// F11 S2: event channel of the media backend, registered once for
@@ -3978,14 +4089,25 @@ impl Shell {
 
     /// F13 T3: the real dispatch — the only place that reaches the
     /// overlay's show, wrapped around the shared [`osd_dispatch`] seam the
-    /// pipeline test drives with a fake sink.
+    /// pipeline test drives with a fake sink. F16 S7: framed-desktop mode
+    /// diverts — the change opens the OSD panel (its hideDelay arms) and
+    /// the pill never appears there; the horizontal bar keeps the pill,
+    /// untouched.
     fn osd_dispatch_changed(&mut self, changed: bool) {
-        let mut overlay = self.osd_overlay.as_mut();
-        osd_dispatch(&mut self.osd, changed, &mut move |kind| {
-            if let Some(overlay) = overlay.as_mut() {
-                overlay.show(kind);
-            }
-        });
+        let framed = self.desktop_enabled();
+        {
+            let mut overlay = self.osd_overlay.as_mut();
+            osd_dispatch(&mut self.osd, changed, &mut move |kind| {
+                if !framed {
+                    if let Some(overlay) = overlay.as_mut() {
+                        overlay.show(kind);
+                    }
+                }
+            });
+        }
+        if framed && changed {
+            self.osd_announce_panel();
+        }
     }
 
     /// F13 T3: consumes the shared 500ms tick — hides the overlay exactly
@@ -4003,20 +4125,30 @@ impl Shell {
     /// real fields and the real overlay show sink wrapped around the free
     /// [`store_brightness`] seam the pipeline test drives, plus the live
     /// gamma push (lazy acquisition on the first change, latest-only writes
-    /// paced by the drag timer). Returns whether the value moved.
+    /// paced by the drag timer). Returns whether the value moved. F16 S7:
+    /// framed mode diverts the show — the change opens the OSD panel, the
+    /// pill stays a horizontal-bar thing.
     fn store_brightness(&mut self, v: f32) -> bool {
-        let mut overlay = self.osd_overlay.as_mut();
-        let changed = store_brightness(
-            &mut self.brightness,
-            &mut self.osd,
-            v,
-            Instant::now(),
-            &mut move |kind| {
-                if let Some(overlay) = overlay.as_mut() {
-                    overlay.show(kind);
-                }
-            },
-        );
+        let framed = self.desktop_enabled();
+        let changed = {
+            let mut overlay = self.osd_overlay.as_mut();
+            store_brightness(
+                &mut self.brightness,
+                &mut self.osd,
+                v,
+                Instant::now(),
+                &mut move |kind| {
+                    if !framed {
+                        if let Some(overlay) = overlay.as_mut() {
+                            overlay.show(kind);
+                        }
+                    }
+                },
+            )
+        };
+        if framed && changed {
+            self.osd_announce_panel();
+        }
         let (registry, outputs) = (&self.registry_state, &self.output_state);
         self.gamma.target(v, registry, outputs, &self.qh);
         self.arm_gamma_pace();
@@ -5096,6 +5228,194 @@ impl Shell {
             },
             LauncherPress::Inert => {}
         }
+    }
+
+    // --- F16 S7: the OSD panel's live wiring --------------------------
+
+    /// F16 S7: the OSD panel's slider under a press on a desktop strip —
+    /// the frame resolved by surface identity (every desktop route's
+    /// rule), `None` when the panel's page is not the one shown (the
+    /// session page owns the strip then, and its own routes run).
+    fn desktop_osd_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, render::controls::SliderKind, f64)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        let (kind, fraction) = frame.osd_slot_at(surface, position.0, position.1)?;
+        Some((index, kind, fraction))
+    }
+
+    /// F16 S7: begins the panel drag the press decided — through the
+    /// SAME machines the horizontal paths drive (the shell's shared
+    /// [`AudioDrag`]; the brightness latch + the gamma rig), never a
+    /// second write path. A dimmed (unavailable) column consumes the
+    /// press silently: no drag, no retry (the F10 panel's rule).
+    fn desktop_osd_press(&mut self, index: usize, kind: render::controls::SliderKind, fraction: f64) {
+        let output_name = self
+            .desktop_frames
+            .get(index)
+            .and_then(|frame| frame.output_name().map(str::to_string));
+        let output_available = self
+            .model_for_output(output_name.as_deref())
+            .audio
+            .output
+            .available;
+        match osd_press_decision(Some((kind, fraction)), output_available) {
+            OsdPress::Volume(fraction) => {
+                let command = self.audio_drag.begin_live(fraction, Instant::now());
+                self.send_drag_write(command);
+                self.osd_drag = Some(OsdDrag { frame: index, kind });
+            }
+            OsdPress::Brightness(fraction) => {
+                // F13 T1 S4: a new gesture — the rig may re-acquire.
+                self.gamma_begin();
+                self.slider_drag = true;
+                if self.store_brightness(render::controls::brightness_press(fraction)) {
+                    self.dirty_all();
+                    self.draw();
+                }
+                self.osd_drag = Some(OsdDrag { frame: index, kind });
+            }
+            OsdPress::Inert => {}
+        }
+    }
+
+    /// F16 S7: steers an in-flight panel drag from pointer motion on a
+    /// desktop strip. Returns whether a drag consumed the event — the
+    /// caller then freezes drawer routing, so the panel stays open while
+    /// the pointer strays outside it. Motion off the right strip or a
+    /// vanished page finishes the drag instead (the implicit grab keeps
+    /// the events arriving on the pressed surface, so this only happens
+    /// when the panel really closed).
+    fn desktop_osd_drag_motion(&mut self, surface: &wl_surface::WlSurface, position: (f64, f64)) -> bool {
+        let Some(drag) = self.osd_drag else {
+            return false;
+        };
+        let Some(frame) = self.desktop_frames.get(drag.frame) else {
+            self.osd_drag = None;
+            return false;
+        };
+        let Some(fraction) = frame.osd_steering_fraction(surface, drag.kind, position.0, position.1)
+        else {
+            self.desktop_osd_drag_release();
+            return true;
+        };
+        match drag.kind {
+            render::controls::SliderKind::Volume => {
+                // T2 S3's machine: live preview + paced tagged writes;
+                // the release/leave commit guarantees the final value.
+                if let Some(command) = self.audio_drag.move_to(fraction, Instant::now()) {
+                    self.send_drag_write(command);
+                }
+            }
+            render::controls::SliderKind::Brightness => {
+                // F13's single write path, driven live like the bar's
+                // brightness slider: the fill follows immediately.
+                if self.store_brightness(render::controls::brightness_press(fraction)) {
+                    self.dirty_all();
+                    self.draw();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// F16 S7: the panel drag's release — wherever the pointer is (a
+    /// release outside the panel commits the same as one inside it). The
+    /// F13 settle rules own the commit: the volume's tagged final write
+    /// lands exactly once, the brightness value is already live and
+    /// commits immediately. Consuming a finished latch is a no-op.
+    fn desktop_osd_drag_release(&mut self) {
+        let Some(drag) = self.osd_drag.take() else {
+            return;
+        };
+        match drag.kind {
+            render::controls::SliderKind::Volume => self.finish_audio_drag(),
+            render::controls::SliderKind::Brightness => self.finish_brightness_drag(),
+            _ => {}
+        }
+    }
+
+    /// F16 S7: the panel's wheel — the reference sliders' own wheel
+    /// steps through the existing write paths: one `SetVolume` per step
+    /// from the sink's current value, one brightness percent per step
+    /// through `store_brightness`. The wheel carries no coordinates, so
+    /// it aims with the last desktop pointer position; a column that is
+    /// not under the pointer steps nothing.
+    fn desktop_osd_axis(&mut self, surface: &wl_surface::WlSurface, vertical: AxisScroll) {
+        // A wheel step never interleaves with a drag in flight: the drag
+        // owns the value until its release commit.
+        if self.osd_drag.is_some() {
+            return;
+        }
+        let Some(up) = wheel_direction(vertical) else {
+            return;
+        };
+        let aimed = self
+            .desktop_pointer
+            .as_ref()
+            .filter(|(pointed, _)| pointed.id() == surface.id())
+            .map(|(_, position)| *position);
+        let Some((x, y)) = aimed else {
+            return;
+        };
+        let Some(index) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(surface))
+        else {
+            return;
+        };
+        let Some((kind, _)) = self.desktop_frames[index].osd_slot_at(surface, x, y) else {
+            return;
+        };
+        match kind {
+            render::controls::SliderKind::Volume => {
+                let Some(command) = osd_wheel_volume(
+                    self.audio_state.output.volume,
+                    self.audio_state.output.available,
+                    up,
+                ) else {
+                    return;
+                };
+                if let Some(commands) = &self.audio_commands {
+                    let _ = commands.send(command);
+                }
+                // The rail's mute press repaints now and trusts the echo.
+                self.dirty_all();
+                self.draw();
+            }
+            render::controls::SliderKind::Brightness => {
+                if self.store_brightness(osd_wheel_brightness(self.brightness, up)) {
+                    self.dirty_all();
+                    self.draw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// F16 S7: framed-desktop mode shows device changes through the OSD
+    /// panel — the reference Wrapper's `show()`: it opens on change and
+    /// hides after its hideDelay unless a pointer hovers it. The
+    /// floating pill never appears in framed mode (item 5: show only the
+    /// panel); the horizontal bar keeps it, untouched.
+    fn osd_announce_panel(&mut self) {
+        let now = self.desktop_now();
+        for frame in &mut self.desktop_frames {
+            frame.drawers_mut().announce(
+                desktop::drawer::Drawer::Osd,
+                desktop::drawer::OSD_HIDE_DELAY_MS,
+                now,
+            );
+        }
+        self.apply_desktop_drawers();
     }
 
     /// F15 T5: pointer enter/motion on a desktop strip. The surface
@@ -6689,7 +7009,15 @@ impl PointerHandler for Shell {
             if self.desktop_enabled() {
                 match event.kind {
                     PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                        if let Some((index, output_name, target)) =
+                        // F16 S7: the OSD panel's sliders route first — its
+                        // page lives on the right strip and, when shown, it
+                        // owns the press (the session page never shows
+                        // beside it).
+                        if let Some((index, kind, fraction)) =
+                            self.desktop_osd_hit(&event.surface, event.position)
+                        {
+                            self.desktop_osd_press(index, kind, fraction);
+                        } else if let Some((index, output_name, target)) =
                             self.desktop_hit(&event.surface, event.position)
                         {
                             self.desktop_press(index, output_name, target);
@@ -6721,10 +7049,41 @@ impl PointerHandler for Shell {
                         }
                     }
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        self.desktop_drawer_motion(&event.surface, event.position);
+                        // F16 S7: the wheel aims with the last pointer
+                        // position, so motion remembers it.
+                        self.desktop_pointer =
+                            Some((event.surface.clone(), event.position));
+                        // An in-flight panel drag steers its slider and
+                        // freezes the drawer routing: the panel stays open
+                        // while the pointer strays outside it.
+                        if !self.desktop_osd_drag_motion(&event.surface, event.position) {
+                            self.desktop_drawer_motion(&event.surface, event.position);
+                        }
+                    }
+                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        // F16 S7: the panel drag's release commits the
+                        // final value wherever the pointer is (the F13
+                        // settle rules own the commit).
+                        self.desktop_osd_drag_release();
                     }
                     PointerEventKind::Leave { .. } => {
+                        // F16 S7: a drag that leaves mid-gesture finalizes
+                        // like a release (the bar paths' rule) — then the
+                        // leave routes the drawer memory as usual.
+                        self.desktop_osd_drag_release();
+                        if self
+                            .desktop_pointer
+                            .as_ref()
+                            .is_some_and(|(pointed, _)| pointed.id() == event.surface.id())
+                        {
+                            self.desktop_pointer = None;
+                        }
                         self.desktop_drawer_leave(&event.surface);
+                    }
+                    PointerEventKind::Axis { vertical, .. } => {
+                        // F16 S7: wheel over a panel column steps it
+                        // through the existing write paths.
+                        self.desktop_osd_axis(&event.surface, vertical);
                     }
                     _ => {}
                 }
@@ -10737,5 +11096,91 @@ mod osd_pipeline {
             &mut |kind| shown_again.push(kind),
         ));
         assert!(shown_again.is_empty());
+    }
+
+    // --- F16 S7: the OSD panel's press and wheel decisions --------------
+
+    use render::controls::SliderKind;
+
+    #[test]
+    fn an_osd_press_begins_a_drag_only_for_a_live_control() {
+        // A live sink: the volume column begins a drag at the fraction.
+        assert_eq!(
+            osd_press_decision(Some((SliderKind::Volume, 0.75)), true),
+            OsdPress::Volume(0.75)
+        );
+        // An unavailable sink consumes the press silently: no drag, no
+        // retry (the F10 panel's rule, the dimmed column's contract).
+        assert_eq!(
+            osd_press_decision(Some((SliderKind::Volume, 0.75)), false),
+            OsdPress::Inert
+        );
+        // Brightness is always live (the gamma rig owns it).
+        assert_eq!(
+            osd_press_decision(Some((SliderKind::Brightness, 0.5)), true),
+            OsdPress::Brightness(0.5)
+        );
+        // The panel has no mic column; a stray Mic slot is inert, and a
+        // press off every column routes nothing.
+        assert_eq!(osd_press_decision(Some((SliderKind::Mic, 0.5)), true), OsdPress::Inert);
+        assert_eq!(osd_press_decision(None, true), OsdPress::Inert);
+    }
+
+    #[test]
+    fn an_osd_wheel_step_rides_the_existing_volume_command() {
+        // Up scrolls louder from the sink's current value: one SetVolume.
+        assert_eq!(
+            osd_wheel_volume(Some(0.3), true, true),
+            Some(audio::AudioCommand::SetVolume(audio::Device::Output, 0.35))
+        );
+        // Down scrolls quieter; the floor clamps at silence.
+        assert_eq!(
+            osd_wheel_volume(Some(0.3), true, false),
+            Some(audio::AudioCommand::SetVolume(audio::Device::Output, 0.25))
+        );
+        assert_eq!(
+            osd_wheel_volume(Some(0.02), true, false),
+            Some(audio::AudioCommand::SetVolume(audio::Device::Output, 0.0))
+        );
+        // An unavailable sink never retries: no command at all.
+        assert_eq!(osd_wheel_volume(Some(0.5), false, true), None);
+    }
+
+    #[test]
+    fn an_osd_wheel_step_writes_the_gamma_rigs_range() {
+        // Up and down step the single brightness write path's value;
+        // both bounds clamp.
+        assert_eq!(osd_wheel_brightness(60.0, true), 65.0);
+        assert_eq!(osd_wheel_brightness(60.0, false), 55.0);
+        assert_eq!(osd_wheel_brightness(98.0, true), 100.0);
+        assert_eq!(osd_wheel_brightness(22.0, false), 20.0);
+    }
+
+    #[test]
+    fn the_wheel_direction_reads_value120_and_touchpad_fallback() {
+        // A wheel notch: ±120 per step (up is positive).
+        assert_eq!(
+            wheel_direction(AxisScroll { absolute: 10.0, discrete: 1, value120: 120, relative_direction: None, stop: false }),
+            Some(true)
+        );
+        assert_eq!(
+            wheel_direction(AxisScroll { absolute: -10.0, discrete: -1, value120: -120, relative_direction: None, stop: false }),
+            Some(false)
+        );
+        // A touchpad's continuous scroll carries no value120: the
+        // absolute sign decides.
+        assert_eq!(
+            wheel_direction(AxisScroll { absolute: 4.5, discrete: 0, value120: 0, relative_direction: None, stop: false }),
+            Some(true)
+        );
+        assert_eq!(
+            wheel_direction(AxisScroll { absolute: -0.5, discrete: 0, value120: 0, relative_direction: None, stop: false }),
+            Some(false)
+        );
+        // Nothing measurable decides nothing.
+        assert_eq!(
+            wheel_direction(AxisScroll { absolute: 0.0, discrete: 0, value120: 0, relative_direction: None, stop: false }),
+            None
+        );
     }
 }
