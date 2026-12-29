@@ -498,20 +498,29 @@ bar behaves exactly as before.
 
 The dashboard drawer (F15 T6) draws the reference's tabbed page inside
 its top-edge hole: the reference's three-tab header — Dashboard · Media ·
-Performance, with the active tab's accent underline — and the pinned
-card grid under it. The weather card stays gone (F16 S12; nothing
-backs it) and the Dashboard page keeps that reflow — the user card
-across the left column, the clock and Monday-first month calendar
-beneath it (today on its accent disc), and the media card down the
-right. The **Performance tab is back (F17)** with the machine's own
-live figures: the reference's three dials (GPU temp · CPU temp ·
-Memory) draw CPU load and temperature from `/proc/stat` deltas and
-`/sys/class/hwmon`, memory from `/proc/meminfo`, root-disk usage from
-`statvfs`, and amdgpu load/temperature from sysfs where the hardware
-exposes them. Sampling runs on its own thread while — and only while —
-the tab is visible (a hidden tab adds no idle CPU), the UI only reads
-the latest snapshot, and anything the machine doesn't expose draws the
-reference's "—" no-data dash, never an invented 0%. Real shell state drives what exists: the clock comes from
+Performance, each tab's icon stacked above its label with the active
+tab's accent underline — and the pinned card grid under it. The weather
+card stays gone (F16 S12; nothing backs it) and the Dashboard page keeps
+that reflow — the user card across the left column, the clock and
+Monday-first month calendar beneath it (today on its accent disc), and
+the media card down the right. The **Performance tab is back (F17) and
+matches the user's reference image**: three circular dials in a row —
+GPU temp · CPU temp (the larger primary) · Memory — each drawing a
+bottom arc (temperature or memory fraction in the accent over its
+track) and a top arc (usage in ink over the pale track) with the
+rounded-cap end dots and the gap between them, the big figure + caption
+centered (ceil °C · trimmed-decimal GiB), and the secondary figure +
+caption at the dial's right edge (usage % · storage GiB). The figures
+are the machine's own: CPU load and temperature from `/proc/stat`
+deltas and `/sys/class/hwmon` (upstream's sensor rules — «Package
+id»/«Tdie» first, «Tctl» fallback; GPU temps averaged across the GPU
+chips' «edge»/«GPU core» sensors with the «junction»/«mem» fallback),
+memory from `/proc/meminfo`, root-disk usage from `statvfs`, and GPU
+load averaged across every `card*`'s `gpu_busy_percent`. Sampling runs
+on its own thread while — and only while — the tab is visible (a
+hidden tab adds no idle CPU), the UI only reads the latest snapshot,
+and anything the machine doesn't expose draws the reference's "—"
+no-data dash, never an invented 0%. Real shell state drives what exists: the clock comes from
 the bar's own clock strings, and the media card and media tab bind to the
 exact player the bar's media panel would show — title, album, artists,
 cover art, a progress ring and slider from the track's position/length,

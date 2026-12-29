@@ -4,8 +4,13 @@
 //! The tab the user asked back («aun falta en el dashboard la parte del
 //! rendimiento de la pc») shows what the machine actually reports: CPU
 //! load from `/proc/stat` deltas, memory from `/proc/meminfo`, the root
-//! filesystem's usage from `statvfs(2)`, temperatures from
-//! `/sys/class/hwmon` and GPU load from amdgpu's sysfs when present.
+//! filesystem's usage from `statvfs(2)` (fraction and used GiB), and
+//! temperatures plus GPU load from sysfs where the hardware exposes
+//! them. Sensor selection ports upstream caelestia's own rules: the CPU
+//! takes «Package id N»/«Tdie» first and falls back to «Tctl»; the GPU
+//! averages the primary readings («edge», «GPU core», indexed «tempN»)
+//! of every GPU chip and falls back to the «junction»/«mem» mean; the
+//! GPU load averages every `card*`'s `gpu_busy_percent`.
 //! Anything the machine does not expose stays `None` and the page draws
 //! the reference's "—" no-data dash — never an invented number.
 //!
@@ -39,6 +44,9 @@ pub struct SystemStats {
     pub memory_fraction: Option<f32>,
     /// 0..=1 of the root filesystem in use.
     pub disk_fraction: Option<f32>,
+    /// GiB of the root filesystem in use (the reference's Storage
+    /// side-figure, «230GiB»).
+    pub disk_used_gib: Option<f32>,
 }
 
 /// One `/proc/stat` `cpu` line's counters we need: (idle, total).
@@ -128,17 +136,35 @@ pub fn disk_fraction_from(blocks: u64, bavail: u64) -> Option<f32> {
     Some(((used as f64 / blocks as f64) as f32).clamp(0.0, 1.0))
 }
 
-/// `statvfs("/")` through libc: the root filesystem's used fraction.
-/// A failed stat (no root, weird overlay) answers None — the dial draws
-/// its dash.
-pub fn read_disk_fraction() -> Option<f32> {
-    let path = std::ffi::CString::new("/").ok()?;
+/// The used-GiB figure behind the reference's «230GiB» Storage
+/// side-label: (blocks − bavail) × frsize bytes over the GiB boundary.
+/// Zero blocks or a zero fragment size answer None, never a fake 0.
+pub fn disk_used_gib_from(blocks: u64, bavail: u64, frsize: u64) -> Option<f32> {
+    if blocks == 0 || frsize == 0 {
+        return None;
+    }
+    let used_bytes = blocks.saturating_sub(bavail) as f64 * frsize as f64;
+    Some((used_bytes / (1024.0 * 1024.0 * 1024.0)) as f32)
+}
+
+/// `statvfs("/")` through libc: the root filesystem's used fraction and
+/// used GiB in one stat (the dial's arc and its side figure share it).
+/// A failed stat (no root, weird overlay) answers Nones — the dial draws
+/// its dashes.
+pub fn read_disk_usage() -> (Option<f32>, Option<f32>) {
+    let Some(path) = std::ffi::CString::new("/").ok() else {
+        return (None, None);
+    };
     let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(path.as_ptr(), &mut vfs) };
     if rc != 0 {
-        return None;
+        return (None, None);
     }
-    disk_fraction_from(vfs.f_blocks as u64, vfs.f_bavail as u64)
+    let (frsize, blocks, bavail) = (vfs.f_frsize as u64, vfs.f_blocks as u64, vfs.f_bavail as u64);
+    (
+        disk_fraction_from(blocks, bavail),
+        disk_used_gib_from(blocks, bavail, frsize),
+    )
 }
 
 /// Parses amdgpu's `gpu_busy_percent` (a plain 0..100 integer).
@@ -151,6 +177,66 @@ pub fn parse_gpu_busy(contents: &str) -> Option<f32> {
 struct HwmonTemp {
     label: String,
     celsius: f32,
+}
+
+/// One hwmon chip: its `name` file's chip id plus its labelled temps.
+/// The chip name is the only GPU hint that exists in practice — the
+/// directory is always just `hwmonN` (the old directory-name hint could
+/// never match).
+struct HwmonChip {
+    name: String,
+    temps: Vec<HwmonTemp>,
+}
+
+/// Whether the chip is a GPU (upstream scopes its GPU labels to PCI-bus
+/// chips; hwmon alone cannot see the bus, so the well-known GPU chip
+/// names carry the same scoping).
+fn is_gpu_chip(name: &str) -> bool {
+    name.contains("gpu")
+        || matches!(name, "amdgpu" | "radeon" | "nouveau" | "nvidia" | "i915" | "xe")
+}
+
+/// Upstream's CPU labels: «Package id N»/«Tdie» are the primary package
+/// reading («true»), «Tctl» the fallback («false»), anything else none.
+fn cpu_hint(label: &str) -> Option<bool> {
+    if label.starts_with("package id") || label == "tdie" {
+        Some(true)
+    } else if label == "tctl" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Upstream's GPU labels on a GPU chip: indexed «tempN» labels, «GPU
+/// core» and amdgpu's «edge» are the primary reading, «junction»/«mem»
+/// only stand in when no primary sensor exists anywhere.
+fn gpu_hint(label: &str) -> Option<bool> {
+    let indexed = label.len() > 4
+        && label.starts_with("temp")
+        && label.as_bytes()[4].is_ascii_digit();
+    if indexed || label == "gpu core" || label == "edge" {
+        Some(true)
+    } else if label == "junction" || label == "mem" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The mean of a non-empty batch (upstream averages its GPU sensors);
+/// an empty batch answers None, never a fake 0.
+fn mean_of(values: Vec<f32>) -> Option<f32> {
+    let count = values.len();
+    (count > 0).then(|| values.iter().sum::<f32>() / count as f32)
+}
+
+/// Walks a hwmon chip directory's `name` plus its `tempN_input` /
+/// `tempN_label` pairs. A missing or unreadable input is skipped;
+/// millidegrees convert to °C.
+fn read_hwmon_chip(dir: &Path) -> Option<HwmonChip> {
+    let name = std::fs::read_to_string(dir.join("name")).ok()?.trim().to_lowercase();
+    Some(HwmonChip { name, temps: read_hwmon_dir(dir) })
 }
 
 /// Walks a hwmon directory's `tempN_input` / `tempN_label` pairs. A
@@ -186,64 +272,73 @@ fn read_hwmon_dir(dir: &Path) -> Vec<HwmonTemp> {
     temps
 }
 
-/// The CPU and GPU temperatures from `/sys/class/hwmon`: a label wins
-/// (CPU: "CPU"/"Package"/"Tdie"/"Tctl"; GPU: "GPU"/"edge"/"junction"),
-/// else an unlabeled chip under a cpu/gpu-named directory. First match
-/// wins; nothing readable answers None (the dial draws its dash).
+/// The CPU and GPU temperatures from `/sys/class/hwmon`, upstream's own
+/// selection: the CPU takes the first «Package id N»/«Tdie» reading and
+/// falls back to «Tctl»; the GPU averages the primary readings («edge»,
+/// «GPU core», indexed «tempN») of every GPU chip, falling back to the
+/// «junction»/«mem» mean when no chip exposes a primary sensor. Nothing
+/// readable answers None (the dial draws its dash).
 pub fn read_temps(sys_class_hwmon: &Path) -> (Option<f32>, Option<f32>) {
     let Ok(entries) = std::fs::read_dir(sys_class_hwmon) else {
         return (None, None);
     };
     let mut dirs: Vec<_> = entries.flatten().collect();
     dirs.sort_by_key(|entry| entry.file_name());
-    let mut cpu = None;
-    let mut gpu = None;
+    let mut cpu_primary = None;
+    let mut cpu_fallback = None;
+    let mut gpu_primary = Vec::new();
+    let mut gpu_fallback = Vec::new();
     for entry in dirs {
-        let dir_name = entry.file_name().to_string_lossy().to_lowercase();
-        let dir_hint = if dir_name.contains("gpu") || dir_name.contains("amdgpu") {
-            Some("gpu")
-        } else if dir_name.contains("cpu") || dir_name.contains("coretemp") || dir_name.contains("k10temp") {
-            Some("cpu")
-        } else {
-            None
+        let Some(chip) = read_hwmon_chip(&entry.path()) else {
+            continue;
         };
-        for temp in read_hwmon_dir(&entry.path()) {
+        let gpu_chip = is_gpu_chip(&chip.name);
+        for temp in chip.temps {
             let label = temp.label.to_lowercase();
-            let label_hint = if label.contains("gpu") || label.contains("edge") || label.contains("junction") {
-                Some("gpu")
-            } else if label.contains("cpu") || label.contains("package") || label.contains("tdie") || label.contains("tctl") {
-                Some("cpu")
-            } else {
-                None
-            };
-            let hint = label_hint.or(dir_hint);
-            match hint {
-                Some("cpu") if cpu.is_none() => cpu = Some(temp.celsius),
-                Some("gpu") if gpu.is_none() => gpu = Some(temp.celsius),
+            match cpu_hint(&label) {
+                Some(true) if cpu_primary.is_none() => cpu_primary = Some(temp.celsius),
+                Some(false) if cpu_fallback.is_none() => cpu_fallback = Some(temp.celsius),
+                _ if gpu_chip => match gpu_hint(&label) {
+                    Some(true) => gpu_primary.push(temp.celsius),
+                    Some(false) => gpu_fallback.push(temp.celsius),
+                    None => {}
+                },
                 _ => {}
             }
         }
     }
+    let cpu = cpu_primary.or(cpu_fallback);
+    let gpu = mean_of(gpu_primary).or_else(|| mean_of(gpu_fallback));
     (cpu, gpu)
 }
 
-/// amdgpu's busy percent: the first `card*/device/gpu_busy_percent`
-/// under `/sys/class/drm`. Absent hardware answers None.
+/// The mean `gpu_busy_percent` across every `card*` under
+/// `/sys/class/drm` (upstream sums every card's busy percent and divides
+/// by the readable count — a two-GPU machine reports the pair's mean).
+/// Nothing readable answers None.
 pub fn read_gpu_load(sys_class_drm: &Path) -> Option<f32> {
     let Ok(entries) = std::fs::read_dir(sys_class_drm) else {
         return None;
     };
-    let mut cards: Vec<_> = entries.flatten().collect();
-    cards.sort_by_key(|entry| entry.file_name());
+    let mut cards: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    cards.sort();
+    let mut loads = Vec::new();
     for card in cards {
-        let busy = card.path().join("device").join("gpu_busy_percent");
-        if let Ok(contents) = std::fs::read_to_string(busy) {
+        let named = card
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("card"));
+        let is_card = named.is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+        if !is_card {
+            continue;
+        }
+        if let Ok(contents) = std::fs::read_to_string(card.join("device").join("gpu_busy_percent")) {
             if let Some(load) = parse_gpu_busy(&contents) {
-                return Some(load);
+                loads.push(load);
             }
         }
     }
-    None
+    mean_of(loads)
 }
 
 /// Reads `/proc/meminfo`, `/sys/class/hwmon`, `/sys/class/drm` and
@@ -256,7 +351,7 @@ pub fn sample() -> SystemStats {
         .unwrap_or((None, None));
     let (cpu_temp, gpu_temp) = read_temps(Path::new("/sys/class/hwmon"));
     let gpu_load = read_gpu_load(Path::new("/sys/class/drm"));
-    let disk_fraction = read_disk_fraction();
+    let (disk_fraction, disk_used_gib) = read_disk_usage();
     SystemStats {
         cpu_load: None,
         cpu_temp,
@@ -265,6 +360,7 @@ pub fn sample() -> SystemStats {
         memory_used_gib,
         memory_fraction,
         disk_fraction,
+        disk_used_gib,
     }
 }
 
@@ -396,6 +492,21 @@ mod tests {
     }
 
     #[test]
+    fn the_disk_used_gib_scales_blocks_minus_available() {
+        // 250 GiB used of a 1 KiB-block root: blocks 1000×1024², bavail
+        // 750×1024², frsize 1024 → exactly 250.0 GiB.
+        let kib_blocks = 1024 * 1024;
+        let used = disk_used_gib_from(kib_blocks * 1000, kib_blocks * 750, 1024);
+        assert!((used.expect("real counters") - 250.0).abs() < 1e-3);
+        // Zero blocks or a zero fragment size divide nothing.
+        assert_eq!(disk_used_gib_from(0, 0, 1024), None);
+        assert_eq!(disk_used_gib_from(100, 0, 0), None);
+        // bavail past blocks clamps to an honest 0.0, never negative.
+        let used = disk_used_gib_from(1000, 1200, 4096).expect("clamped");
+        assert_eq!(used, 0.0);
+    }
+
+    #[test]
     fn gpu_busy_is_a_plain_percent() {
         assert_eq!(parse_gpu_busy("42\n"), Some(0.42));
         assert_eq!(parse_gpu_busy("0"), Some(0.0));
@@ -404,53 +515,145 @@ mod tests {
         assert_eq!(parse_gpu_busy("n/a"), None);
     }
 
-    fn hwmon_fixture(name: &str, label: Option<(&str, &str)>, input: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "oh-shell-stats-test-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("hwmon dir");
-        if let Some((temp_name, label_text)) = label {
-            std::fs::write(dir.join(format!("temp{temp_name}_input")), input).expect("input");
-            std::fs::write(dir.join(format!("temp{temp_name}_label")), label_text).expect("label");
-        } else {
-            std::fs::write(dir.join("temp1_input"), input).expect("input");
+    /// Builds a `/sys/class/hwmon`-shaped root: one directory per chip
+    /// carrying a `name` file and `(N, label?, millidegrees)` temps.
+    fn hwmon_root(
+        tag: &str,
+        chips: &[(&str, &str, &[(u32, Option<&str>, &str)])],
+    ) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("oh-shell-stats-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for &(dir, chip, temps) in chips.iter() {
+            let d = root.join(dir);
+            std::fs::create_dir_all(&d).expect("hwmon dir");
+            std::fs::write(d.join("name"), chip).expect("chip name");
+            for &(n, label, input) in temps.iter() {
+                std::fs::write(d.join(format!("temp{n}_input")), input).expect("input");
+                if let Some(text) = label {
+                    std::fs::write(d.join(format!("temp{n}_label")), text).expect("label");
+                }
+            }
         }
-        dir
+        root
     }
 
     #[test]
-    fn hwmon_labels_route_cpu_and_gpu_temperatures() {
-        // A labeled CPU package and a labeled GPU edge: both found.
-        let cpu_dir = hwmon_fixture("cpu", Some(("1", "Package id 0")), "55000");
-        let gpu_dir = hwmon_fixture("gpu", Some(("1", "edge")), "62000");
-        let root = std::env::temp_dir().join(format!("oh-shell-stats-test-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("root");
-        std::fs::rename(&cpu_dir, root.join("hwmon0")).expect("move cpu");
-        std::fs::rename(&gpu_dir, root.join("hwmon1")).expect("move gpu");
+    fn gpu_temps_average_across_gpu_chips_and_fall_back() {
+        // This machine's shape: two amdgpu chips each expose «edge» —
+        // upstream averages the pair into one GPU figure.
+        let root = hwmon_root(
+            "gpu-avg",
+            &[
+                ("hwmon0", "amdgpu", &[(1, Some("edge"), "38000"), (2, Some("junction"), "42000")]),
+                ("hwmon1", "amdgpu", &[(1, Some("edge"), "43000")]),
+                ("hwmon2", "k10temp", &[(1, Some("Tctl"), "46875")]),
+            ],
+        );
         let (cpu, gpu) = read_temps(&root);
-        assert_eq!(cpu, Some(55.0), "the Package label is the CPU temp");
-        assert_eq!(gpu, Some(62.0), "the edge label is the GPU temp");
+        assert_eq!(cpu, Some(46.875), "Tctl is the CPU fallback");
+        let gpu = gpu.expect("two edge sensors average");
+        assert!((gpu - 40.5).abs() < 1e-4, "(38 + 43) / 2, got {gpu}");
         let _ = std::fs::remove_dir_all(&root);
 
-        // Unlabeled chips under k10temp/coretemp still answer the CPU.
-        let k10 = hwmon_fixture("k10", None, "48000");
-        let root2 =
-            std::env::temp_dir().join(format!("oh-shell-stats-test-root2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root2);
-        std::fs::create_dir_all(&root2).expect("root2");
-        std::fs::rename(&k10, root2.join("k10temp")).expect("move k10");
-        let (cpu, gpu) = read_temps(&root2);
-        assert_eq!(cpu, Some(48.0), "the k10temp directory names the CPU");
-        assert_eq!(gpu, None, "no GPU chip, no invented temp");
-        let _ = std::fs::remove_dir_all(&root2);
+        // «junction»/«mem» only stand in when no primary sensor exists
+        // anywhere: one junction-only chip answers the fallback mean.
+        let root = hwmon_root(
+            "gpu-fallback",
+            &[("hwmon0", "amdgpu", &[(1, Some("junction"), "42000"), (2, Some("mem"), "44000")])],
+        );
+        let (_, gpu) = read_temps(&root);
+        assert!((gpu.expect("fallback mean") - 43.0).abs() < 1e-4, "(42 + 44) / 2");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // An «edge» anywhere outranks junctions everywhere: 38 wins over
+        // the other chip's 42 (the junction never averages in).
+        let root = hwmon_root(
+            "gpu-primary-wins",
+            &[
+                ("hwmon0", "amdgpu", &[(1, Some("edge"), "38000")]),
+                ("hwmon1", "amdgpu", &[(1, Some("junction"), "42000")]),
+            ],
+        );
+        let (_, gpu) = read_temps(&root);
+        assert!((gpu.expect("primary only") - 38.0).abs() < 1e-4);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Indexed «tempN» labels (nouveau style) count as primary, and a
+        // non-GPU chip never becomes a GPU reading.
+        let root = hwmon_root(
+            "gpu-indexed",
+            &[
+                ("hwmon0", "nouveau", &[(1, Some("temp1"), "55000")]),
+                ("hwmon1", "nvme", &[(1, Some("Composite"), "31000")]),
+                ("hwmon2", "spd5118", &[(1, None, "43000")]),
+            ],
+        );
+        let (cpu, gpu) = read_temps(&root);
+        assert!((gpu.expect("indexed label is primary") - 55.0).abs() < 1e-4);
+        assert_eq!(cpu, None, "no CPU chip, no invented temp");
+        let _ = std::fs::remove_dir_all(&root);
 
         // An absent hwmon tree: honest Nones.
         let (cpu, gpu) = read_temps(Path::new("/nonexistent/oh-shell-stats"));
         assert_eq!(cpu, None);
         assert_eq!(gpu, None);
+    }
+
+    #[test]
+    fn cpu_temp_prefers_package_and_tdie_over_tctl() {
+        // coretemp's «Package id 0» is the primary reading even when a
+        // k10temp «Tctl» sits beside it (upstream takes the package).
+        let root = hwmon_root(
+            "cpu-package",
+            &[
+                ("hwmon0", "coretemp", &[(1, Some("Package id 0"), "50000"), (2, Some("Core 0"), "48000")]),
+                ("hwmon1", "k10temp", &[(1, Some("Tctl"), "47000")]),
+            ],
+        );
+        let (cpu, gpu) = read_temps(&root);
+        assert_eq!(cpu, Some(50.0), "the package outranks Tctl");
+        assert_eq!(gpu, None, "no GPU chip, no invented temp");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // «Tdie» is a primary too; a lone «Tctl» is still the fallback.
+        let root = hwmon_root(
+            "cpu-tdie",
+            &[("hwmon0", "k10temp", &[(1, Some("Tdie"), "60000")])],
+        );
+        assert_eq!(read_temps(&root).0, Some(60.0));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = hwmon_root(
+            "cpu-tctl",
+            &[("hwmon0", "k10temp", &[(1, Some("Tctl"), "47000")])],
+        );
+        assert_eq!(read_temps(&root).0, Some(47.0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gpu_load_averages_every_readable_card() {
+        let root = std::env::temp_dir().join(format!("oh-shell-stats-drm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, percent) in [("card0", "20\n"), ("card1", "60\n"), ("renderD128", "")] {
+            let dir = root.join(name).join("device");
+            std::fs::create_dir_all(&dir).expect("card dir");
+            if !percent.is_empty() {
+                std::fs::write(dir.join("gpu_busy_percent"), percent).expect("busy");
+            }
+        }
+        let load = read_gpu_load(&root).expect("two cards average");
+        assert!((load - 0.40).abs() < 1e-4, "(20 + 60) / 2 / 100, got {load}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // No card exposes the file (or the tree is absent): honest None.
+        let root = std::env::temp_dir().join(format!("oh-shell-stats-drm2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("drm root");
+        assert_eq!(read_gpu_load(&root), None);
+        assert_eq!(read_gpu_load(Path::new("/nonexistent/oh-shell-stats")), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -472,6 +675,24 @@ mod tests {
         // memory figure exists on any normal Linux. CPU load stays None
         // until the second tick, so nothing is asserted for it here.
         assert!(stats.memory_fraction.is_some(), "meminfo exists on linux");
+        // The live probe: what this machine actually resolves (print with
+        // --nocapture). Everything the machine exposes must be Some — a
+        // None here is exactly what the page draws as «—».
+        println!(
+            "live sample: cpu_temp={:?} gpu_temp={:?} gpu_load={:?} \
+             mem={:?}/{:?} disk={:?}/{:?}",
+            stats.cpu_temp,
+            stats.gpu_temp,
+            stats.gpu_load,
+            stats.memory_used_gib,
+            stats.memory_fraction,
+            stats.disk_used_gib,
+            stats.disk_fraction,
+        );
+        assert!(stats.cpu_temp.is_some(), "this machine's k10temp exposes Tctl");
+        assert!(stats.gpu_temp.is_some(), "this machine's amdgpu exposes edge");
+        assert!(stats.gpu_load.is_some(), "this machine's drm exposes gpu_busy_percent");
+        assert!(stats.disk_used_gib.is_some(), "statvfs resolves the root");
         drop(sampler);
         // The named thread joined inside Drop: a second sampler starts
         // cleanly (no leaked worker still writing the old state).

@@ -27,11 +27,21 @@
 //! shell had no backend for either); F17 T6 S8 brought the performance
 //! tab back on real machine samples ([`crate::stats::SystemStats`] —
 //! CPU load and temperature, memory, root-filesystem usage and amdgpu
-//! load and temperature where the hardware exposes them), while the
-//! weather card stays gone (the user asked only for the performance
-//! tab back). The Dashboard page keeps its F16 reflow (user card
-//! across the left column, clock + calendar beneath it, the media card
-//! down the right), and the header carries the reference's three
+//! load and temperature where the hardware exposes them), and F17 T8
+//! (S13) restyled it to the user's reference image: three circular
+//! dials in a row (the CPU dial the larger primary ×1.2), each a bottom
+//! arc (temperature / memory fraction, accent over the track) and a top
+//! arc (usage, ink over the pale track) with the reference's rounded-
+//! cap end dots and the 10° gap between them, the big figure + caption
+//! centered, the secondary figure + caption at the dial's right edge,
+//! and a header that stacks each tab's icon above its label. The dial
+//! geometry, arc sectors (45°..220° / 230°..360°), 90°C temp scale and
+//! figure formats (ceil °C, trimmed-decimal GiB, floored storage) port
+//! the upstream caelestia dial row at ×0.9 to the shell's 800px page.
+//! The weather card stays gone (the user asked only for the
+//! performance tab back). The Dashboard page keeps its F16 reflow (user
+//! card across the left column, clock + calendar beneath it, the media
+//! card down the right), and the header carries the reference's three
 //! tabs.
 //!
 //! Deliberate divergences, all documented:
@@ -115,14 +125,84 @@ const BIG_BUTTON: f32 = 46.0;
 const SMALL_BUTTON: f32 = 32.0;
 const SLIDER_W: f32 = 210.0;
 
-// Performance page (the reference `performance`, width 768 height 278).
-const PERF_PAGE_SIZE: (f32, f32) = (768.0, 278.0);
-/// The reference's gauge radii: GPU 86, CPU 108, Memory 86.
-const GAUGE_RADII: [f32; 3] = [86.0, 108.0, 86.0];
-/// The dial: a 270° arc with its opening on the right, as a C.
-const GAUGE_START: f32 = 35.0;
-const GAUGE_SWEEP: f32 = 290.0;
-const GAUGE_STROKE: f32 = 8.0;
+// Performance page (the reference image's dial row, scaled ×0.9 to the
+// shell's 800px page: upstream sizes the dials 200/240/200 with a 10px
+// stroke on an ~860px panel).
+/// The dial's outer square (GPU/Memory); the CPU dial draws ×1.2.
+const DIAL_SIZE: f32 = 180.0;
+/// The CPU dial's primary scale (upstream `primaryMult`).
+const DIAL_PRIMARY_MULT: f32 = 1.2;
+/// The arc stroke (upstream thickness 10 × 0.9; the CPU dial × 1.2).
+const DIAL_STROKE: f32 = 9.0;
+/// The bottom-left arc (temperature / memory fraction): 45°..220°,
+/// canvas degrees (y down, clockwise from +x).
+const ARC1_START: f32 = 45.0;
+const ARC1_END: f32 = 220.0;
+/// The top-right arc (usage): 230°..360°.
+const ARC2_START: f32 = 230.0;
+const ARC2_END: f32 = 360.0;
+/// 90°C tops the temperature arc (upstream `Math.min(1, temp/90)`).
+const TEMP_ARC_MAX_C: f32 = 90.0;
+/// The dial row's fonts (upstream pt sizes × 0.9: big 28, caption 12,
+/// side 11; the CPU dial multiplies by 1.2).
+const DIAL_BIG: f32 = 25.2;
+const DIAL_CAPTION: f32 = 10.8;
+const DIAL_SIDE: f32 = 9.9;
+/// The dial row's body: the page below the header (68..360).
+const PERF_BODY: (f32, f32) = (768.0, 292.0);
+
+/// The three dial origins (GPU, CPU, Memory): upstream's Row — 27px
+/// left pad, 40.5px right pad, two even gaps — with every dial centered
+/// on the body row's mid so the 180/216/180 squares read as one row.
+fn dial_layouts() -> [(f32, f32, f32); 3] {
+    let d0 = DIAL_SIZE;
+    let d1 = DIAL_SIZE * DIAL_PRIMARY_MULT;
+    let d2 = DIAL_SIZE;
+    let left = PAD + 27.0;
+    let right = 40.5;
+    let gap = (PERF_BODY.0 - 27.0 - right - d0 - d1 - d2) / 2.0;
+    let mid = BODY_TOP + PERF_BODY.1 / 2.0;
+    [
+        (left, mid - d0 / 2.0, d0),
+        (left + d0 + gap, mid - d1 / 2.0, d1),
+        (left + d0 + gap + d1 + gap, mid - d2 / 2.0, d2),
+    ]
+}
+
+/// The reference's big temperature figure: `Math.ceil` + "°C".
+fn fmt_temp(celsius: f32) -> String {
+    format!("{}°C", celsius.ceil() as i64)
+}
+
+/// The reference's memory figure: one decimal with trailing zeros
+/// trimmed (`+value.toFixed(1)`), GiB — MiB below one.
+fn fmt_mem(gib: f32) -> String {
+    if gib >= 1.0 {
+        let text = format!("{gib:.1}");
+        let trimmed = text
+            .strip_suffix('0')
+            .and_then(|rest| rest.strip_suffix('.'))
+            .unwrap_or(&text);
+        format!("{trimmed}GiB")
+    } else {
+        format!("{}MiB", (gib * 1024.0).round() as i64)
+    }
+}
+
+/// The reference's storage figure: `Math.floor` + unit (MiB below one).
+fn fmt_storage(gib: f32) -> String {
+    if gib >= 1.0 {
+        format!("{}GiB", gib.floor() as i64)
+    } else {
+        format!("{}MiB", (gib * 1024.0).round() as i64)
+    }
+}
+
+/// The reference's no-data figure: an em dash when the machine does not
+/// expose the value, the formatted figure when it does.
+fn dash_or<T>(value: Option<T>, format: &impl Fn(T) -> String) -> String {
+    value.map_or_else(|| "\u{2014}".to_string(), |v| format(v))
+}
 
 /// The seek slider's drag band: the groove plus this margin on every
 /// side, so the 4px track is grabbable without pixel hunting.
@@ -625,23 +705,6 @@ fn page_transport_row() -> [(f32, f32, f32, f32); 3] {
 /// The media page's controls column origin: past the art ring stack.
 const CONTROLS_X: f32 = PAD + 16.0 + RING_STACK.0 + 30.0;
 
-/// The performance dials, space-evenly across the 768px body row.
-fn gauge_stacks() -> [(f32, f32, f32, f32); 3] {
-    let d0 = GAUGE_RADII[0] * 2.0 + 16.0;
-    let d1 = GAUGE_RADII[1] * 2.0 + 16.0;
-    let d2 = GAUGE_RADII[2] * 2.0 + 16.0;
-    // Each dial's stack is `d + 40` wide: the arc box plus the side
-    // column that leans into the dial's opening (the reference's Stack).
-    let total = (d0 + 40.0) + (d1 + 40.0) + (d2 + 40.0);
-    let gap = (PERF_PAGE_SIZE.0 - total) / 4.0;
-    let y0 = BODY_TOP + (PERF_PAGE_SIZE.1 - d1) / 2.0;
-    [
-        (PAD + gap, y0 + (d1 - d0) / 2.0, d0 + 40.0, d0),
-        (PAD + gap + d0 + 40.0 + gap, y0, d1 + 40.0, d1),
-        (PAD + gap + d0 + 40.0 + gap + d1 + 40.0 + gap, y0 + (d1 - d2) / 2.0, d2 + 40.0, d2),
-    ]
-}
-
 fn plan_page(config: &BarConfig, model: &BarModel, tab: DashTab) -> PagePlan {
     let _ = config;
     let player = displayed_player(model);
@@ -682,12 +745,12 @@ fn plan_page(config: &BarConfig, model: &BarModel, tab: DashTab) -> PagePlan {
             }
         }
         DashTab::Performance => {
-            // The three dials, space-evenly (the reference `performance`).
-            let stacks = gauge_stacks();
+            // The three dials, upstream's row (the image's dial row).
+            let layouts = dial_layouts();
             plan.cards = vec![
-                DashCard { name: "gpu", rect: stacks[0] },
-                DashCard { name: "cpu", rect: stacks[1] },
-                DashCard { name: "memory", rect: stacks[2] },
+                DashCard { name: "gpu", rect: (layouts[0].0, layouts[0].1, layouts[0].2, layouts[0].2) },
+                DashCard { name: "cpu", rect: (layouts[1].0, layouts[1].1, layouts[1].2, layouts[1].2) },
+                DashCard { name: "memory", rect: (layouts[2].0, layouts[2].1, layouts[2].2, layouts[2].2) },
             ];
         }
     }
@@ -738,29 +801,6 @@ impl<'a> Page<'a> {
     fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 4]) {
         let mut pb = PathBuilder::new();
         pb.push_circle(self.dx(cx), self.dy(cy), r * self.s);
-        if let Some(path) = pb.finish() {
-            self.pixmap.fill_path(
-                &path,
-                &solid_paint(color),
-                tiny_skia::FillRule::Winding,
-                tiny_skia::Transform::identity(),
-                Some(self.mask),
-            );
-        }
-    }
-
-    /// Fills one closed polygon through the clip mask (the Performance
-    /// tab's bolt glyph paints through it like every page shape).
-    fn fill_polygon(&mut self, pts: &[(f32, f32)], color: [u8; 4]) {
-        if pts.len() < 3 {
-            return;
-        }
-        let mut pb = PathBuilder::new();
-        pb.move_to(self.dx(pts[0].0), self.dy(pts[0].1));
-        for pt in &pts[1..] {
-            pb.line_to(self.dx(pt.0), self.dy(pt.1));
-        }
-        pb.close();
         if let Some(path) = pb.finish() {
             self.pixmap.fill_path(
                 &path,
@@ -1046,23 +1086,15 @@ fn draw_header(p: &mut Page, config: &BarConfig, tab: DashTab) {
         let active = *page == tab;
         let tint = if active { rgba(pal.accent) } else { rgba(pal.ink) };
         let label = page.name();
-        let width = p.engine.measure(label, sans15, p.s) / p.s;
-        let content = 18.0 + 8.0 + width;
-        let cx = PAD + index as f32 * cell + (cell - content) / 2.0;
-        let icon_cy = 8.0 + (TAB_H - 18.0) / 2.0 + 9.0;
-        draw_tab_icon(p, *page, cx + 9.0, icon_cy, tint);
-        p.text(
-            label,
-            cx + 26.0,
-            8.0 + (TAB_H - line_height(15.0)) / 2.0,
-            sans15,
-            tint,
-        );
+        let cell_x = PAD + index as f32 * cell;
+        // The reference stacks the icon above the label, both centered
+        // in the cell (the image's header).
+        draw_tab_icon(p, *page, cell_x + cell / 2.0, 17.0, tint);
+        p.centered(label, cell_x, cell, 29.0, sans15, tint);
         if active {
-            // The underline spans the icon, the gap and the label.
-            let label_w = width + 18.0 + 8.0 + 8.0;
-            let ux = PAD + index as f32 * cell + (cell - label_w) / 2.0;
-            fill_top_rounded(p, ux, HEADER - 4.0, label_w, 3.0, 3.0, rgba(pal.accent));
+            // The underline hugs the label's width, right under it.
+            let width = p.engine.measure(label, sans15, p.s) / p.s + 16.0;
+            fill_top_rounded(p, cell_x + (cell - width) / 2.0, 50.0, width, 3.0, 3.0, rgba(pal.accent));
         }
     }
     p.fill_rounded(PAD, HEADER - 1.0, inner, 1.0, 0.0, rgba(pal.divider));
@@ -1107,17 +1139,10 @@ fn draw_tab_icon(p: &mut Page, tab: DashTab, cx: f32, cy: f32, color: [u8; 4]) {
             p.stroke_polyline(&[(cx + 0.4, cy - 5.5), (cx + 5.2, cy - 3.4)], 1.6, color);
         }
         DashTab::Performance => {
-            p.fill_polygon(
-                &[
-                    (cx + 3.0, cy - 8.0),
-                    (cx - 6.0, cy + 1.0),
-                    (cx - 1.5, cy + 1.0),
-                    (cx - 3.0, cy + 8.0),
-                    (cx + 6.0, cy - 1.0),
-                    (cx + 1.5, cy - 1.0),
-                ],
-                color,
-            );
+            // A gauge: the reference's speedometer icon.
+            p.stroke_arc(cx, cy, 6.2, 135.0, 405.0, 2.2, color);
+            p.stroke_polyline(&[(cx, cy), (cx + 3.4, cy - 3.4)], 2.2, color);
+            p.fill_circle(cx, cy, 1.6, color);
         }
     }
 }
@@ -1502,71 +1527,108 @@ fn draw_media_tab(p: &mut Page, config: &BarConfig, model: &BarModel, plan: &Pag
 
 // -------------------------------------------------------------- performance
 
-/// The performance page: the machine's own live dials (F17 T6 S8) — GPU
-/// and CPU temperature arcs with their usage side-figures, and the
-/// memory arc over the root-disk usage, exactly the reference
-/// `performance`'s layout. Every figure comes from the sampler's latest
-/// snapshot ([`BarModel::system`]); whatever the machine does not
-/// expose draws the "—" no-data dash, never an invented 0%.
+/// The performance page: the machine's own live dials as the reference
+/// image draws them (S13) — three circular dials, the CPU one larger,
+/// each a bottom arc (temperature / memory fraction in accent over the
+/// track) and a top arc (usage in ink over the pale track), both with
+/// the reference's rounded-cap end dots and the 10° gap between them.
+/// The big figure + caption sit centered; the secondary figure + caption
+/// ride the dial's right edge below the mid. Every figure comes from the
+/// sampler's latest snapshot ([`BarModel::system`]); whatever the
+/// machine does not expose draws the "—" no-data dash, never an invented
+/// 0%.
 fn draw_performance_tab(p: &mut Page, config: &BarConfig, model: &BarModel) {
     let pal = p.palette;
     let st = model.system;
-    let sans34 = sans_spec(config, 34.0);
-    let sans16 = sans_spec(config, 16.0);
-    let sans14 = sans_spec(config, 14.0);
-    let deg = |value: Option<f32>| value.map_or_else(|| "\u{2014}".to_string(), |c| format!("{c:.0}\u{b0}C"));
-    let pct = |value: Option<f32>| value.map_or_else(|| "\u{2014}".to_string(), |v| format!("{v:.0}%"));
-    let gib =
-        |value: Option<f32>| value.map_or_else(|| "\u{2014}".to_string(), |v| format!("{v:.1}GiB"));
-    let stacks = gauge_stacks();
     let dials = [
         (
-            stacks[0],
-            st.and_then(|s| s.gpu_temp),
+            dial_layouts()[0],
+            1.0,
+            st.and_then(|s| s.gpu_temp).map(|t| (t / TEMP_ARC_MAX_C).clamp(0.0, 1.0)),
             st.and_then(|s| s.gpu_load),
-            GAUGE_RADII[0],
+            dash_or(st.and_then(|s| s.gpu_temp), &fmt_temp),
             "GPU temp",
+            dash_or(st.and_then(|s| s.gpu_load), &|v| format!("{v:.0}%")),
             "Usage",
-            None,
         ),
         (
-            stacks[1],
-            st.and_then(|s| s.cpu_temp),
+            dial_layouts()[1],
+            DIAL_PRIMARY_MULT,
+            st.and_then(|s| s.cpu_temp).map(|t| (t / TEMP_ARC_MAX_C).clamp(0.0, 1.0)),
             st.and_then(|s| s.cpu_load),
-            GAUGE_RADII[1],
+            dash_or(st.and_then(|s| s.cpu_temp), &fmt_temp),
             "CPU temp",
+            dash_or(st.and_then(|s| s.cpu_load), &|v| format!("{v:.0}%")),
             "Usage",
-            None,
         ),
         (
-            stacks[2],
+            dial_layouts()[2],
+            1.0,
             st.and_then(|s| s.memory_fraction),
             st.and_then(|s| s.disk_fraction),
-            GAUGE_RADII[2],
+            dash_or(st.and_then(|s| s.memory_used_gib), &fmt_mem),
             "Memory",
+            dash_or(st.and_then(|s| s.disk_used_gib), &fmt_storage),
             "Storage",
-            st.and_then(|s| s.memory_used_gib),
         ),
     ];
-    for (stack, value, side_value, radius, label, side_label, big_gib) in dials.into_iter() {
-        let d = radius * 2.0 + 16.0;
-        let (cx, cy) = (stack.0 + d / 2.0, stack.1 + d / 2.0);
-        p.stroke_arc(cx, cy, radius, GAUGE_START, GAUGE_START + GAUGE_SWEEP, GAUGE_STROKE, rgba(pal.track));
-        if let Some(v) = value {
-            if v > 0.003 {
-                p.stroke_arc(cx, cy, radius, GAUGE_START, GAUGE_START + GAUGE_SWEEP * v, GAUGE_STROKE, rgba(pal.accent));
+    for ((x, y, size), primary, value1, value2, big, caption, side, side_caption) in dials {
+        let stroke = DIAL_STROKE * primary;
+        let r = (size - stroke) / 2.0;
+        let (cx, cy) = (x + size / 2.0, y + size / 2.0);
+        // The bottom arc: the temperature/fraction track and its accent
+        // progress; the stroke's round caps draw both end dots.
+        p.stroke_arc(cx, cy, r, ARC1_START, ARC1_END, stroke, rgba(pal.track));
+        if let Some(v1) = value1 {
+            if v1 > 0.003 {
+                p.stroke_arc(
+                    cx,
+                    cy,
+                    r,
+                    ARC1_START,
+                    ARC1_START + (ARC1_END - ARC1_START) * v1,
+                    stroke,
+                    rgba(pal.accent),
+                );
             }
         }
-        let big = match big_gib {
-            Some(gib_value) => gib(Some(gib_value)),
-            None => deg(value),
-        };
-        let big_y = stack.1 + d / 2.0 - 34.0 * 0.85;
-        p.centered(&big, stack.0, d, big_y, sans34, rgba(pal.ink));
-        p.centered(label, stack.0, d, big_y + line_height(34.0), sans16, rgba(pal.muted));
-        let side_x = stack.0 + d - 30.0;
-        p.centered(&pct(side_value), side_x, 70.0, stack.1 + d / 2.0 + 8.0, sans16, rgba(pal.ink));
-        p.centered(side_label, side_x, 70.0, stack.1 + d / 2.0 + 8.0 + line_height(16.0), sans14, rgba(pal.muted));
+        // The top arc: the usage track and its ink progress.
+        p.stroke_arc(cx, cy, r, ARC2_START, ARC2_END, stroke, rgba(pal.faint));
+        if let Some(v2) = value2 {
+            if v2 > 0.003 {
+                p.stroke_arc(
+                    cx,
+                    cy,
+                    r,
+                    ARC2_START,
+                    ARC2_START + (ARC2_END - ARC2_START) * v2,
+                    stroke,
+                    rgba(pal.ink),
+                );
+            }
+        }
+        // The center column: the big figure over its caption, block-
+        // centered like the reference's Column.
+        let big_size = DIAL_BIG * primary;
+        let cap_size = DIAL_CAPTION * primary;
+        let side_size = DIAL_SIDE * primary;
+        let block = line_height(big_size) + line_height(cap_size);
+        let top = cy - block / 2.0;
+        p.centered(&big, x, size, top, sans_spec(config, big_size), rgba(pal.ink));
+        p.centered(caption, x, size, top + line_height(big_size), sans_spec(config, cap_size), rgba(pal.muted));
+        // The side column rides the dial's right edge, from just below
+        // the mid (upstream: thickness/2 + spacing.small down), both
+        // lines at the same size.
+        let side_y = cy + stroke / 2.0 + 6.3;
+        p.centered(&side, x + size - 35.0, 70.0, side_y, sans_spec(config, side_size), rgba(pal.ink));
+        p.centered(
+            side_caption,
+            x + size - 35.0,
+            70.0,
+            side_y + line_height(side_size),
+            sans_spec(config, side_size),
+            rgba(pal.muted),
+        );
     }
 }
 
@@ -1750,6 +1812,74 @@ system: None,
             .unwrap_or_else(|| panic!("the {name} token"))
     }
 
+    /// Counts pixels satisfying `pred` inside the annulus sector around
+    /// (cx, cy): radii r0..r1, canvas degrees a0..a1 (y down, clockwise
+    /// from +x, like the reference's own arc math).
+    #[allow(clippy::too_many_arguments)]
+    fn count_ring(
+        rect: Rect,
+        pixmap: &tiny_skia::Pixmap,
+        cx: f32,
+        cy: f32,
+        r0: f32,
+        r1: f32,
+        a0: f32,
+        a1: f32,
+        pred: impl Fn([u8; 4]) -> bool,
+    ) -> usize {
+        let (x0, y0, w, h) = (rect.0 as u32, rect.1 as u32, rect.2 as u32, rect.3 as u32);
+        let mut count = 0;
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let Some(p) = pixmap.pixel(x, y) else { continue };
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let distance = dx.hypot(dy);
+                if distance < r0 || distance > r1 {
+                    continue;
+                }
+                let angle = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                let c = p.demultiply();
+                if angle >= a0 && angle <= a1 && pred([c.red(), c.green(), c.blue(), c.alpha()]) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// One dial's ring geometry off its layout: (cx, cy, inner radius,
+    /// outer radius) with the stroke's own thickness and AA slack.
+    fn dial_ring(layout: (f32, f32, f32)) -> (f32, f32, f32, f32) {
+        let stroke = if layout.2 > DIAL_SIZE {
+            DIAL_STROKE * DIAL_PRIMARY_MULT
+        } else {
+            DIAL_STROKE
+        };
+        let r = (layout.2 - stroke) / 2.0;
+        (
+            layout.0 + layout.2 / 2.0,
+            layout.1 + layout.2 / 2.0,
+            r - stroke / 2.0 - 2.0,
+            r + stroke / 2.0 + 2.0,
+        )
+    }
+
+    /// A realistic full sample (the live probe's own shape, pinned
+    /// numbers so the fraction sectors compute exactly).
+    fn live_sample() -> crate::stats::SystemStats {
+        crate::stats::SystemStats {
+            cpu_load: Some(0.42),
+            cpu_temp: Some(55.0),
+            gpu_temp: Some(61.0),
+            gpu_load: Some(0.75),
+            memory_used_gib: Some(9.25),
+            memory_fraction: Some(0.58),
+            disk_fraction: Some(0.4),
+            disk_used_gib: Some(230.4),
+        }
+    }
+
     /// Paints one tab page-local at scale 1 (the full Dashboard box).
     fn paint_page(
         model: &BarModel,
@@ -1800,27 +1930,40 @@ system: None,
     }
 
     #[test]
-    fn paint_marks_the_active_tab_with_the_pinned_underline() {
+    fn paint_marks_the_active_tab_under_the_stacked_header() {
         let config = config();
         let model = quiet_model();
         let (pixmap, _) = paint_page(&model, &config, DashTab::Media);
         let accent = rgba(config.theme.accent);
+        let ink = rgba(config.theme.fg);
         let divider = token(&config, "divider");
-        // The 3px accent underline rides at y 52 under the ACTIVE tab
-        // only, spanning icon + gap + label.
-        let under = count_where((272.0, 50.0, 256.0, 6.0), &pixmap, |p| p == accent);
+        // The reference's stacked header: icon above label, both centered
+        // per cell. The active (Media) cell tints BOTH rows accent.
+        let icon = count_near((272.0, 6.0, 256.0, 24.0), &pixmap, accent, 40);
+        assert!(icon > 8, "active tab's icon paints tinted, got {icon}");
+        let label = count_near((272.0, 28.0, 256.0, 24.0), &pixmap, accent, 40);
+        assert!(label > 30, "active label paints tinted below the icon, got {label}");
+        // The inactive (Dashboard) cell paints both rows in plain ink.
+        let idle_icon = count_near((16.0, 6.0, 256.0, 24.0), &pixmap, ink, 40);
+        assert!(idle_icon > 8, "inactive icon paints ink, got {idle_icon}");
+        let idle_label = count_near((16.0, 28.0, 256.0, 24.0), &pixmap, ink, 40);
+        assert!(idle_label > 30, "inactive label paints ink, got {idle_label}");
+        // The stacked content hugs the cell's center: nothing in the
+        // left quarter of the active cell.
+        assert_eq!(
+            count_where((272.0, 6.0, 64.0, 42.0), &pixmap, |p| p == accent),
+            0,
+            "icon and label center on the cell"
+        );
+        // The 3px accent underline rides under the ACTIVE tab's label
+        // only, near the header's bottom rule.
+        let under = count_where((272.0, 48.0, 256.0, 7.0), &pixmap, |p| p == accent);
         assert!(under > 40, "active (Media) tab underline, got {under}");
-        let idle = count_where((16.0, 50.0, 256.0, 6.0), &pixmap, |p| p == accent);
+        let idle = count_where((16.0, 48.0, 256.0, 7.0), &pixmap, |p| p == accent);
         assert_eq!(idle, 0, "inactive (Dashboard) tab has no underline");
         // The 1px divider rule crosses the inner width at y 55.
         let rule = count_where((16.0, 54.0, 768.0, 2.0), &pixmap, |p| p == divider);
         assert!(rule > 700, "header divider rule, got {rule}");
-        // Active tab ink is accent, inactive tabs paint plain ink.
-        let active_accent =
-            count_where((272.0, 8.0, 256.0, 40.0), &pixmap, |p| p == accent);
-        let inactive_accent =
-            count_where((16.0, 8.0, 256.0, 40.0), &pixmap, |p| p == accent);
-        assert!(active_accent > inactive_accent + 20, "accent lands on the active cell");
     }
 
     // -----------------------------------------------------------------
@@ -2233,35 +2376,41 @@ system: None,
 
     #[test]
     fn the_performance_tab_layouts_the_reference_dials() {
-        // S8: the restored Performance tab plans exactly the reference
-        // `performance` page — three dial stacks space-evenly across the
-        // 768px body row (GPU 86, CPU 108, Memory 86 radii) inside the
-        // 800×360 page box, plus the three header cells.
-        let config = config();
-        let model = full_model();
-        let layout = layout_dashboard(&config, &model, DashTab::Performance);
-        let stacks = gauge_stacks();
-        let gpu = card(&layout, "gpu");
-        let cpu = card(&layout, "cpu");
-        let memory = card(&layout, "memory");
-        assert_eq!(gpu.rect, stacks[0], "the GPU dial stack");
-        assert_eq!(cpu.rect, stacks[1], "the CPU dial stack");
-        assert_eq!(memory.rect, stacks[2], "the Memory dial stack");
-        // The dials share one vertical center: the 278px body row's mid
-        // (the reference centers the three heights against each other).
-        let mid = BODY_TOP + PERF_PAGE_SIZE.1 / 2.0;
-        for stack in stacks {
+        // S13: the reference's dial row at the shell's ×0.9 scale — GPU
+        // and Memory 180 squares, the CPU dial 216 (primary ×1.2), all
+        // centered on the body's mid, the row filling the inner width.
+        let [gpu, cpu, memory] = dial_layouts();
+        let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+        for (layout, expected, label) in [
+            (gpu, (43.0, 124.0, 180.0), "GPU"),
+            (cpu, (285.25, 106.0, 216.0), "CPU"),
+            (memory, (563.5, 124.0, 180.0), "Memory"),
+        ] {
             assert!(
-                (stack.1 + stack.3 / 2.0 - mid).abs() < 0.01,
-                "every dial centers on the body row's mid"
+                close(layout.0, expected.0) && close(layout.1, expected.1) && close(layout.2, expected.2),
+                "the {label} dial at {layout:?}, expected {expected:?}"
             );
         }
-        // The page box is the reference Performance size.
+        let mid = BODY_TOP + PERF_BODY.1 / 2.0;
+        for &(x, y, size) in dial_layouts().iter() {
+            assert!(
+                (y + size / 2.0 - mid).abs() < 0.01,
+                "every dial centers on the body's mid (x {x})"
+            );
+        }
+        // The row fills the inner width: 16 + 27 + 180 + gap + 216 + gap
+        // + 180 + 40.5 = 784 = PAD + 768.
+        assert!((memory.0 + memory.2 + 40.5 - (PAD + PERF_BODY.0)).abs() < 0.01);
+        // The planned cards carry the same boxes.
+        let config = config();
+        let layout = layout_dashboard(&config, &full_model(), DashTab::Performance);
+        assert_eq!(card(&layout, "gpu").rect, (gpu.0, gpu.1, gpu.2, gpu.2));
+        assert_eq!(card(&layout, "cpu").rect, (cpu.0, cpu.1, cpu.2, cpu.2));
+        assert_eq!(card(&layout, "memory").rect, (memory.0, memory.1, memory.2, memory.2));
+        // The page box stays the drawer's pinned Performance size.
         assert_eq!(DashTab::Performance.size(), (800.0, 360.0));
-        // The header cells: three tabs across the inner width.
-        let first = layout
-            .hit_at(16.0 + 10.0, 20.0)
-            .expect("the Dashboard cell hits");
+        // The header cells stay pinned (three tabs across the inner width).
+        let first = layout.hit_at(26.0, 20.0).expect("the Dashboard cell hits");
         assert_eq!(first.rect, (16.0, 8.0, 256.0, 40.0));
         let third = layout
             .hit_at(16.0 + 512.0 + 10.0, 20.0)
@@ -2271,94 +2420,214 @@ system: None,
 
     #[test]
     fn the_performance_tab_paints_the_live_samples() {
-        // S8: real machine figures draw — the big center figures (°C /
-        // GiB), the accent arcs proportional to the fractions and the
-        // side usage figures — from the sampler's snapshot on the model.
+        // S13: real machine figures draw as the reference's two-arc
+        // dials — the bottom arc carries the temperature/fraction in
+        // accent over the track, the top arc carries the usage fraction
+        // in ink over the pale track, the center column shows the big
+        // figure over its caption, and the side figures sit at the right
+        // edge below the mid.
         let config = config();
         let mut model = full_model();
-        model.system = Some(crate::stats::SystemStats {
-            cpu_load: Some(0.42),
-            cpu_temp: Some(55.0),
-            gpu_temp: Some(61.0),
-            gpu_load: Some(0.75),
-            memory_used_gib: Some(9.25),
-            memory_fraction: Some(0.58),
-            disk_fraction: Some(0.4),
-        });
-        let mut pixmap = tiny_skia::Pixmap::new(800, 360).expect("performance page");
-        let mut engine = TextEngine::new();
-        paint_dashboard(
-            &mut pixmap,
-            &mut engine,
-            &model,
-            &config,
-            DashTab::Performance,
-            DashHole::full(PAGE_W, PAGE_H),
-            1.0,
-        );
+        model.system = Some(live_sample());
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Performance);
         let ink = rgba(config.theme.fg);
         let accent = rgba(config.theme.accent);
-        let stacks = gauge_stacks();
-        for (stack, label) in
-            [(stacks[0], "GPU"), (stacks[1], "CPU"), (stacks[2], "Memory")]
-        {
-            let d = stack.3;
-            let big_band = (stack.0, stack.1 + d / 2.0 - 34.0, d, 34.0);
+        let muted = rgba(config.theme.muted);
+        let track = token(&config, "track");
+        let faint = token(&config, "faint");
+        // Per-dial sectors: the bottom fractions end at 163.6°/151.9°/
+        // 146.5°, so 200..218 is bare track on all three; the top
+        // fractions end at 327.5°/284.6°/282°, so all cover 245..255 and
+        // the GPU's bare track starts at 332.
+        let [gpu, cpu, memory] = dial_layouts();
+        for (layout, top_track_sector, label) in [
+            (gpu, (332.0, 342.0), "GPU"),
+            (cpu, (300.0, 310.0), "CPU"),
+            (memory, (300.0, 310.0), "Memory"),
+        ] {
+            let (cx, cy, r0, r1) = dial_ring(layout);
+            let rect = (layout.0, layout.1, layout.2, layout.2);
+            // The bottom arc: accent fraction over the track…
+            let bottom = count_ring(rect, &pixmap, cx, cy, r0, r1, 60.0, 120.0, |p| p == accent);
+            assert!(bottom > 40, "the {label} dial's bottom fraction paints, got {bottom}");
+            let bare = count_ring(rect, &pixmap, cx, cy, r0, r1, 200.0, 218.0, |p| p == track);
+            assert!(bare > 5, "the {label} dial's bare bottom track shows, got {bare}");
+            // …and accent never paints the top arc (it is the bottom's color).
+            let top_accent = count_ring(rect, &pixmap, cx, cy, r0, r1, 230.0, 360.0, |p| p == accent);
+            assert_eq!(top_accent, 0, "the {label} dial's top arc takes no accent");
+            // The top arc: pale track with the usage fraction in ink.
+            let progress = count_ring(rect, &pixmap, cx, cy, r0, r1, 245.0, 255.0, |p| p == ink);
+            assert!(progress > 5, "the {label} dial's top fraction paints, got {progress}");
+            let (ta0, ta1) = top_track_sector;
+            let pale = count_ring(rect, &pixmap, cx, cy, r0, r1, ta0, ta1, |p| p == faint);
+            assert!(pale > 5, "the {label} dial's pale top track shows, got {pale}");
+            // The ink stops well before the arc's end cap.
+            let over = count_ring(rect, &pixmap, cx, cy, r0, r1, 344.0, 356.0, |p| p == ink);
+            assert_eq!(over, 0, "the {label} dial's top fraction stops early");
+            // The center column: big figure over a muted caption.
+            let cy_mid = layout.1 + layout.2 / 2.0;
+            let big_band = (layout.0, cy_mid - 24.0, layout.2, 26.0);
             assert!(
                 count_near(big_band, &pixmap, ink, 40) > 15,
                 "the {label} dial's big figure paints"
             );
-            // The accent arc: quarter-turns of the ring are accent-colored.
-            let ring_band = (stack.0, stack.1, d, d);
+            let cap_band = (layout.0, cy_mid + 2.0, layout.2, 20.0);
             assert!(
-                count_near(ring_band, &pixmap, accent, 30) > 30,
-                "the {label} dial's accent arc paints a real fraction"
+                count_near(cap_band, &pixmap, muted, 40) > 10,
+                "the {label} dial's caption paints"
+            );
+            // The side figure sits at the right edge below the mid.
+            let side_band = (layout.0 + layout.2 - 34.0, cy_mid + 8.0, 76.0, 42.0);
+            assert!(
+                count_near(side_band, &pixmap, ink, 40) > 8,
+                "the {label} dial's side figure paints"
             );
         }
-        // The memory dial's center reads GiB, not a bare fraction.
-        let stack = stacks[2];
-        let big_band = (stack.0, stack.1 + stack.3 / 2.0 - 34.0, stack.3, 34.0);
-        assert!(count_near(big_band, &pixmap, ink, 40) > 15, "the GiB figure paints");
+        // The CPU dial is the primary: its big figure renders visibly
+        // larger than the GPU's (30.24pt vs 25.2pt).
+        let gpu_big = count_near((gpu.0, gpu.1 + 90.0 - 24.0, gpu.2, 26.0), &pixmap, ink, 40);
+        let cpu_big = count_near((cpu.0, cpu.1 + 108.0 - 29.0, cpu.2, 31.0), &pixmap, ink, 40);
+        assert!(
+            cpu_big > gpu_big,
+            "the CPU dial's figure is the larger primary, {cpu_big} vs {gpu_big}"
+        );
     }
 
     #[test]
     fn the_performance_tab_draws_dashes_until_a_sample_lands() {
-        // S8's honesty rule: no sample (the tab just opened, the first
-        // tick has not landed, the machine hides a sensor) draws the
-        // reference's "—" no-data dash and an empty track — never an
-        // invented 0%.
+        // S8's honesty rule on the new design: no sample (the tab just
+        // opened, the first tick has not landed, the machine hides a
+        // sensor) draws the reference's "—" no-data dashes on bare
+        // tracks — never an invented 0% or a fraction-colored arc.
         let config = config();
         let model = quiet_model(); // system: None
         assert!(model.system.is_none());
-        let mut pixmap = tiny_skia::Pixmap::new(800, 360).expect("performance page");
-        let mut engine = TextEngine::new();
-        paint_dashboard(
-            &mut pixmap,
-            &mut engine,
-            &model,
-            &config,
-            DashTab::Performance,
-            DashHole::full(PAGE_W, PAGE_H),
-            1.0,
-        );
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Performance);
         let ink = rgba(config.theme.fg);
         let accent = rgba(config.theme.accent);
-        let stacks = gauge_stacks();
-        // Every dial paints its "—" big figure...
-        for stack in stacks {
-            let big_band = (stack.0, stack.1 + stack.3 / 2.0 - 34.0, stack.3, 34.0);
-            assert!(count_near(big_band, &pixmap, ink, 40) > 10, "the no-data dash paints");
+        let track = token(&config, "track");
+        let faint = token(&config, "faint");
+        for &(layout, label) in [
+            (dial_layouts()[0], "GPU"),
+            (dial_layouts()[1], "CPU"),
+            (dial_layouts()[2], "Memory"),
+        ]
+        .iter()
+        {
+            let (cx, cy, r0, r1) = dial_ring(layout);
+            let rect = (layout.0, layout.1, layout.2, layout.2);
+            // No fractions paint: neither fg color lands on its arc.
+            let bottom = count_ring(rect, &pixmap, cx, cy, r0, r1, 45.0, 220.0, |p| p == accent);
+            assert!(bottom < 5, "no sample, no {label} bottom fraction, got {bottom}");
+            let top = count_ring(rect, &pixmap, cx, cy, r0, r1, 230.0, 360.0, |p| p == ink);
+            assert!(top < 5, "no sample, no {label} top fraction, got {top}");
+            // The tracks still paint: the dials read as dials, not blanks.
+            let bottom_track = count_ring(rect, &pixmap, cx, cy, r0, r1, 45.0, 220.0, |p| p == track);
+            assert!(bottom_track > 100, "the {label} dial's bottom track shows");
+            let top_track = count_ring(rect, &pixmap, cx, cy, r0, r1, 230.0, 360.0, |p| p == faint);
+            assert!(top_track > 80, "the {label} dial's top track shows");
+            // The "—" dashes paint at the center column and side column.
+            let cy_mid = layout.1 + layout.2 / 2.0;
+            let big_band = (layout.0, cy_mid - 24.0, layout.2, 26.0);
+            assert!(count_near(big_band, &pixmap, ink, 40) > 5, "the no-data dash paints");
+            let side_band = (layout.0 + layout.2 - 34.0, cy_mid + 8.0, 76.0, 42.0);
+            assert!(count_near(side_band, &pixmap, ink, 40) > 3, "the side dash paints");
         }
-        // ...and no accent arc paints anywhere in the dials (all empty):
-        // an arc would be hundreds of accent pixels along the ring; a
-        // handful of stray antialiased pixels is not a fraction.
-        for stack in stacks {
-            let ring_band = (stack.0, stack.1, stack.3, stack.3);
+    }
+
+    #[test]
+    fn the_dial_arcs_end_in_dots_and_keep_their_gaps() {
+        // The reference's signature: both arcs end in their rounded-cap
+        // dots and the 10° gap between them stays open.
+        let config = config();
+        let mut model = full_model();
+        model.system = Some(crate::stats::SystemStats {
+            cpu_load: Some(0.02),
+            cpu_temp: Some(9.0),
+            gpu_temp: Some(9.0),  // 0.1 of 90°C → the bottom fraction ends at 62.5°
+            gpu_load: Some(0.02), // the top fraction ends at 232.6°
+            memory_used_gib: Some(1.6),
+            memory_fraction: Some(0.1),
+            disk_fraction: Some(0.02),
+            disk_used_gib: Some(2.0),
+        });
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Performance);
+        let ink = rgba(config.theme.fg);
+        let accent = rgba(config.theme.accent);
+        let track = token(&config, "track");
+        let faint = token(&config, "faint");
+        let any = |p: [u8; 4]| p[3] > 0;
+        let [gpu, _, memory] = dial_layouts();
+        for (layout, label) in [(gpu, "GPU"), (memory, "Memory")] {
+            let (cx, cy, r0, r1) = dial_ring(layout);
+            let rect = (layout.0, layout.1, layout.2, layout.2);
+            // Mid-gap (224.5..225.5°, clear of both caps' reach) paints
+            // nothing at all.
+            let gap = count_ring(rect, &pixmap, cx, cy, r0, r1, 224.5, 225.5, any);
+            assert_eq!(gap, 0, "the {label} dial's arc gap stays open, got {gap}");
+            // The right gap (between the top arc's end and the bottom
+            // arc's start) carries no ARC CORE paint — the side figure's
+            // text is the only thing there. Alpha guards against the
+            // demultiplied AA fringe (it keeps the arc's pure RGB at
+            // partial coverage; only the arc's solid core counts).
+            let arcs = count_ring(rect, &pixmap, cx, cy, r0, r1, 4.0, 40.0, |p| {
+                p[3] > 200 && (p == track || p == accent || p == faint)
+            });
+            assert_eq!(arcs, 0, "the {label} dial's right gap carries no arcs, got {arcs}");
+            // A 2% top fraction paints as its round start dot…
+            let dot = count_ring(rect, &pixmap, cx, cy, r0, r1, 230.0, 237.0, |p| p == ink);
+            assert!(dot > 3, "the {label} dial's top dot paints at the arc start, got {dot}");
+            // …and nowhere along the rest of the arc.
+            let rest = count_ring(rect, &pixmap, cx, cy, r0, r1, 250.0, 350.0, |p| p == ink);
+            assert!(rest < 5, "the {label} dial's 2% fraction stays a dot, got {rest}");
+            // The 10% bottom fraction ends in its dot at ~62.5°…
+            let bottom_dot = count_ring(rect, &pixmap, cx, cy, r0, r1, 56.0, 68.0, |p| p == accent);
             assert!(
-                count_near(ring_band, &pixmap, accent, 30) < 20,
-                "no sample, no invented arc"
+                bottom_dot > 3,
+                "the {label} dial's bottom fraction reaches its dot, got {bottom_dot}"
             );
+            // …leaving the rest bare track.
+            let bare = count_ring(rect, &pixmap, cx, cy, r0, r1, 90.0, 210.0, |p| p == accent);
+            assert!(bare < 5, "the {label} dial's bottom fraction stops at its dot, got {bare}");
         }
+    }
+
+    #[test]
+    fn the_dial_figures_format_like_the_reference() {
+        // Temperatures ceil (the reference's Math.ceil), not round.
+        assert_eq!(fmt_temp(54.4), "55°C");
+        assert_eq!(fmt_temp(54.0), "54°C");
+        // Memory: one decimal with trailing zeros trimmed (+toFixed(1)).
+        assert_eq!(fmt_mem(5.43), "5.4GiB");
+        assert_eq!(fmt_mem(5.0), "5GiB");
+        assert_eq!(fmt_mem(12.26), "12.3GiB");
+        assert_eq!(fmt_mem(0.5), "512MiB");
+        // Storage: the floored integer (Math.floor).
+        assert_eq!(fmt_storage(230.9), "230GiB");
+        assert_eq!(fmt_storage(0.5), "512MiB");
+        // A missing figure is the reference's em dash on every slot.
+        assert_eq!(dash_or(None as Option<f32>, &fmt_temp), "\u{2014}");
+        assert_eq!(dash_or(Some(54.4), &fmt_temp), "55°C");
+        assert_eq!(dash_or(None as Option<f32>, &|v| format!("{v:.0}%")), "\u{2014}");
+    }
+
+    #[test]
+    fn dumps_a_png_when_the_environment_asks() {
+        // Offscreen verification aid: OH_SHELL_DUMP_PERF_PNG=/tmp/x.png
+        // writes the live-sample page (plus a "-empty" no-sample page)
+        // for an eyeball check. No env, no write.
+        let Ok(path) = std::env::var("OH_SHELL_DUMP_PERF_PNG") else {
+            return;
+        };
+        let config = config();
+        let mut model = full_model();
+        model.system = Some(live_sample());
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Performance);
+        pixmap.save_png(&path).expect("the live-sample PNG writes");
+        let (pixmap, _) = paint_page(&quiet_model(), &config, DashTab::Performance);
+        pixmap
+            .save_png(path.replace(".png", "-empty.png"))
+            .expect("the no-sample PNG writes");
     }
 
 
