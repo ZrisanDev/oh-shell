@@ -387,20 +387,40 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<ExitStatus> {
     wait_bounded(&mut child, timeout)
 }
 
+/// One drain pass's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drain {
+    /// The pipe is open (or has data later): the caller polls again.
+    Open,
+    /// The pipe is closed: no more output can arrive.
+    Eof,
+    /// The overall deadline passed while output kept coming.
+    Deadline,
+}
+
 /// Drains whatever the pipe holds right now, appending at most
 /// [`MATUGEN_OUTPUT_MAX`] bytes (the rest is discarded, never buffered).
 /// `WouldBlock` ends one pass; the returned flag is `true` on EOF (the pipe
-/// is closed, no more output can arrive).
-fn drain_capped(pipe: &mut impl std::io::Read, kept: &mut Vec<u8>) -> std::io::Result<bool> {
+/// is closed, no more output can arrive). The deadline is checked between
+/// reads, so a writer that never goes quiet still cannot keep this loop
+/// alive past it.
+fn drain_capped(
+    pipe: &mut impl std::io::Read,
+    kept: &mut Vec<u8>,
+    deadline: Instant,
+) -> std::io::Result<Drain> {
     let mut chunk = [0u8; 8192];
     loop {
+        if Instant::now() >= deadline {
+            return Ok(Drain::Deadline);
+        }
         match pipe.read(&mut chunk) {
-            Ok(0) => return Ok(true),
+            Ok(0) => return Ok(Drain::Eof),
             Ok(read) => {
                 let room = MATUGEN_OUTPUT_MAX as usize - kept.len();
                 kept.extend_from_slice(&chunk[..read.min(room)]);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(Drain::Open),
             Err(err) => return Err(err),
         }
     }
@@ -442,9 +462,9 @@ fn run_matugen(matugen: &Path, image: &Path, timeout: Duration) -> Option<Matuge
     let deadline = Instant::now() + timeout;
     let mut kept: Vec<u8> = Vec::new();
     loop {
-        match drain_capped(&mut pipe, &mut kept) {
-            Ok(false) => {}
-            Ok(true) => {
+        match drain_capped(&mut pipe, &mut kept, deadline) {
+            Ok(Drain::Open) => {}
+            Ok(Drain::Eof) => {
                 // The pipe closed early: no more output can arrive, so wait
                 // for the child within the same deadline instead of polling a
                 // hung-up fd in a spin.
@@ -453,13 +473,14 @@ fn run_matugen(matugen: &Path, image: &Path, timeout: Duration) -> Option<Matuge
                     .filter(|status| status.success())
                     .and_then(|_| parse_matugen_json(&String::from_utf8_lossy(&kept)));
             }
+            Ok(Drain::Deadline) => break,
             Err(_) => break,
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 // The child is gone: its writes are complete. Drain once more
                 // and return, never waiting for an inherited writer's EOF.
-                let _ = drain_capped(&mut pipe, &mut kept);
+                let _ = drain_capped(&mut pipe, &mut kept, deadline);
                 if !status.success() {
                     return None;
                 }
@@ -1996,6 +2017,32 @@ mod tests {
     }
 
     #[test]
+    fn a_matugen_flooding_output_is_still_bounded_by_the_deadline() {
+        // A pipe that never goes quiet must not keep the drain looping past
+        // the overall deadline: the flood is discarded, not waited out.
+        let dir = temp_dir("pick-flood-matugen");
+        let (log, env, _swaybg, _systemctl, _matugen) = running_env(&dir);
+        let flooding = FakeBin::logging(
+            "matugen",
+            &log.0,
+            "exec dd if=/dev/zero bs=65536 count=200000 2>/dev/null\n",
+        );
+        let env = PickEnv {
+            matugen: Some(flooding.path.clone()),
+            matugen_timeout: Duration::from_millis(100),
+            ..env
+        };
+        let image = tiny_png_file(&dir, "chosen.png");
+        let own = std::sync::Mutex::new(Vec::new());
+        let started = Instant::now();
+        let report = apply_pick(&image, &env, &own, true);
+        assert!(started.elapsed() < Duration::from_secs(2), "bounded by the deadline");
+        assert!(report.drew && report.persisted, "the wallpaper still applies");
+        assert!(report.theme.is_none(), "a timed-out flood yields no palette");
+        cleanup(&dir);
+    }
+
+    #[test]
     fn a_matugen_grandchild_holding_the_pipe_never_detaches_a_reader() {
         let dir = temp_dir("matugen-grandchild");
         let (_log, env, _swaybg, _systemctl, _matugen) = running_env(&dir);
@@ -2236,6 +2283,34 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
         }
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_no_op_theme_write_still_hands_back_the_evaluated_config() {
+        // The palette is already in the file: the write changes nothing, but
+        // the shell must still receive the evaluated config (a watcher may
+        // not report a same-content write).
+        let dir = temp_dir("theme-noop");
+        let config = dir.join("config.toml");
+        let colors = parse_matugen_json(MATUGEN_JSON).expect("fixture parses");
+        let palette: Vec<(String, String)> = map_theme_tokens(&colors)
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect();
+        let seeded = crate::settings::apply_wallpaper_theme(crate::theme::DEFAULT_CONFIG, &palette)
+            .expect("seed the theme");
+        std::fs::write(&config, &seeded).expect("config");
+        let applied = write_theme_palette(&config, &palette, || true);
+        assert!(
+            applied.is_some(),
+            "a no-op write still hands over the evaluated config"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("config"),
+            seeded,
+            "the file itself is untouched"
+        );
         cleanup(&dir);
     }
 

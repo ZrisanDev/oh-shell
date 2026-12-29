@@ -2467,10 +2467,11 @@ fn arbitrate_launcher_owner(recorded: Option<usize>, open: &[usize]) -> Option<u
 
 /// Whether a queued [`desktop::wallpaper::WallpaperEvent::ThemeApplied`]
 /// still owns the theme intent: a manual theme change or a newer pick bumps
-/// the shared generation, and an unwatched file applies the worker's already
-/// evaluated config here (a watched one reloads through its watcher).
-fn theme_applied_action(generation: u64, current: u64, config_watched: bool) -> bool {
-    generation == current && !config_watched
+/// the shared generation. A watched file is not a reason to suppress the
+/// already-evaluated config: its watcher may miss a same-content or
+/// retargeted write, and a duplicate reload of the same content is harmless.
+fn theme_applied_action(generation: u64, current: u64) -> bool {
+    generation == current
 }
 
 /// The launcher owner after frame `removed` leaves the list: a removed owner
@@ -5674,7 +5675,7 @@ impl Shell {
                 let current = self
                     .wallpaper_intent
                     .load(std::sync::atomic::Ordering::SeqCst);
-                if theme_applied_action(generation, current, self.config_watched) {
+                if theme_applied_action(generation, current) {
                     self.apply_config(*config);
                 }
             }
@@ -12754,17 +12755,11 @@ mod osd_pipeline {
     #[test]
     fn a_queued_theme_applied_only_lands_for_its_own_generation() {
         // L10-7: an event queued while a newer intent (a manual theme or a
-        // newer pick) arrived must never overwrite it; a watched file
-        // applies through its own watcher instead.
-        assert!(theme_applied_action(2, 2, false), "the current generation applies");
-        assert!(
-            !theme_applied_action(1, 2, false),
-            "a stale queued theme is dropped"
-        );
-        assert!(
-            !theme_applied_action(2, 2, true),
-            "a watched file reloads through its watcher"
-        );
+        // newer pick) arrived must never overwrite it. Whether the config is
+        // watched no longer matters: the evaluated config is always handed
+        // over, and a duplicate watcher reload is harmless.
+        assert!(theme_applied_action(2, 2), "the current generation applies");
+        assert!(!theme_applied_action(1, 2), "a stale queued theme is dropped");
     }
 
     #[test]

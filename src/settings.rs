@@ -444,10 +444,13 @@ where
         .clone()
         .unwrap_or_else(|| crate::theme::DEFAULT_CONFIG.to_string());
     let edited = edit(&base).map_err(WriteError::Rejected)?;
+    // Validate BEFORE the no-op return: the validator is also the producer of
+    // the evaluated config the shell applies, so a successful write always
+    // hands its result over, even when nothing is renamed.
+    validate(&edited).map_err(WriteError::Rejected)?;
     if existing.as_deref() == Some(edited.as_str()) {
         return Ok(false);
     }
-    validate(&edited).map_err(WriteError::Rejected)?;
     if !commit() {
         return Err(WriteError::Superseded);
     }
@@ -1443,6 +1446,31 @@ font_size = 12
             std::fs::read_to_string(&path).expect("unchanged"),
             "[tokens]\nbg = \"#000000\"\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_no_op_edit_still_runs_the_validator() {
+        // The validator is also the producer of the evaluated config the
+        // shell applies, so a successful write must run it even when the
+        // edited text equals the file (nothing is renamed, but the result is
+        // still handed over).
+        let dir = scratch("noop-validate");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[tokens]\nbg = \"#000000\"\n").expect("seed");
+        let mut validated = false;
+        let wrote = write_config_file(
+            &path,
+            |text| Ok(text.to_string()),
+            |_candidate| {
+                validated = true;
+                Ok(())
+            },
+            || true,
+        )
+        .expect("the no-op write succeeds");
+        assert!(!wrote, "nothing was renamed");
+        assert!(validated, "the producer ran for the unchanged candidate");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

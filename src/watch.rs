@@ -18,7 +18,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use inotify::{EventMask, Inotify, WatchMask};
+use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 
 /// Everything that can touch the config file's directory entry: in-place
 /// writes, truncation, creation and editor save-by-rename.
@@ -84,10 +84,32 @@ impl std::error::Error for WatchError {
 }
 
 /// An inotify-backed watcher for one config file.
+///
+/// Two directory watches keep live reload honest: the resolved target's
+/// directory (where the writer lands bytes) and the given path's own
+/// directory entry (so a retargeted symlink is noticed and followed).
 #[derive(Debug)]
 pub struct ConfigWatcher {
     inotify: Inotify,
-    file_name: OsString,
+    /// The path as given; it may be (or become) a symlink.
+    path: PathBuf,
+    /// The directory entry of `path` itself.
+    entry_name: OsString,
+    entry_wd: WatchDescriptor,
+    /// The resolved file whose bytes live reload follows.
+    target: PathBuf,
+    target_name: OsString,
+    target_wd: WatchDescriptor,
+    /// Watches this watcher removed on purpose: their queued `IGNORED`
+    /// event is bookkeeping, not the end of the live watch.
+    retired: Vec<WatchDescriptor>,
+}
+
+fn parent_dir(path: &std::path::Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
 }
 
 impl ConfigWatcher {
@@ -99,7 +121,8 @@ impl ConfigWatcher {
         let path = path.into();
         // Watch where the bytes actually live: the config writer resolves a
         // symlinked config to its target, so watching the link's directory
-        // entry would never see the writes (the theme would never apply).
+        // entry alone would never see the writes (the theme would never
+        // apply).
         let target = crate::settings::resolve_write_target(&path).map_err(|source| {
             WatchError::Io { action: "resolve", path: path.clone(), source }
         })?;
@@ -115,26 +138,96 @@ impl ConfigWatcher {
         if !metadata.is_file() {
             return Err(WatchError::NotAFile(path));
         }
-        let dir = match target.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        let file_name = target
+        let entry_dir = parent_dir(&path);
+        let entry_name = path
+            .file_name()
+            .ok_or_else(|| WatchError::NotAFile(path.clone()))?
+            .to_os_string();
+        let target_dir = parent_dir(&target);
+        let target_name = target
             .file_name()
             .ok_or_else(|| WatchError::NotAFile(path.clone()))?
             .to_os_string();
 
         let inotify = Inotify::init().map_err(|source| WatchError::Io {
             action: "initialize inotify for",
-            path: dir.clone(),
+            path: entry_dir.clone(),
             source,
         })?;
-        inotify.watches().add(&dir, WATCH_MASK).map_err(|source| WatchError::Io {
-            action: "watch",
-            path: dir,
-            source,
+        // The entry watch comes first: it is the one that notices the link
+        // being replaced. When both paths share a directory inotify returns
+        // the same descriptor for the second add, so nothing is duplicated.
+        let entry_wd = inotify
+            .watches()
+            .add(&entry_dir, WATCH_MASK)
+            .map_err(|source| WatchError::Io {
+                action: "watch",
+                path: entry_dir.clone(),
+                source,
+            })?;
+        let target_wd = inotify
+            .watches()
+            .add(&target_dir, WATCH_MASK)
+            .map_err(|source| WatchError::Io {
+                action: "watch",
+                path: target_dir,
+                source,
+            })?;
+        Ok(Self {
+            inotify,
+            path,
+            entry_name,
+            entry_wd,
+            target,
+            target_name,
+            target_wd,
+            retired: Vec::new(),
+        })
+    }
+
+    /// Re-resolves the watched path after an event on its own entry: a link
+    /// may have been retargeted (dotfiles switch, editor replace) and the
+    /// watch must move to the new destination instead of following a stale
+    /// inode forever.
+    fn follow_entry(&mut self) -> Result<Followed, WatchError> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(Followed::Gone);
+            }
+            Err(source) => {
+                return Err(WatchError::Io {
+                    action: "inspect",
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+        }
+        let target = crate::settings::resolve_write_target(&self.path).map_err(|source| {
+            WatchError::Io { action: "resolve", path: self.path.clone(), source }
         })?;
-        Ok(Self { inotify, file_name })
+        if target == self.target {
+            return Ok(Followed::Same);
+        }
+        let dir = parent_dir(&target);
+        let name = target
+            .file_name()
+            .ok_or_else(|| WatchError::NotAFile(self.path.clone()))?
+            .to_os_string();
+        let new_wd = self.inotify.watches().add(&dir, WATCH_MASK).map_err(|source| {
+            WatchError::Io { action: "watch", path: dir, source }
+        })?;
+        let old_wd = std::mem::replace(&mut self.target_wd, new_wd);
+        self.target = target;
+        self.target_name = name;
+        // Never drop the entry watch: when both live in one directory they
+        // share the descriptor.
+        if old_wd != self.entry_wd && old_wd != self.target_wd {
+            if self.inotify.watches().remove(old_wd.clone()).is_ok() {
+                self.retired.push(old_wd);
+            }
+        }
+        Ok(Followed::Retargeted)
     }
 
     /// Blocks until the next relevant change to the watched file.
@@ -151,15 +244,48 @@ impl ConfigWatcher {
                     // the worst and let the caller re-read the config.
                     return Ok(WatchEvent::Changed);
                 }
-                if event.mask.contains(EventMask::IGNORED)
-                    || event.mask.contains(EventMask::DELETE_SELF)
+                if event.mask.contains(EventMask::IGNORED) {
+                    // A watch removed on purpose retires quietly; a live one
+                    // ending means no further events can arrive.
+                    if let Some(index) = self.retired.iter().position(|wd| *wd == event.wd) {
+                        self.retired.swap_remove(index);
+                        continue;
+                    }
+                    if event.wd == self.entry_wd || event.wd == self.target_wd {
+                        return Ok(WatchEvent::Error(
+                            "the config directory watch ended".to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                if event.mask.contains(EventMask::DELETE_SELF)
                     || event.mask.contains(EventMask::MOVE_SELF)
                 {
-                    return Ok(WatchEvent::Error(
-                        "the config directory watch ended".to_string(),
-                    ));
+                    if event.wd == self.entry_wd || event.wd == self.target_wd {
+                        return Ok(WatchEvent::Error(
+                            "the config directory watch ended".to_string(),
+                        ));
+                    }
+                    continue;
                 }
-                if event.name.as_deref() != Some(self.file_name.as_os_str()) {
+                let Some(name) = event.name.as_deref() else {
+                    continue;
+                };
+                let entry_event =
+                    event.wd == self.entry_wd && name == self.entry_name.as_os_str();
+                let target_event =
+                    event.wd == self.target_wd && name == self.target_name.as_os_str();
+                if !entry_event && !target_event {
+                    continue;
+                }
+                if entry_event {
+                    match self.follow_entry()? {
+                        Followed::Same => {}
+                        Followed::Retargeted => return Ok(WatchEvent::Changed),
+                        Followed::Gone => return Ok(WatchEvent::Removed),
+                    }
+                }
+                if !target_event {
                     continue;
                 }
                 if event
@@ -178,6 +304,16 @@ impl ConfigWatcher {
             }
         }
     }
+}
+
+/// What an event on the watched path's own entry did to the destination.
+enum Followed {
+    /// Same destination (or a plain file event): the target watch decides.
+    Same,
+    /// The link now points somewhere else; the watch moved with it.
+    Retargeted,
+    /// The path itself disappeared; the caller keeps the running config.
+    Gone,
 }
 
 /// Watches `path` on a background thread, forwarding raw events into `tx`
@@ -334,6 +470,80 @@ mod tests {
         };
         handle.join().expect("watcher thread");
         assert_eq!(event.expect("watch event"), WatchEvent::Changed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs one `next_event` with a bound: on timeout every candidate watch
+    /// directory is touched so the helper thread can end before the panic.
+    fn next_event_bounded(
+        watcher: &mut ConfigWatcher,
+        wake: &[&std::path::Path],
+        timeout: std::time::Duration,
+    ) -> Result<WatchEvent, WatchError> {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let watcher = &mut *watcher;
+            scope.spawn(move || {
+                let _ = tx.send(watcher.next_event());
+            });
+            match rx.recv_timeout(timeout) {
+                Ok(event) => event,
+                Err(_) => {
+                    for path in wake {
+                        let _ = std::fs::write(path, "wake");
+                    }
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+                    panic!("the watcher did not report a change in {timeout:?}");
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn the_watcher_follows_a_retargeted_symlink_and_keeps_same_content_harmless() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!(
+            "oh-watch-retarget-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let link_dir = dir.join("link");
+        let first_dir = dir.join("first");
+        let second_dir = dir.join("second");
+        for path in [&link_dir, &first_dir, &second_dir] {
+            std::fs::create_dir_all(path).expect("dir");
+        }
+        let same = "[tokens]\nbg = \"#000000\"\n";
+        let first = first_dir.join("config.toml");
+        let second = second_dir.join("config.toml");
+        std::fs::write(&first, same).expect("seed first");
+        std::fs::write(&second, same).expect("seed second");
+        let link = link_dir.join("config.toml");
+        std::os::unix::fs::symlink(&first, &link).expect("symlink");
+
+        let mut watcher = ConfigWatcher::new(&link).expect("watcher starts on the link");
+        // The user retargets the link atomically, then the writer lands bytes
+        // in the new target.
+        let replacement = link_dir.join("config.toml.new");
+        std::os::unix::fs::symlink(&second, &replacement).expect("new symlink");
+        std::fs::rename(&replacement, &link).expect("retarget");
+
+        let wake: [&std::path::Path; 2] = [&first, &second];
+        let first_event = next_event_bounded(&mut watcher, &wake, Duration::from_secs(2))
+            .expect("the retarget is reported");
+        assert_eq!(first_event, WatchEvent::Changed, "a retarget is a change");
+        // Only now is the new destination watched: a fresh write there must
+        // arrive (the pre-retarget write could not have been seen).
+        std::fs::write(&second, same).expect("write second");
+        let second_event = next_event_bounded(&mut watcher, &wake, Duration::from_secs(2))
+            .expect("the new target is watched");
+        assert_eq!(second_event, WatchEvent::Changed, "a write to the new target is a change");
+        // Reloading the same content is harmless: the event's file still
+        // evaluates to the running configuration.
+        let reloaded = try_reload(&std::fs::read_to_string(&second).expect("read"), parse_table)
+            .expect("same content reloads");
+        assert_eq!(reloaded["tokens"]["bg"].as_str(), Some("#000000"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
