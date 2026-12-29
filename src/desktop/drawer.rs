@@ -395,16 +395,24 @@ impl DrawerState {
     /// leaving re-arms the ordinary leave grace; a re-fire restarts it
     /// (the reference's `timer.restart()`); a modal drawer suppresses
     /// the panel entirely (the reference's `!(screenState.utilities…)`).
-    pub fn announce(&mut self, drawer: Drawer, hide_delay_ms: u64, now: Duration) {
+    pub fn announce(&mut self, drawer: Drawer, hide_delay_ms: u64, now: Duration) -> bool {
         if self.is_modal() {
-            return;
+            return false;
         }
-        self.close_all(now);
-        self.set_target(drawer, true, now);
-        self.peek = Some(drawer);
+        // F16 S14: a re-fire while this drawer already owns the screen only
+        // restarts the hideDelay (the reference `timer.restart()`) — it must
+        // never close_all and reopen it, which restarted the open leg on
+        // every brightness motion and made a fast drag stutter.
+        let already = self.peek == Some(drawer) && self.open[drawer.index()];
+        if !already {
+            self.close_all(now);
+            self.set_target(drawer, true, now);
+            self.peek = Some(drawer);
+        }
         if !self.hovered[drawer.index()] {
             self.leave = Some(Leave { drawer, at: now + Duration::from_millis(hide_delay_ms) });
         }
+        !already
     }
 
     /// A hot edge was left (the reference's `peek().1`): arms the
@@ -1707,6 +1715,29 @@ mod tests {
         s.tick(ms(1_500)); // the open settled long ago
         s.announce(Drawer::Osd, 2_000, ms(1_500));
         assert_eq!(s.next_wakeup(), Some(ms(3_500)), "the reference timer.restart()");
+    }
+
+    #[test]
+    fn a_re_fire_keeps_the_open_leg_and_only_restarts_the_deadline() {
+        // F16 S14: a brightness motion re-announces the OSD. While it is
+        // already the peeked drawer the re-fire must not close_all and
+        // reopen it (that restarted the open leg on every event and made a
+        // fast drag stutter) — only the hideDelay restarts.
+        let mut s = state();
+        s.announce(Drawer::Osd, 2_000, ms(0));
+        s.tick(ms(100)); // the open leg is mid-flight
+        assert!(!s.announce(Drawer::Osd, 2_000, ms(100)), "nothing re-targeted");
+        assert_eq!(
+            s.next_wakeup(),
+            Some(ms(420)),
+            "the open leg keeps its original deadline"
+        );
+        s.tick(ms(420));
+        assert_eq!(
+            s.next_wakeup(),
+            Some(ms(2_100)),
+            "the hideDelay restarted from the re-fire"
+        );
     }
 
     #[test]

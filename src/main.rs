@@ -400,6 +400,10 @@ fn main() -> Result<()> {
         popout_drag: None,
         // F16 S15: no seek drag in flight.
         dash_seek_drag: None,
+        // F16 S14: no slider gesture and no paced paint armed.
+        slider_gesture: SliderGesture::new(),
+        slider_edge: None,
+        slider_pace: None,
         popout_menu_target: None,
         desktop_pointer: None,
         audio_status: None,
@@ -1666,6 +1670,178 @@ struct DashSeekDrag {
     identity: String,
     owner: String,
     fraction: f32,
+}
+
+/// The one paint pace every desktop slider shares (the display frame
+/// cadence): motion records the latest value at once, but a strip paints at
+/// most once per window. The hardware machines behind the sliders
+/// ([`AudioDrag`], [`brightness::GammaState`]) coalesce their own writes to
+/// the latest value at a bounded rate and guarantee the final one on
+/// release, so a fast drag can never queue work.
+const SLIDER_PACE: Duration = Duration::from_millis(16);
+
+/// One slider event's answer: the latest pointer value (always recorded as
+/// the local preview) and whether the caller should paint now. A `false`
+/// paint means the pace window is closed and the value waits for
+/// [`SliderGesture::pace_tick`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SliderStep {
+    value: f64,
+    paint: bool,
+}
+
+/// The ONE pointer rule every slider gesture follows (F16 S14):
+///
+/// - motion only records the LATEST value; the knob's local preview is that
+///   value, never the backend echo;
+/// - paint is paced to one per [`SLIDER_PACE`] window, so a burst of motion
+///   events costs one repaint per frame, not one per event;
+/// - the hardware write is the caller's machine ([`AudioDrag`]'s paced
+///   tagged writes, the gamma rig's frame-paced ramp), always fed the latest
+///   value and finalized once on release.
+///
+/// This is the production implementation the pointer handlers call and the
+/// tests drive directly (no test mirror) — a press, a burst of motion and a
+/// release are exactly the sequence the handlers perform.
+#[derive(Debug, Default)]
+struct SliderGesture {
+    /// The pointer's latest value: the local preview the next paint shows.
+    latest: Option<f64>,
+    /// The value the last paint showed.
+    painted: Option<f64>,
+    /// When the last paint was issued (the pace window's start).
+    last_paint: Option<Instant>,
+    /// A paint is owed but the pace window is still closed.
+    paint_owed: bool,
+}
+
+impl SliderGesture {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a gesture is in flight (a press happened, no release yet).
+    fn active(&self) -> bool {
+        self.latest.is_some()
+    }
+
+    /// Whether a paced paint is still owed.
+    fn owes_paint(&self) -> bool {
+        self.paint_owed
+    }
+
+    /// The local preview: the pointer's latest value, regardless of what the
+    /// backend has echoed.
+    #[allow(dead_code)] // the preview query: production draws through the model, tests pin it
+    fn preview(&self) -> Option<f64> {
+        self.latest
+    }
+
+    /// A press: the value becomes both the preview and the first paint. The
+    /// caller paints immediately (the press feedback) and feeds its machine.
+    fn begin(&mut self, value: f64, now: Instant) -> SliderStep {
+        self.latest = Some(value);
+        self.painted = Some(value);
+        self.last_paint = Some(now);
+        self.paint_owed = false;
+        SliderStep { value, paint: true }
+    }
+
+    /// Motion: always records the latest value; paints only when the pace
+    /// window has elapsed since the last paint, otherwise marks it owed.
+    fn motion(&mut self, value: f64, now: Instant) -> SliderStep {
+        self.latest = Some(value);
+        // Back on the value already on screen: nothing to paint, and any
+        // earlier owed flush is superseded.
+        if self.painted == Some(value) {
+            self.paint_owed = false;
+            return SliderStep { value, paint: false };
+        }
+        let due = self
+            .last_paint
+            .is_none_or(|at| now.saturating_duration_since(at) >= SLIDER_PACE);
+        if due {
+            self.painted = Some(value);
+            self.last_paint = Some(now);
+            self.paint_owed = false;
+            SliderStep { value, paint: true }
+        } else {
+            self.paint_owed = true;
+            SliderStep { value, paint: false }
+        }
+    }
+
+    /// The pace timer fired: flush the latest owed value, if the window is
+    /// really over. `None` means the caller should re-arm (the tick came
+    /// early).
+    fn pace_tick(&mut self, now: Instant) -> Option<SliderStep> {
+        if !self.paint_owed {
+            return None;
+        }
+        if let Some(at) = self.last_paint {
+            if now.saturating_duration_since(at) < SLIDER_PACE {
+                return None;
+            }
+        }
+        let value = self.latest?;
+        self.painted = Some(value);
+        self.last_paint = Some(now);
+        self.paint_owed = false;
+        Some(SliderStep { value, paint: true })
+    }
+
+    /// The release (or a leave that finalizes like one): the latest preview
+    /// is the final value, returned exactly once. A second end event finds
+    /// no gesture and is a no-op.
+    fn release(&mut self) -> Option<SliderStep> {
+        let value = self.latest.take()?;
+        self.painted = Some(value);
+        self.paint_owed = false;
+        Some(SliderStep { value, paint: true })
+    }
+}
+
+/// F16 S14: the ONE volume-slider press both volume sliders share (the
+/// right-edge OSD panel and the audio popout): the gesture starts, the
+/// machine's preview starts with it, and the first tagged write goes out.
+/// Starting the machine is what makes the following motions steerable —
+/// without it every `move_to` is dropped and the slider cannot be dragged.
+fn volume_slider_press(
+    machine: &mut AudioDrag,
+    gesture: &mut SliderGesture,
+    fraction: f64,
+    now: Instant,
+) -> (SliderStep, audio::AudioCommand) {
+    let step = gesture.begin(fraction, now);
+    machine.start_drag(step.value);
+    let command = machine.begin_live(step.value, now);
+    (step, command)
+}
+
+/// F16 S14: the ONE volume-slider motion shared by both sliders: the
+/// gesture records the latest value (the drawn preview) and the machine
+/// coalesces the write to its own bounded pace.
+fn volume_slider_motion(
+    machine: &mut AudioDrag,
+    gesture: &mut SliderGesture,
+    fraction: f64,
+    now: Instant,
+) -> (SliderStep, Option<audio::AudioCommand>) {
+    let step = gesture.motion(fraction, now);
+    let command = machine.move_to(step.value, now);
+    (step, command)
+}
+
+/// F16 S14: the ONE volume-slider release shared by both sliders: the
+/// gesture's latest value is the final one, handed to the machine's
+/// settle rules exactly once (a second end event finds no gesture).
+fn volume_slider_release(
+    machine: &mut AudioDrag,
+    gesture: &mut SliderGesture,
+    output: &audio::DeviceState,
+) -> Option<audio::AudioCommand> {
+    gesture.release();
+    machine.finish(output)
 }
 
 /// T2 S3: the volume drag's write state machine — the ONE production
@@ -3627,6 +3803,14 @@ struct Shell {
     popout_drag: Option<PopoutDrag>,
     /// F16 S15: the dashboard seek drag in flight, if any.
     dash_seek_drag: Option<DashSeekDrag>,
+    /// F16 S14: the one slider gesture in flight (one pointer, so at most
+    /// one) and its paced paint timer. Every desktop slider press, motion
+    /// and release goes through it; the strip paint waits for the pace.
+    slider_gesture: SliderGesture,
+    /// The strip the live gesture paints (frame index + edge), so a paced
+    /// paint touches exactly that surface.
+    slider_edge: Option<(usize, desktop::frame::Edge)>,
+    slider_pace: Option<calloop::RegistrationToken>,
     /// F16 T3/S10: the frame index, tray key and `(service, menu path)`
     /// the menu worker is fetching for (the popout's menu, not the
     /// floating popup). The identity pins late answers to the menu that
@@ -3850,7 +4034,7 @@ impl Shell {
                 urgent: ws.urgent,
             })
             .collect();
-        let model = render::BarModel {
+        let mut model = render::BarModel {
             workspaces: local,
             // Per-output focused app (T4): this output's focused workspace's
             // active window. A compositor-choice bar (output unknown yet)
@@ -3935,6 +4119,25 @@ impl Shell {
                 output_bars: self.settings.output_bars.clone(),
             }),
         };
+        // F16 S14: the local previews. While a slider gesture is live (or its
+        // final is held until the backend settles) the drawn value is the
+        // pointer's, never the lagging backend echo; the seek preview rides
+        // the exact player the groove was drawn for.
+        if let Some(volume) = self.audio_drag.display() {
+            model.audio.output.volume = Some(volume);
+        }
+        if let Some(drag) = self.dash_seek_drag.as_ref() {
+            if let Some(player) = model
+                .media
+                .iter_mut()
+                .find(|player| player.identity == drag.identity && player.owner == drag.owner)
+            {
+                if let Some(length) = player.track.length_micros {
+                    player.position_micros =
+                        Some((f64::from(drag.fraction) * length as f64) as u64);
+                }
+            }
+        }
         // T4 (verification): the press-target snapshot does NOT bind
         // here — a model build may never be drawn (a bar waiting for its
         // first configure). The bind happens on actual host frame
@@ -4412,7 +4615,7 @@ impl Shell {
                 }
             });
         }
-        if framed && changed {
+        if framed && changed && !self.slider_gesture.active() {
             self.osd_announce_panel();
         }
     }
@@ -4453,7 +4656,7 @@ impl Shell {
                 },
             )
         };
-        if framed && changed {
+        if framed && changed && !self.slider_gesture.active() {
             self.osd_announce_panel();
         }
         let (registry, outputs) = (&self.registry_state, &self.output_state);
@@ -4513,6 +4716,72 @@ impl Shell {
             },
         );
         self.gamma_pace = pace.ok();
+    }
+
+    /// F16 S14: marks the strip the live slider gesture paints dirty.
+    fn mark_slider_strip_dirty(&mut self) {
+        let Some((index, edge)) = self.slider_edge else {
+            return;
+        };
+        if let Some(frame) = self.desktop_frames.get_mut(index) {
+            frame.mark_edge_dirty(edge);
+        }
+    }
+
+    /// F16 S14: arms the paced paint timer (the display frame cadence) while
+    /// a latest value waits behind the closed pace window.
+    fn arm_slider_pace(&mut self) {
+        if self.slider_pace.is_some() || !self.slider_gesture.owes_paint() {
+            return;
+        }
+        let Some(handle) = &self.loop_handle else {
+            return;
+        };
+        let pace = handle.insert_source(
+            Timer::from_duration(SLIDER_PACE),
+            |_, (), state: &mut Shell| {
+                state.slider_pace = None;
+                state.slider_pace_tick();
+                TimeoutAction::Drop
+            },
+        );
+        self.slider_pace = pace.ok();
+    }
+
+    /// F16 S14: the paced paint — flush the latest value once and repaint only
+    /// its strip; an early tick re-arms instead of painting twice.
+    fn slider_pace_tick(&mut self) {
+        match self.slider_gesture.pace_tick(Instant::now()) {
+            Some(_) => {
+                self.mark_slider_strip_dirty();
+                self.draw_desktop();
+            }
+            None => self.arm_slider_pace(),
+        }
+    }
+
+    /// F16 S14: the paint half of one motion: paint now when the pace allows,
+    /// otherwise leave the strip dirty for the paced tick.
+    fn slider_repaint(&mut self, step: SliderStep) {
+        self.mark_slider_strip_dirty();
+        if step.paint {
+            self.draw_desktop();
+        } else {
+            self.arm_slider_pace();
+        }
+    }
+
+    /// F16 S14: ends the gesture's paint pacing and paints the final value
+    /// once (the hardware final is the caller's gamma commit / audio finish).
+    fn slider_finish_paint(&mut self) {
+        if let Some(token) = self.slider_pace.take() {
+            if let Some(handle) = &self.loop_handle {
+                handle.remove(token);
+            }
+        }
+        self.mark_slider_strip_dirty();
+        self.draw_desktop();
+        self.slider_edge = None;
     }
 
     /// F13 T3: live reload may swap the theme — rebuild the pill's colors
@@ -5463,7 +5732,16 @@ impl Shell {
             DashPress::Seek { identity, owner, fraction } => {
                 // Press starts the drag; motion steers it; the release
                 // commits the final fraction (click and drag alike).
-                self.dash_seek_drag = Some(DashSeekDrag { frame: index, identity, owner, fraction });
+                let now = Instant::now();
+                let step = self.slider_gesture.begin(f64::from(fraction), now);
+                self.slider_edge = Some((index, desktop::frame::Edge::Top));
+                self.dash_seek_drag = Some(DashSeekDrag {
+                    frame: index,
+                    identity,
+                    owner,
+                    fraction: step.value as f32,
+                });
+                self.slider_repaint(step);
             }
             DashPress::Inert | DashPress::Outside => {}
         }
@@ -5991,6 +6269,12 @@ impl Shell {
                 self.draw_desktop();
             }
             PopoutPress::Volume { fraction } => {
+                // A press inside the box is hover evidence: the popout's
+                // leave grace cannot fire mid-drag while routing is frozen.
+                let drawer_now = self.desktop_now();
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.drawers_mut().popout_hover(true, drawer_now);
+                }
                 let output_name = self
                     .desktop_frames
                     .get(index)
@@ -6004,9 +6288,17 @@ impl Shell {
                     // The shared machine: live preview + paced tagged
                     // writes; the release/leave commit guarantees the
                     // final value (the OSD press's rule).
-                    let command = self.audio_drag.begin_live(fraction, Instant::now());
+                    let now = Instant::now();
+                    let (step, command) = volume_slider_press(
+                        &mut self.audio_drag,
+                        &mut self.slider_gesture,
+                        fraction,
+                        now,
+                    );
+                    self.slider_edge = Some((index, desktop::frame::Edge::Left));
                     self.send_drag_write(command);
                     self.popout_drag = Some(PopoutDrag { frame: index });
+                    self.slider_repaint(step);
                 }
             }
             PopoutPress::MenuClick { id } => {
@@ -6055,9 +6347,17 @@ impl Shell {
         };
         // T2 S3's machine: live preview + paced tagged writes; the
         // release/leave commit guarantees the final value.
-        if let Some(command) = self.audio_drag.move_to(fraction, Instant::now()) {
+        let now = Instant::now();
+        let (step, command) = volume_slider_motion(
+            &mut self.audio_drag,
+            &mut self.slider_gesture,
+            fraction,
+            now,
+        );
+        if let Some(command) = command {
             self.send_drag_write(command);
         }
+        self.slider_repaint(step);
         true
     }
 
@@ -6067,7 +6367,15 @@ impl Shell {
     /// no-op.
     fn desktop_popout_drag_release(&mut self) {
         if self.popout_drag.take().is_some() {
-            self.finish_audio_drag();
+            let command = volume_slider_release(
+                &mut self.audio_drag,
+                &mut self.slider_gesture,
+                &self.audio_state.output,
+            );
+            if let Some(command) = command {
+                self.send_drag_write(command);
+            }
+            self.slider_finish_paint();
         }
     }
 
@@ -6086,18 +6394,25 @@ impl Shell {
         };
         let Some(frame) = self.desktop_frames.get(drag.frame) else {
             self.dash_seek_drag = None;
+            self.slider_gesture.release();
+            self.slider_finish_paint();
             return false;
         };
         match frame.dash_steering_fraction(surface, position.0) {
             Some(fraction) => {
+                let now = Instant::now();
+                let step = self.slider_gesture.motion(f64::from(fraction), now);
                 if let Some(drag) = self.dash_seek_drag.as_mut() {
-                    drag.fraction = fraction;
+                    drag.fraction = step.value as f32;
                 }
+                self.slider_repaint(step);
                 true
             }
             // A vanished page finishes the drag: nothing left to commit.
             None => {
                 self.dash_seek_drag = None;
+                self.slider_gesture.release();
+                self.slider_finish_paint();
                 true
             }
         }
@@ -6116,19 +6431,18 @@ impl Shell {
             .and_then(|frame| frame.output_name().map(str::to_string));
         let model = self.model_for_output(output_name.as_deref());
         // Never retarget: the drawn player or nothing.
-        let Some(player) = model
+        let player = model
             .media
             .iter()
-            .find(|player| player.identity == drag.identity && player.owner == drag.owner)
-        else {
-            return;
-        };
-        let Some(command) = render::dashboard::seek_command(player, drag.fraction) else {
-            return;
-        };
-        if let Some(backend) = &self.media.backend {
-            MediaBackendHandle::send(backend, command);
+            .find(|player| player.identity == drag.identity && player.owner == drag.owner);
+        if let Some(command) = player.and_then(|player| render::dashboard::seek_command(player, drag.fraction)) {
+            if let Some(backend) = &self.media.backend {
+                MediaBackendHandle::send(backend, command);
+            }
         }
+        // The final gesture paint happens even when nothing was committed.
+        self.slider_gesture.release();
+        self.slider_finish_paint();
     }
 
     /// Whether any output shows the dashboard drawer.
@@ -6223,6 +6537,15 @@ impl Shell {
     /// second write path. A dimmed (unavailable) column consumes the
     /// press silently: no drag, no retry (the F10 panel's rule).
     fn desktop_osd_press(&mut self, index: usize, kind: render::controls::SliderKind, fraction: f64) {
+        // A press inside the panel is hover evidence: it cancels the armed
+        // hideDelay so the panel cannot close mid-drag (the routing is
+        // frozen during the drag and would never refresh it).
+        let drawer_now = self.desktop_now();
+        if let Some(frame) = self.desktop_frames.get_mut(index) {
+            frame
+                .drawers_mut()
+                .set_hover(desktop::drawer::Drawer::Osd, true, drawer_now);
+        }
         let output_name = self
             .desktop_frames
             .get(index)
@@ -6234,19 +6557,28 @@ impl Shell {
             .available;
         match osd_press_decision(Some((kind, fraction)), output_available) {
             OsdPress::Volume(fraction) => {
-                let command = self.audio_drag.begin_live(fraction, Instant::now());
+                let now = Instant::now();
+                let (step, command) = volume_slider_press(
+                    &mut self.audio_drag,
+                    &mut self.slider_gesture,
+                    fraction,
+                    now,
+                );
+                self.slider_edge = Some((index, desktop::frame::Edge::Right));
                 self.send_drag_write(command);
                 self.osd_drag = Some(OsdDrag { frame: index, kind });
+                self.slider_repaint(step);
             }
             OsdPress::Brightness(fraction) => {
+                let now = Instant::now();
+                let step = self.slider_gesture.begin(fraction, now);
+                self.slider_edge = Some((index, desktop::frame::Edge::Right));
                 // F13 T1 S4: a new gesture — the rig may re-acquire.
                 self.gamma_begin();
                 self.slider_drag = true;
-                if self.store_brightness(render::controls::brightness_press(fraction)) {
-                    self.dirty_all();
-                    self.draw();
-                }
+                self.store_brightness(render::controls::brightness_press(step.value));
                 self.osd_drag = Some(OsdDrag { frame: index, kind });
+                self.slider_repaint(step);
             }
             OsdPress::Inert => {}
         }
@@ -6264,7 +6596,7 @@ impl Shell {
             return false;
         };
         let Some(frame) = self.desktop_frames.get(drag.frame) else {
-            self.osd_drag = None;
+            self.desktop_osd_drag_release();
             return false;
         };
         let Some(fraction) = frame.osd_steering_fraction(surface, drag.kind, position.0, position.1)
@@ -6272,24 +6604,33 @@ impl Shell {
             self.desktop_osd_drag_release();
             return true;
         };
-        match drag.kind {
+        let now = Instant::now();
+        let step = match drag.kind {
             render::controls::SliderKind::Volume => {
                 // T2 S3's machine: live preview + paced tagged writes;
                 // the release/leave commit guarantees the final value.
-                if let Some(command) = self.audio_drag.move_to(fraction, Instant::now()) {
+                let (step, command) = volume_slider_motion(
+                    &mut self.audio_drag,
+                    &mut self.slider_gesture,
+                    fraction,
+                    now,
+                );
+                if let Some(command) = command {
                     self.send_drag_write(command);
                 }
+                step
             }
             render::controls::SliderKind::Brightness => {
                 // F13's single write path, driven live like the bar's
                 // brightness slider: the fill follows immediately.
-                if self.store_brightness(render::controls::brightness_press(fraction)) {
-                    self.dirty_all();
-                    self.draw();
-                }
+                let step = self.slider_gesture.motion(fraction, now);
+                self.store_brightness(render::controls::brightness_press(step.value));
+                step
             }
-            _ => {}
-        }
+            _ => return true,
+        };
+        // One repaint per frame, never one per motion event.
+        self.slider_repaint(step);
         true
     }
 
@@ -6303,10 +6644,25 @@ impl Shell {
             return;
         };
         match drag.kind {
-            render::controls::SliderKind::Volume => self.finish_audio_drag(),
-            render::controls::SliderKind::Brightness => self.finish_brightness_drag(),
+            render::controls::SliderKind::Volume => {
+                let command = volume_slider_release(
+                    &mut self.audio_drag,
+                    &mut self.slider_gesture,
+                    &self.audio_state.output,
+                );
+                if let Some(command) = command {
+                    self.send_drag_write(command);
+                }
+            }
+            render::controls::SliderKind::Brightness => {
+                self.finish_brightness_drag();
+                self.slider_gesture.release();
+            }
             _ => {}
         }
+        // The final value was guaranteed above; paint it once and stop the
+        // paced timer. Consuming a finished gesture is a no-op.
+        self.slider_finish_paint();
     }
 
     /// F16 S7: the panel's wheel — the reference sliders' own wheel
@@ -6375,8 +6731,9 @@ impl Shell {
     /// panel); the horizontal bar keeps it, untouched.
     fn osd_announce_panel(&mut self) {
         let now = self.desktop_now();
+        let mut changed = false;
         for frame in &mut self.desktop_frames {
-            frame.drawers_mut().announce(
+            changed |= frame.drawers_mut().announce(
                 desktop::drawer::Drawer::Osd,
                 desktop::drawer::OSD_HIDE_DELAY_MS,
                 now,
@@ -6385,7 +6742,13 @@ impl Shell {
             // routing memory goes with it.
             frame.reset_popout_routing();
         }
-        self.apply_desktop_drawers();
+        if changed {
+            self.apply_desktop_drawers();
+        } else {
+            // Only the hideDelay moved: no pixels changed, so no repaint
+            // (the pace timer just follows the new deadline).
+            self.arm_drawer_pace();
+        }
     }
 
     /// F15 T5: pointer enter/motion on a desktop strip. The surface
@@ -12106,6 +12469,118 @@ mod audio_drag_machine {
         assert!(!rig.settled(1, false));
         assert_eq!(rig.sent[1], drag_cmd(0.50, 2));
         assert!(rig.settled(2, false));
+    }
+
+    /// F16 S14: the shared volume press starts the gesture, so a following
+    /// burst of motion actually steers BOTH volume sliders (the OSD panel
+    /// and the audio popout call this same function). The burst coalesces to
+    /// one in-flight write while the preview always shows the latest pointer
+    /// value, and the release hands the final value over exactly once.
+    #[test]
+    fn s14_the_shared_volume_press_makes_a_motion_burst_steer_and_release_once() {
+        let mut machine = AudioDrag::new();
+        let mut gesture = SliderGesture::new();
+        let t0 = Instant::now();
+
+        let (press, first) = volume_slider_press(&mut machine, &mut gesture, 0.20, t0);
+        assert_eq!(press.value, 0.20);
+        assert!(machine.dragging(), "the press starts the drag");
+        assert_eq!(machine.display(), Some(0.20), "the knob is the pointer preview");
+        assert_eq!(first, drag_cmd(0.20, 1));
+
+        let mut writes = 1;
+        let mut paints = 1; // the press paint
+        for i in 1..=40u32 {
+            let t = t0 + Duration::from_millis(u64::from(i) * 2);
+            let value = 0.20 + f64::from(i) / 100.0;
+            let (step, command) = volume_slider_motion(&mut machine, &mut gesture, value, t);
+            assert_eq!(
+                gesture.preview(),
+                Some(step.value),
+                "the preview is the latest pointer value, never an echo"
+            );
+            if command.is_some() {
+                writes += 1;
+            }
+            if step.paint {
+                paints += 1;
+            }
+        }
+        assert_eq!(writes, 1, "one in-flight write: the burst cannot queue");
+        assert!(paints <= 6, "paint is paced, got {paints} for 40 motions");
+
+        // Release: the latest preview is the final, queued on the busy slot.
+        assert_eq!(volume_slider_release(&mut machine, &mut gesture, &available(0.60)), None);
+        assert!(!gesture.active());
+        assert!((machine.display().expect("the held final") - 0.60).abs() < 1e-9, "the held final outranks the echo");
+        // A second end event (release + leave) commits nothing.
+        assert_eq!(volume_slider_release(&mut machine, &mut gesture, &available(0.60)), None);
+    }
+
+    /// F16 S14: motion records the latest value but paints at most once per
+    /// pace window; the paced tick flushes exactly the latest value.
+    #[test]
+    fn s14_motion_paints_once_per_frame_and_the_tick_flushes_the_latest() {
+        let t0 = Instant::now();
+        let mut gesture = SliderGesture::new();
+        gesture.begin(0.10, t0);
+        assert!(!gesture.motion(0.20, t0 + Duration::from_millis(2)).paint);
+        assert!(!gesture.motion(0.30, t0 + Duration::from_millis(4)).paint);
+        assert_eq!(gesture.preview(), Some(0.30), "the latest wins immediately");
+        assert_eq!(
+            gesture.pace_tick(t0 + Duration::from_millis(10)),
+            None,
+            "an early tick paints nothing"
+        );
+        assert_eq!(
+            gesture.pace_tick(t0 + Duration::from_millis(16)).map(|step| step.value),
+            Some(0.30),
+            "one paced paint, latest value"
+        );
+        assert_eq!(gesture.pace_tick(t0 + Duration::from_millis(32)), None);
+    }
+
+    /// F16 S14: the brightness half of the same rule on the real gamma
+    /// machine: a fast burst is frame paced (bounded writes and paints), the
+    /// preview is the latest pointer value, and the release applies the
+    /// final immediately.
+    #[test]
+    fn s14_a_fast_brightness_burst_is_coalesced_and_the_release_applies_the_final() {
+        use brightness::{GammaState, RampState, Step};
+        let t0 = Instant::now();
+        let mut gamma = GammaState::new();
+        gamma.mark_acquired(vec![RampState::Ready(256)]);
+        let mut gesture = SliderGesture::new();
+
+        let mut writes = 0;
+        let mut last_applied = None;
+        let step = gesture.begin(0.50, t0);
+        if let Step::Apply(v) = gamma.target(step.value as f32, t0) {
+            writes += 1;
+            last_applied = Some(v);
+        }
+        let mut paints = 1;
+        for i in 1..=40u32 {
+            let t = t0 + Duration::from_millis(u64::from(i) * 2);
+            let value = 0.50 + f64::from(i) / 200.0;
+            let step = gesture.motion(value, t);
+            if let Step::Apply(v) = gamma.target(step.value as f32, t) {
+                writes += 1;
+                last_applied = Some(v);
+            }
+            if step.paint {
+                paints += 1;
+            }
+        }
+        assert!(writes <= 6, "gamma writes are frame paced, got {writes}");
+        assert!(paints <= 6, "paints are frame paced, got {paints}");
+        let final_step = gesture.release().expect("the final value");
+        let final_value = final_step.value as f32;
+        if let Step::Apply(v) = gamma.commit(final_value, t0 + Duration::from_millis(100)) {
+            last_applied = Some(v);
+        }
+        assert_eq!(last_applied, Some(final_value), "the release guarantees the final value");
+        assert!(!gamma.pending(), "nothing waits after the release");
     }
 }
 
