@@ -534,7 +534,24 @@ open. Cover art loads while the dashboard (or the audio panel) is open and
 is cancelled when both close; a player that exposes no art borrows it from
 an identical playback (same declared length and status) that does. What
 the shell doesn't track yet degrades the way the reference itself does:
-the user card shows the no-data dash. Pages paint strictly inside the
+the user card shows the no-data dash. The **Media tab's cover fills its
+circle completely (F17 S11)** — any aspect ratio center-crops into the
+disc behind an anti-aliased circular clip, with no ring of background
+around it, on both the Media tab and the Dashboard page's small media
+card. Around that disc, the tab draws the reference's radial spectrum
+crown: 60 accent bars with rounded caps radiating outward, their lengths
+following the sound. The audio data comes from `cava`, an **optional
+runtime dependency** — when it is installed, the shell spawns it with its
+own generated raw-output config (60 bars, pinned to 30 fps, autosens,
+upstream's 50–10000 Hz window and noise reduction) only while a Media tab
+is visible AND its displayed player is playing, kills and reaps it on
+hide, pause or exit (and the kernel kills it if the shell itself dies),
+and repaints the tab's own strip at most 30 times a second and only when
+a new frame actually arrived — measured overhead: well under 1% of a core
+for `cava` plus ~0.7–1.6 ms per repaint for the crown (see the module
+comment in `src/spectrum.rs`). Without `cava` — or if it dies — the crown
+draws a static bar profile (one log line, per session, says so) and the
+shell never exits over it. Pages paint strictly inside the
 planned drawer spans — a mid-animation reveal clips at the shown box — and the
 click APIs (`DashLayout::hit_at`, `transport_press`) are the routed
 press surface: the wiring is live (tab presses and media presses

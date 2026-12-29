@@ -859,14 +859,19 @@ impl<'a> Page<'a> {
     }
 
     /// Draws decoded cover art centered at (`cx`, `cy`) in a `size`
-    /// square, clipped to the disc's circle: the art is scaled into a
-    /// scratch canvas, pixels outside the circle are cleared, and the
+    /// square, clipped to the disc's circle (S11: «la portada en el
+    /// circulo completamente»): the art scales by its LONGER side and
+    /// center-crops (any aspect covers the whole disc, non-square covers
+    /// included — the loader's own shrink preserves aspect), pixels are
+    /// edge-faded over a one-pixel anti-aliased circular clip, and the
     /// result is blitted through the hole mask. Used by both art discs.
     fn art(&mut self, art: &tiny_skia::Pixmap, cx: f32, cy: f32, size: f32) {
         let side = (size * self.s).ceil().max(1.0) as u32;
         let Some(mut scratch) = tiny_skia::Pixmap::new(side, side) else { return };
+        // Cover, not fit: the longer source side fills the square, the
+        // shorter overflows and is cropped away on both sides.
         let scale = (side as f32 / art.width() as f32)
-            .min(side as f32 / art.height() as f32);
+            .max(side as f32 / art.height() as f32);
         if !scale.is_finite() || scale <= 0.0 {
             return;
         }
@@ -878,16 +883,22 @@ impl<'a> Page<'a> {
         };
         let transform = tiny_skia::Transform::from_translate(dx, dy).pre_scale(scale, scale);
         scratch.draw_pixmap(0, 0, art.as_ref(), &paint, transform, None);
-        // Circular clip (premultiplied RGBA: clearing all four channels is
-        // the transparent pixel).
+        // Anti-aliased circular clip: edge coverage over one pixel around
+        // the rim (premultiplied RGBA — every channel scales with the
+        // pixel's own alpha so the premultiplied invariant holds).
         let radius = side as f32 / 2.0;
         let data = scratch.data_mut();
         for y in 0..side {
+            let py = y as f32 + 0.5 - radius;
             for x in 0..side {
-                let (px, py) = (x as f32 + 0.5 - radius, y as f32 + 0.5 - radius);
-                if px * px + py * py > radius * radius {
+                let px = x as f32 + 0.5 - radius;
+                let dist = (px * px + py * py).sqrt();
+                let coverage = (radius - dist + 0.5).clamp(0.0, 1.0);
+                if coverage < 1.0 {
                     let at = ((y * side + x) * 4) as usize;
-                    data[at..at + 4].fill(0);
+                    for channel in 0..4 {
+                        data[at + channel] = (data[at + channel] as f32 * coverage).round() as u8;
+                    }
                 }
             }
         }
@@ -901,6 +912,39 @@ impl<'a> Page<'a> {
             tiny_skia::Transform::identity(),
             Some(self.mask),
         );
+    }
+
+    /// The spectrum crown (S11): one radial bar per height, radiating
+    /// from just past the cover disc to the ring stack's edge, in accent,
+    /// with rounded caps (upstream CoverVisualiser's geometry: inner end
+    /// = cover edge + spacing + half the stroke, length = height × the
+    /// remaining stack magnitude) — and upstream's 1e-2 floor so quiet
+    /// heights still show their stub. Angles run 0..2π from +x, y down.
+    fn crown(
+        &mut self,
+        values: &[f32],
+        cx: f32,
+        cy: f32,
+        cover_radius: f32,
+        max_radius: f32,
+        width: f32,
+        color: [u8; 4],
+    ) {
+        let count = values.len().max(1) as f32;
+        let spacing = 4.0; // upstream Tokens.spacing.small
+        let start = cover_radius + spacing + width / 2.0;
+        let max_len = (max_radius - start).max(0.0);
+        for (index, value) in values.iter().enumerate() {
+            let angle = index as f32 * std::f32::consts::TAU / count;
+            let (cos, sin) = (angle.cos(), angle.sin());
+            let inner = start;
+            let outer = inner + value.max(1e-2) * max_len;
+            self.stroke_polyline(
+                &[(cx + inner * cos, cy + inner * sin), (cx + outer * cos, cy + outer * sin)],
+                width,
+                color,
+            );
+        }
     }
 
     /// One glyph from the horizontal bar's media set, drawn at its own
@@ -1445,12 +1489,30 @@ fn draw_media_tab(p: &mut Page, config: &BarConfig, model: &BarModel, plan: &Pag
     let pal = p.palette;
     let player = displayed_player(model);
     let card = player.map(|player| media_panel::panel_card(player, None));
-    // The spectrum ring's static base at its inner radius — the reactive
-    // bars join with an audio-spectrum backend.
-    p.stroke_arc(157.0, 223.0, 85.0, 0.0, 360.0, 5.0, rgba(pal.track));
-    // The art disc with its 4px surface border.
-    p.fill_circle(157.0, 223.0, 70.0, rgba(pal.card));
-    p.stroke_arc(157.0, 223.0, 70.0, 0.0, 360.0, 4.0, rgba(pal.surface));
+    // The spectrum crown (S11): while a player shows, radial bars ring
+    // the cover — live heights when cava feeds one, the deterministic
+    // static profile when the optional cava is absent or died (ONE log
+    // is the wiring's business, never a second ring shape). Nothing
+    // playing keeps the reference's plain track ring as the placeholder.
+    if card.is_some() {
+        p.crown(
+            model.spectrum.as_ref().unwrap_or_else(|| crate::spectrum::static_values()),
+            157.0,
+            223.0,
+            70.0,
+            125.0,
+            5.0,
+            rgba(pal.accent),
+        );
+    } else {
+        p.stroke_arc(157.0, 223.0, 85.0, 0.0, 360.0, 5.0, rgba(pal.track));
+    }
+    // The art disc (no border ring under a loaded cover — S11 wants no
+    // ring of background around the art; the fallback keeps it).
+    if model.media_art.is_none() {
+        p.fill_circle(157.0, 223.0, 70.0, rgba(pal.card));
+        p.stroke_arc(157.0, 223.0, 70.0, 0.0, 360.0, 4.0, rgba(pal.surface));
+    }
     draw_art_disc(p, 157.0, 223.0, 140.0, model.media_art.as_deref());
     let sans17 = sans_spec(config, 17.0);
     let sans14 = sans_spec(config, 14.0);
@@ -1746,6 +1808,7 @@ system: None,
             audio: audio(),
             media: vec![player("mpd", PlaybackStatus::Playing)],
             media_art: None,
+            spectrum: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),
@@ -2178,6 +2241,235 @@ system: None,
         let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
         let inside = count_where((685.0, 151.0, 50.0, 50.0), &pixmap, green);
         assert!(inside > 1500, "card art inside the disc, got {inside}");
+    }
+
+    #[test]
+    fn nonsquare_art_covers_the_whole_disc_center_crop() {
+        // S11 «falta que se muestre la portada en el circulo completamente»:
+        // a 2:1 cover (loader shrink preserves aspect) must COVER the disc
+        // — scaled by the longer side and center-cropped — never drawn
+        // fit-inside with letterbox bands of card background inside the
+        // circle.
+        let config = config();
+        let mut model = full_model();
+        let mut art = tiny_skia::Pixmap::new(64, 32).expect("art canvas");
+        art.fill(tiny_skia::Color::from_rgba8(10, 200, 10, 255));
+        model.media_art = Some(std::sync::Arc::new(art));
+
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Media);
+        let green = |p: [u8; 4]| p[1] > 120 && p[0] < 100 && p[2] < 100;
+        // Near the disc's top and bottom rims — exactly where the old
+        // fit-scale left card-colored letterbox bands.
+        for (x, y) in [(157, 173), (157, 273), (117, 193), (197, 253)] {
+            let p = px(&pixmap, x, y);
+            assert!(green(p), "2:1 art must cover ({x},{y}), got {p:?}");
+        }
+        // …and the square's corners stay clipped off the circle.
+        let corner = px(&pixmap, 92, 158);
+        assert!(!green(corner), "the crop must keep the circular clip");
+
+        // The Dashboard tab's small card shares the same rule (ref/3.png).
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        // stack = (690.5, 150); 112 disc → every sample ≥ 6px inside the rim.
+        for (x, y) in [(691, 108), (691, 192), (653, 130), (729, 170)] {
+            let p = px(&pixmap, x, y);
+            assert!(green(p), "card art must cover ({x},{y}), got {p:?}");
+        }
+    }
+
+    #[test]
+    fn a_displayed_player_draws_the_spectrum_crown() {
+        // S11: «fuera del circulo se muestre el "eco" de como suena» —
+        // bars radiate outward from just past the cover disc, in accent,
+        // with rounded caps, bounded by the ring stack.
+        let config = config();
+        let accent = rgba(config.theme.accent);
+        let is_accent_in = |pixmap: &tiny_skia::Pixmap, x: i32, y: i32| {
+            let p = px(pixmap, x, y);
+            p[3] > 0
+                && p[0].abs_diff(accent[0]) <= 40
+                && p[1].abs_diff(accent[1]) <= 40
+                && p[2].abs_diff(accent[2]) <= 40
+        };
+
+        // A live frame with two full bars: one pointing +x (i=0), one
+        // straight down (i=15 of 60 → a quarter turn, y-down canvas).
+        let mut model = full_model();
+        let mut values = [0.0f32; crate::spectrum::SPECTRUM_BARS];
+        values[0] = 1.0;
+        values[15] = 1.0;
+        model.spectrum = Some(values);
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Media);
+        // The +x bar crosses (157+90, 223): between the inner 76.5 and
+        // its full-length tip 127.5.
+        assert!(is_accent_in(&pixmap, 247, 223), "the east bar paints, got {:?}", px(&pixmap, 247, 223));
+        // The down bar crosses (157, 223+90).
+        assert!(is_accent_in(&pixmap, 157, 313), "the south bar paints, got {:?}", px(&pixmap, 157, 313));
+        // The crown is bounded: past the stack's max radius, nothing.
+        assert!(!is_accent_in(&pixmap, 292, 223), "nothing paints past the stack, got {:?}", px(&pixmap, 292, 223));
+        // Quiet heights still draw stubs (upstream's 1e-2 floor).
+        let mut stubs = [0.0f32; crate::spectrum::SPECTRUM_BARS];
+        stubs[0] = 0.01;
+        model.spectrum = Some(stubs);
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Media);
+        assert!(
+            is_accent_in(&pixmap, 236, 223),
+            "a stub still paints at the base, got {:?}",
+            px(&pixmap, 236, 223)
+        );
+    }
+
+    #[test]
+    fn without_cava_the_crown_draws_the_static_profile() {
+        // Absent or dying cava → static bars (never an empty ring, never
+        // an animation): the player-only model, spectrum None, still
+        // paints accent ink around the disc.
+        let config = config();
+        let pal = DashPalette::of(&config);
+        let accent = rgba(pal.accent);
+        let track = rgba(pal.track);
+        let model = full_model(); // playing, no spectrum
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Media);
+        let annulus = (87.0, 163.0, 140.0, 120.0); // bars only live outside the disc
+        let ink = count_where(annulus, &pixmap, |p| {
+            p[3] > 0
+                && p[0].abs_diff(accent[0]) <= 40
+                && p[1].abs_diff(accent[1]) <= 40
+                && p[2].abs_diff(accent[2]) <= 40
+        });
+        assert!(ink > 100, "the static crown paints, got {ink}");
+
+        // Nothing playing: the placeholder keeps the old track ring and
+        // draws no crown.
+        let quiet = quiet_model();
+        let (pixmap, _) = paint_page(&quiet, &config, DashTab::Media);
+        let ring = count_where((67.0, 133.0, 180.0, 180.0), &pixmap, |p| {
+            p[3] > 0
+                && p[0].abs_diff(track[0]) <= 40
+                && p[1].abs_diff(track[1]) <= 40
+                && p[2].abs_diff(track[2]) <= 40
+        });
+        assert!(ring > 50, "the quiet placeholder keeps its track ring, got {ring}");
+    }
+
+    #[test]
+    fn the_small_card_gets_no_crown_just_a_full_cover() {
+        // ref/3.png: the Dashboard tab's media card shows ONLY the cover
+        // filling its disc — the bars crown belongs to the Media tab.
+        let config = config();
+        let model = full_model(); // playing → the old bug would ring it
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        let pal = DashPalette::of(&config);
+        let accent = rgba(pal.accent);
+        // Two probes past the card's progress ring (r = 63 + 1.5) where a
+        // wrongly-drawn bar would cross (the static profile's stubs and
+        // bumps far exceed the 1e-2 floor there).
+        for (x, y) in [(762, 150), (690, 222)] {
+            let p = px(&pixmap, x, y);
+            let is_accent = p[3] > 0
+                && p[0].abs_diff(accent[0]) <= 40
+                && p[1].abs_diff(accent[1]) <= 40
+                && p[2].abs_diff(accent[2]) <= 40;
+            assert!(!is_accent, "no bars around the small card ({x},{y}), got {p:?}");
+        }
+    }
+
+    /// S11 fixture (offscreen only — never a screenshot): renders the
+    /// Media tab and the Dashboard tab's media card to PNGs under the
+    /// temp dir so a human eye (or a pixel probe) can compare the crown
+    /// and the center-cropped cover against the reference images.
+    /// Run with: `cargo test -- --ignored render_s11 --nocapture`.
+    #[test]
+    #[ignore]
+    fn render_s11_png_fixtures() {
+        let config = config();
+        let out = std::path::PathBuf::from(
+            std::env::var("OH_SHELL_S11_OUT").unwrap_or_else(|_| std::env::temp_dir().display().to_string()),
+        );
+        std::fs::create_dir_all(&out).expect("fixture dir");
+
+        // A 2:1 cover (the loader's aspect-preserving shrink shape) and
+        // a square one; live-shaped heights from the static profile.
+        let mut art = tiny_skia::Pixmap::new(64, 32).expect("art canvas");
+        art.fill(tiny_skia::Color::from_rgba8(120, 40, 60, 255));
+        for y in 0..32 {
+            for x in 0..64 {
+                let wave = ((x as f32 / 6.0).sin() * 60.0
+                    + (y as f32 / 4.0).cos() * 50.0) as i32;
+                art.pixels_mut()[y * 64 + x] = tiny_skia::PremultipliedColorU8::from_rgba(
+                    (120 + wave).clamp(0, 255) as u8,
+                    (40 + wave / 2).clamp(0, 255) as u8,
+                    (60 + wave).clamp(0, 255) as u8,
+                    255,
+                )
+                .expect("opaque");
+            }
+        }
+        let mut model = full_model();
+        model.media_art = Some(std::sync::Arc::new(art));
+        model.spectrum = Some(*crate::spectrum::static_values());
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Media);
+        std::fs::write(out.join("s11-media-tab.png"), pixmap.encode_png().expect("png"))
+            .expect("write media tab");
+
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        std::fs::write(out.join("s11-dashboard-card.png"), pixmap.encode_png().expect("png"))
+            .expect("write dashboard card");
+
+        // The placeholder: nothing playing, nothing loaded.
+        let (pixmap, _) = paint_page(&quiet_model(), &config, DashTab::Media);
+        std::fs::write(out.join("s11-media-tab-quiet.png"), pixmap.encode_png().expect("png"))
+            .expect("write quiet");
+        println!("s11 fixtures under {}", out.display());
+    }
+
+    /// S11 CPU measurement (offscreen, `#[ignore]`d): paints the Media
+    /// tab with crown + 2:1 cover at scales 1 and 2, with and without the
+    /// crown, and prints per-frame costs — the numbers the user's
+    /// consumption check needs. Run with:
+    /// `cargo test -- --ignored measure_s11_cpu --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_s11_cpu() {
+        let config = config();
+        let mut art = tiny_skia::Pixmap::new(64, 32).expect("art canvas");
+        art.fill(tiny_skia::Color::from_rgba8(120, 40, 60, 255));
+        let mut model = full_model();
+        model.media_art = Some(std::sync::Arc::new(art));
+        model.spectrum = Some(*crate::spectrum::static_values());
+        let mut quiet = full_model();
+        quiet.spectrum = None;
+
+        let frames = 100;
+        let mut engine = TextEngine::new();
+        for scale in [1.0, 2.0] {
+            for (name, model) in [("crown+art", &model), ("no crown", &quiet)] {
+                let started = std::time::Instant::now();
+                for _ in 0..frames {
+                    let (w, h) = DashTab::Media.size();
+                    let mut pixmap = tiny_skia::Pixmap::new(
+                        ((w * scale) as u32).max(1),
+                        ((h * scale) as u32).max(1),
+                    )
+                    .expect("canvas");
+                    paint_dashboard(
+                        &mut pixmap,
+                        &mut engine,
+                        model,
+                        &config,
+                        DashTab::Media,
+                        DashHole::full(w, h),
+                        scale,
+                    );
+                }
+                let per_frame = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+                // One Media tab at 30 fps: the share of one core.
+                let cpu_at_30fps = per_frame * 30.0 / 1000.0 * 100.0;
+                println!(
+                    "scale {scale} {name}: {per_frame:.3} ms/frame → {cpu_at_30fps:.1}% of one core at 30 fps"
+                );
+            }
+        }
     }
 
     #[test]

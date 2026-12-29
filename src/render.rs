@@ -187,6 +187,10 @@ pub struct BarModel {
     /// shared with the loader (an `Arc` clone per frame). `None` draws the
     /// reference's folder-music fallback.
     pub media_art: Option<crate::media_panel::SharedArt>,
+    /// F17 T9 S11: the live spectrum frame from the optional cava
+    /// process while a Media tab is visible and playing. `None` draws
+    /// the crown's static profile (absent or dying cava).
+    pub spectrum: Option<crate::spectrum::SpectrumValues>,
     /// F10 R1-1: whether the mic's snapshot went stale (event stream
     /// lost). `true` draws unknown instead of a mute we cannot back.
     pub audio_mic_stale: bool,
@@ -3773,6 +3777,7 @@ system: None,
             audio: audio::AudioState::default(),
             media: Vec::new(),
             media_art: None,
+            spectrum: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),

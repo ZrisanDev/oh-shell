@@ -44,6 +44,7 @@ mod launcher_launch;
 mod raster;
 mod settings;
 mod stats;
+mod spectrum;
 mod theme;
 mod themes;
 mod tray;
@@ -428,6 +429,11 @@ fn main() -> Result<()> {
         settings_configured: None,
         settings_parked: false,
         stats_sampler: None,
+        visualizer: None,
+        visualizer_pace: None,
+        visualizer_logged_absent: false,
+        visualizer_logged_death: false,
+        painted_spectrum: 0,
         settings_layer_output: None,
         settings_frame_index: None,
         banner_layer: None,
@@ -4036,6 +4042,22 @@ struct Shell {
     /// while — the tab is visible on some frame; dropping it stops the
     /// thread, so a hidden tab adds no idle CPU.
     stats_sampler: Option<stats::Sampler>,
+    /// F17 T9 S11: the optional cava process feeding the Media tab's
+    /// spectrum crown. Exists exactly while a Media tab is visible AND
+    /// its displayed player is playing — hidden, paused or dead, the
+    /// handle drops (kill + reap + config delete) and the crown falls
+    /// back to the static profile. Never spawns per frame.
+    visualizer: Option<spectrum::Visualizer>,
+    /// F17 T9 S11: the ~30 fps one-shot pace (the drawer pace's rule) —
+    /// armed only while the visualizer runs, dropped the first idle tick.
+    visualizer_pace: Option<calloop::RegistrationToken>,
+    /// F17 T9 S11: the one-log-per-session flags (absent cava, died
+    /// cava) — the degradation contract allows exactly one line each.
+    visualizer_logged_absent: bool,
+    visualizer_logged_death: bool,
+    /// F17 T9 S11: the generation the last painted crown came from — the
+    /// pace tick repaints only when cava produced a NEW frame.
+    painted_spectrum: u64,
 
     // Notification banner (only when `[notifications] enabled = true`).
     banner_layer: Option<LayerSurface>,
@@ -4309,6 +4331,13 @@ impl Shell {
             .collect();
         let mut model = render::BarModel {
             system: self.stats_sampler.as_ref().and_then(|sampler| sampler.latest()),
+            // F17 T9 S11: the live spectrum frame while a Media tab is
+            // visible and playing (None draws the static profile).
+            spectrum: self
+                .visualizer
+                .as_ref()
+                .and_then(|visualizer| visualizer.snapshot())
+                .map(|(_, values)| values),
             workspaces: local,
             // Per-output focused app (T4): this output's focused workspace's
             // active window. A compositor-choice bar (output unknown yet)
@@ -5098,6 +5127,10 @@ impl Shell {
         if self.sync_displayed_artwork() {
             self.dirty_all();
         }
+        // F17 T9 S11: the visualizer follows the same status changes — a
+        // pause kills cava, a play (with the Media tab visible) respawns
+        // it. The draw tail below repaints either way.
+        self.sync_visualizer();
         self.dirty_all();
         if !self.any_frame_pending() {
             self.draw();
@@ -5361,6 +5394,10 @@ impl Shell {
                 frame.mark_dirty();
             }
         }
+        // F17 T9 S11: the spectrum crown's process rides the same sync
+        // points — every desktop draw covers open/close/tab-switch, and
+        // media events cover pause/play/player switches.
+        self.sync_visualizer();
         for idx in 0..self.desktop_frames.len() {
             if !self.desktop_frames[idx].any_dirty() {
                 continue;
@@ -6775,6 +6812,118 @@ impl Shell {
         } else {
             self.stats_sampler = None;
         }
+    }
+
+    /// F17 T9 S11: whether any output shows the dashboard drawer with the
+    /// Media tab active — the crown's surface, and with a PLAYING player
+    /// also the visualizer process's whole reason to exist.
+    fn media_tab_visible(&self) -> bool {
+        self.desktop_frames.iter().any(|frame| {
+            frame.drawers().is_open(desktop::drawer::Drawer::Dashboard)
+                && frame.dash_tab() == render::dashboard::DashTab::Media
+        })
+    }
+
+    /// F17 T9 S11: the visualizer lifecycle — the process and the ~30 fps
+    /// repaint pace exist exactly while a Media tab is visible AND its
+    /// displayed player is playing; hide, pause or exit drops the handle
+    /// (kill + reap + config delete). Absent or dying cava degrades to
+    /// the static crown with ONE log line per session each; the shell
+    /// never exits and never retries per frame. Runs on every desktop
+    /// draw and every media event — the same sync points the artwork
+    /// uses, both of which cover open/close, tab switches and status
+    /// changes.
+    fn sync_visualizer(&mut self) {
+        let wanted = self.media_tab_visible()
+            && media_panel::panel_player(&self.media.players)
+                .is_some_and(|player| player.status == media::PlaybackStatus::Playing);
+        if wanted {
+            if self.visualizer.is_none() {
+                match spectrum::Visualizer::start() {
+                    Ok(visualizer) => self.visualizer = Some(visualizer),
+                    Err(why) => {
+                        if !self.visualizer_logged_absent {
+                            self.visualizer_logged_absent = true;
+                            eprintln!(
+                                "oh-shell: {why} — the media spectrum draws static bars (optional dependency)"
+                            );
+                        }
+                    }
+                }
+            }
+            // A death is logged once per session for the run that died;
+            // a respawn is a fresh run with its own single death line.
+            self.arm_visualizer_pace();
+        } else if self.visualizer.is_some() || self.visualizer_pace.is_some() {
+            self.visualizer = None; // Drop: kill + reap + config delete
+            if let Some(token) = self.visualizer_pace.take() {
+                if let Some(handle) = &self.loop_handle {
+                    handle.remove(token);
+                }
+            }
+        }
+    }
+
+    /// F17 T9 S11: the bounded one-shot pace — 33ms ticks while the
+    /// visualizer runs (≤30 fps, cava itself is pinned to the same rate
+    /// by its generated config), dropped at the first idle tick (the
+    /// drawer pace's rule: no idle wakes, no timer while hidden).
+    fn arm_visualizer_pace(&mut self) {
+        let Some(handle) = &self.loop_handle else {
+            return;
+        };
+        if self.visualizer.is_none() {
+            return; // static crown: nothing can change, stay dropped
+        }
+        if let Some(token) = self.visualizer_pace.take() {
+            handle.remove(token);
+        }
+        let pace = handle.insert_source(
+            Timer::from_duration(Duration::from_millis(33)),
+            |_, (), state: &mut Shell| {
+                state.visualizer_pace = None;
+                state.visualizer_pace_tick();
+                // One-shot: the tick re-arms while the visualizer runs.
+                TimeoutAction::Drop
+            },
+        );
+        self.visualizer_pace = pace.ok();
+    }
+
+    /// F17 T9 S11: one pace tick — repaint only when cava produced a
+    /// NEW frame (a generation the last paint did not see), and only the
+    /// Media tab's own strip (the top edge of the frames showing it). A
+    /// dead cava logs once and falls back to static bars; the pace
+    /// re-arms only while the visualizer still runs.
+    fn visualizer_pace_tick(&mut self) {
+        let Some(visualizer) = &self.visualizer else {
+            return;
+        };
+        if let Some(death) = visualizer.death() {
+            if !self.visualizer_logged_death {
+                self.visualizer_logged_death = true;
+                eprintln!(
+                    "oh-shell: {death} — the media spectrum draws static bars"
+                );
+            }
+            self.visualizer = None;
+            self.dirty_all();
+            self.draw();
+            return; // static crown: no further pacing
+        }
+        let generation = visualizer.snapshot().map(|(generation, _)| generation);
+        if generation != Some(self.painted_spectrum) {
+            self.painted_spectrum = generation.unwrap_or(self.painted_spectrum);
+            for frame in &mut self.desktop_frames {
+                if frame.drawers().is_open(desktop::drawer::Drawer::Dashboard)
+                    && frame.dash_tab() == render::dashboard::DashTab::Media
+                {
+                    frame.mark_edge_dirty(desktop::frame::Edge::Top);
+                }
+            }
+            self.draw();
+        }
+        self.arm_visualizer_pace();
     }
 
     /// Whether any output shows the dashboard drawer.
@@ -11068,6 +11217,7 @@ mod tests {
             },
             media: players,
             media_art: None,
+            spectrum: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),
@@ -12959,6 +13109,7 @@ mod audio_pipeline {
                 audio: self.state.clone(),
                 media: Vec::new(),
                 media_art: None,
+                spectrum: None,
                 audio_mic_stale: self.mic_stale,
                 audio_panel: self.panel_open.then(|| render::AudioPanelModel {
                     slider_drag: self.drag,
@@ -13832,6 +13983,7 @@ mod media_pipeline {
             audio: audio::AudioState::default(),
             media: players.to_vec(),
             media_art: None,
+            spectrum: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),
