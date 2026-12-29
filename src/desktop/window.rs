@@ -1691,6 +1691,10 @@ pub struct DesktopFrame {
     /// The tray item key the stored tree belongs to (a switched popout
     /// never renders the previous item's menu).
     tray_menu_key: Option<String>,
+    /// A menu-less tray item's hover tip (F17 T6 S6): the key it belongs
+    /// to and the SNI Title the wiring resolved at focus time.
+    tray_tip_key: Option<String>,
+    tray_tip_title: String,
     /// The `(service, menu path)` the stored tree came from: a tray item
     /// that re-registers its menu under the same key must refetch, and a
     /// late answer from the old menu is rejected (never stale rows).
@@ -1798,6 +1802,8 @@ impl DesktopFrame {
                     tray_menu_key: None,
                     tray_menu_source: None,
                     tray_menu_path: Vec::new(),
+                    tray_tip_key: None,
+                    tray_tip_title: String::new(),
                     popout_shown: None,
                     popout_outgoing: None,
                     popout_page: None,
@@ -1846,6 +1852,8 @@ impl DesktopFrame {
             tray_menu_key: None,
             tray_menu_source: None,
             tray_menu_path: Vec::new(),
+            tray_tip_key: None,
+            tray_tip_title: String::new(),
             popout_shown: None,
             popout_outgoing: None,
             popout_page: None,
@@ -2213,7 +2221,24 @@ impl DesktopFrame {
                     }
                 })
             }
+            crate::desktop::popout::Popout::TrayTip { key } => {
+                // F17 T6 S6: the tip's title the wiring stored at focus
+                // time (the item's SNI Title); without it the box stays
+                // suppressed — never an empty rectangle.
+                (self.tray_tip_key.as_deref() == Some(key.as_str()))
+                    .then(|| render_popout::Content::TrayTip {
+                        title: self.tray_tip_title.clone(),
+                    })
+            }
         }
+    }
+
+    /// F17 T6 S6: stores the hover tip's title for `key` (a menu-less
+    /// tray item's SNI Title, resolved by the wiring at focus time).
+    /// The page renders from this on the next draw.
+    pub fn set_tray_tip(&mut self, key: &str, title: &str) {
+        self.tray_tip_key = Some(key.to_string());
+        self.tray_tip_title = title.to_string();
     }
 
     /// F16 T3/S10: whether the stored tray menu belongs to `key`'s
@@ -4104,6 +4129,7 @@ mod policy_tests {
     /// the media card to paint real state.
     fn dash_model() -> BarModel {
         BarModel {
+system: None,
             workspaces: Vec::new(),
             focused_app: String::new(),
             focused_app_title: String::new(),

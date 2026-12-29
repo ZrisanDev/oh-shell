@@ -158,6 +158,10 @@ power button (on by default, `[desktop.rail] settings`; it yields
 before the status pill on short screens). Switching while the panel is
 open closes it cleanly — the desktop side's sheet unmaps and the bar
 side's canvas shrinks — and the gear reopens it from the other style.
+The desktop sheet reopens every time: a closed sheet re-arms the
+compositor's configure handshake with a fresh unmap commit before the
+resize, so the first live-test failure (the gear opening only once)
+cannot recur on either niri or sway.
 
 Beyond the four core colors, a theme may declare a contrast trio; each
 absent member derives from that theme's own resolved colors, so even a
@@ -424,8 +428,11 @@ keyboard-layout state lands. The clock block draws the reference's
 calendar icon over the stacked hour and minutes, with the date lines
 only when `show_date` is on. A configured `focused_app` module draws
 the reference's active-window entry: the app icon above the rotated
-window title, both in the accent colour, showing exactly "Desktop" over
-a desktop glyph when nothing is focused (`hide_empty` stays a
+window title — rotated to read bottom-to-top (the title's first letter
+at the bottom, the glyphs' tops facing the screen edge — the direction
+the user asked for: "mirar hacia la derecha"), both in the accent
+colour, showing exactly "Desktop" over a desktop glyph when nothing is
+focused (`hide_empty` stays a
 horizontal-bar knob — the rail's column never hides). The now-playing
 media column only renders where a config declares the `media` module;
 the shipped preset keeps it in the dashboard. On short screens the rail
@@ -486,13 +493,21 @@ With the table omitted the horizontal
 bar behaves exactly as before.
 
 The dashboard drawer (F15 T6) draws the reference's tabbed page inside
-its top-edge hole: a two-tab header — Dashboard · Media, with the active
-tab's accent underline — and the pinned card grid under it. Only the
-pages the shell can back are drawn (F16 S12): the weather card and the
-performance tab are gone, and the Dashboard page reflows without their
-holes — the user card across the left column, the clock and Monday-first
-month calendar beneath it (today on its accent disc), and the media card
-down the right. Real shell state drives what exists: the clock comes from
+its top-edge hole: the reference's three-tab header — Dashboard · Media ·
+Performance, with the active tab's accent underline — and the pinned
+card grid under it. The weather card stays gone (F16 S12; nothing
+backs it) and the Dashboard page keeps that reflow — the user card
+across the left column, the clock and Monday-first month calendar
+beneath it (today on its accent disc), and the media card down the
+right. The **Performance tab is back (F17)** with the machine's own
+live figures: the reference's three dials (GPU temp · CPU temp ·
+Memory) draw CPU load and temperature from `/proc/stat` deltas and
+`/sys/class/hwmon`, memory from `/proc/meminfo`, root-disk usage from
+`statvfs`, and amdgpu load/temperature from sysfs where the hardware
+exposes them. Sampling runs on its own thread while — and only while —
+the tab is visible (a hidden tab adds no idle CPU), the UI only reads
+the latest snapshot, and anything the machine doesn't expose draws the
+reference's "—" no-data dash, never an invented 0%. Real shell state drives what exists: the clock comes from
 the bar's own clock strings, and the media card and media tab bind to the
 exact player the bar's media panel would show — title, album, artists,
 cover art, a progress ring and slider from the track's position/length,
@@ -556,8 +571,11 @@ reference's live screencast preview stays a gap; a rail showing
 "Desktop" opens nothing). Resting on a tray item with a menu opens that
 menu in place, rendered level-at-a-time like the reference TrayMenu
 (a parent row expands, a Back row pops, a leaf sends the DBusMenu click
-and closes the popout; items without a menu open nothing, and a click
-on the tray icon itself keeps activating the SNI item). Moving to
+and closes the popout); resting on a tray item **without** a menu —
+the updater applets that ship no DBusMenu, like this machine's
+Cachy-Update — opens a hover tip with the item's own Title, so every
+tray icon answers a hover (a click on the tray icon itself keeps
+activating the SNI item). Moving to
 another popout-bearing item switches the box in place; moving onto a
 click-only item — the logo and the power button included — or off both
 rail and box closes it after the ordinary leave grace, so the pointer

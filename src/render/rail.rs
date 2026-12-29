@@ -1610,9 +1610,13 @@ fn fit_title(engine: &mut TextEngine, text: &str, spec: TextSpec, scale: f32, ma
     fitted
 }
 
-/// Draws the title reading downward (the reference's
-/// `rotate_layout(Quarter::Clockwise)`): the line renders into a scratch
-/// pixmap and lands rotated 90° clockwise, top-aligned in its box.
+/// Draws the title reading upward (F17 T6 S7 — the reference's
+/// `rotate_layout(Quarter::Clockwise)` flipped per the live report
+/// «debe de mirar hacia la derecha, ahora mira a la izquierda»: the
+/// user reads the vertical title by its baseline, so the line runs
+/// bottom-to-top with the glyphs' tops facing the rail's outer left
+/// edge). The line renders into a scratch pixmap and lands rotated 90°
+/// counter-clockwise, bottom-aligned in its box.
 fn draw_rotated_title(
     pixmap: &mut tiny_skia::Pixmap,
     engine: &mut TextEngine,
@@ -1634,17 +1638,18 @@ fn draw_rotated_title(
     };
     engine.draw_text(&mut scratch, &fitted, 0.0, 0.0, spec, s, color);
     // The line's height becomes the column: center the line box in the
-    // 20px column, top-aligned so the title starts at the box's top.
+    // 20px column; the reading start sits at the box's bottom edge.
     let dx = ((rect.0 + (rect.2 - spec.line_height * s) / 2.0) * s).round() as i32;
     let dy = (rect.1 * s).round() as i32;
-    blit_rotated_cw(pixmap, &scratch, dx, dy);
+    blit_rotated_ccw(pixmap, &scratch, dx, dy);
 }
 
 /// Alpha-over blits `src` into `dst` at (`dx`, `dy`), rotated 90°
-/// clockwise: source pixel (x, y) lands at (dx + h - 1 - y, dy + x), so
-/// the line's start reads from the top down. Both pixmaps hold
-/// premultiplied RGBA, the standard over operator per channel.
-fn blit_rotated_cw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32, dy: i32) {
+/// counter-clockwise: source pixel (x, y) lands at (dx + y, dy + w - 1
+/// - x), so the line's start reads from the bottom up and the glyphs'
+/// tops face left. Both pixmaps hold premultiplied RGBA, the standard
+/// over operator per channel.
+fn blit_rotated_ccw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32, dy: i32) {
     let (sw, sh) = (src.width() as i32, src.height() as i32);
     let (dw, dh) = (dst.width() as i32, dst.height() as i32);
     let source = src.data();
@@ -1656,8 +1661,8 @@ fn blit_rotated_cw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32
             if alpha == 0 {
                 continue;
             }
-            let px = dx + (sh - 1 - sy);
-            let py = dy + sx;
+            let px = dx + sy;
+            let py = dy + (sw - 1 - sx);
             if px < 0 || py < 0 || px >= dw || py >= dh {
                 continue;
             }
@@ -1676,7 +1681,7 @@ fn blit_rotated_cw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_title, layout_rail, logo_candidates, paint_rail, parse_os_release_logo, plan, rgba, sans_spec, Block, RailItem, RailLayout, RailTarget, TITLE_SIZE};
+    use super::{blit_rotated_ccw, fit_title, layout_rail, logo_candidates, paint_rail, parse_os_release_logo, plan, rgba, sans_spec, Block, RailItem, RailLayout, RailTarget, TITLE_SIZE};
     use crate::audio::{AudioState, Device, DeviceState};
     use crate::desktop::profile;
     use crate::icons::IconPixmap;
@@ -1713,6 +1718,7 @@ mod tests {
     /// one tray icon, live audio — everything the rail can show at once.
     fn full_model() -> BarModel {
         BarModel {
+system: None,
             workspaces: vec![
                 crate::render::WsChip { label: "1".into(), focused: true, urgent: false },
                 crate::render::WsChip { label: "2".into(), focused: false, urgent: true },
@@ -2479,6 +2485,86 @@ mod tests {
         assert_eq!(parse_os_release_logo("NAME=x\n"), None);
         assert_eq!(parse_os_release_logo("LOGO=\n"), None);
         assert_eq!(parse_os_release_logo("LOGO=plain"), Some("plain".to_string()));
+    }
+
+    #[test]
+    fn the_rotated_title_reads_bottom_to_top_facing_right() {
+        // S7 («el texto del medio ... debe de mirar hacia la derecha,
+        // ahora mira a la izquierda»): the user reads the rail's vertical
+        // title by its baseline — today it "looks left", so the title
+        // must run bottom-to-top with the glyphs' tops facing the rail's
+        // outer (left) edge: rotate the line 90° counter-clockwise. The
+        // first letter lands in the box's lower half, the last in its
+        // upper half, and the glyphs' vertical strokes hug the column's
+        // left side (the tops) rather than its right (the current
+        // clockwise render the user rejected).
+        let config = config();
+        let mut model = full_model();
+        model.focused_app = "test.app".into();
+        // "_" is the direction probe: its ink sits strictly at the
+        // glyph's BOTTOM (sy near the line's end). Under the 90°
+        // counter-clockwise rotation sy maps to the column's RIGHT
+        // (dx + sy), so the underscore draws in the right half; the
+        // clockwise render the user rejected drew it on the left.
+        model.focused_app_title = "_".into();
+        let layout = layout_rail(&config, &model, 1080.0);
+        let app = rect_of(&layout, "focused_app", 0);
+        let (pixmap, _) = painted_with(&config, &model, 1080);
+        let x0 = app.0 as u32;
+        let y0 = (app.1 + 26.0) as u32;
+        let h = 150u32;
+        let (pixmap, _) = painted_with(&config, &model, 1080);
+        let x0 = app.0 as u32;
+        let y0 = (app.1 + 26.0) as u32;
+        let mut left_ink = 0;
+        let mut right_ink = 0;
+        for y in 0..150u32 {
+            for x in 0..20u32 {
+                if pixel(&pixmap, x0 + x, y0 + y)[3] > 100 {
+                    if x < 10 {
+                        left_ink += 1;
+                    } else {
+                        right_ink += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            right_ink > 0 && left_ink == 0,
+            "the underscore (glyph-bottom ink) must land in the column's right half under the counter-clockwise rotation: left {left_ink} vs right {right_ink}"
+        );
+    }
+
+    #[test]
+    fn the_title_blit_maps_the_counter_clockwise_corners() {
+        // The rotation primitive itself: source (x, y) lands at
+        // (dx + y, dy + w - 1 - x). Pin all three asymmetric corners so
+        // a mirror or a flip can never pass for the real thing.
+        let mut src = tiny_skia::Pixmap::new(4, 3).expect("src");
+        let mut dst = tiny_skia::Pixmap::new(3, 4).expect("dst");
+        let paint = |p: &mut tiny_skia::Pixmap, x: u32, y: u32| {
+            p.data_mut()[(y * 4 + x) as usize * 4 + 3] = 255;
+        };
+        // One pixel per corner region: (0,0), (3,0), (0,2).
+        paint(&mut src, 0, 0);
+        let (dx, dy) = (0, 0);
+        blit_rotated_ccw(&mut dst, &src, dx, dy);
+        let alpha_at = |p: &tiny_skia::Pixmap, x: u32, y: u32| p.pixel(x, y).map_or(0, |c| c.alpha());
+        // src (0,0) -> dst (0, 3): top-left lands bottom-left.
+        assert_eq!(alpha_at(&dst, 0, 3), 255, "src top-left lands at dst bottom-left");
+        // src (3,0) -> dst (0, 0): top-right lands top-left.
+        paint(&mut src, 0, 0);
+        src.data_mut().fill(0);
+        paint(&mut src, 3, 0);
+        let mut dst2 = tiny_skia::Pixmap::new(3, 4).expect("dst2");
+        blit_rotated_ccw(&mut dst2, &src, 0, 0);
+        assert_eq!(alpha_at(&dst2, 0, 0), 255, "src top-right lands at dst top-left");
+        // src (0,2) -> dst (2, 3): bottom-left lands bottom-right.
+        src.data_mut().fill(0);
+        paint(&mut src, 0, 2);
+        let mut dst3 = tiny_skia::Pixmap::new(3, 4).expect("dst3");
+        blit_rotated_ccw(&mut dst3, &src, 0, 0);
+        assert_eq!(alpha_at(&dst3, 2, 3), 255, "src bottom-left lands at dst bottom-right");
     }
 
     #[test]

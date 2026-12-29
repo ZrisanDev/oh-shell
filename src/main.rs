@@ -43,6 +43,7 @@ mod launcher_launch;
 
 mod raster;
 mod settings;
+mod stats;
 mod theme;
 mod themes;
 mod tray;
@@ -425,6 +426,8 @@ fn main() -> Result<()> {
         settings_pool: None,
         settings_pool_size: 0,
         settings_configured: None,
+        settings_parked: false,
+        stats_sampler: None,
         settings_layer_output: None,
         settings_frame_index: None,
         banner_layer: None,
@@ -2188,6 +2191,26 @@ fn settings_layer_needs_rebind(bound: Option<&str>, wanted: Option<&str>) -> boo
     bound != wanted
 }
 
+/// One reused sheet's open plan (F17 T6 S5): `(fresh null commit, resize
+/// commit)`. Every desktop close parks the sheet (1x1 + null-buffer
+/// unmap), and a parked surface is back in the compositor's initial
+/// configure stage — the reopen must re-arm the handshake with a fresh
+/// null commit before the resize, so the compositor's answering
+/// configure licenses the draw ([`settings_draw_size`]). A live sheet
+/// (gear pressed while the panel is open) only resizes on a real size
+/// change. Pure so tests pin every close path's reopen.
+fn settings_reuse_plan(
+    parked: bool,
+    configured: Option<(u32, u32)>,
+    wanted: (u32, u32),
+) -> (bool, bool) {
+    if parked {
+        (true, true)
+    } else {
+        (false, configured != Some(wanted))
+    }
+}
+
 /// F10: tags one backend's events with its spawn generation on the way
 /// into the shared channel. The backend sends into a fresh, never-
 /// registered calloop channel; this thread blocks on [`Channel::recv`]
@@ -2636,8 +2659,16 @@ fn rail_popout_focus(
         render::rail::RailTarget::ActiveWindow if !focused_app.is_empty() => {
             Some(desktop::popout::Popout::ActiveWindow)
         }
-        render::rail::RailTarget::Tray { key } if tray_has_menu && tray_menu_enabled => {
-            Some(desktop::popout::Popout::TrayMenu { key: key.clone() })
+        // F17 T6 S6: every tray entry answers a hover — a menu opens
+        // the item's menu, a menu-less entry (the live session's
+        // Cachy-Update applet carries no DBusMenu) opens its Title tip
+        // instead.
+        render::rail::RailTarget::Tray { key } if tray_menu_enabled => {
+            if tray_has_menu {
+                Some(desktop::popout::Popout::TrayMenu { key: key.clone() })
+            } else {
+                Some(desktop::popout::Popout::TrayTip { key: key.clone() })
+            }
         }
         _ => None,
     }
@@ -3957,12 +3988,20 @@ struct Shell {
     settings_pool_size: usize,
     /// Size the settings surface last configured.
     settings_configured: Option<(u32, u32)>,
+    /// Whether the sheet is parked (a close unmapped it with the 1x1 +
+    /// null-buffer commit, F17 T6 S5): the next open must run the fresh
+    /// map cycle instead of a bare resize.
+    settings_parked: bool,
     /// The output the sheet's layer surface is bound to (L8 S3 #9): a
     /// different frame's gear rebinds the sheet to its own monitor.
     settings_layer_output: Option<String>,
     /// The desktop frame whose gear opened the panel (redraw + output
     /// anchoring).
     settings_frame_index: Option<usize>,
+    /// The Performance tab's sampler (F17 T6 S8): alive while — and only
+    /// while — the tab is visible on some frame; dropping it stops the
+    /// thread, so a hidden tab adds no idle CPU.
+    stats_sampler: Option<stats::Sampler>,
 
     // Notification banner (only when `[notifications] enabled = true`).
     banner_layer: Option<LayerSurface>,
@@ -4235,6 +4274,7 @@ impl Shell {
             })
             .collect();
         let mut model = render::BarModel {
+            system: self.stats_sampler.as_ref().and_then(|sampler| sampler.latest()),
             workspaces: local,
             // Per-output focused app (T4): this output's focused workspace's
             // active window. A compositor-choice bar (output unknown yet)
@@ -5943,6 +5983,9 @@ impl Shell {
                 if let Some(frame) = self.desktop_frames.get_mut(index) {
                     frame.set_dash_tab(tab);
                 }
+                // F17 T6 S8: the sampler follows the newly active tab (a
+                // switch onto Performance starts it, off stops it).
+                self.sync_stats_sampler();
                 self.draw_desktop();
             }
             DashPress::Command(command) => {
@@ -6675,6 +6718,29 @@ impl Shell {
         self.slider_finish_paint();
     }
 
+    /// F17 T6 S8: whether any output shows the dashboard drawer with the
+    /// Performance tab active — the sampler runs exactly then.
+    fn performance_tab_visible(&self) -> bool {
+        self.desktop_frames.iter().any(|frame| {
+            frame.drawers().is_open(desktop::drawer::Drawer::Dashboard)
+                && frame.dash_tab() == render::dashboard::DashTab::Performance
+        })
+    }
+
+    /// F17 T6 S8: starts the sampler when a Performance tab shows and
+    /// stops it (dropping the handle joins the thread) when the last one
+    /// hides. The UI only ever reads the latest sample off the handle —
+    /// the sampling itself lives on the sampler's thread.
+    fn sync_stats_sampler(&mut self) {
+        if self.performance_tab_visible() {
+            if self.stats_sampler.is_none() {
+                self.stats_sampler = Some(stats::Sampler::start());
+            }
+        } else {
+            self.stats_sampler = None;
+        }
+    }
+
     /// Whether any output shows the dashboard drawer.
     fn dashboard_open(&self) -> bool {
         self.desktop_frames
@@ -6693,6 +6759,15 @@ impl Shell {
             .iter()
             .any(|frame| frame.drawers().is_open(desktop::drawer::Drawer::Dashboard));
         if !open {
+            return;
+        }
+        // F17 T6 S8: a visible Performance tab repaints on the tick — the
+        // sampler's thread lands a fresh snapshot every second and the
+        // dials converge to it; hidden, the sampler is gone and this
+        // never runs.
+        if self.performance_tab_visible() {
+            self.dirty_all();
+            self.draw();
             return;
         }
         if media::advance_positions(&mut self.media.players, 500_000) {
@@ -7095,8 +7170,11 @@ impl Shell {
             return;
         }
         // The tray-menu request first (immutable pass): the worker fetch
-        // happens after the mutable frame block below.
+        // happens after the mutable frame block below. A TrayTip resolves
+        // its title here too (the item's SNI Title, falling back to its
+        // Id — the honest names the item itself advertises).
         let mut menu_request: Option<(String, String, String)> = None;
+        let mut tip_request: Option<(String, String)> = None;
         for event in &events {
             if let desktop::popout::PopoutPointerEvent::Open(
                 desktop::popout::Popout::TrayMenu { key },
@@ -7110,12 +7188,29 @@ impl Shell {
                     },
                 );
             }
+            if let desktop::popout::PopoutPointerEvent::Open(
+                desktop::popout::Popout::TrayTip { key },
+            ) = event
+            {
+                tip_request = self.tray_items.iter().find(|tray| &tray.key == key).and_then(
+                    |tray| {
+                        let title =
+                            if tray.title.is_empty() { &tray.id } else { &tray.title };
+                        Some((key.clone(), title.clone()))
+                    },
+                );
+            }
         }
         let now = self.desktop_now();
         {
             let Some(frame) = self.desktop_frames.get_mut(index) else {
                 return;
             };
+            // S6: the tip's title lands before the events drive the
+            // focus, so the page renders from the first draw.
+            if let Some((tip_key, tip_title)) = &tip_request {
+                frame.set_tray_tip(tip_key, tip_title);
+            }
             for event in events {
                 match event {
                     desktop::popout::PopoutPointerEvent::Open(popout) => {
@@ -7522,6 +7617,9 @@ impl Shell {
     /// while any frame still owes a wakeup. An idle bridge re-plans
     /// nothing and the timer stays dropped — no idle wakes.
     fn apply_desktop_drawers(&mut self) {
+        // F17 T6 S8: the sampler follows the Performance tab's visibility
+        // through the one choke point every drawer drive runs through.
+        self.sync_stats_sampler();
         // F16 T3: the tray-menu popout's worker state follows its popout
         // (a close, a switch or a modal suppression stops the fetch); a
         // cleared tree marks its frame dirty for the draw below.
@@ -8690,6 +8788,7 @@ impl Shell {
             }
             self.settings_layer_output = None;
             self.settings_configured = None;
+            self.settings_parked = false;
         }
         if self.settings_layer.is_none() {
             let surface = compositor.create_surface(&self.qh);
@@ -8705,13 +8804,27 @@ impl Shell {
         }
         let wanted = (size.0.ceil().max(1.0) as u32, size.1.ceil().max(1.0) as u32);
         if let Some(layer) = self.settings_layer.as_ref() {
+            // F17 T6 S5: the plan for this reuse — a close parked the
+            // sheet (unmapped), so the reopen re-arms the compositor's
+            // configure handshake with a fresh null commit before the
+            // resize; a bare resize commit on a parked surface relies on
+            // compositor-specific remap behavior and is what died on the
+            // live test's second gear press.
+            let (fresh_map, resize) =
+                settings_reuse_plan(self.settings_parked, self.settings_configured, wanted);
+            if fresh_map {
+                layer.wl_surface().attach(None, 0, 0);
+                layer.commit();
+                self.settings_parked = false;
+                self.settings_configured = None;
+            }
             layer.set_anchor(Anchor::TOP);
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.set_exclusive_zone(-1);
             // The surface IS the panel: centered like the bar path's
             // sheet via the left margin, a hand's width below the top.
             layer.set_margin(SETTINGS_TOP_MARGIN, 0, 0, x.round() as i32);
-            if self.settings_configured != Some(wanted) {
+            if resize {
                 self.settings_configured = None;
                 layer.set_size(wanted.0, wanted.1);
                 layer.commit(); // the compositor answers with a configure
@@ -8751,6 +8864,9 @@ impl Shell {
             layer.set_size(1, 1);
             layer.wl_surface().attach(None, 0, 0);
             layer.commit();
+            // The sheet is now unmapped: the next open runs the fresh
+            // map cycle (F17 T6 S5).
+            self.settings_parked = true;
         }
     }
 
@@ -9913,6 +10029,7 @@ impl LayerShellHandler for Shell {
             self.settings_pool = None;
             self.settings_pool_size = 0;
             self.settings_configured = None;
+            self.settings_parked = false;
             self.settings.desktop_layout = None;
             self.settings_frame_index = None;
             self.settings.open = false;
@@ -10212,16 +10329,19 @@ mod tests {
             None,
             "\"Desktop\" shows no popout"
         );
-        // A tray item with a menu opens its menu; without one — and with
-        // the popup surface disabled — it opens nothing.
+        // A tray item with a menu opens its menu; without one it opens
+        // the item's hover tip (S6: «cuando paso el mouse sobre el
+        // icono para actualizar no aparece el hover» — the menu-less
+        // Cachy-Update icon answered nothing while its siblings did).
+        // With the popup surface disabled both stay closed.
         assert_eq!(
             rail_popout_focus(&render::rail::RailTarget::Tray { key: "nm".into() }, "", true, true),
             Some(Popout::TrayMenu { key: "nm".into() })
         );
         assert_eq!(
             rail_popout_focus(&render::rail::RailTarget::Tray { key: "nm".into() }, "", false, true),
-            None,
-            "a tray item without a menu opens nothing"
+            Some(Popout::TrayTip { key: "nm".into() }),
+            "a menu-less tray item shows its title tip"
         );
         assert_eq!(
             rail_popout_focus(&render::rail::RailTarget::Tray { key: "nm".into() }, "", true, false),
@@ -10878,6 +10998,7 @@ mod tests {
 
     fn dash_model(players: Vec<media::PlayerState>) -> render::BarModel {
         render::BarModel {
+            system: None,
             workspaces: Vec::new(),
             focused_app: String::new(),
             focused_app_title: String::new(),
@@ -12164,6 +12285,59 @@ mod tests {
     }
 
     #[test]
+    fn every_desktop_close_parks_the_sheet_and_the_reopen_runs_a_fresh_map_cycle() {
+        // S5 («la pestaña de settings en calestia abrio solo 1 vez,
+        // luego no»): every desktop close path funnels into
+        // `close_desktop_settings`, which parks the sheet (1x1 +
+        // null-buffer unmap) and raises `settings_parked`. The next open
+        // must then re-arm the compositor's configure handshake — the
+        // fresh null commit — before the resize commit, whatever the
+        // close path was and whatever size was configured before. The
+        // paths: the panel's X button and an outside left press (both
+        // through `close_settings_panel`), a right press, a drawer press
+        // (mutual exclusivity), the tray menu, the notification/audio
+        // panels, the frame's removal (hotplug) and the style switch's
+        // profile change — all park; only the compositor closing the
+        // surface drops it entirely (creation path, no park flag).
+        let wanted = (360u32, 644u32);
+        // Parked after ANY close: the full cycle, even when the stale
+        // configure happens to match the wanted size (a bare resize on
+        // an unmapped surface is the dead handshake).
+        assert_eq!(
+            settings_reuse_plan(true, Some(wanted), wanted),
+            (true, true),
+            "parked sheet: fresh null commit + resize whatever was configured"
+        );
+        assert_eq!(
+            settings_reuse_plan(true, None, wanted),
+            (true, true),
+            "parked sheet with a reset configure runs the same cycle"
+        );
+        assert_eq!(
+            settings_reuse_plan(true, Some((1, 1)), wanted),
+            (true, true),
+            "parked sheet right after the 1x1 park runs the same cycle"
+        );
+        // A live sheet (gear pressed while the panel is open) never
+        // re-arms: it only resizes on a real size change.
+        assert_eq!(
+            settings_reuse_plan(false, Some(wanted), wanted),
+            (false, false),
+            "same-size reopen only redraws"
+        );
+        assert_eq!(
+            settings_reuse_plan(false, Some((1, 1)), wanted),
+            (false, true),
+            "a live sheet resizes when the size changed"
+        );
+        assert_eq!(
+            settings_reuse_plan(false, None, wanted),
+            (false, true),
+            "an unconfigured live sheet waits for its configure"
+        );
+    }
+
+    #[test]
     fn the_settings_sheet_rebinds_when_the_pressed_output_differs() {
         // Verifier S3 #9: the closed sheet kept its output-bound layer, so
         // opening from another monitor reused the wrong surface. The
@@ -12704,6 +12878,7 @@ mod audio_pipeline {
         /// Mirrors `view()`'s audio fields onto the BarModel.
         fn view(&self) -> render::BarModel {
             render::BarModel {
+            system: None,
                 workspaces: Vec::new(),
                 focused_app: String::new(),
                 focused_app_title: String::new(),
@@ -13576,6 +13751,7 @@ mod media_pipeline {
     /// fixture, not duplicated decision logic).
     fn model(players: &[media::PlayerState]) -> render::BarModel {
         render::BarModel {
+            system: None,
             workspaces: Vec::new(),
             focused_app: String::new(),
             focused_app_title: String::new(),

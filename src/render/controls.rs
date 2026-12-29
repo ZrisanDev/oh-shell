@@ -1495,6 +1495,7 @@ mod tests {
     /// — everything the panels can show from real state at once.
     fn full_model() -> BarModel {
         BarModel {
+system: None,
             workspaces: Vec::new(),
             focused_app: String::new(),
             focused_app_title: String::new(),

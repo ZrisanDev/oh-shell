@@ -37,6 +37,10 @@ pub enum Popout {
     ActiveWindow,
     /// A tray item's DBusMenu; items without a menu never open one.
     TrayMenu { key: String },
+    /// A tray item WITHOUT a DBusMenu (F17 T6 S6): the hover tip shows
+    /// the item's SNI Title, so every tray icon answers a hover the way
+    /// its menu-carrying siblings do.
+    TrayTip { key: String },
 }
 
 /// One in-flight depth animation (drawer.rs `Leg`, mirrored: the box

@@ -77,6 +77,9 @@ pub enum Content {
         title: String,
         app_id: String,
     },
+    /// A menu-less tray item's hover tip (F17 T6 S6): the item's SNI
+    /// Title in a single tooltip row. No interactive slots.
+    TrayTip { title: String },
     /// One tray item's DBusMenu, navigated to `path`'s level.
     Menu { tree: MenuTree, path: Vec<u32> },
 }
@@ -184,6 +187,7 @@ pub fn page_size(content: &Content) -> (f32, f32) {
                 + PAD,
         ),
         Content::ActiveWindow { .. } => (WIDTH, WINDOW_ROW_H + 2.0 * PAD),
+        Content::TrayTip { .. } => (WIDTH, PAD * 2.0 + ROW_H),
         Content::Menu { tree, path } => {
             let rows = menu_rows(tree, path).len();
             let back = (!path.is_empty()) as usize;
@@ -229,6 +233,7 @@ pub fn layout_popout(content: &Content) -> PopoutLayout {
             slider = Some((groove, band));
         }
         Content::ActiveWindow { .. } => {}
+        Content::TrayTip { .. } => {}
         Content::Menu { tree, path } => {
             if !path.is_empty() {
                 rows.push(PopoutRow { rect: (0.0, y, MENU_WIDTH, ROW_H), slot: Slot::Back });
@@ -384,6 +389,23 @@ pub fn paint_popout(
                 &sans,
                 scale,
                 rgba(theme.muted),
+            );
+        }
+        Content::TrayTip { title } => {
+            // The tip row: the item's SNI Title, vertically centered —
+            // the reference's tray tooltip line (its icon rides the rail
+            // chip the pointer is already on). Long titles elide like
+            // every other popout label.
+            let title_line = elide(engine, title, &sans, scale, WIDTH - 2.0 * PAD);
+            draw_text(
+                pixmap,
+                engine,
+                &title_line,
+                PAD * scale,
+                (PAD + (ROW_H - sans.line_height) / 2.0) * scale,
+                &sans,
+                scale,
+                rgba(theme.fg),
             );
         }
         Content::Menu { tree, path } => {
@@ -851,5 +873,54 @@ mod tests {
             }
         }
         assert!(ink > 0, "the active window page paints");
+    }
+
+    #[test]
+    fn the_tray_tip_paints_the_item_title_in_one_row() {
+        // F17 T6 S6: a menu-less tray item (the live session's
+        // Cachy-Update) opens a hover tip — the item's Title in a single
+        // tooltip row, no interactive slots, long titles elided.
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        let config = BarConfig::new(doc).expect("the preset resolves");
+        let mut engine = TextEngine::new();
+        let content = Content::TrayTip { title: "Cachy-Update".into() };
+        // One row, one card: the page is a single ROW_H between pads,
+        // and layout exposes no pressable slots.
+        assert_eq!(page_size(&content), (WIDTH, PAD * 2.0 + ROW_H));
+        let layout = layout_popout(&content);
+        assert!(layout.rows.is_empty(), "a tip has no pressable rows");
+        assert!(layout.slider.is_none(), "a tip has no slider");
+        let (w, h) = page_size(&content);
+        let mut pixmap = tiny_skia::Pixmap::new(w as u32, h as u32).expect("the tip canvas");
+        paint_popout(&mut pixmap, &mut engine, &content, &config, 1.0);
+        let ink = |p: &tiny_skia::Pixmap| {
+            let mut n = 0;
+            for y in 0..p.height() {
+                for x in 0..p.width() {
+                    if p.pixel(x, y).is_some_and(|pixel| pixel.alpha() > 0) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert!(ink(&pixmap) > 20, "the tip paints the item title");
+        // A long title elides to the page width like every other label.
+        let long = Content::TrayTip {
+            title: "Cachy-Update: 12 actualizaciones disponibles (linux, rust, firefox)".into(),
+        };
+        let (lw, lh) = page_size(&long);
+        let mut long_pixmap = tiny_skia::Pixmap::new(lw as u32, lh as u32).expect("the long tip");
+        paint_popout(&mut long_pixmap, &mut engine, &long, &config, 1.0);
+        let mut ink_after_budget = 0;
+        let budget = (WIDTH - PAD) as u32;
+        for y in 0..long_pixmap.height() {
+            for x in budget..long_pixmap.width() {
+                if long_pixmap.pixel(x, y).is_some_and(|pixel| pixel.alpha() > 0) {
+                    ink_after_budget += 1;
+                }
+            }
+        }
+        assert_eq!(ink_after_budget, 0, "a long title never runs past the page");
     }
 }

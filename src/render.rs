@@ -149,6 +149,10 @@ const POWER_COLOR: [u8; 4] = [247, 118, 142, 255]; // #f7768e
 pub struct BarModel {
     /// One chip per workspace of the bar's output.
     pub workspaces: Vec<WsChip>,
+    /// The Performance tab's live machine sample (F17 T6 S8). `None`
+    /// while the tab is hidden (no sampler runs) or before the first
+    /// tick — the dials draw the reference's "—" no-data dash.
+    pub system: Option<crate::stats::SystemStats>,
     /// Capitalized app_id of the focused window; empty hides the island.
     pub focused_app: String,
     /// The focused window's full title (F7 S3 hover swap).
@@ -3748,6 +3752,7 @@ mod tests {
 
     pub(crate) fn test_model() -> BarModel {
         BarModel {
+system: None,
             workspaces: vec![
                 WsChip { label: "1".into(), focused: true, urgent: false },
                 WsChip { label: "2".into(), focused: false, urgent: false },
