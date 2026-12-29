@@ -602,16 +602,28 @@ reference's live screencast preview stays a gap; a rail showing
 "Desktop" opens nothing). Resting on a tray item with a menu opens that
 menu in place, rendered level-at-a-time like the reference TrayMenu
 (a parent row expands, a Back row pops, a leaf sends the DBusMenu click
-and closes the popout); resting on a tray item **without** a menu —
-the updater applets that ship no DBusMenu, like this machine's
-Cachy-Update — opens a hover tip with the item's own Title, so every
-tray icon answers a hover (a click on the tray icon itself keeps
-activating the SNI item). Every popout answers every hover, not just
+and closes the popout); resting on a tray item **without** a usable
+menu — the applets that ship no DBusMenu, and the ones whose exported
+menu answers an empty layout — opens a hover tip with the item's own
+Title, so every tray icon answers a hover (a click on the tray icon
+itself keeps activating the SNI item). This machine's Cachy-Update is
+the empty-layout case: it exports `Menu=/MenuBar` (with
+`ItemIsMenu=false`) whose layout is permanently empty — root
+`children-display` with zero children and `AboutToShow` answering
+false — so the bare menu property used to route the hover into a fetch
+that could never fill a box, and the tip showed once and never again
+(F17 S14). The empty answer is now remembered as the item's known-empty
+menu identity: the first hover converts to the title tip at once, and
+every later hover decides the tip directly instead of re-fetching.
+Every popout answers every hover, not just
 the first (F17 S9): the leave grace used to keep the closed box's
 identity while every later re-hover only re-asserted it, so the
 updater's tip showed once and never again — the re-hover now re-opens
 the box (and a tray menu's tree re-fetches), from the live depth when
-the pointer returns mid-close. Moving to
+the pointer returns mid-close. Hover routing is traceable without a
+rebuild: `OH_SHELL_TRACE_HOVER=1 oh-shell` prints one stderr line per
+hover decision, popout state change and popout draw (off by default;
+the flag costs nothing when off). Moving to
 another popout-bearing item switches the box in place; moving onto a
 click-only item — the logo and the power button included — or off both
 rail and box closes it after the ordinary leave grace, so the pointer
@@ -699,17 +711,32 @@ only the actions that really work here: **Wallpaper**, which
 autocompletes to `>wallpaper `. That carousel shows the images in the
 wallpapers folder (`[desktop.launcher] wallpapers_dir`, default
 `~/Pictures/Wallpapers`) filtered by file name, the current item centred
-and larger with its file name, thumbnails decoded off the event loop and
-bounded in size and count; `←`/`→`/`↑`/`↓`, `Tab`, the wheel and hover
-move, Enter or a click picks, Escape closes, and an empty folder paints
-the reference's own "No wallpapers found" state, naming the folder to
+and larger with its file name, thumbnails decoded off the event loop
+and bounded in size and count. The carousel moves only with the
+keyboard's arrows and the mouse wheel (F17 S15): `←`/`→`/`↑`/`↓` and
+one wheel notch step one image (a touchpad's pixel stream accumulates
+into the same one-step-per-120px budget, so a glide cannot run away);
+Tab and hovering decide nothing here, Enter or a click picks, Escape
+closes, and typing still filters. An empty folder paints the
+reference's own "No wallpapers found" state, naming the folder to
 fill. The search field below the band is the reference's SearchBar: the
 typed command stays visible and the `×` at its right clears the whole
 query back to the app list (a click there never picks or dismisses).
-Undecodable files show a
-placeholder, and closing the drawer releases the thumbnails. The scan
-lists JPEG and PNG files only — other formats (WebP included) stay
-unlisted rather than promising a decode the shell cannot do. The
+Thumbnails decode the folder's own sizes: the local decode bounds
+(64 MiB, 12000 px per side, 64 MP) cover 4K/8K/10K-class wallpapers the
+network cover caps would reject, so big photos render instead of
+showing the placeholder card (a decode bounds to the 768 px thumb box
+before anything is retained; the transient decode buffer lives on the
+worker thread only). Undecodable files show a placeholder that repaints
+the moment its decode lands, the whole visible path decodes (the
+outermost shown slots included), and closing the drawer releases the
+thumbnails. The scan lists JPEG and PNG files only — other formats
+(WebP included) stay unlisted rather than promising a decode the shell
+cannot do. The real-folder render diagnostic runs read-only with
+`cargo test -- --ignored --test-threads=1 real_wallpaper_corpus` —
+it decodes every listed file and offscreen-renders each slot (mean-
+color correspondence per slot), failing on any decode or wrong-slot
+render; it soft-skips on a machine without the folder. The
 reference's calculator and clipboard rows stay overlay-only: the shell
 has no clipboard history or math evaluator to back them.
 

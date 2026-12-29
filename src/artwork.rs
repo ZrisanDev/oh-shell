@@ -766,11 +766,13 @@ fn load_local_file(path: &Path) -> Result<Pixmap, ArtworkError> {
 /// bounded (64 MiB covers any realistic wallpaper; a hostile swap-in
 /// cannot allocate past it).
 pub(crate) const THUMB_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// The thumbnail decode's pixel budget: a 7680x4320 (8K) wallpaper fits;
-/// its worst-case RGBA decode buffer is 132 MB, transient, worker-side.
-pub(crate) const THUMB_MAX_PIXELS: u64 = 33_177_600;
-/// The thumbnail decode's per-side cap (the same 8K bound).
-pub(crate) const THUMB_MAX_DIMENSION: u32 = 7680;
+/// The thumbnail decode's pixel budget: up to 10K-class wallpapers fit
+/// (the real corpus's largest is 9744x6000 = 58.5 MP). Worst-case RGBA
+/// decode buffer ≈ 234 MB, transient, worker-side, one decode at a time.
+pub(crate) const THUMB_MAX_PIXELS: u64 = 64_000_000;
+/// The thumbnail decode's per-side cap (12000 covers any realistic
+/// wallpaper; the cover path's own 4096 cap stays untouched).
+pub(crate) const THUMB_MAX_DIMENSION: u32 = 12000;
 
 fn load_local_file_bounded(
     path: &Path,

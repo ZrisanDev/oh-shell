@@ -164,15 +164,6 @@ impl PopoutState {
         self.tray_menu_empty = Some((service.to_string(), path.to_string()));
     }
 
-    /// Whether `(service, path)` is the identity already seen answering
-    /// EMPTY (the rail decision's `tray_hover_has_menu` input).
-    pub fn tray_menu_known_empty(&self, service: &str, path: &str) -> bool {
-        match &self.tray_menu_empty {
-            Some((empty_service, empty_path)) => empty_service == service && empty_path == path,
-            None => false,
-        }
-    }
-
     /// The stored known-empty identity, borrowed for the rail decision
     /// (`main.rs` `desktop_popout_motion` folds it through
     /// `tray_hover_has_menu`).
@@ -954,11 +945,11 @@ mod tests {
         // title tip from then on; a different service or path is a different
         // menu and never matches.
         let mut s = state();
-        assert!(!s.tray_menu_known_empty(":1.35", "/MenuBar"));
+        assert!(!s.tray_menu_known_empty_state().is_some(), "nothing recorded yet");
         s.note_tray_menu_empty(":1.35", "/MenuBar");
-        assert!(s.tray_menu_known_empty(":1.35", "/MenuBar"));
-        assert!(!s.tray_menu_known_empty(":1.35", "/Other"), "another path is another menu");
-        assert!(!s.tray_menu_known_empty(":1.99", "/MenuBar"), "another service is another menu");
+        assert_eq!(s.tray_menu_known_empty_state(), Some((":1.35", "/MenuBar")));
+        assert_ne!(s.tray_menu_known_empty_state(), Some((":1.35", "/Other")), "another path is another menu");
+        assert_ne!(s.tray_menu_known_empty_state(), Some((":1.99", "/MenuBar")), "another service is another menu");
     }
 
     #[test]
@@ -970,7 +961,7 @@ mod tests {
         s.focus(Popout::TrayMenu { key: "u".into() }, 100.0, ms(0));
         s.note_tray_menu_empty(":1.35", "/MenuBar");
         s.dismiss();
-        assert!(s.tray_menu_known_empty(":1.35", "/MenuBar"));
+        assert_eq!(s.tray_menu_known_empty_state(), Some((":1.35", "/MenuBar")));
     }
 
     #[test]
