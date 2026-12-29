@@ -1,0 +1,729 @@
+//! F16 T4 (S5): the bottom launcher's typed state — the query, the ranked
+//! results and the keyboard decisions, one model per output.
+//!
+//! The reference (`Content.qml`'s SearchBar + `AppList.qml`) opens the
+//! drawer with the keyboard on it: typing re-ranks the list, the selection
+//! follows the arrows/vim keys/Tab, Enter launches the selected row and
+//! Escape dismisses. The shell's strips could not do that — their
+//! `KeyboardInteractivity::None` reservation meant the field press handed
+//! typing to the separate oh-launcher overlay. T4 moves typing INTO the
+//! drawer: the bottom strip takes the keyboard while the launcher drawer
+//! is open (the grab decision is [`crate::desktop::drawer::DrawerState`]'s),
+//! and this module owns everything a key can do to the page.
+//!
+//! Contract:
+//!
+//! - **One ranker.** Filtering and ranking reuse the F12 catalog's own
+//!   search — [`Catalog::search_indices_into`], the exact function the
+//!   oh-launcher overlay calls — through the [`Catalog`] the wiring feeds.
+//!   No second ranker lives here: a blank query lists every app in the
+//!   catalog's base order, a typed query keeps every whitespace-separated
+//!   token and the exact > prefix > substring > fuzzy ranking.
+//! - **Editing** appends printable text (non-ASCII included — the utf8 the
+//!   compositor derives for the active keyboard layout), `Backspace`
+//!   removes one whole `char`, `Ctrl+Backspace` removes the trailing word,
+//!   `Ctrl+U` clears the query. Held keys repeat through the same mapping
+//!   under the repeat policy ([`LauncherInput::repeatable`]): text,
+//!   Backspace and selection repeat; Escape and Enter never do — a held
+//!   key may dismiss or launch once, not many.
+//! - **Selection.** Up/Down, `Ctrl+J/K/N/P` (the reference's vim keybinds)
+//!   and Tab/Shift+Tab move the clamped selection; the scroll window
+//!   follows so the selection stays visible. A text change resets the
+//!   selection to the first row (the reference's `onValuesChanged`).
+//!   Hover selects too (a pointer decision, never a keyboard one — see
+//!   [`LauncherInput::hover_row`]) and does NOT count as touching.
+//! - **Engagement.** [`LauncherInput::touched`] records whether the user
+//!   has interacted through the keyboard since the drawer opened. It is
+//!   the state behind the close rules: an untouched hover peek still
+//!   closes when the pointer leaves (the drawer's leave grace), while an
+//!   engaged drawer stays open — Escape, launching, a click outside or
+//!   toggling the logo dismiss it. The flag clears on close with the
+//!   query ([`LauncherInput::reset`]; the wiring resets on every close
+//!   path).
+//! - **Viewport.** The page shows up to the reference's `maxShown` (7)
+//!   rows, fewer on short screens
+//!   ([`crate::render::launcher::viewport_rows_for_depth`]); the scroll
+//!   window is [`scroll..scroll+rows`].
+//! - **T5 seam.** The query is plain text and every decision flows through
+//!   [`LauncherInput::key`], so the next unit can route a `>wallpaper `
+//!   mode there without touching the wiring. No commands are implemented
+//!   now: a `>` query simply ranks apps (and finds none).
+//!
+//! Pure — no Wayland, no clock: every rule is pinned by the tests below
+//! against a literal catalog.
+
+use std::path::PathBuf;
+
+use smithay_client_toolkit::seat::keyboard::Keysym;
+
+use crate::launcher_catalog::{AppEntry, Catalog};
+
+/// What one key press asked the wiring to do. `Changed` covers every
+/// mutation (text, selection, scroll) — the caller repaints the page and
+/// marks the drawer engaged; `Dismiss` and `Launch` are the two closers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherKeyOutcome {
+    /// The key means nothing here; the page did not change.
+    Ignored,
+    /// The page mutated (text, selection or scroll): repaint, engage.
+    Changed,
+    /// Escape semantics: close the drawer, clear the query.
+    Dismiss,
+    /// Enter semantics: launch the selected row through the catalog's
+    /// desktop path (the oh-launcher launch seam, `gio launch`).
+    Launch { desktop_path: PathBuf },
+}
+
+/// Modifier state mirrored from the keyboard's `update_modifiers`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LauncherMods {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+/// The typed launcher's state for one output: the query, the ranked
+/// results as catalog indices, the selection and the scroll window.
+pub struct LauncherInput {
+    query: String,
+    /// Matched entries as indices into the catalog's entries, in the
+    /// ranker's own order (`Catalog::search_indices_into`).
+    results: Vec<usize>,
+    selected: usize,
+    scroll: usize,
+    touched: bool,
+}
+
+impl LauncherInput {
+    /// A fresh state: empty query, nothing touched. The results are
+    /// ranked by [`Self::rank_over`] before first use.
+    pub fn fresh() -> LauncherInput {
+        LauncherInput { query: String::new(), results: Vec::new(), selected: 0, scroll: 0, touched: false }
+    }
+
+    /// Clears everything — the close rule ("text clears on close"): the
+    /// wiring calls this on every close path before the drawer's next
+    /// open re-ranks.
+    pub fn reset(&mut self) {
+        self.query.clear();
+        self.results.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.touched = false;
+    }
+
+    /// Whether anything is live — the wiring's "needs a close sync" probe:
+    /// a query typed, a selection made, or simply a rank sitting in the
+    /// results. A reset state is not active.
+    pub fn is_active(&self) -> bool {
+        !self.query.is_empty() || self.touched || !self.results.is_empty()
+    }
+
+    /// Whether the user interacted through the keyboard since the drawer
+    /// opened: the engagement bit behind the drawer's leave-grace rule.
+    /// (The wiring mirrors touches into the drawer state; the tests pin
+    /// the bit itself, and T5's wallpaper mode reads the same surface.)
+    #[allow(dead_code)] // the model's query surface — pinned by tests
+    pub fn touched(&self) -> bool {
+        self.touched
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Matched rows (the ranked length, the page's absolute row count).
+    #[allow(dead_code)] // the model's query surface — pinned by tests
+    pub fn results_len(&self) -> usize {
+        self.results.len()
+    }
+
+    /// The ranked results' catalog indices, in rank order (the painter
+    /// row mapping's source).
+    pub fn results_iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.results.iter().copied()
+    }
+
+    /// The absolute selected row (an index into the ranked results).
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// The first row the viewport shows (the scroll window's head).
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    /// The selected entry right now — what Enter launches and a launch
+    /// outcome carries.
+    pub fn selected_entry<'a>(&self, apps: &'a Catalog) -> Option<&'a AppEntry> {
+        self.results.get(self.selected).and_then(|&index| apps.entries.get(index))
+    }
+
+    /// The entry at one absolute ranked row (the painter's row source).
+    #[allow(dead_code)] // the model's query surface — pinned by tests
+    pub fn entry_at<'a>(&self, apps: &'a Catalog, row: usize) -> Option<&'a AppEntry> {
+        self.results.get(row).and_then(|&index| apps.entries.get(index))
+    }
+
+    /// The scroll window `(first_row, shown_rows)` for a viewport of
+    /// `viewport` rows: at most `viewport` rows from `scroll`, clamped to
+    /// what the results have.
+    #[allow(dead_code)] // the model's query surface — pinned by tests
+    pub fn window(&self, viewport: usize) -> (usize, usize) {
+        let shown = self.results.len().saturating_sub(self.scroll).min(viewport.max(1));
+        (self.scroll, shown)
+    }
+
+    /// Re-runs the F12 ranker (THE shared ranker — the oh-launcher
+    /// overlay's own call) for the current query, resets the selection to
+    /// the first row (the reference's `onValuesChanged`) and re-clamps the
+    /// scroll. The caller feeds the catalog the wiring loaded.
+    pub fn rank_over(&mut self, apps: &Catalog) {
+        apps.search_indices_into(&self.query, &mut self.results);
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    /// Appends printable `text` at the (implicit, always-at-end) caret and
+    /// re-ranks. Control characters never enter the query; the caller's
+    /// modifier check decides combos.
+    pub fn type_text(&mut self, apps: &Catalog, text: &str) {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return;
+        }
+        self.query.push_str(text);
+        self.touched = true;
+        self.rank_over(apps);
+    }
+
+    /// Removes the one trailing `char` (whole glyphs — multibyte input
+    /// edits whole chars, never split bytes); a no-op on an empty query.
+    pub fn backspace(&mut self, apps: &Catalog) {
+        if self.query.pop().is_some() {
+            self.touched = true;
+            self.rank_over(apps);
+        }
+    }
+
+    /// Removes the trailing word: everything back to and including the
+    /// last whitespace-adjacent word start (`Ctrl+Backspace`'s field
+    /// semantics, the shell convention). A no-op on an empty query.
+    pub fn backspace_word(&mut self, apps: &Catalog) {
+        if self.query.is_empty() {
+            return;
+        }
+        let trimmed = self.query.trim_end();
+        let cut = trimmed
+            .rfind(char::is_whitespace)
+            .map_or(0, |space| space + 1);
+        self.query.truncate(cut);
+        self.touched = true;
+        self.rank_over(apps);
+    }
+
+    /// Clears the whole query (`Ctrl+U`); a no-op when already empty.
+    pub fn clear_query(&mut self, apps: &Catalog) {
+        if self.query.is_empty() {
+            return;
+        }
+        self.query.clear();
+        self.touched = true;
+        self.rank_over(apps);
+    }
+
+    /// Moves the keyboard selection by `delta` rows over a `viewport`-row
+    /// window, clamped to both ends, the scroll following so the selection
+    /// stays visible. Empty results move nothing. Returns whether the
+    /// selection moved.
+    pub fn move_selection(&mut self, delta: isize, viewport: usize) -> bool {
+        if self.results.is_empty() {
+            return false;
+        }
+        let next =
+            (self.selected as isize + delta).clamp(0, self.results.len() as isize - 1) as usize;
+        if next == self.selected {
+            return false;
+        }
+        self.selected = next;
+        self.touched = true;
+        self.ensure_visible(viewport);
+        true
+    }
+
+    /// Pointer hover on one absolute row: selects it when different and
+    /// keeps the scroll honest. Deliberately NOT a touch — mouse-only
+    /// browsing never engages the drawer (an untouched peek still closes
+    /// on leave). Returns whether the page changed.
+    pub fn hover_row(&mut self, row: usize, viewport: usize) -> bool {
+        if row >= self.results.len() || row == self.selected {
+            return false;
+        }
+        self.selected = row;
+        self.ensure_visible(viewport);
+        true
+    }
+
+    /// The scroll window follows the selection (the overlay's
+    /// `ensure_selection_visible` rule).
+    fn ensure_visible(&mut self, viewport: usize) {
+        let viewport = viewport.max(1);
+        self.scroll = self.scroll.min(self.selected);
+        if self.selected >= self.scroll + viewport {
+            self.scroll = (self.selected + 1).saturating_sub(viewport);
+        }
+    }
+
+    /// Whether one synthesized repeat of this (already-held) key may run
+    /// through the normal mapping — the oh-launcher overlay's own policy:
+    /// text, Backspace and selection keys repeat; Escape/Enter never (a
+    /// held key must not dismiss or launch many times); the `Ctrl+U`
+    /// clear and the `Ctrl+Backspace` word delete are shortcuts, not
+    /// repeated text, and keys the launcher cannot act on have nothing to
+    /// repeat.
+    pub fn repeatable(keysym: Keysym, utf8: Option<&str>, mods: LauncherMods) -> bool {
+        if matches!(keysym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
+            return false;
+        }
+        if mods.ctrl || mods.alt {
+            return false;
+        }
+        match keysym {
+            Keysym::BackSpace | Keysym::Up | Keysym::Down | Keysym::Tab => true,
+            _ => utf8.is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control)),
+        }
+    }
+
+    /// One key press against the live state. Escape first (dismiss wins
+    /// over every other meaning), then Enter (launch the selected row),
+    /// then editing and selection. Selection keys are the reference's own
+    /// set: Up/Down, `Ctrl+J/K/N/P`, Tab/Shift+Tab.
+    pub fn key(
+        &mut self,
+        apps: &Catalog,
+        keysym: Keysym,
+        utf8: Option<&str>,
+        mods: LauncherMods,
+        viewport: usize,
+    ) -> LauncherKeyOutcome {
+        // Escape first: dismiss wins over every other meaning, even
+        // mid-edit (the reference SearchBar's own rule).
+        if keysym == Keysym::Escape {
+            return LauncherKeyOutcome::Dismiss;
+        }
+        if keysym == Keysym::Return || keysym == Keysym::KP_Enter {
+            return match self.selected_entry(apps) {
+                Some(entry) => LauncherKeyOutcome::Launch { desktop_path: entry.desktop_path.clone() },
+                None => LauncherKeyOutcome::Ignored,
+            };
+        }
+        let moved = match (keysym, mods) {
+            (Keysym::Up, _) => self.move_selection(-1, viewport),
+            (Keysym::Down, _) => self.move_selection(1, viewport),
+            // The reference's vim keybinds: Ctrl+J/N down, Ctrl+K/P up
+            // (case-insensitive — a caps-lock layout sends the uppercase
+            // keysyms).
+            (Keysym::j | Keysym::J | Keysym::n | Keysym::N, m) if m.ctrl && !m.alt => {
+                self.move_selection(1, viewport)
+            }
+            (Keysym::k | Keysym::K | Keysym::p | Keysym::P, m) if m.ctrl && !m.alt => {
+                self.move_selection(-1, viewport)
+            }
+            // Tab cycles the selection (Shift+Tab goes back).
+            (Keysym::Tab, m) if !m.ctrl && !m.alt => {
+                let delta = if m.shift { -1 } else { 1 };
+                self.move_selection(delta, viewport)
+            }
+            (Keysym::BackSpace, m) if !m.alt => {
+                if m.ctrl {
+                    self.backspace_word(apps);
+                } else {
+                    self.backspace(apps);
+                }
+                return LauncherKeyOutcome::Changed;
+            }
+            (Keysym::u | Keysym::U, m) if m.ctrl && !m.alt => {
+                self.clear_query(apps);
+                return LauncherKeyOutcome::Changed;
+            }
+            _ => {
+                // Modifier combos are shortcuts, never text; control
+                // characters are not displayable query content either.
+                if mods.ctrl || mods.alt {
+                    return LauncherKeyOutcome::Ignored;
+                }
+                let Some(text) = utf8 else {
+                    return LauncherKeyOutcome::Ignored;
+                };
+                if text.is_empty() || text.chars().any(char::is_control) {
+                    return LauncherKeyOutcome::Ignored;
+                }
+                self.type_text(apps, text);
+                return LauncherKeyOutcome::Changed;
+            }
+        };
+        if moved {
+            LauncherKeyOutcome::Changed
+        } else {
+            LauncherKeyOutcome::Ignored
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, name: &str) -> AppEntry {
+        AppEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            icon: String::new(),
+            desktop_path: PathBuf::from(format!("/tmp/oh-f16-test/{id}.desktop")),
+            generic: None,
+            keywords: Vec::new(),
+        }
+    }
+
+    fn catalog() -> Catalog {
+        Catalog {
+            entries: vec![
+                entry("firefox", "Firefox"),
+                entry("files", "Files"),
+                entry("terminal", "Terminal"),
+                entry("settings", "Settings"),
+                entry("monitor", "Monitor"),
+            ],
+        }
+    }
+
+    fn fresh() -> LauncherInput {
+        let mut input = LauncherInput::fresh();
+        input.rank_over(&catalog());
+        input
+    }
+
+    fn key(input: &mut LauncherInput, keysym: Keysym, utf8: Option<&str>, mods: LauncherMods) -> LauncherKeyOutcome {
+        input.key(&catalog(), keysym, utf8, mods, 7)
+    }
+
+    fn plain(keysym: Keysym, utf8: Option<&str>) -> LauncherKeyOutcome {
+        let mut input = fresh();
+        key(&mut input, keysym, utf8, LauncherMods::default())
+    }
+
+    // -----------------------------------------------------------------
+    // One ranker: the F12 catalog's own search
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn a_blank_query_lists_every_app_in_the_catalog_order() {
+        let input = fresh();
+        let apps = catalog();
+        assert_eq!(input.results_len(), 5);
+        assert_eq!(input.selected(), 0);
+        // The catalog's base order is alphabetical by name.
+        let names: Vec<&str> =
+            (0..input.results_len()).map(|row| input.entry_at(&apps, row).unwrap().name.as_str()).collect();
+        assert_eq!(names, ["Files", "Firefox", "Monitor", "Settings", "Terminal"]);
+    }
+
+    #[test]
+    fn typing_filters_and_ranks_through_the_shared_ranker() {
+        let mut input = fresh();
+        assert_eq!(key(&mut input, Keysym::from_char('f'), Some("f"), LauncherMods::default()), LauncherKeyOutcome::Changed);
+        // Every token must match: Files, Firefox (prefix hits first, the
+        // ranker's own order — no second ranker here).
+        let apps = catalog();
+        let names: Vec<&str> =
+            (0..input.results_len()).map(|row| input.entry_at(&apps, row).unwrap().name.as_str()).collect();
+        assert_eq!(names, ["Files", "Firefox"]);
+        assert_eq!(input.selected(), 0, "a text change resets the selection");
+        assert_eq!(input.query(), "f");
+    }
+
+    #[test]
+    fn a_query_with_no_matches_leaves_an_empty_ranked_list() {
+        let mut input = fresh();
+        key(&mut input, Keysym::from_char('q'), Some("q"), LauncherMods::default());
+        key(&mut input, Keysym::from_char('q'), Some("q"), LauncherMods::default());
+        assert_eq!(input.results_len(), 0);
+        assert_eq!(
+            key(&mut input, Keysym::Return, None, LauncherMods::default()),
+            LauncherKeyOutcome::Ignored,
+            "Enter with no results is a no-op"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Editing: non-ASCII, Backspace, Ctrl+Backspace, Ctrl+U
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn non_ascii_text_types_whole_chars_and_backspace_edits_them() {
+        let mut input = fresh();
+        key(&mut input, Keysym::from_char('ñ'), Some("ñ"), LauncherMods::default());
+        key(&mut input, Keysym::from_char('o'), Some("o"), LauncherMods::default());
+        assert_eq!(input.query(), "ño");
+        key(&mut input, Keysym::BackSpace, None, LauncherMods::default());
+        assert_eq!(input.query(), "ñ", "one whole char per Backspace");
+        key(&mut input, Keysym::BackSpace, None, LauncherMods::default());
+        assert_eq!(input.query(), "");
+    }
+
+    #[test]
+    fn backspace_on_an_empty_query_is_a_noop_that_still_reports_changed() {
+        let mut input = fresh();
+        assert_eq!(input.query(), "");
+        assert_eq!(key(&mut input, Keysym::BackSpace, None, LauncherMods::default()), LauncherKeyOutcome::Changed);
+        assert_eq!(input.query(), "", "nothing to delete");
+    }
+
+    #[test]
+    fn control_characters_and_modifier_combos_never_enter_the_query() {
+        let mut input = fresh();
+        key(&mut input, Keysym::from_char('a'), Some("\n"), LauncherMods::default());
+        key(&mut input, Keysym::from_char('c'), Some("c"), LauncherMods { ctrl: true, ..Default::default() });
+        key(&mut input, Keysym::from_char('m'), Some("m"), LauncherMods { alt: true, ..Default::default() });
+        assert_eq!(input.query(), "", "only plain printable text types");
+    }
+
+    #[test]
+    fn ctrl_backspace_removes_the_trailing_word_and_ctrl_u_clears() {
+        let mut input = fresh();
+        for ch in "go blank now".chars() {
+            key(&mut input, Keysym::from_char(ch), Some(&ch.to_string()), LauncherMods::default());
+        }
+        assert_eq!(input.query(), "go blank now");
+        key(&mut input, Keysym::BackSpace, None, LauncherMods { ctrl: true, ..Default::default() });
+        assert_eq!(input.query(), "go blank ", "the trailing word went, the earlier text stayed");
+        key(&mut input, Keysym::BackSpace, None, LauncherMods { ctrl: true, ..Default::default() });
+        assert_eq!(input.query(), "go ");
+        key(&mut input, Keysym::BackSpace, None, LauncherMods { ctrl: true, ..Default::default() });
+        assert_eq!(input.query(), "", "back to the query head");
+        key(&mut input, Keysym::u, Some("u"), LauncherMods { ctrl: true, ..Default::default() });
+        assert_eq!(input.query(), "", "Ctrl+U on an empty query stays empty");
+    }
+
+    // -----------------------------------------------------------------
+    // Selection: Up/Down, Ctrl+J/K/N/P, Tab/Shift+Tab, clamped
+    // -----------------------------------------------------------------
+
+    fn modded(ctrl: bool, shift: bool) -> LauncherMods {
+        LauncherMods { ctrl, alt: false, shift }
+    }
+
+    #[test]
+    fn arrows_move_the_selection_and_clamp_at_both_ends() {
+        let mut input = fresh();
+        for _ in 0..7 {
+            key(&mut input, Keysym::Down, None, LauncherMods::default());
+        }
+        assert_eq!(input.selected(), 4, "the last row clamps");
+        for _ in 0..7 {
+            key(&mut input, Keysym::Up, None, LauncherMods::default());
+        }
+        assert_eq!(input.selected(), 0, "the first row clamps");
+    }
+
+    #[test]
+    fn vim_keybinds_and_tab_move_the_selection_like_the_reference() {
+        let mut input = fresh();
+        key(&mut input, Keysym::j, Some("j"), modded(true, false));
+        key(&mut input, Keysym::n, Some("n"), modded(true, false));
+        assert_eq!(input.selected(), 2, "Ctrl+N joins Ctrl+J");
+        key(&mut input, Keysym::k, Some("k"), modded(true, false));
+        assert_eq!(input.selected(), 1, "Ctrl+K goes up");
+        key(&mut input, Keysym::p, Some("p"), modded(true, false));
+        assert_eq!(input.selected(), 0, "Ctrl+P joins Ctrl+K");
+        // A caps-lock layout sends the uppercase keysyms; the combos are
+        // case-insensitive like the reference's key-based check.
+        key(&mut input, Keysym::J, Some("J"), modded(true, false));
+        assert_eq!(input.selected(), 1, "Ctrl+J answers the uppercase keysym too");
+        key(&mut input, Keysym::Tab, Some("\t"), LauncherMods::default());
+        key(&mut input, Keysym::Tab, Some("\t"), LauncherMods::default());
+        assert_eq!(input.selected(), 3, "Tab steps down twice from row 1");
+        key(&mut input, Keysym::Tab, Some("\t"), modded(false, true));
+        assert_eq!(input.selected(), 2, "Shift+Tab steps up");
+    }
+
+    #[test]
+    fn selection_on_empty_results_is_a_noop() {
+        let mut input = fresh();
+        input.rank_over(&catalog());
+        input.query.push('q');
+        input.rank_over(&catalog());
+        assert_eq!(input.results_len(), 0);
+        key(&mut input, Keysym::Down, None, LauncherMods::default());
+        key(&mut input, Keysym::Up, None, LauncherMods::default());
+        assert_eq!(input.selected(), 0);
+    }
+
+    // -----------------------------------------------------------------
+    // Actions: Enter launches, Escape dismisses
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn enter_launches_the_selected_row_through_the_catalog_path() {
+        let mut input = fresh();
+        assert_eq!(
+            key(&mut input, Keysym::Return, None, LauncherMods::default()),
+            LauncherKeyOutcome::Launch { desktop_path: PathBuf::from("/tmp/oh-f16-test/files.desktop") }
+        );
+        assert_eq!(
+            key(&mut input, Keysym::KP_Enter, None, LauncherMods::default()),
+            LauncherKeyOutcome::Launch { desktop_path: PathBuf::from("/tmp/oh-f16-test/files.desktop") },
+            "the keypad Enter means the same thing"
+        );
+    }
+
+    #[test]
+    fn escape_dismisses_even_mid_edit_and_never_launches() {
+        let mut input = fresh();
+        key(&mut input, Keysym::from_char('f'), Some("f"), LauncherMods::default());
+        assert_eq!(plain(Keysym::Escape, None), LauncherKeyOutcome::Dismiss);
+    }
+
+    // -----------------------------------------------------------------
+    // Scroll: the selection stays visible in the viewport window
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn the_scroll_window_follows_the_selection_and_stays_put_above() {
+        let mut input = fresh();
+        let view = 3usize;
+        let apps = catalog();
+        // Five results in a 3-row viewport: rows 0..3 show.
+        assert_eq!(input.window(view), (0, 3));
+        let mut step = |input: &mut LauncherInput, keysym: Keysym| {
+            input.key(&apps, keysym, None, LauncherMods::default(), view);
+        };
+        step(&mut input, Keysym::Down);
+        step(&mut input, Keysym::Down);
+        assert_eq!(input.window(view), (0, 3), "the selection still fits");
+        step(&mut input, Keysym::Down);
+        assert_eq!(input.selected(), 3);
+        assert_eq!(input.window(view), (1, 3), "the window followed the selection");
+        step(&mut input, Keysym::Down);
+        assert_eq!(input.window(view), (2, 3), "the last row is reachable");
+        step(&mut input, Keysym::Up);
+        assert_eq!(input.window(view), (2, 3), "moving up past the window head scrolls back one");
+        for _ in 0..4 {
+            step(&mut input, Keysym::Up);
+        }
+        assert_eq!(input.window(view), (0, 3), "back at the head");
+    }
+
+    #[test]
+    fn a_short_viewport_shows_fewer_rows_than_exist() {
+        let mut input = fresh();
+        let (first, shown) = input.window(2);
+        assert_eq!((first, shown), (0, 2), "two rows of five");
+    }
+
+    // -----------------------------------------------------------------
+    // Engagement: touched is the close-rule bit
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn typing_and_key_selection_touch_but_hover_does_not() {
+        let mut input = fresh();
+        assert!(!input.touched(), "an untouched peek starts clean");
+        key(&mut input, Keysym::Down, None, LauncherMods::default());
+        assert!(input.touched(), "a key selection touches");
+        let mut input = fresh();
+        key(&mut input, Keysym::from_char('f'), Some("f"), LauncherMods::default());
+        assert!(input.touched());
+        let mut input = fresh();
+        assert!(input.hover_row(2, 7), "hovering a new row changes the page…");
+        assert_eq!(input.selected(), 2);
+        assert!(!input.touched(), "…but never touches");
+        assert!(!input.hover_row(2, 7), "re-hovering the selected row changes nothing");
+    }
+
+    #[test]
+    fn reset_clears_everything_for_the_next_open() {
+        let mut input = fresh();
+        key(&mut input, Keysym::from_char('f'), Some("f"), LauncherMods::default());
+        key(&mut input, Keysym::Down, None, LauncherMods::default());
+        assert!(input.is_active());
+        input.reset();
+        assert!(!input.is_active());
+        assert_eq!(input.query(), "");
+        assert_eq!(input.results_len(), 0);
+        assert_eq!(input.selected(), 0);
+        assert_eq!(input.scroll(), 0);
+        assert!(!input.touched());
+    }
+
+    // -----------------------------------------------------------------
+    // Key repeat policy (held keys)
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn text_backspace_and_selection_repeat_but_activation_never_does() {
+        let mods = LauncherMods::default();
+        assert!(LauncherInput::repeatable(Keysym::from_char('a'), Some("a"), mods));
+        assert!(LauncherInput::repeatable(Keysym::BackSpace, None, mods));
+        assert!(LauncherInput::repeatable(Keysym::Up, None, mods));
+        assert!(LauncherInput::repeatable(Keysym::Down, None, mods));
+        assert!(!LauncherInput::repeatable(Keysym::Escape, None, mods), "a held Escape must not dismiss twice");
+        assert!(!LauncherInput::repeatable(Keysym::Return, None, mods), "a held Return must not launch twice");
+        assert!(!LauncherInput::repeatable(Keysym::KP_Enter, None, mods));
+        assert!(!LauncherInput::repeatable(Keysym::Shift_L, None, mods));
+        assert!(!LauncherInput::repeatable(Keysym::F5, None, mods));
+    }
+
+    #[test]
+    fn ctrl_and_alt_combos_never_repeat() {
+        assert!(!LauncherInput::repeatable(
+            Keysym::u,
+            Some("u"),
+            LauncherMods { ctrl: true, ..Default::default() }
+        ));
+        assert!(!LauncherInput::repeatable(
+            Keysym::BackSpace,
+            None,
+            LauncherMods { ctrl: true, ..Default::default() }
+        ));
+        assert!(!LauncherInput::repeatable(
+            Keysym::from_char('a'),
+            Some("a"),
+            LauncherMods { alt: true, ..Default::default() }
+        ));
+    }
+
+    #[test]
+    fn repeats_act_like_presses_until_the_activation_guards() {
+        let mut input = fresh();
+        // Held 'f' typing three times through the repeat policy.
+        for _ in 0..3 {
+            assert!(LauncherInput::repeatable(Keysym::from_char('f'), Some("f"), LauncherMods::default()));
+            assert_eq!(
+                key(&mut input, Keysym::from_char('f'), Some("f"), LauncherMods::default()),
+                LauncherKeyOutcome::Changed
+            );
+        }
+        assert_eq!(input.query(), "fff");
+        // A held Return would be filtered out before the mapping.
+        assert!(!LauncherInput::repeatable(Keysym::Return, None, LauncherMods::default()));
+        assert_eq!(input.results_len(), 0);
+    }
+
+    // -----------------------------------------------------------------
+    // T5 seam: `>` is plain text today, routed through key()
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn an_action_prefix_query_ranks_apps_and_implements_no_commands_yet() {
+        let mut input = fresh();
+        key(&mut input, Keysym::greater, Some(">"), LauncherMods::default());
+        assert_eq!(input.query(), ">");
+        assert_eq!(input.results_len(), 0, "no app is named `>`; commands land in T5");
+        assert_eq!(
+            key(&mut input, Keysym::Return, None, LauncherMods::default()),
+            LauncherKeyOutcome::Ignored,
+            "Enter with no results does nothing"
+        );
+    }
+}

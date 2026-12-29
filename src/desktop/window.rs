@@ -67,13 +67,17 @@
 //! The horizontal bar path is untouched: the shell creates
 //! [`DesktopFrame`]s instead of bars only when `desktop.enabled` is true.
 
-use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState};
+use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState, KeyboardGrab};
 use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
+use crate::desktop::launcher::{LauncherInput, LauncherKeyOutcome, LauncherMods};
 use crate::desktop::popout::PopoutPointerHit;
 use crate::desktop::DesktopConfig;
+use crate::launcher_catalog::Catalog;
 use crate::render::controls::{self, ControlTarget, ControlsLayout, Panel, PanelHole, SliderKind};
 use crate::render::dashboard::{self, DashLayout, DashTab, DashTarget};
-use crate::render::launcher::{self, LauncherEntry, LauncherItem, LauncherLayout, LauncherTarget};
+use crate::render::launcher::{
+    self, LauncherEntry, LauncherItem, LauncherLayout, LauncherPage, LauncherTarget,
+};
 use crate::render::popout::{self as render_popout, PopoutLayout, PopoutRow};
 use crate::render::rail::{self, RailLayout};
 use crate::render::{BarConfig, BarModel, Rect, TextEngine};
@@ -104,9 +108,12 @@ pub const EDGES: [Edge; 4] = [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom];
 // Drawer sizes measured from content (F15 T5 S3, real panels since F15 T7)
 // ---------------------------------------------------------------------------
 
-/// The launcher drawer's measured height: its four in-view rows with the
-/// border band (reference `launcher::height` at the pinned content). T8
-/// feeds live rows; the measured viewport rules until then.
+/// The launcher drawer's measured height at the pinned FOUR rows (the
+/// pinned caelestia-ink content): the test anchor that pins the 21/16
+/// fractions — `measured_height(4)` lands exactly here. Since T4 the
+/// drawer boots and measures at the reference's `maxShown` (7) instead:
+/// see [`measured_sizes`] and the draw's live re-measure.
+#[allow(dead_code)] // pinned documentation; the live geometry re-measures
 pub const LAUNCHER_HEIGHT: f32 = 325.0;
 
 /// Measures the drawer boxes from the model they will draw — the
@@ -124,7 +131,10 @@ pub const LAUNCHER_HEIGHT: f32 = 325.0;
 pub fn measured_sizes(model: &BarModel) -> DrawerSizes {
     DrawerSizes {
         dashboard: drawer::DASHBOARD_SIZE,
-        launcher_height: LAUNCHER_HEIGHT,
+        // F16 T4: the launcher boots at the reference's maxShown (7)
+        // rows — the full page — until the draw re-measures from the
+        // live typed state.
+        launcher_height: launcher::measured_height(launcher::MAX_SHOWN),
         notes_height: controls::notes_panel_height(
             model.notif_center.as_ref().map_or(0, |center| center.rows.len()),
             model.notif_center.is_some(),
@@ -697,28 +707,49 @@ pub enum PanelSlot {
     Slider(SliderKind, f64),
 }
 
-/// F15 T8: the launcher slot a bottom-strip press resolves to. `App` is
-/// an entry row off the published page layout, keyed by the catalog id
-/// the drawn row rendered; `SearchField` is the pill — the wiring opens
-/// the oh-launcher overlay there (the keyboard's owner), never a new
-/// input surface here.
+/// F16 T4: the launcher slot a bottom-strip press resolves to: an entry
+/// row, keyed by the catalog id the drawn row rendered. The field routes
+/// nothing — the keyboard already sits on the strip while the drawer is
+/// open, so a field press needs no target (and the click-outside rule
+/// reads the page's hole, not a field slot).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherSlot {
     App(String),
-    SearchField,
 }
 
 /// The slot under a point in one PUBLISHED launcher layout — pure so the
-/// frame method and the offline rehearsals share it. Rows first, then
-/// the field (the empty state draws no rows and answers nothing there,
-/// the reference's own rule).
+/// frame method and the offline rehearsals share it. Rows only (the
+/// empty state draws no rows and answers nothing there, the reference's
+/// own rule; the field routes nothing since T4).
 fn launcher_slot_in(layout: &LauncherLayout, x: f32, y: f32) -> Option<LauncherSlot> {
-    if let Some(item) = layout.hit_at(x, y) {
-        if let LauncherTarget::App(key) = &item.target {
-            return Some(LauncherSlot::App(key.clone()));
-        }
+    let item = layout.hit_at(x, y)?;
+    match &item.target {
+        LauncherTarget::App(key) => Some(LauncherSlot::App(key.clone())),
     }
-    layout.field_hit_at(x, y).then_some(LauncherSlot::SearchField)
+}
+
+/// F16 T4: one catalog entry as the painter's row — the name over its
+/// `GenericName=` (absent draws a name-only row, never an invented
+/// detail) and the raw `Icon=` value (the theme resolves at paint).
+/// Pure so tests pin it without Wayland.
+fn launcher_row_of(app: &crate::launcher_catalog::AppEntry) -> LauncherEntry {
+    LauncherEntry {
+        key: app.id.clone(),
+        name: app.name.clone(),
+        detail: app.generic.clone().filter(|generic| !generic.is_empty()),
+        icon: app.icon.clone(),
+    }
+}
+
+/// F16 T4: the layer-shell keyboard interactivity a grab decision maps
+/// to — the launcher's `Exclusive` (niri hands a visible exclusive
+/// layer the keyboard, so typing works without an extra click) and the
+/// F15 `None` reservation everywhere else. Pure so tests pin it.
+fn keyboard_interactivity(grab: KeyboardGrab) -> KeyboardInteractivity {
+    match grab {
+        KeyboardGrab::Free => KeyboardInteractivity::None,
+        KeyboardGrab::Launcher => KeyboardInteractivity::Exclusive,
+    }
 }
 
 /// The slot under a point in one PUBLISHED page layout — pure so the
@@ -887,7 +918,7 @@ fn shown_box_path_top_rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<
     pb.finish()
 }
 
-/// F15 T8: translates a page-local painted launcher layout (the scratch's
+/// F16 T4: translates a page-local painted launcher layout (the scratch's
 /// origin) into strip-local coordinates. Pure.
 fn translate_launcher_layout(layout: &LauncherLayout, origin: (f32, f32)) -> LauncherLayout {
     let off = |r: Rect| (r.0 + origin.0, r.1 + origin.1, r.2, r.3);
@@ -896,7 +927,11 @@ fn translate_launcher_layout(layout: &LauncherLayout, origin: (f32, f32)) -> Lau
         items: layout
             .items
             .iter()
-            .map(|item| LauncherItem { rect: off(item.rect), target: item.target.clone() })
+            .map(|item| LauncherItem {
+                rect: off(item.rect),
+                target: item.target.clone(),
+                row: item.row,
+            })
             .collect(),
         field: off(layout.field),
     }
@@ -905,7 +940,7 @@ fn translate_launcher_layout(layout: &LauncherLayout, origin: (f32, f32)) -> Lau
 fn paint_launcher_page(
     pixmap: &mut tiny_skia::Pixmap,
     engine: &mut TextEngine,
-    entries: &[LauncherEntry],
+    page: &LauncherPage,
     config: &BarConfig,
     origin: (f32, f32),
     shown: (f32, f32),
@@ -915,15 +950,15 @@ fn paint_launcher_page(
     if shown.0 <= 0.0 || shown.1 <= 0.0 {
         return None;
     }
-    let (page_w, page_h) = (launcher::WIDTH, launcher::measured_height(entries));
-    if page_w <= 0.0 || page_h <= 0.0 {
+    let page_h = launcher::measured_height(launcher::rows_shown(page));
+    if page_h <= 0.0 {
         return None;
     }
-    let mut page = tiny_skia::Pixmap::new(
-        (page_w * scale).ceil() as u32,
+    let mut page_canvas = tiny_skia::Pixmap::new(
+        (launcher::WIDTH * scale).ceil() as u32,
         (page_h * scale).ceil() as u32,
     )?;
-    let layout = launcher::paint_launcher(&mut page, engine, entries, config, scale);
+    let layout = launcher::paint_launcher(&mut page_canvas, engine, page, config, scale);
     // The shown-box mask: rounded at the box's top wall, square at the
     // screen edge, at the page's strip-local origin.
     let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
@@ -938,7 +973,7 @@ fn paint_launcher_page(
     pixmap.draw_pixmap(
         (origin.0 * scale).round() as i32,
         (origin.1 * scale).round() as i32,
-        page.as_ref(),
+        page_canvas.as_ref(),
         &tiny_skia::PixmapPaint::default(),
         tiny_skia::Transform::identity(),
         Some(&mask),
@@ -1378,11 +1413,18 @@ pub struct DesktopFrame {
     /// the last left-strip motion routed (the drawer router's own rule,
     /// mirrored).
     popout_hit: Option<PopoutPointerHit>,
-    /// F15 T8: the launcher page's entries — the F12 catalog's apps, fed
-    /// by the wiring once per process — and the PUBLISHED hit-test layout
-    /// of the last committed bottom-strip draw (strip-local logical px),
-    /// the same fail-closed publish rule as every page.
-    launcher_entries: Vec<LauncherEntry>,
+    /// F15 T8: the launcher page's live typed state (F16 T4) — the F12
+    /// catalog the shared ranker runs over, the query/selection model and
+    /// the mapped ranked rows the painter renders — plus the PUBLISHED
+    /// hit-test layout of the last committed bottom-strip draw
+    /// (strip-local logical px), the same fail-closed publish rule as
+    /// every page. `grab_applied` mirrors the keyboard interactivity the
+    /// strips last asserted (the grab decision is the drawers'
+    /// [`DrawerState::keyboard_grab`]).
+    launcher_catalog: Catalog,
+    launcher_input: LauncherInput,
+    launcher_rows: Vec<LauncherEntry>,
+    grab_applied: KeyboardGrab,
     launcher_layout: Option<LauncherLayout>,
     /// Cloned handle so surfaces and input regions can be (re)built on
     /// demand, like the shell keeps one for the tray menu popup.
@@ -1448,7 +1490,10 @@ impl DesktopFrame {
                     tray_menu_key: None,
                     tray_menu_path: Vec::new(),
                     popout_hit: None,
-                    launcher_entries: Vec::new(),
+                    launcher_catalog: Catalog { entries: Vec::new() },
+                    launcher_input: LauncherInput::fresh(),
+                    launcher_rows: Vec::new(),
+                    grab_applied: KeyboardGrab::Free,
                     launcher_layout: None,
                     compositor: compositor.clone(),
                 };
@@ -1486,7 +1531,10 @@ impl DesktopFrame {
             tray_menu_key: None,
             tray_menu_path: Vec::new(),
             popout_hit: None,
-            launcher_entries: Vec::new(),
+            launcher_catalog: Catalog { entries: Vec::new() },
+            launcher_input: LauncherInput::fresh(),
+            launcher_rows: Vec::new(),
+            grab_applied: KeyboardGrab::Free,
             launcher_layout: None,
             compositor: compositor.clone(),
         };
@@ -1538,7 +1586,13 @@ impl DesktopFrame {
             Some(NAMESPACE),
             self.output.as_ref(),
         );
-        apply_placement(&layer, &placement);
+        // F16 T4: a strip mapped while the launcher drawer is already
+        // open asserts the grab with its placement (the None reservation
+        // is the fresh surface's default, so this also covers the
+        // ordinary map).
+        let grab = self.drawers.keyboard_grab();
+        apply_placement(&layer, &placement, grab);
+        self.grab_applied = grab;
         // Initial commit without a buffer; the compositor answers with a
         // configure (the bar's first-commit convention).
         layer.commit();
@@ -1744,12 +1798,13 @@ impl DesktopFrame {
         osd_drag_fraction(self.osd_layout.as_ref()?, kind, x as f32, y as f32)
     }
 
-    /// F15 T8: the launcher slot a pointer press on this frame's strips
-    /// resolves to: an entry row or the search field off the PUBLISHED
-    /// page layout, fail-closed like every page — only a committed bottom
-    /// draw routes, and a closed launcher has no published layout to hit.
-    /// The bottom strip's surface-local position IS the published
-    /// layout's coordinate space (strip-local logical px).
+    /// F16 T4: the launcher slot a pointer press on this frame's strips
+    /// resolves to: an entry row off the PUBLISHED page layout,
+    /// fail-closed like every page — only a committed bottom draw routes,
+    /// and a closed launcher has no published layout to hit. The bottom
+    /// strip's surface-local position IS the published layout's
+    /// coordinate space (strip-local logical px). The field routes
+    /// nothing since T4 (the keyboard already sits on the strip).
     pub fn launcher_slot_at(
         &self,
         surface: &wl_surface::WlSurface,
@@ -1964,14 +2019,214 @@ impl DesktopFrame {
         Some(((x as f32 - gx) / gw.max(1.0)).clamp(0.0, 1.0) as f64)
     }
 
-    /// F15 T8: replaces the launcher page's entries (the wiring feeds the
-    /// catalog once per process). Marks the frame dirty: the next draw
-    /// re-measures the launcher's depth from the fresh rows (the T7
-    /// re-measure contract — the drawer resizes at its next driven
-    /// instant).
-    pub fn set_launcher_entries(&mut self, entries: Vec<LauncherEntry>) {
-        self.launcher_entries = entries;
+    /// F16 T4: replaces the launcher's catalog (the wiring feeds the F12
+    /// discovery once per process) and re-ranks from the fresh list.
+    /// Marks the frame dirty: the next draw re-measures the launcher's
+    /// depth from the fresh rows (the T7 re-measure contract — the
+    /// drawer resizes at its next driven instant).
+    pub fn set_launcher_catalog(&mut self, catalog: Catalog) {
+        self.launcher_catalog = catalog;
+        self.launcher_reset();
         self.mark_dirty();
+    }
+
+    /// F16 T4: clears the typed state and re-ranks the fresh page — the
+    /// close rule ("text clears on close") and the catalog-reload path's
+    /// one reset.
+    pub fn launcher_reset(&mut self) {
+        self.launcher_input.reset();
+        self.launcher_input.rank_over(&self.launcher_catalog);
+        self.launcher_rows_rebuild();
+    }
+
+    /// F16 T4: whether the typed state still holds anything (the
+    /// wiring's close-sync probe — a closed drawer must not keep a
+    /// query, a selection or the engagement bit).
+    pub fn launcher_is_active(&self) -> bool {
+        self.launcher_input.is_active()
+    }
+
+    /// F16 T4: maps the ranked results into the painter's rows — one
+    /// rebuild per keystroke, never per frame.
+    fn launcher_rows_rebuild(&mut self) {
+        self.launcher_rows = self
+            .launcher_input
+            .results_iter()
+            .filter_map(|index| self.launcher_catalog.entries.get(index))
+            .map(launcher_row_of)
+            .collect();
+    }
+
+    /// F16 T4: rows the launcher viewport shows on THIS output — the
+    /// reference's maxShown, clamped to what the screen's depth fits
+    /// (the drawer's own envelope: screen height less the frame band).
+    pub fn launcher_viewport(&self, border: u32) -> usize {
+        launcher::viewport_rows_for_depth(self.screen.1.max(1) as f32 - border as f32)
+    }
+
+    /// F16 T4: the page snapshot the painter and the hit tests render —
+    /// the ranked rows under the typed state's scroll window and
+    /// selection.
+    pub fn launcher_page(&self, border: u32) -> LauncherPage<'_> {
+        LauncherPage {
+            rows: &self.launcher_rows,
+            query: self.launcher_input.query(),
+            selected: (self.launcher_input.selected() < self.launcher_rows.len())
+                .then_some(self.launcher_input.selected()),
+            first_row: self.launcher_input.scroll(),
+            viewport: self.launcher_viewport(border),
+        }
+    }
+
+    /// F16 T4: the same page, owned — the strip draw loop borrows the
+    /// frame mutably (its pools), so the page cannot ride a borrow
+    /// through it. One small clone per draw (≤ [`launcher::MAX_SHOWN`]
+    /// rows).
+    fn launcher_snapshot(&self, border: u32) -> LauncherSnapshot {
+        let page = self.launcher_page(border);
+        LauncherSnapshot {
+            rows: page.rows.to_vec(),
+            query: page.query.to_string(),
+            selected: page.selected,
+            first_row: page.first_row,
+            viewport: page.viewport,
+        }
+    }
+
+    /// F16 T4: one key press against the launcher's typed state, while
+    /// the drawer is open (fail-closed otherwise — keys only arrive when
+    /// the strip holds the keyboard, and the strip only holds it while
+    /// the drawer is open). A mutation mirrors the engagement bit into
+    /// the drawer state (the close rules read it there) and rebuilds the
+    /// ranked rows; the caller repaints.
+    pub fn launcher_key(
+        &mut self,
+        border: u32,
+        keysym: smithay_client_toolkit::seat::keyboard::Keysym,
+        utf8: Option<&str>,
+        mods: LauncherMods,
+    ) -> LauncherKeyOutcome {
+        if !self.drawers.is_open(drawer::Drawer::Launcher) {
+            return LauncherKeyOutcome::Ignored;
+        }
+        let viewport = self.launcher_viewport(border);
+        let outcome =
+            self.launcher_input
+                .key(&self.launcher_catalog, keysym, utf8, mods, viewport);
+        if outcome == LauncherKeyOutcome::Changed {
+            self.drawers.set_engaged(true);
+            self.launcher_rows_rebuild();
+        }
+        outcome
+    }
+
+    /// F16 T4: pointer hover over the launcher page — the row under the
+    /// PUBLISHED layout at a surface point selects (hover selects, the
+    /// reference's StateLayer behavior); a page-less or off-row hover
+    /// changes nothing. Returns whether the page changed (the caller
+    /// repaints).
+    pub fn launcher_hover_row_at(
+        &mut self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+        border: u32,
+    ) -> bool {
+        let Some(item) = self.launcher_slot_raw_at(surface, x, y) else {
+            return false;
+        };
+        if !self.drawers.is_open(drawer::Drawer::Launcher) {
+            return false;
+        }
+        let viewport = self.launcher_viewport(border);
+        self.launcher_input.hover_row(item.row, viewport)
+    }
+
+    /// F16 T4: the raw published-layout hit under a surface point (rows
+    /// only — the field routes nothing). The hover route and the
+    /// click-outside test share it.
+    fn launcher_slot_raw_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<&LauncherItem> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Bottom {
+            return None;
+        }
+        self.launcher_layout.as_ref()?.hit_at(x as f32, y as f32)
+    }
+
+    /// F16 T4: whether a surface point lands inside the launcher page's
+    /// drawn box (the rows area plus the field) — the click-outside
+    /// dismissal's "inside" half: a press the page routes nowhere but
+    /// inside the drawer must NOT dismiss it.
+    pub fn launcher_hole_contains(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        let Some(strip) = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())
+        else {
+            return false;
+        };
+        if strip.edge != Edge::Bottom {
+            return false;
+        }
+        self.launcher_layout
+            .as_ref()
+            .is_some_and(|layout| layout.hole_contains(x as f32, y as f32))
+    }
+
+    /// F16 T4: the one close choke point — retires the typed state (text,
+    /// selection, engagement mirror) when the launcher's target is no
+    /// longer open. The wiring calls this per frame in every drawer
+    /// drive, so EVERY close path (Escape, launch, another drawer, the
+    /// leave grace, a reload, the profile hiding) clears the query.
+    /// Returns whether anything was cleared (the caller repaints).
+    pub fn sync_launcher_closed(&mut self) -> bool {
+        if self.drawers.is_open(drawer::Drawer::Launcher) || !self.launcher_is_active() {
+            return false;
+        }
+        self.launcher_reset();
+        true
+    }
+
+    /// F16 T4: asserts the drawers' keyboard grab on the strips — the
+    /// bottom strip takes the keyboard (`Exclusive`) while the launcher
+    /// drawer is open and gives it back (`None`) the moment any close
+    /// path retires the target. Change-detected (an asserted commit per
+    /// drive would churn); the placement re-asserts in `sync_strips`
+    /// carry the same decision so a re-planned strip never drops the
+    /// grab. Returns whether the interactivity changed (the caller has
+    /// already committed through this method).
+    pub fn apply_keyboard_grab(&mut self) -> bool {
+        let decision = self.drawers.keyboard_grab();
+        if decision == self.grab_applied {
+            return false;
+        }
+        // The strips ride the EDGES order; the grab lives on the bottom
+        // one (the launcher page's own strip).
+        let index =
+            EDGES.iter().position(|edge| *edge == Edge::Bottom).expect("the bottom edge exists");
+        if let Some(strip) = &self.strips[index] {
+            strip
+                .layer
+                .set_keyboard_interactivity(keyboard_interactivity(decision));
+            strip.layer.commit();
+        }
+        self.grab_applied = decision;
+        true
     }
 
     /// Replaces the measured drawer boxes (an explicit override seam;
@@ -2078,6 +2333,15 @@ impl DesktopFrame {
     pub fn mark_dirty(&mut self) {
         for life in &mut self.lifecycle {
             life.mark_dirty();
+        }
+    }
+
+    /// F16 T4: marks ONE strip dirty — the launcher page's keystrokes
+    /// and hover-selects repaint only the bottom strip (the T10
+    /// narrow-mark convention).
+    pub fn mark_edge_dirty(&mut self, edge: Edge) {
+        if let Some(index) = EDGES.iter().position(|candidate| *candidate == edge) {
+            self.lifecycle[index].mark_dirty();
         }
     }
 
@@ -2261,10 +2525,14 @@ impl DesktopFrame {
                 continue;
             }
             let strip_placement = placement(strip_plan.buffer, self.screen, zones[index]);
+            // F16 T4: the placement re-assert carries the current grab
+            // decision — a re-planned strip (the drawer growing under a
+            // typed query, a reload) must never drop the keyboard.
+            let grab = self.drawers.keyboard_grab();
             match self.strips[index].as_mut() {
                 Some(strip) => {
                     if strip.placement != strip_placement {
-                        apply_placement(&strip.layer, &strip_placement);
+                        apply_placement(&strip.layer, &strip_placement, grab);
                         strip.placement = strip_placement;
                         strip.layer.commit();
                         self.lifecycle[index].on_request();
@@ -2348,6 +2616,11 @@ impl DesktopFrame {
                 }
             }
         }
+        // F16 T4: the placement re-asserts above carried the live grab
+        // decision (open_strip on recreation, apply_placement on moved
+        // placements); the mirror stays in step with what the surfaces
+        // hold now.
+        self.grab_applied = self.drawers.keyboard_grab();
         // Retired left edge, moved rail input rects, or a rail parked by
         // a failed pool growth: the old published layout no longer
         // describes what a click hits. An unchanged, live, unparked
@@ -2385,6 +2658,12 @@ impl DesktopFrame {
         self.launcher_layout = None;
         // No routable pointer either: the strips it rode are gone.
         self.pointer_hit = None;
+        // F16 T4: no surface can hold the keyboard, so nothing is
+        // asserted any more — the next remap re-asserts from the live
+        // grab decision, and the typed state retires with the unmapped
+        // drawer (a profile-off reload must not leave a query behind).
+        self.grab_applied = KeyboardGrab::Free;
+        self.launcher_reset();
     }
 
     /// Draws every ready strip: `paint_strip` (plus `paint_rail` on the
@@ -2415,10 +2694,15 @@ impl DesktopFrame {
         // DrawerModelEvent for audio.
         let mut sizes = measured_sizes(model);
         // F15 T8: the launcher measures its LIVE rows (the reference's own
-        // depth-at-rows rule) from the entries the wiring fed; the pinned
-        // constant rules only until then. The T7 re-measure contract
-        // carries: the drawer resizes at its next driven instant.
-        sizes.launcher_height = launcher::measured_height(&self.launcher_entries);
+        // depth-at-rows rule) from the typed state; F16 T4: the viewport
+        // clamps to the screen (maxShown, fewer on short screens). The T7
+        // re-measure contract carries: the drawer resizes at its next
+        // driven instant. The page snapshot is OWNED — the strip loop
+        // below borrows self mutably for its pools, so no page borrow can
+        // live through it.
+        let desktop = &config.document.desktop;
+        let launcher_snapshot = self.launcher_snapshot(desktop.frame.border);
+        sizes.launcher_height = launcher::measured_height(launcher_snapshot.shown_rows());
         // F16 T3: the popout measures its live page the same way — the
         // audio page's device rows, the menu's row count. Content that
         // cannot render yet (a tray menu before its tree arrives) keeps
@@ -2642,7 +2926,7 @@ impl DesktopFrame {
                         paint_launcher_page(
                             &mut pixmap,
                             engine,
-                            &self.launcher_entries,
+                            &launcher_snapshot.page(),
                             config,
                             origin,
                             shown,
@@ -2755,16 +3039,52 @@ impl DesktopFrame {
     }
 }
 
+/// F16 T4: the typed launcher page's owned snapshot for one draw (see
+/// [`DesktopFrame::launcher_snapshot`]).
+struct LauncherSnapshot {
+    rows: Vec<LauncherEntry>,
+    query: String,
+    selected: Option<usize>,
+    first_row: usize,
+    viewport: usize,
+}
+
+impl LauncherSnapshot {
+    /// Rows the snapshot's viewport draws (the empty state stacks one).
+    fn shown_rows(&self) -> usize {
+        self.rows.len().min(self.viewport.max(1)).max(1)
+    }
+
+    /// The painter's borrowed page view.
+    fn page(&self) -> LauncherPage<'_> {
+        LauncherPage {
+            rows: &self.rows,
+            query: &self.query,
+            selected: self.selected,
+            first_row: self.first_row,
+            viewport: self.viewport,
+        }
+    }
+}
+
 /// Re-asserts a placement request on the layer surface (all `set_*`
 /// requests are double-buffered surface state, applied on commit).
-fn apply_placement(layer: &LayerSurface, placement: &Placement) {
+fn apply_placement(
+    layer: &LayerSurface,
+    placement: &Placement,
+    grab: KeyboardGrab,
+) {
     layer.set_anchor(placement.anchor);
     // SCTK order: (top, right, bottom, left).
     let (top, right, bottom, left) = placement.margins;
     layer.set_margin(top, right, bottom, left);
     layer.set_size(placement.size.0, placement.size.1);
     layer.set_exclusive_zone(placement.exclusive_zone);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    // F16 T4: the launcher drawer's open target is the ONLY interactivity
+    // any desktop strip ever asserts — the bottom strip takes the
+    // keyboard while it holds, everything else keeps the F15 None
+    // reservation (see `keyboard_interactivity`).
+    layer.set_keyboard_interactivity(keyboard_interactivity(grab));
 }
 
 /// Builds a strip's input region from its surface-local rects.
@@ -3679,21 +3999,34 @@ mod policy_tests {
 
     /// Rehearses the bottom drawer's launcher page offline: the Ink
     /// preset on a 1920×1080 screen, the launcher opened directly and
-    /// settled, the measured boxes fed from the given entries, the
+    /// settled, the measured boxes fed from the given page snapshot, the
     /// planned spans mapped into the bottom strip's coordinates, the
     /// page painted over the carved paper. Returns the strip pixmap, its
     /// page-less reference, the published layout, the page origin and
     /// the paper color.
     fn rehearse_launcher_page(
-        entries: &[LauncherEntry],
+        rows: &[LauncherEntry],
+        query: &str,
+        selected: Option<usize>,
+        first_row: usize,
+        viewport: usize,
     ) -> (tiny_skia::Pixmap, tiny_skia::Pixmap, LauncherLayout, (f32, f32), [u8; 4]) {
         let desktop = scale_one_config();
         let screen = (1920u32, 1080u32);
         let mut drawers = DrawerState::new(desktop.motion.clone());
         drawers.open_direct(drawer::Drawer::Launcher, Duration::from_secs(0));
         drawers.tick(Duration::from_secs(10));
-        let sizes =
-            DrawerSizes { launcher_height: launcher::measured_height(entries), ..DrawerSizes::reference() };
+        let snapshot = LauncherSnapshot {
+            rows: rows.to_vec(),
+            query: query.to_string(),
+            selected,
+            first_row,
+            viewport,
+        };
+        let sizes = DrawerSizes {
+            launcher_height: launcher::measured_height(snapshot.shown_rows()),
+            ..DrawerSizes::reference()
+        };
         let spans = drawer::frame_spans(&desktop, screen, &sizes, &drawers)
             .expect("an open drawer plans");
         let mut logical = FrameGeometry::from_config(&desktop, screen.0, screen.1).expect("plans");
@@ -3722,7 +4055,7 @@ mod policy_tests {
         let layout = paint_launcher_page(
             &mut pixmap,
             &mut engine,
-            entries,
+            &snapshot.page(),
             &config,
             origin,
             shown,
@@ -3756,12 +4089,14 @@ mod policy_tests {
     #[test]
     fn the_launcher_page_paints_into_the_bottom_strip_and_routes_presses() {
         let entries = launcher_entries();
-        let (pixmap, reference, layout, origin, paper) = rehearse_launcher_page(&entries);
+        let (pixmap, reference, layout, origin, paper) =
+            rehearse_launcher_page(&entries, "", None, 0, 7);
         // The published layout is strip-local: every row and the field
         // sit exactly `origin` off their page positions, carrying the
-        // same targets.
-        let page = launcher::layout_launcher(&entries);
-        for (page_item, strip_item) in page.items.iter().zip(&layout.items) {
+        // same targets and absolute row indices.
+        let page = launcher::LauncherPage::bare(&entries, 7);
+        let page_layout = launcher::layout_launcher(&page);
+        for (page_item, strip_item) in page_layout.items.iter().zip(&layout.items) {
             assert_eq!(
                 strip_item.rect,
                 (
@@ -3772,23 +4107,29 @@ mod policy_tests {
                 )
             );
             assert_eq!(strip_item.target, page_item.target);
+            assert_eq!(strip_item.row, page_item.row);
         }
         assert_eq!(
             layout.field,
-            (page.field.0 + origin.0, page.field.1 + origin.1, page.field.2, page.field.3)
+            (page_layout.field.0 + origin.0, page_layout.field.1 + origin.1, page_layout.field.2, page_layout.field.3)
         );
         // A press at the second row's center resolves to it; the field's
-        // center resolves the field.
+        // center routes NOTHING (the keyboard already sits on the strip —
+        // T4) but stays inside the page's hole (no outside dismissal).
         let second = &layout.items[1];
         assert_eq!(
             launcher_slot_in(&layout, second.rect.0 + 10.0, second.rect.1 + second.rect.3 / 2.0),
             Some(LauncherSlot::App("files".to_string()))
         );
         let (fx, fy) = (layout.field.0 + 40.0, layout.field.1 + layout.field.3 / 2.0);
-        assert_eq!(launcher_slot_in(&layout, fx, fy), Some(LauncherSlot::SearchField));
-        // Off the shown box — left of it, above it — nothing resolves.
+        assert_eq!(launcher_slot_in(&layout, fx, fy), None, "the field routes nothing");
+        assert!(layout.hole_contains(fx, fy), "the field is inside the drawer");
+        // Off the shown box — left of it, above it — nothing resolves and
+        // the hole does not contain (the click-outside dismissal).
         assert_eq!(launcher_slot_in(&layout, origin.0 - 5.0, origin.1 + 5.0), None);
         assert_eq!(launcher_slot_in(&layout, origin.0 + 5.0, origin.1 - 5.0), None);
+        assert!(!layout.hole_contains(origin.0 - 5.0, origin.1 + 5.0));
+        assert!(!layout.hole_contains(origin.0 + 5.0, origin.1 - 5.0));
         // The page really painted over the paper: the field pill fills
         // card over its whole box.
         let mut differing = 0u32;
@@ -3822,18 +4163,19 @@ mod policy_tests {
     }
 
     #[test]
-    fn an_empty_launcher_paints_the_no_matches_row_and_the_field_only() {
+    fn an_empty_launcher_paints_the_no_results_state_and_the_field_only() {
         let entries: Vec<LauncherEntry> = Vec::new();
-        let (pixmap, _reference, layout, origin, paper) = rehearse_launcher_page(&entries);
-        // No rows hit; the field still routes (the overlay stays one
-        // press away even with nothing installed).
+        let (pixmap, _reference, layout, origin, paper) =
+            rehearse_launcher_page(&entries, "zz", None, 0, 7);
+        // No rows hit; the field sits inside the box and routes nothing.
         assert!(layout.items.is_empty());
         assert_eq!(
             launcher_slot_in(&layout, layout.field.0 + 10.0, layout.field.1 + 5.0),
-            Some(LauncherSlot::SearchField)
+            None
         );
-        // The "No matches" caption paints over the paper in the rows
-        // area.
+        assert!(layout.hole_contains(layout.field.0 + 10.0, layout.field.1 + 5.0));
+        // The "No results" state paints over the paper in the rows area
+        // (the reference's own two-line empty row).
         let mut differing = 0u32;
         for dy in 0..launcher::ROW as u32 {
             for dx in 0..launcher::ROW_W as u32 {
@@ -3847,10 +4189,54 @@ mod policy_tests {
                 }
             }
         }
-        assert!(differing > 30, "the empty row painted, got {differing}");
+        assert!(differing > 30, "the empty state painted, got {differing}");
         // And the drawer itself measured the one-row depth, not the
-        // pinned four rows — the reference's own depth-at-rows rule.
-        assert_eq!(launcher::measured_height(&entries), 150.25);
+        // pinned seven rows — the reference's own depth-at-rows rule.
+        assert_eq!(launcher::measured_height(0), 150.25);
+    }
+
+    #[test]
+    fn the_keyboard_interactivity_maps_the_grab_to_the_layer_shell() {
+        // The launcher's Exclusive (niri hands a visible exclusive layer
+        // the keyboard — typing works without an extra click) and the F15
+        // None reservation everywhere else.
+        assert_eq!(keyboard_interactivity(KeyboardGrab::Free), KeyboardInteractivity::None);
+        assert_eq!(
+            keyboard_interactivity(KeyboardGrab::Launcher),
+            KeyboardInteractivity::Exclusive
+        );
+    }
+
+    #[test]
+    fn the_catalog_rows_map_into_painter_rows_verbatim() {
+        // F16 T4's row mapping (the F15 T8 rule, restated pure): name
+        // over generic detail, raw icon, empty generic → name-only row —
+        // never an invented detail line.
+        let app = crate::launcher_catalog::AppEntry {
+            id: "firefox".to_string(),
+            name: "Firefox".to_string(),
+            icon: "firefox".to_string(),
+            desktop_path: std::path::PathBuf::from("/usr/share/applications/firefox.desktop"),
+            generic: Some("Web browser".to_string()),
+            keywords: Vec::new(),
+        };
+        let row = launcher_row_of(&app);
+        assert_eq!(row.key, "firefox");
+        assert_eq!(row.name, "Firefox");
+        assert_eq!(row.detail.as_deref(), Some("Web browser"));
+        assert_eq!(row.icon, "firefox");
+        let bare = launcher_row_of(&crate::launcher_catalog::AppEntry {
+            generic: None,
+            ..app.clone()
+        });
+        assert_eq!(bare.detail, None);
+        let blank = launcher_row_of(&crate::launcher_catalog::AppEntry {
+            generic: Some("   ".to_string()),
+            ..app
+        });
+        // A blank-but-present generic rides along (the F15 rule: only an
+        // ABSENT generic draws a name-only row).
+        assert_eq!(blank.detail.as_deref(), Some("   "));
     }
 
     #[test]
@@ -4567,9 +4953,11 @@ mod policy_tests {
             Some(NotifCenterModel { dnd: false, rows: vec![row("a"), row("b")] });
         // Two 58 px cards + one 8 px gap over the open header block.
         assert_eq!(measured_sizes(&bare).notes_height, 18.0 + 40.0 + 58.0 * 2.0 + 8.0 + 16.0);
-        // Fixed contents keep their measured boxes.
+        // Fixed contents keep their measured boxes (the launcher boots
+        // at the reference's maxShown depth since F16 T4 — the draw
+        // re-measures from the live typed state).
         let sizes = measured_sizes(&model);
-        assert_eq!(sizes.launcher_height, LAUNCHER_HEIGHT);
+        assert_eq!(sizes.launcher_height, launcher::measured_height(launcher::MAX_SHOWN));
         assert_eq!(sizes.dashboard, drawer::DASHBOARD_SIZE);
     }
 

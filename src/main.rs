@@ -70,6 +70,7 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
+        keyboard::{KeyEvent, KeyboardHandler},
         pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
@@ -84,7 +85,7 @@ use smithay_client_toolkit::{
 };
 use wayland_client::{
     globals::registry_queue_init,
-    protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     Connection, Proxy, QueueHandle,
 };
 
@@ -416,6 +417,9 @@ fn main() -> Result<()> {
         drawer_pace: None,
         drawer_clock: Instant::now(),
         loop_handle: None,
+        launcher_focus: None,
+        launcher_mods: desktop::launcher::LauncherMods::default(),
+        launcher_held_key: None,
     };
 
     // Discover outputs first: one bar per connected output (F5 S2).
@@ -2203,9 +2207,10 @@ fn create_desktop_frame(
         scale,
         config,
     );
-    // F15 T8: the launcher page's entries — the F12 catalog, loaded once
-    // per process and fed to every frame the shell creates.
-    frame.set_launcher_entries(launcher_page_entries(launcher_catalog_apps()));
+    // F15 T8: the launcher page's typed state — the F12 catalog, loaded
+    // once per process and fed to every frame the shell creates (the
+    // shared ranker lives in the catalog itself).
+    frame.set_launcher_catalog(launcher_catalog().clone());
     frames.push(frame);
     Ok(())
 }
@@ -2313,36 +2318,19 @@ fn popout_press_decision(
 
 /// F15 T8: the launcher page's app source, loaded once per process — the
 /// F12 catalog's own discovery (`XDG_DATA_*` walk, OnlyShowIn filters,
-/// deterministic name order). The oh-launcher overlay re-runs a fresh
-/// catalog on every open — typing, ranking and this page's full list
-/// live there; this startup snapshot is the documented divergence.
-static LAUNCHER_CATALOG: OnceLock<Vec<launcher_catalog::AppEntry>> = OnceLock::new();
+/// deterministic name order). F16 T4: the catalog is ALSO the drawer's
+/// ranker input — the drawer's typed state re-runs the catalog's own
+/// `search_indices_into` (the exact match the oh-launcher overlay uses;
+/// the overlay re-runs a fresh catalog on every open, this startup
+/// snapshot is the documented divergence).
+static LAUNCHER_CATALOG: OnceLock<launcher_catalog::Catalog> = OnceLock::new();
 
 /// F15 T8: the catalog behind the launcher page, loaded on first use.
-/// A HOME-less or app-less machine degrades to an empty list — the page
-/// draws the reference's own "No matches" row and the field still opens
-/// the overlay, whose own fresh discovery may still find apps.
-fn launcher_catalog_apps() -> &'static [launcher_catalog::AppEntry] {
-    LAUNCHER_CATALOG.get_or_init(|| launcher_catalog::Catalog::from_env().entries)
-}
-
-/// F15 T8: the page entries the catalog feeds — the row's name over its
-/// `GenericName=` (absent draws a name-only row, never an invented
-/// detail) and the raw `Icon=` value (the theme resolves at paint).
-/// Capped at the reference's own search take (40): the viewport shows
-/// four rows and the overlay owns the rest.
-fn launcher_page_entries(
-    apps: &[launcher_catalog::AppEntry],
-) -> Vec<render::launcher::LauncherEntry> {
-    apps.iter()
-        .take(40)
-        .map(|app| render::launcher::LauncherEntry {
-            key: app.id.clone(),
-            name: app.name.clone(),
-            detail: app.generic.clone().filter(|generic| !generic.is_empty()),
-            icon: app.icon.clone(),
-        })
-        .collect()
+/// A HOME-less or app-less machine degrades to an empty catalog — the
+/// page draws the reference's own "No results" state and typing still
+/// works; a later process start may see the apps.
+fn launcher_catalog() -> &'static launcher_catalog::Catalog {
+    LAUNCHER_CATALOG.get_or_init(|| launcher_catalog::Catalog::from_env())
 }
 
 /// F15 T8: one launcher page press's decision, pure so tests pin it —
@@ -2350,13 +2338,14 @@ fn launcher_page_entries(
 /// against the catalog the page was drawn from and launches that
 /// entry's desktop path through the oh-launcher launch seam (`gio
 /// launch`, the F12 rule: never `Exec=` here); a key the catalog does
-/// not list stays inert (fail-closed, the drawn-row rule). The search
-/// field opens the oh-launcher overlay — the typed surface the keyboard
-/// stays reserved for; the page invents no input of its own.
+/// not list stays inert (fail-closed, the drawn-row rule). F16 T4: the
+/// field routes NOTHING — the keyboard already sits on the strip while
+/// the drawer is open, so the overlay spawn is gone; a press the page
+/// routes nowhere is the click-outside dismissal's business, not the
+/// field's.
 #[derive(Clone, Debug, PartialEq)]
 enum LauncherPress {
     Launch { key: String, desktop_path: PathBuf },
-    OpenOverlay,
     Inert,
 }
 
@@ -2372,9 +2361,17 @@ fn launcher_press_decision(
                 key: app.id.clone(),
                 desktop_path: app.desktop_path.clone(),
             }),
-        Some(desktop::window::LauncherSlot::SearchField) => LauncherPress::OpenOverlay,
         None => LauncherPress::Inert,
     }
+}
+
+/// F16 T4: the click-outside decision, pure so tests pin the inside/
+/// outside split: a press that missed every route dismisses the launcher
+/// only when the point lands OUTSIDE the page's drawn box AND the drawer
+/// is open — a press the page routes nowhere but inside the box (the
+/// field, the page background) aims at the drawer and changes nothing.
+fn outside_press_dismisses(inside_box: bool, launcher_open: bool) -> bool {
+    !inside_box && launcher_open
 }
 
 /// F15 T5: the model events the drawer bridge rides. The drawers'
@@ -3569,6 +3566,18 @@ struct Shell {
     drawer_clock: Instant,
     /// Set once after the event loop exists: dynamic timer registration.
     loop_handle: Option<calloop::LoopHandle<'static, Shell>>,
+    /// F16 T4 (S5): the surface the compositor last gave the keyboard to
+    /// that belongs to a desktop strip — keys route to the typed launcher
+    /// only while this is the open launcher drawer's bottom strip.
+    launcher_focus: Option<wl_surface::WlSurface>,
+    /// F16 T4 (S5): the modifier state mirrored from
+    /// `update_modifiers` for the launcher's key mapping.
+    launcher_mods: desktop::launcher::LauncherMods,
+    /// F16 T4 (S5): the most recent still-held press, kept so
+    /// synthesized repeats can recover the text (SCTK computes utf8 only
+    /// for real presses; compositor-synthesized repeats arrive without
+    /// it — the oh-launcher window's own convention).
+    launcher_held_key: Option<KeyEvent>,
 }
 
 /// The notification currently displayed by the banner surface.
@@ -5291,15 +5300,15 @@ impl Shell {
     /// F15 T8: one launcher page press. An entry launch hands the
     /// catalog's desktop path to the oh-launcher launch seam (`gio
     /// launch`, the F12 contract's bounded wait) and closes the drawer
-    /// on success — the reference's run() dismisses its launcher. The
-    /// field opens the oh-launcher overlay and closes the drawer: the
-    /// overlay owns typing and the keyboard from there, and the strips'
-    /// surfaces keep their `KeyboardInteractivity::None` reservation.
-    /// A missing binary or a failed launch degrades to a logged, inert
-    /// press — never a new command path. Inert and outside presses do
-    /// nothing.
+    /// on success — the reference's run() dismisses its launcher. F16
+    /// T4: the field routes nothing (the keyboard already sits on the
+    /// strip — typing is the drawer's own surface now, the separate
+    /// overlay's spawn is gone), and a press that misses every route on
+    /// a strip OUTSIDE the launcher page's box is the click-outside
+    /// dismissal. A failed launch degrades to a logged, inert press —
+    /// never a new command path. Inert and inside presses do nothing.
     fn desktop_launcher_press(&mut self, index: usize, slot: desktop::window::LauncherSlot) {
-        let decision = launcher_press_decision(Some(slot), launcher_catalog_apps());
+        let decision = launcher_press_decision(Some(slot), &launcher_catalog().entries);
         match decision {
             LauncherPress::Launch { desktop_path, .. } => {
                 match launcher_launch::launch(&desktop_path) {
@@ -5307,11 +5316,160 @@ impl Shell {
                     Err(err) => eprintln!("oh-shell launcher: gio launch failed: {err}"),
                 }
             }
-            LauncherPress::OpenOverlay => match Command::new("oh-launcher").spawn() {
-                Ok(_) => self.desktop_drawer_press(index, desktop::drawer::Drawer::Launcher),
-                Err(err) => eprintln!("oh-shell launcher: cannot open oh-launcher: {err}"),
-            },
             LauncherPress::Inert => {}
+        }
+    }
+
+    /// F16 T4: a click outside the launcher page — the reference's focus
+    /// grab dismissal. The pointer press reached a desktop strip but
+    /// resolved through NO route (rail, popouts, dashboard, panels, the
+    /// launcher's rows): if the point also lands outside the launcher
+    /// page's drawn box, the launcher drawer closes. A press INSIDE the
+    /// box (the field, the page background) changes nothing — the user
+    /// aimed at the drawer, not past it. Pure decision below the route
+    /// resolution, so tests pin the inside/outside split.
+    fn desktop_press_outside_launcher(&mut self, surface: &wl_surface::WlSurface, position: (f64, f64)) {
+        let Some(index) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(surface))
+        else {
+            return;
+        };
+        let inside = self.desktop_frames[index].launcher_hole_contains(surface, position.0, position.1);
+        let open = self.desktop_frames[index].drawers().is_open(desktop::drawer::Drawer::Launcher);
+        if outside_press_dismisses(inside, open) {
+            let now = self.desktop_now();
+            self.desktop_frames[index]
+                .drawers_mut()
+                .close_direct(desktop::drawer::Drawer::Launcher, now);
+            self.apply_desktop_drawers();
+        }
+    }
+
+    /// F16 T4: pointer hover over the launcher page — a row under the
+    /// pointer selects (the reference's StateLayer behavior; hover
+    /// never engages the drawer). Repaints only the bottom strip when
+    /// the selection moved.
+    fn desktop_launcher_hover(&mut self, surface: &wl_surface::WlSurface, position: (f64, f64)) {
+        let Some(index) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(surface))
+        else {
+            return;
+        };
+        let border = self.bar_config.document.desktop.frame.border;
+        let changed = self.desktop_frames[index].launcher_hover_row_at(
+            surface,
+            position.0,
+            position.1,
+            border,
+        );
+        if changed {
+            self.desktop_frames[index].mark_edge_dirty(desktop::frame::Edge::Bottom);
+            self.draw_desktop();
+        }
+    }
+
+    /// F16 T4: one keyboard press routed to the launcher's typed state —
+    /// the frame resolved by the KEYBOARD FOCUS surface (the compositor
+    /// gave the bottom strip the keyboard while the drawer is open),
+    /// fail-closed: no focused strip, no open drawer, no route. The
+    /// outcomes map onto the existing paths: a mutation repaints (the
+    /// drawer re-measures at the drive), Escape closes, Enter launches
+    /// through the shared seam and closes on success.
+    fn desktop_launcher_key(
+        &mut self,
+        keysym: smithay_client_toolkit::seat::keyboard::Keysym,
+        utf8: Option<&str>,
+        mods: desktop::launcher::LauncherMods,
+    ) {
+        let Some(surface) = self.launcher_focus.clone() else {
+            return;
+        };
+        let Some(index) = self
+            .desktop_frames
+            .iter()
+            .position(|frame| frame.owns_surface(&surface))
+        else {
+            // A stale focus surface (the strip's output died): forget it.
+            self.launcher_focus = None;
+            self.launcher_held_key = None;
+            return;
+        };
+        let border = self.bar_config.document.desktop.frame.border;
+        let outcome = self.desktop_frames[index].launcher_key(border, keysym, utf8, mods);
+        match outcome {
+            desktop::launcher::LauncherKeyOutcome::Ignored => {}
+            desktop::launcher::LauncherKeyOutcome::Changed => {
+                self.apply_desktop_drawers();
+            }
+            desktop::launcher::LauncherKeyOutcome::Dismiss => {
+                let now = self.desktop_now();
+                self.desktop_frames[index]
+                    .drawers_mut()
+                    .close_direct(desktop::drawer::Drawer::Launcher, now);
+                self.apply_desktop_drawers();
+            }
+            desktop::launcher::LauncherKeyOutcome::Launch { desktop_path } => {
+                match launcher_launch::launch(&desktop_path) {
+                    Ok(()) => {
+                        let now = self.desktop_now();
+                        self.desktop_frames[index]
+                            .drawers_mut()
+                            .close_direct(desktop::drawer::Drawer::Launcher, now);
+                        self.apply_desktop_drawers();
+                    }
+                    Err(err) => eprintln!("oh-shell launcher: gio launch failed: {err}"),
+                }
+            }
+        }
+    }
+
+    /// F16 T4: one synthesized repeat of an already-held key through the
+    /// shared policy; text is recovered from the held-key snapshot (SCTK
+    /// computes utf8 only for real presses, and synthesized repeats
+    /// arrive without it — the oh-launcher window's convention). A
+    /// blocked repeat (double activation/dismiss, modifier combos) acts
+    /// on nothing and repaints nothing.
+    fn launcher_repeat_key(&mut self, event: &KeyEvent) {
+        let utf8 = match self.launcher_held_key.as_ref() {
+            Some(held) if held.raw_code == event.raw_code => {
+                event.utf8.clone().or_else(|| held.utf8.clone())
+            }
+            _ => event.utf8.clone(),
+        };
+        let mods = self.launcher_mods;
+        if !desktop::launcher::LauncherInput::repeatable(event.keysym, utf8.as_deref(), mods) {
+            return;
+        }
+        self.desktop_launcher_key(event.keysym, utf8.as_deref(), mods);
+    }
+
+    /// F16 T4: keyboard focus left the launcher strip — a click outside
+    /// (an app window or another surface took focus) or the drawer
+    /// closing. The open launcher on the frame that owned the surface
+    /// closes (the same dismissal the reference's focus grab fires);
+    /// every other frame's drawer is untouched.
+    fn desktop_launcher_focus_lost(&mut self, surface: &wl_surface::WlSurface) {
+        if !self.desktop_enabled() {
+            return;
+        }
+        let now = self.desktop_now();
+        let mut closed = false;
+        for frame in &mut self.desktop_frames {
+            if frame.owns_surface(surface)
+                && frame.drawers().is_open(desktop::drawer::Drawer::Launcher)
+            {
+                frame
+                    .drawers_mut()
+                    .close_direct(desktop::drawer::Drawer::Launcher, now);
+                closed = true;
+            }
+        }
+        if closed {
+            self.apply_desktop_drawers();
         }
     }
 
@@ -5963,6 +6121,16 @@ impl Shell {
         for index in 0..self.desktop_frames.len() {
             self.desktop_frames[index]
                 .apply_drawers(&self.bar_config, layer_shell, &self.shm, &self.qh);
+            // F16 T4: the one close choke point — every drawer drive
+            // retires the typed state when the launcher's target is no
+            // longer open (Escape, launch, another drawer, the leave
+            // grace, a reload, the profile hiding), and re-asserts the
+            // keyboard grab the strips hold (Exclusive while the
+            // launcher's target is open, None the moment it closes).
+            if self.desktop_frames[index].sync_launcher_closed() {
+                self.desktop_frames[index].mark_dirty();
+            }
+            self.desktop_frames[index].apply_keyboard_grab();
         }
         self.draw_desktop();
         self.arm_drawer_pace();
@@ -6588,6 +6756,20 @@ impl Shell {
         if model_event_drawer_drive(self.desktop_frames.len(), DrawerModelEvent::Reload)
             && !self.any_frame_pending()
         {
+            // F16 T4: a reload is a close path for the typed launcher —
+            // the fresh config re-measures everything and no half-typed
+            // drawer may keep a keyboard grab under new rules, so every
+            // frame's launcher retires first (the drive's choke point
+            // clears the query and re-asserts the None reservation); the
+            // other drawers keep their preserved state (T5's contract).
+            let now = self.desktop_now();
+            for frame in &mut self.desktop_frames {
+                if frame.drawers().is_open(desktop::drawer::Drawer::Launcher) {
+                    frame
+                        .drawers_mut()
+                        .close_direct(desktop::drawer::Drawer::Launcher, now);
+                }
+            }
             self.draw_desktop();
             self.apply_desktop_drawers();
         }
@@ -7406,6 +7588,24 @@ impl SeatHandler for Shell {
         if capability == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
         }
+        // F16 T4 (S5): the launcher's keys — client-side repetition on
+        // the shell's own loop (SCTK schedules the compositor's delay and
+        // rate, and cancels on release and focus loss; repeats arrive in
+        // the callback below). Zero idle wakeups: the repeat timers
+        // exist only while a key is held.
+        if capability == Capability::Keyboard {
+            if let Some(handle) = self.loop_handle.clone() {
+                let _ = self.seat_state.get_keyboard_with_repeat(
+                    qh,
+                    &seat,
+                    None,
+                    handle,
+                    Box::new(|state: &mut Shell, _keyboard, event| {
+                        state.launcher_repeat_key(&event)
+                    }),
+                );
+            }
+        }
     }
 
     fn remove_capability(
@@ -7421,6 +7621,118 @@ impl SeatHandler for Shell {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+/// F16 T4 (S5): keyboard routing — the typed launcher is the only
+/// keyboard surface the shell ever offers, so every key event resolves
+/// against the frame the compositor gave the keyboard to
+/// ([`Shell::launcher_focus`], tracked in `enter`/`leave`).
+impl KeyboardHandler for Shell {
+    fn enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        surface: &wl_surface::WlSurface,
+        _serial: u32,
+        _raw: &[u32],
+        _keysyms: &[smithay_client_toolkit::seat::keyboard::Keysym],
+    ) {
+        // Keys route only to a desktop strip's surface (the open
+        // launcher's bottom strip holds the keyboard while the drawer is
+        // open); any other focus means nothing here. A held key from a
+        // previous focus never repeats across the boundary.
+        self.launcher_focus = (self.desktop_enabled()
+            && self
+                .desktop_frames
+                .iter()
+                .any(|frame| frame.owns_surface(surface)))
+        .then(|| surface.clone());
+        self.launcher_held_key = None;
+    }
+
+    fn leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        surface: &wl_surface::WlSurface,
+        _serial: u32,
+    ) {
+        // Focus moved off the strip (the user clicked an app window, or
+        // the drawer closed and the compositor restored focus): the held
+        // key stops repeating, and the click-outside rule fires — an
+        // open launcher on that frame closes.
+        self.launcher_held_key = None;
+        let was_launcher = self
+            .launcher_focus
+            .as_ref()
+            .is_some_and(|focused| focused.id() == surface.id());
+        self.launcher_focus = None;
+        if was_launcher {
+            self.desktop_launcher_focus_lost(surface);
+        }
+    }
+
+    fn press_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        self.launcher_held_key = Some(event.clone());
+        self.desktop_launcher_key(event.keysym, event.utf8.as_deref(), self.launcher_mods);
+    }
+
+    fn repeat_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        // The compositor synthesizes this repeat itself (KWin ≥ 6.8 does
+        // for wl_keyboard ≥ 7 clients); apply it through the shared
+        // policy.
+        self.launcher_repeat_key(&event);
+    }
+
+    fn release_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        if self
+            .launcher_held_key
+            .as_ref()
+            .is_some_and(|held| held.raw_code == event.raw_code)
+        {
+            self.launcher_held_key = None;
+        }
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        modifiers: smithay_client_toolkit::seat::keyboard::Modifiers,
+        _raw_modifiers: smithay_client_toolkit::seat::keyboard::RawModifiers,
+        _layout: u32,
+    ) {
+        self.launcher_mods = desktop::launcher::LauncherMods {
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+        };
+    }
 }
 
 impl PointerHandler for Shell {
@@ -7515,11 +7827,20 @@ impl PointerHandler for Shell {
                         } else if let Some((index, slot)) =
                             self.desktop_launcher_hit(&event.surface, event.position)
                         {
-                            // F15 T8: the bottom strip routes the drawn
-                            // launcher page — entry rows launch through
-                            // the oh-launcher seam, the field opens the
-                            // overlay; the routes above stay untouched.
+                            // F15 T8, F16 T4: the bottom strip routes the
+                            // drawn launcher page — entry rows launch
+                            // through the oh-launcher seam; the field
+                            // routes nothing (the keyboard already sits
+                            // on the strip). The routes above stay
+                            // untouched.
                             self.desktop_launcher_press(index, slot);
+                        } else {
+                            // F16 T4: a press on a strip that resolves
+                            // through NO route and lands outside the
+                            // launcher page's drawn box is a click
+                            // outside — the launcher drawer dismisses
+                            // (the reference's focus-grab rule).
+                            self.desktop_press_outside_launcher(&event.surface, event.position);
                         }
                     }
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -7536,6 +7857,11 @@ impl PointerHandler for Shell {
                         {
                             self.desktop_drawer_motion(&event.surface, event.position);
                         }
+                        // F16 T4: hover selects — a launcher row under
+                        // the pointer becomes the keyboard's selection
+                        // (never engages the drawer; mouse-only browsing
+                        // still closes on leave).
+                        self.desktop_launcher_hover(&event.surface, event.position);
                     }
                     PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                         // F16 S7/T3: the panel and popout drags' releases
@@ -8634,6 +8960,18 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_click_outside_the_page_dismisses_but_a_press_inside_never_does() {
+        // F16 T4: the reference's focus-grab rule, pinned at the split —
+        // a routed-nowhere press on the strip dismisses an OPEN launcher
+        // only past the page's box.
+        assert!(outside_press_dismisses(false, true), "outside + open dismisses");
+        assert!(!outside_press_dismisses(true, true), "inside (the field, the page) never dismisses");
+        assert!(!outside_press_dismisses(false, false), "nothing open to dismiss");
+        assert!(!outside_press_dismisses(true, false));
+    }
+
+    #[test]
     fn launcher_presses_route_existing_paths_only() {
         // An entry row resolves against the catalog the page was drawn
         // from and carries its desktop path for the launch seam.
@@ -8657,46 +8995,13 @@ mod tests {
             ),
             LauncherPress::Inert
         );
-        // The field opens the oh-launcher overlay — the typed surface
-        // the keyboard stays reserved for.
-        assert_eq!(
-            launcher_press_decision(
-                Some(desktop::window::LauncherSlot::SearchField),
-                &launcher_test_apps()
-            ),
-            LauncherPress::OpenOverlay
-        );
-        // Off every routable region: inert.
+        // F16 T4: the field routes NOTHING (the keyboard already sits on
+        // the strip while the drawer is open — the overlay spawn is
+        // gone); off every routable region: inert too.
         assert_eq!(
             launcher_press_decision(None, &launcher_test_apps()),
             LauncherPress::Inert
         );
-    }
-
-    #[test]
-    fn the_page_entries_map_the_catalog_rows_and_cap_at_the_reference_view() {
-        let entries = launcher_page_entries(&launcher_test_apps());
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].key, "firefox");
-        assert_eq!(entries[0].name, "Firefox");
-        assert_eq!(entries[0].detail.as_deref(), Some("Web browser"));
-        assert_eq!(entries[0].icon, "firefox");
-        // A missing generic draws a name-only row — never an invented
-        // detail line.
-        assert_eq!(entries[1].detail, None);
-        // The list caps at the reference's own search take (40): the
-        // viewport shows four rows and the overlay owns the rest.
-        let many: Vec<launcher_catalog::AppEntry> = (0..45)
-            .map(|i| launcher_catalog::AppEntry {
-                id: format!("app{i}"),
-                name: format!("App {i}"),
-                icon: String::new(),
-                desktop_path: PathBuf::from(format!("/tmp/app{i}.desktop")),
-                generic: None,
-                keywords: Vec::new(),
-            })
-            .collect();
-        assert_eq!(launcher_page_entries(&many).len(), 40);
     }
 
     #[test]

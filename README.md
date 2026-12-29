@@ -494,7 +494,6 @@ os-release `LOGO`, and when nothing resolves it draws the built-in
 prompt glyph — never a blank slot. The logo toggles the bottom launcher
 drawer on click; hover does nothing. The power button keeps opening the
 session on click only, and the speaker/mic presses keep toggling mute.
-Launcher typing stays open work.
 
 The controls, notifications and session panels (F15 T7) restate the
 reference's `control.rs` + `side.rs` the same way — pure geometry,
@@ -525,27 +524,38 @@ drawer resizes at its next driven instant, and an audio snapshot that
 moves the controls height (the mic row appearing or hiding) needs no
 new event — the snapshot's own draw re-measures it.
 
-The bottom launcher (F15 T8) completes the drawers: the reference's row
-list rises from the bottom hot edge — one row per installed application
-(name over its generic line, theme icon leading) up to the four rows the
-measured depth shows, the fully-rounded search field pinned below, and
-the reference's own "No matches" row when nothing lists. The entries
-come from the same XDG discovery the `oh-launcher` overlay uses (the F12
-catalog, loaded once per process — the overlay re-discovers fresh on
-every open). Presses route through existing paths only: an entry row
-launches its desktop entry through oh-launcher's `gio launch` seam and
-dismisses the drawer, and the search field opens the `oh-launcher`
-overlay, which owns typing, `>` commands, math and the keyboard — the
-drawer page draws the field but accepts no input, and the desktop strips
-keep their no-keyboard reservation. The drawer's depth follows its
-content (the reference's own depth-at-rows rule; four rows land exactly
-on the pinned 325px box), presses fail closed (a row the catalog no
-longer lists stays inert), and unresolved icons stay blank instead of
-inventing a glyph. The launcher opens from the bottom hot edge — the
-reference's own opener (its logo is not a button). The reference's `>`
-commands, calculator and clipboard rows stay overlay-only: the shell has
-no clipboard history or math evaluator to back them, so the drawer lists
-applications and one field press hands all of that to the overlay.
+The bottom launcher (F15 T8, typed since F16 T4) completes the drawers:
+the reference's row list rises from the bottom hot edge — one row per
+ranked application (name over its generic line, theme icon leading) up
+to the reference's `maxShown` (7, fewer on short screens), the
+fully-rounded search field pinned below, and the reference's own "No
+results · Try searching for something else" state when nothing lists.
+Typing happens IN the drawer: while the drawer is open its bottom strip
+takes the keyboard (layer-shell exclusive interactivity — niri hands it
+the focus, so typing works with no extra click) and releases it the
+moment the drawer closes, on every close path (Escape, a launch, another
+drawer opening, the leave grace, a config reload, an output going
+away). The query filters and ranks through the F12 catalog's own search
+— the exact match the `oh-launcher` overlay uses. Editing covers
+printable text (non-ASCII and any keyboard layout — the compositor
+derives the utf8), Backspace, `Ctrl+Backspace` (word), `Ctrl+U` (clear)
+and held-key repeat (the overlay's policy: text, Backspace and selection
+repeat; Escape and Enter never fire twice). The selection answers
+`↑`/`↓`, `Ctrl+J/K/N/P`, `Tab`/`Shift+Tab` and hover; Enter launches the
+selected row, a click launches its row, and the highlighted row stays in
+view while the list scrolls. An untouched hover peek still closes when
+the pointer leaves; once you have typed it stays open — Escape,
+launching, a click outside or toggling the logo dismiss it — and the
+query clears on close. Presses route through existing paths only: an
+entry row launches its desktop entry through oh-launcher's `gio launch`
+seam and dismisses the drawer. The drawer's depth follows its content
+(the reference's own depth-at-rows rule), presses fail closed (a row the
+catalog no longer lists stays inert), and unresolved icons stay blank
+instead of inventing a glyph. The launcher opens from the bottom hot
+edge or the rail logo. The reference's `>` commands, calculator and
+clipboard rows stay overlay-only for now — the shell has no clipboard
+history or math evaluator to back them, and the `>wallpaper` picker is
+the next unit; today a `>` query simply ranks apps.
 
 ### What the chips show
 
@@ -563,9 +573,10 @@ applications and one field press hands all of that to the overlay.
 A standalone overlay binary: one keybind opens a centered 480×480 search
 field over your apps, relevance-ranked (name, id, generic name, keywords —
 a blank query lists everything alphabetically). Inside the F15 framed
-desktop, the bottom launcher drawer's search field opens this same
-overlay (its entry rows launch through the same seam below), so the
-keybind and the drawer share one typed surface. The process **exists only
+desktop the bottom launcher drawer types directly into its own field —
+the same catalog and ranking, with the keyboard riding the drawer — and
+this overlay remains the standalone surface (its entry rows launch
+through the same seam below). The process **exists only
 while open** — Escape, a successful launch, keyboard-focus loss or the
 compositor closing the layer all end it; there is no daemon. The bar
 (`oh-shell`) is untouched; `default-run` keeps bare `cargo run` on the bar.

@@ -119,6 +119,23 @@ struct Leg {
     duration: Duration,
 }
 
+/// The keyboard focus a frame's strips assert (F16 T4, S5): the strips'
+/// `KeyboardInteractivity::None` reservation holds everywhere — except the
+/// bottom strip while the launcher drawer's TARGET is open, which takes
+/// the keyboard so typing works without an extra click (niri grants a
+/// layer surface with exclusive interactivity the focus while it maps).
+/// Every close path clears the target, so the grab releases the moment
+/// the drawer closes — a stuck grab would lock the user out of their
+/// apps, the critical requirement this decision exists for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyboardGrab {
+    /// No strip takes the keyboard (the F15 reservation).
+    #[default]
+    Free,
+    /// The bottom strip takes the keyboard while the launcher is open.
+    Launcher,
+}
+
 /// One armed peek-close grace deadline (the reference's leave timer).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Leave {
@@ -143,6 +160,13 @@ pub struct DrawerState {
     /// `close_all` closes it with the rest, so the popout and the other
     /// drawers never fight over an edge.
     popout: PopoutState,
+    /// F16 T4 (S5): the launcher's engagement bit — the user typed or
+    /// key-selected since the drawer opened. While it holds, the peeked
+    /// launcher NEVER arms its leave grace: moving the pointer away does
+    /// not close a drawer someone is typing into (Escape, launching, a
+    /// click outside or toggling the logo do). Cleared whenever the
+    /// launcher's target closes, so it can never outlive the grab.
+    engaged: bool,
 }
 
 impl DrawerState {
@@ -162,6 +186,7 @@ impl DrawerState {
             leave: None,
             legs: [None; Drawer::ALL.len()],
             popout: PopoutState::new(motion),
+            engaged: false,
         }
     }
 
@@ -233,6 +258,29 @@ impl DrawerState {
     /// takes the keyboard.
     pub fn is_modal(&self) -> bool {
         self.peek.is_none() && self.open.iter().any(|open| *open)
+    }
+
+    /// F16 T4 (S5): the keyboard grab the strips assert right now — the
+    /// launcher drawer's target open, no other drawer ever (the F15
+    /// `KeyboardInteractivity::None` reservation elsewhere).
+    pub fn keyboard_grab(&self) -> KeyboardGrab {
+        if self.open[Drawer::Launcher.index()] {
+            KeyboardGrab::Launcher
+        } else {
+            KeyboardGrab::Free
+        }
+    }
+
+    /// F16 T4 (S5): the typed launcher's engagement bit (see the field's
+    /// docs). The wiring mirrors the input model's touches into this.
+    pub fn set_engaged(&mut self, engaged: bool) {
+        self.engaged = engaged;
+    }
+
+    /// F16 T4 (S5): whether the launcher drawer is engaged.
+    #[allow(dead_code)] // the model's query surface — pinned by tests
+    pub fn engaged(&self) -> bool {
+        self.engaged
     }
 
     /// The reference's `drawers` memo: any progress `> 0.001` means a
@@ -466,8 +514,15 @@ impl DrawerState {
     }
 
     /// Arms one `leave_ms` grace deadline. Re-arming restarts the full
-    /// delay, like the reference timer's `restart()`.
+    /// delay, like the reference timer's `restart()`. F16 T4: an ENGAGED
+    /// launcher never arms — the user typed into the peeked drawer, and
+    /// moving the pointer away must not close it (the engagement bit is
+    /// cleared with the target, so it can only hold while the launcher
+    /// is the open drawer).
     fn arm_leave(&mut self, drawer: Drawer, now: Duration) {
+        if self.engaged {
+            return;
+        }
         self.leave = Some(Leave { drawer, at: now + Duration::from_millis(self.motion.leave_ms as u64) });
     }
 
@@ -480,6 +535,11 @@ impl DrawerState {
     fn set_target(&mut self, drawer: Drawer, open: bool, now: Duration) {
         let index = drawer.index();
         self.open[index] = open;
+        // F16 T4: a closing launcher retires the engagement bit with the
+        // grab — every close path funnels through this retarget.
+        if !open && drawer == Drawer::Launcher {
+            self.engaged = false;
+        }
         let to = if open { 1.0 } else { 0.0 };
         let from = self.progress[index];
         if (to - from).abs() <= Self::EPSILON {
@@ -1258,6 +1318,160 @@ mod tests {
         s.close_direct(Drawer::Dashboard, ms(420));
         s.tick(ms(420 + 240));
         assert!(!s.any_active());
+    }
+
+    // -- F16 T4 (S5): the keyboard grab and the engagement bit -----------
+
+    /// Opens the launcher drawer directly and settles it (a modal open —
+    /// the rail logo or a click's path).
+    fn open_launcher(s: &mut DrawerState, at: u64) {
+        s.open_direct(Drawer::Launcher, ms(at));
+        s.tick(ms(at + 420));
+    }
+
+    /// Opens the launcher as a peek (the bottom hot edge's path) and
+    /// settles it.
+    fn peek_launcher(s: &mut DrawerState, at: u64) {
+        s.edge_enter(Drawer::Launcher, ms(at));
+        s.tick(ms(at + 420));
+    }
+
+    #[test]
+    fn the_keyboard_grab_follows_the_launcher_drawer_alone() {
+        let mut s = state();
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "idle strips keep the None reservation");
+        // No other drawer EVER takes the keyboard — the modal dashboard,
+        // the session, the OSD panel: all Free.
+        for drawer in [Drawer::Dashboard, Drawer::Session, Drawer::Notifications, Drawer::Controls, Drawer::Osd] {
+            let mut s = state();
+            s.open_direct(drawer, ms(0));
+            assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "{drawer:?} never grabs");
+            let mut p = state();
+            p.edge_enter(drawer, ms(0));
+            assert_eq!(p.keyboard_grab(), KeyboardGrab::Free, "a peeked {drawer:?} never grabs");
+        }
+        // The launcher grabs on a direct open…
+        open_launcher(&mut s, 0);
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Launcher);
+        // …and on a peek.
+        let mut p = state();
+        peek_launcher(&mut p, 0);
+        assert_eq!(p.keyboard_grab(), KeyboardGrab::Launcher);
+    }
+
+    #[test]
+    fn every_close_path_releases_the_keyboard() {
+        // Escape / IPC close: a direct close retires the target.
+        let mut s = state();
+        open_launcher(&mut s, 0);
+        s.close_direct(Drawer::Launcher, ms(420));
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "Escape and launch release");
+        // Toggling the logo on an open drawer: the toggle closes.
+        let mut s = state();
+        open_launcher(&mut s, 0);
+        s.toggle(Drawer::Launcher, ms(420));
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "the logo toggle releases");
+        // Another drawer opening (a rail press): close_all retires the
+        // launcher with the rest.
+        let mut s = state();
+        open_launcher(&mut s, 0);
+        s.open_direct(Drawer::Dashboard, ms(420));
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "another direct drawer releases");
+        let mut s = state();
+        open_launcher(&mut s, 0);
+        s.toggle(Drawer::Session, ms(420));
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "another toggle releases");
+        // Another drawer's hot edge: a peek's close_all retires a peeked
+        // launcher (a modal one refuses the edge instead — covered by the
+        // announcement case below).
+        let mut s = state();
+        peek_launcher(&mut s, 0);
+        s.edge_enter(Drawer::Dashboard, ms(420));
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "another peek releases");
+        // The OSD's device-change announcement: close_all + its own peek.
+        // A PEEKED launcher is not modal, so the announcement goes
+        // through and retires it.
+        let mut s = state();
+        peek_launcher(&mut s, 0);
+        s.announce(Drawer::Osd, 2_000, ms(420));
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "an OSD announcement releases");
+        // An announced OSD while the launcher is MODAL: the announcement
+        // is refused, the launcher keeps its grab.
+        let mut s = state();
+        open_launcher(&mut s, 0);
+        s.announce(Drawer::Osd, 2_000, ms(420));
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Launcher);
+        // The untouched peek's leave grace: the expiry closes the peek.
+        let mut s = state();
+        peek_launcher(&mut s, 0);
+        s.set_hover(Drawer::Launcher, true, ms(420));
+        s.set_hover(Drawer::Launcher, false, ms(430));
+        assert_eq!(s.next_wakeup(), Some(ms(430 + 220)), "the untouched peek arms its grace");
+        s.expire_due_leave(ms(430 + 220));
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "the leave grace releases");
+        // A close that goes through the drawer's own press (the row
+        // launch) rides close_direct — same release, covered above.
+        // Closing mid-flight releases too (the target flips, not the
+        // animation's end).
+        let mut s = state();
+        s.open_direct(Drawer::Launcher, ms(0));
+        s.tick(ms(100));
+        s.close_direct(Drawer::Launcher, ms(100));
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free, "a mid-flight close releases at once");
+    }
+
+    #[test]
+    fn an_engaged_launcher_never_arms_a_leave_grace() {
+        // Typed: pointer away arms nothing — the drawer stays open under
+        // the user's query.
+        let mut s = state();
+        peek_launcher(&mut s, 0);
+        s.set_hover(Drawer::Launcher, true, ms(420));
+        s.set_engaged(true);
+        s.set_hover(Drawer::Launcher, false, ms(430));
+        s.edge_leave(Drawer::Launcher, ms(430));
+        assert_eq!(s.next_wakeup(), None, "an engaged drawer ignores pointer-away");
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Launcher);
+        s.expire_due_leave(ms(10_000));
+        assert!(s.is_open(Drawer::Launcher), "still open long after the pointer left");
+        // An untouched peek arms exactly as before (the control).
+        let mut u = state();
+        peek_launcher(&mut u, 0);
+        u.set_hover(Drawer::Launcher, true, ms(420));
+        u.set_hover(Drawer::Launcher, false, ms(430));
+        assert_eq!(u.next_wakeup(), Some(ms(430 + 220)));
+    }
+
+    #[test]
+    fn closing_clears_the_engagement_bit_for_the_next_open() {
+        let mut s = state();
+        open_launcher(&mut s, 0);
+        s.set_engaged(true);
+        assert!(s.engaged());
+        s.close_direct(Drawer::Launcher, ms(420));
+        assert!(!s.engaged(), "every close path clears the bit with the grab");
+        // The next open starts clean: a pointer-away closes again.
+        peek_launcher(&mut s, 1_000);
+        s.set_hover(Drawer::Launcher, true, ms(1_420));
+        s.set_hover(Drawer::Launcher, false, ms(1_430));
+        assert_eq!(s.next_wakeup(), Some(ms(1_430 + 220)), "the fresh peek closes on leave");
+    }
+
+    #[test]
+    fn engagement_cannot_outlive_the_grab_through_any_opener() {
+        // close_all paths (another drawer opening) clear the bit too.
+        let mut s = state();
+        open_launcher(&mut s, 0);
+        s.set_engaged(true);
+        s.open_direct(Drawer::Session, ms(420));
+        assert!(!s.engaged());
+        // The grace expiry also retires it.
+        let mut s = state();
+        peek_launcher(&mut s, 0);
+        s.set_engaged(true);
+        s.toggle(Drawer::Launcher, ms(420));
+        assert!(!s.engaged());
+        assert_eq!(s.keyboard_grab(), KeyboardGrab::Free);
     }
 
     // -- Geometry bridge (T5 second slice) --------------------------------
