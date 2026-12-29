@@ -6231,11 +6231,33 @@ impl Shell {
                     self.desktop_launcher_press(index, slot);
                 }
             }
-            desktop::launcher_surface::PressRoute::Inside => {}
+            desktop::launcher_surface::PressRoute::Inside => {
+                // T10: the carousel's field clear button is an inside press
+                // that means something: the query clears and the page falls
+                // back to the app list (the reference `root.clear()`), the
+                // drawer staying open exactly like any inside press.
+                if self.desktop_launcher_clear_press(index, position) {
+                    self.sync_wallpaper_needs();
+                    self.apply_desktop_drawers();
+                }
+            }
             desktop::launcher_surface::PressRoute::Outside => {
                 self.close_desktop_launcher(index);
             }
         }
+    }
+
+    /// T10: one press on the carousel's field clear button. `false` when
+    /// the point misses the published button (the press stays the inert
+    /// inside-press it always was).
+    fn desktop_launcher_clear_press(&mut self, index: usize, position: (f64, f64)) -> bool {
+        let Some(frame) = self.desktop_frames.get_mut(index) else {
+            return false;
+        };
+        if !frame.launcher_clear_at(position.0, position.1) {
+            return false;
+        }
+        frame.launcher_clear_query()
     }
 
     /// Closes one launcher directly and settles the surface in the same

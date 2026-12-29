@@ -702,8 +702,14 @@ wallpapers folder (`[desktop.launcher] wallpapers_dir`, default
 and larger with its file name, thumbnails decoded off the event loop and
 bounded in size and count; `←`/`→`/`↑`/`↓`, `Tab`, the wheel and hover
 move, Enter or a click picks, Escape closes, and an empty folder paints
-the reference's own "No wallpapers found" state. Undecodable files show a
-placeholder, and closing the drawer releases the thumbnails. The
+the reference's own "No wallpapers found" state, naming the folder to
+fill. The search field below the band is the reference's SearchBar: the
+typed command stays visible and the `×` at its right clears the whole
+query back to the app list (a click there never picks or dismisses).
+Undecodable files show a
+placeholder, and closing the drawer releases the thumbnails. The scan
+lists JPEG and PNG files only — other formats (WebP included) stay
+unlisted rather than promising a decode the shell cannot do. The
 reference's calculator and clipboard rows stay overlay-only: the shell
 has no clipboard history or math evaluator to back them.
 

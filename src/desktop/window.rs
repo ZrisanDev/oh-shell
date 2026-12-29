@@ -812,6 +812,19 @@ impl LauncherPublished {
             LauncherPublished::Wallpaper(layout) => layout.hit_at(x, y).map(launcher_item_slot),
         }
     }
+
+    /// T10: whether the point lands on the carousel's field clear button.
+    /// Only the wallpaper page has one (the app page's field routes
+    /// nothing — the keyboard sits on the surface); a press there clears
+    /// the query instead of meaning a row.
+    fn clear_at(&self, x: f32, y: f32) -> bool {
+        match self {
+            LauncherPublished::Apps(_) => false,
+            LauncherPublished::Wallpaper(layout) => layout
+                .clear
+                .is_some_and(|rect| crate::render::rect_contains(rect, x, y)),
+        }
+    }
 }
 
 /// F16 T5: the empty state's dir hint shortens `$HOME` to `~` (the
@@ -1145,6 +1158,7 @@ fn translate_wallpaper_layout(layout: &WallpaperLayout, origin: (f32, f32)) -> W
             })
             .collect(),
         field: off(layout.field),
+        clear: layout.clear.map(off),
     }
 }
 
@@ -2179,6 +2193,34 @@ impl DesktopFrame {
             x as f32,
             y as f32,
         )
+    }
+
+    /// T10: whether the published carousel's field clear button sits under
+    /// the point. The same OPEN gate as [`Self::launcher_slot_at`]: a
+    /// closing drawer's stale page routes nothing.
+    pub fn launcher_clear_at(&self, x: f64, y: f64) -> bool {
+        self.drawers.is_open(drawer::Drawer::Launcher)
+            && self
+                .launcher_layout
+                .as_ref()
+                .is_some_and(|published| published.clear_at(x as f32, y as f32))
+    }
+
+    /// T10: the clear button's semantics (the reference `SearchBar`'s
+    /// `onClicked: root.clear()`): the whole query goes, the page falls
+    /// back to the ranked app list, the drawer re-measures (the carousel's
+    /// band is wider than the app page) and repaints. `false` when the
+    /// launcher is closed or the query is already empty (nothing to do).
+    pub fn launcher_clear_query(&mut self) -> bool {
+        if !self.drawers.is_open(drawer::Drawer::Launcher) || self.launcher_input.query().is_empty()
+        {
+            return false;
+        }
+        self.launcher_input.clear_query(&self.launcher_catalog);
+        self.launcher_rows_rebuild();
+        self.refresh_launcher_size();
+        self.launcher_dirty = true;
+        true
     }
 
     /// F16 T3: the rail popout's hit layout, or `None` when no popout
@@ -5008,6 +5050,218 @@ system: None,
     }
 
     #[test]
+    fn the_wallpaper_page_paints_the_field_and_publishes_the_clear_button() {
+        // T10 (S12): the carousel page paints the reference SearchBar — the
+        // pill, the typed `>wallpaper ` and the clear × — and the published
+        // strip-local layout carries the button's press box for the wiring.
+        let desktop = scale_one_config();
+        let surface = (1280u32, 800u32);
+        let mut solid = tiny_skia::Pixmap::new(64, 36).expect("thumb");
+        for p in solid.pixels_mut() {
+            *p = tiny_skia::PremultipliedColorU8::from_rgba(200, 40, 40, 255).expect("opaque");
+        }
+        let solid = std::sync::Arc::new(solid);
+        let entries: Vec<WallpaperThumb> = (0..5)
+            .map(|i| WallpaperThumb {
+                path: PathBuf::from(format!("/tmp/oh-f17-test/w{i}.png")),
+                name: format!("w{i}.png"),
+                thumb: Some(solid.clone()),
+            })
+            .collect();
+        let snapshot = LauncherSnapshot::Wallpaper {
+            entries,
+            query: ">wallpaper ".to_string(),
+            selected: 2,
+            width: launcher::carousel_drawer_width(1100.0, 5),
+            dir: "~/Pictures/Wallpapers".to_string(),
+        };
+        let sizes = DrawerSizes {
+            launcher_width: snapshot.measured().0,
+            launcher_height: snapshot.measured().1,
+            ..DrawerSizes::reference()
+        };
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.open_direct(drawer::Drawer::Launcher, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        let config = dash_config();
+        let mut engine = TextEngine::new();
+        let mut canvas = tiny_skia::Pixmap::new(surface.0, surface.1).expect("surface canvas");
+        let painted = paint_launcher_page_at(
+            &mut canvas,
+            &mut engine,
+            &config,
+            &snapshot,
+            surface,
+            &sizes,
+            &drawers,
+            1,
+        )
+        .expect("the open carousel paints and publishes");
+        let LauncherPublished::Wallpaper(layout) = &painted else {
+            panic!("the carousel publishes a carousel layout");
+        };
+        // The published button sits inside the published field (strip-local).
+        let clear = layout.clear.expect("the typed carousel publishes the clear button");
+        assert!(clear.0 >= layout.field.0 && clear.0 + clear.2 <= layout.field.0 + layout.field.2 + 0.01);
+        // The pill covers the field (transparent canvas: every painted pixel
+        // carries alpha).
+        let pill = count_alpha_in(layout.field, &canvas);
+        assert!(pill > 20_000, "the carousel's field paints its pill, got {pill}");
+        // And the × paints inside its press box.
+        let strokes = count_alpha_in(clear, &canvas);
+        assert!(strokes > 20, "the clear glyph paints, got {strokes}");
+    }
+
+    /// Painted (alpha > 0) pixels inside a strip-local rect.
+    fn count_alpha_in(rect: (f32, f32, f32, f32), pixmap: &tiny_skia::Pixmap) -> u32 {
+        let mut count = 0u32;
+        for y in rect.1 as u32..(rect.1 + rect.3).ceil() as u32 {
+            for x in rect.0 as u32..(rect.0 + rect.2).ceil() as u32 {
+                if pixmap.pixel(x, y).is_some_and(|p| p.alpha() > 0) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// T10 review artifact: renders the wallpaper carousel's states to PNG
+    /// under `$OH_SHELL_WALLPAPER_RENDER_DIR` (a fresh mktemp dir) for the
+    /// transaction controller's eye. Never runs in the suite: `#[ignore]`d
+    /// AND env-gated, so plain `cargo test` (even `--ignored`) does nothing
+    /// without the directory. The offscreen-pixmap rule: no screenshots,
+    /// no windows — pure pixels.
+    #[test]
+    #[ignore]
+    fn dump_wallpaper_carousel_review_renders() {
+        let Some(dir) = std::env::var_os("OH_SHELL_WALLPAPER_RENDER_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("the render dir accepts writes");
+        let desktop = scale_one_config();
+        let surface = (1920u32, 1080u32);
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.open_direct(drawer::Drawer::Launcher, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        let config = dash_config();
+        let mut engine = TextEngine::new();
+        let names = ["red-demon-girl.jpg", "room.png", "showdown.jpg", "violet.png", "aurora.jpg"];
+        let colors: [[u8; 3]; 5] =
+            [[150, 30, 45], [30, 120, 130], [70, 80, 105], [205, 190, 160], [40, 60, 140]];
+        let entries: Vec<WallpaperThumb> = names
+            .iter()
+            .zip(colors)
+            .map(|(name, rgb)| {
+                let mut pixmap = tiny_skia::Pixmap::new(320, 180).expect("thumb");
+                for p in pixmap.pixels_mut() {
+                    *p = tiny_skia::PremultipliedColorU8::from_rgba(
+                        rgb[0], rgb[1], rgb[2], 255,
+                    )
+                    .expect("opaque");
+                }
+                WallpaperThumb {
+                    path: PathBuf::from(format!("~/Pictures/Wallpapers/{name}")),
+                    name: (*name).to_string(),
+                    thumb: Some(std::sync::Arc::new(pixmap)),
+                }
+            })
+            .collect();
+        let mut paint = |name: &str, snapshot: &LauncherSnapshot| {
+            let sizes = DrawerSizes {
+                launcher_width: snapshot.measured().0,
+                launcher_height: snapshot.measured().1,
+                ..DrawerSizes::reference()
+            };
+            // The strip's paper behind the page: the drawer's own bg.
+            let mut canvas = tiny_skia::Pixmap::new(surface.0, surface.1).expect("surface");
+            let bg = config.theme.bg;
+            canvas.fill(tiny_skia::Color::from_rgba(
+                bg.r as f32 / 255.0,
+                bg.g as f32 / 255.0,
+                bg.b as f32 / 255.0,
+                bg.a as f32 / 255.0,
+            )
+            .expect("paper"));
+            paint_launcher_page_at(
+                &mut canvas,
+                &mut engine,
+                &config,
+                snapshot,
+                surface,
+                &sizes,
+                &drawers,
+                1,
+            )
+            .expect("the page paints");
+            let path = dir.join(format!("{name}.png"));
+            canvas
+                .encode_png()
+                .map(|bytes| std::fs::write(&path, bytes).expect("png write"))
+                .expect("png encode");
+            println!("render: {}", path.display());
+        };
+        let width = launcher::carousel_drawer_width(1788.0, 5);
+        paint(
+            "1-carousel-selected-mid",
+            &LauncherSnapshot::Wallpaper {
+                entries: entries.clone(),
+                query: ">wallpaper ".to_string(),
+                selected: 2,
+                width,
+                dir: "~/Pictures/Wallpapers".to_string(),
+            },
+        );
+        paint(
+            "2-carousel-selected-first",
+            &LauncherSnapshot::Wallpaper {
+                entries: entries.clone(),
+                query: ">wallpaper ".to_string(),
+                selected: 0,
+                width,
+                dir: "~/Pictures/Wallpapers".to_string(),
+            },
+        );
+        paint(
+            "3-carousel-filtered",
+            &LauncherSnapshot::Wallpaper {
+                entries: entries[1..3].to_vec(),
+                query: ">wallpaper room".to_string(),
+                selected: 0,
+                width,
+                dir: "~/Pictures/Wallpapers".to_string(),
+            },
+        );
+        paint(
+            "4-carousel-empty-dir-hint",
+            &LauncherSnapshot::Wallpaper {
+                entries: Vec::new(),
+                query: ">wallpaper ".to_string(),
+                selected: 0,
+                width,
+                dir: "~/Pictures/Wallpapers".to_string(),
+            },
+        );
+        // The discoverable entry: typing `>` offers the command row.
+        paint(
+            "5-gt-offers-the-command",
+            &LauncherSnapshot::Apps {
+                rows: vec![LauncherEntry {
+                    key: "wallpaper".to_string(),
+                    kind: crate::render::launcher::LauncherRowKind::Action,
+                    name: "Wallpaper".to_string(),
+                    detail: Some("Pick a wallpaper from your wallpapers folder".to_string()),
+                    icon: "wallpaper-symbolic".to_string(),
+                }],
+                query: ">".to_string(),
+                selected: Some(0),
+                first_row: 0,
+                viewport: 7,
+            },
+        );
+    }
+
+    #[test]
     fn an_empty_launcher_paints_the_no_results_state_and_the_field_only() {
         let entries: Vec<LauncherEntry> = Vec::new();
         let (pixmap, _reference, layout, origin, paper) =
@@ -5057,6 +5311,45 @@ system: None,
         assert_eq!(open, Some(LauncherSlot::App("firefox".to_string())));
         assert_eq!(launcher_press_slot(false, Some(&published), 20.0, 20.0), None);
         assert_eq!(launcher_press_slot(true, None, 20.0, 20.0), None, "no published page routes nothing");
+    }
+
+    #[test]
+    fn translating_the_wallpaper_layout_moves_the_clear_button_too() {
+        // T10: the published strip-local layout carries the button's press
+        // box through the page-to-strip translation; an untyped page carries
+        // its absence.
+        let layout = WallpaperLayout {
+            hole: (0.0, 0.0, 900.0, 300.0),
+            items: Vec::new(),
+            field: (10.0, 200.0, 880.0, 47.0),
+            clear: Some((850.0, 210.0, 26.0, 26.0)),
+        };
+        let moved = translate_wallpaper_layout(&layout, (60.0, 500.0));
+        assert_eq!(moved.clear, Some((910.0, 710.0, 26.0, 26.0)));
+        let untyped = WallpaperLayout { clear: None, ..layout };
+        assert_eq!(translate_wallpaper_layout(&untyped, (60.0, 500.0)).clear, None);
+    }
+
+    #[test]
+    fn clear_presses_answer_only_on_the_wallpaper_page() {
+        // T10: the carousel's field clear button routes a query clear; the
+        // app page's field routes nothing (the keyboard sits on the surface).
+        let wallpaper = LauncherPublished::Wallpaper(WallpaperLayout {
+            hole: (0.0, 0.0, 900.0, 300.0),
+            items: Vec::new(),
+            field: (13.6, 200.0, 872.0, 47.75),
+            clear: Some((830.0, 210.0, 26.0, 26.0)),
+        });
+        assert!(wallpaper.clear_at(840.0, 220.0), "on the button is a clear");
+        assert!(!wallpaper.clear_at(10.0, 220.0), "off the button is not a clear");
+        assert!(!wallpaper.clear_at(840.0, 250.0), "below the button is not a clear");
+        let apps = LauncherPublished::Apps(LauncherLayout {
+            hole: (0.0, 0.0, 683.0, 325.0),
+            items: Vec::new(),
+            field: (13.6, 250.0, 655.0, 47.75),
+        });
+        assert!(!apps.clear_at(400.0, 270.0), "the app page's field routes nothing");
+        assert!(!apps.clear_at(600.0, 270.0));
     }
 
     #[test]

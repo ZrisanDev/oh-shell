@@ -798,13 +798,22 @@ pub struct WallpaperPage<'a> {
     pub dir: &'a str,
 }
 
+/// The clear button's square box (the reference `IconButton`'s text
+/// type: an icon-size glyph inside a comfortable press target), placed
+/// at the field's right inset when the query is non-empty.
+pub const WALL_CLEAR: f32 = px(28);
+
 /// The carousel page's layout: the shown slots (page-local, absolute
-/// entry indices carried) and the field.
+/// entry indices carried), the field, and the field's clear button when
+/// a query is typed (the reference `SearchBar.clearIcon`'s own
+/// enabled/opacity rule: it exists only over text).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WallpaperLayout {
     pub hole: Rect,
     pub items: Vec<LauncherItem>,
     pub field: Rect,
+    /// The clear button's press box, `Some` only over a typed query.
+    pub clear: Option<Rect>,
 }
 
 impl WallpaperLayout {
@@ -862,10 +871,22 @@ pub fn layout_wallpaper(page: &WallpaperPage) -> WallpaperLayout {
             }
         })
         .collect();
+    // The field's clear button: the reference SearchBar's own rule — it
+    // exists (enabled, opaque) only over a typed query.
+    let field_y = PAD + WALL_ITEM_H + GAP;
+    let clear = (!page.query.is_empty()).then(|| {
+        (
+            PAD + (page.width - 2.0 * PAD) - FIELD_PAD - WALL_CLEAR,
+            field_y + (FIELD - WALL_CLEAR) / 2.0,
+            WALL_CLEAR,
+            WALL_CLEAR,
+        )
+    });
     WallpaperLayout {
         hole: (0.0, 0.0, page.width, measured_wallpaper_height()),
         items,
-        field: (PAD, PAD + WALL_ITEM_H + GAP, page.width - 2.0 * PAD, FIELD),
+        field: (PAD, field_y, page.width - 2.0 * PAD, FIELD),
+        clear,
     }
 }
 
@@ -973,6 +994,40 @@ fn draw_image_glyph(
     }
 }
 
+/// The clear button's × (the reference `IconButton`'s `clear` material
+/// icon, redrawn): two crossed strokes, round caps.
+fn draw_clear_glyph(
+    pixmap: &mut tiny_skia::Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    scale: f32,
+    color: [u8; 4],
+) {
+    let s = scale;
+    let half = size / 2.0;
+    let stroke = tiny_skia::Stroke {
+        width: 2.0 * s,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        ..tiny_skia::Stroke::default()
+    };
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to((cx - half) * s, (cy - half) * s);
+    pb.line_to((cx + half) * s, (cy + half) * s);
+    pb.move_to((cx + half) * s, (cy - half) * s);
+    pb.line_to((cx - half) * s, (cy + half) * s);
+    if let Some(path) = pb.finish() {
+        pixmap.stroke_path(
+            &path,
+            &solid_paint(color),
+            &stroke,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+}
+
 /// Paints the wallpaper page into `pixmap` (a scratch the caller sizes
 /// to `page.width × measured_wallpaper_height()` in device px) at
 /// `scale`, returning the page-local layout. The thumbnails draw
@@ -1074,6 +1129,63 @@ pub fn paint_wallpaper(
             label_spec,
             s,
             rgba(if is_current { palette.ink } else { palette.muted }),
+        );
+    }
+
+    // The field: the reference SearchBar under the carousel — the card
+    // pill, its magnifier, the typed query in ink (caret at its end) and
+    // the clear × at the right over a typed query (the wiring clears the
+    // query on a press there; the field itself routes nothing).
+    let field = layout.field;
+    if let Some(path) = rounded_rect(field.0 * s, field.1 * s, field.2 * s, field.3 * s, FIELD / 2.0 * s) {
+        pixmap.fill_path(
+            &path,
+            &solid_paint(rgba(palette.card)),
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+    draw_magnifier(
+        pixmap,
+        PAD + FIELD_PAD + FIELD_ICON / 2.0,
+        field.1 + FIELD / 2.0,
+        FIELD_ICON,
+        s,
+        rgba(palette.muted),
+    );
+    let text_x = (PAD + FIELD_PAD + FIELD_ICON + FIELD_GAP) * s;
+    let text_y = (field.1 + (FIELD - label_spec.line_height) / 2.0) * s;
+    let mut budget = (field.2 - 2.0 * FIELD_PAD - FIELD_ICON - FIELD_GAP).max(20.0);
+    if layout.clear.is_some() {
+        // The button's box plus its inner gap leave the query's room.
+        budget = (budget - WALL_CLEAR - FIELD_GAP).max(20.0);
+    }
+    if page.query.is_empty() {
+        let placeholder = elide_text(engine, PLACEHOLDER, label_spec, budget);
+        engine.draw_text(pixmap, &placeholder, text_x, text_y, label_spec, s, rgba(palette.muted));
+    } else {
+        let query = elide_text(engine, page.query, label_spec, (budget - 4.0).max(20.0));
+        engine.draw_text(pixmap, &query, text_x, text_y, label_spec, s, rgba(palette.ink));
+        // The caret rides the query's measured end (static — no blink).
+        let query_w = engine.measure(&query, label_spec, 1.0);
+        draw_caret(
+            pixmap,
+            PAD + FIELD_PAD + FIELD_ICON + FIELD_GAP + query_w + 2.0,
+            field.1 + (FIELD - label_spec.line_height) / 2.0,
+            label_spec.line_height,
+            s,
+            rgba(palette.ink),
+        );
+    }
+    if let Some(clear) = layout.clear {
+        draw_clear_glyph(
+            pixmap,
+            clear.0 + WALL_CLEAR / 2.0,
+            clear.1 + WALL_CLEAR / 2.0,
+            WALL_CLEAR * 0.5,
+            s,
+            rgba(palette.muted),
         );
     }
 
@@ -1782,6 +1894,102 @@ mod tests {
         let ink = rgba(palette.ink);
         let label = count_near(layout.items[0].rect, &pixmap, ink, 60);
         assert!(label > 20, "the selected item's label paints ink, got {label}");
+    }
+
+    #[test]
+    fn the_wallpaper_page_paints_the_field_with_the_typed_query_and_a_clear_button() {
+        // T10 (S12): the reference SearchBar under the carousel — the pill,
+        // the typed `>wallpaper ` in ink, and the clear button at the field's
+        // right (enabled/visible only over text).
+        let cfg = config();
+        let entries =
+            vec![thumb("alpha.png", true), thumb("beta.jpg", false), thumb("gamma.png", false)];
+        let width = page_width(3);
+        let page = wall_page(&entries, 1, width, "~/Pictures/Wallpapers");
+        let mut pixmap =
+            tiny_skia::Pixmap::new(width as u32, measured_wallpaper_height() as u32).expect("page");
+        let mut engine = TextEngine::new();
+        let layout = paint_wallpaper(&mut pixmap, &mut engine, &page, &cfg, 1.0);
+        // The pill fills the field with card.
+        let palette = LauncherPalette::of(&cfg);
+        let card = rgba(palette.card);
+        let pill = count_where(layout.field, &pixmap, |p| p == card);
+        assert!(pill > 20_000, "the carousel's field paints its pill, got {pill}");
+        // The clear button: a square at the field's right inset, vertically
+        // centered.
+        let clear = layout.clear.expect("a typed query publishes the clear button");
+        assert_eq!(clear.2, WALL_CLEAR, "the press box is the pinned square");
+        assert_eq!(clear.3, WALL_CLEAR);
+        assert!(
+            (clear.1 - (layout.field.1 + (FIELD - WALL_CLEAR) / 2.0)).abs() < 0.01,
+            "the button rides the field's vertical center"
+        );
+        assert!(
+            (clear.0 + clear.2 - (layout.field.0 + layout.field.2 - FIELD_PAD)).abs() < 0.01,
+            "the button sits at the field's right inset"
+        );
+        // The typed query paints ink between the icon and the button.
+        let ink = rgba(palette.ink);
+        let text_rect: Rect = (layout.field.0, layout.field.1, clear.0 - layout.field.0, FIELD);
+        let query = count_where(text_rect, &pixmap, |p| {
+            p[3] > 0 && p[..3].iter().zip(ink[..3].iter()).all(|(a, b)| a.abs_diff(*b) <= 60)
+        });
+        assert!(query > 40, "the typed query paints, got {query}");
+        // And the × strokes over the pill inside the press box.
+        let strokes = count_where(clear, &pixmap, |p| p[3] > 0 && p != card);
+        assert!(strokes > 20, "the clear glyph paints, got {strokes}");
+    }
+
+    #[test]
+    fn the_clear_button_exists_only_over_a_typed_query() {
+        // The reference's own rule (`enabled: root.text`, `opacity:
+        // root.text ? 1 : 0`): no text, no button.
+        let cfg = config();
+        let entries = vec![thumb("alpha.png", false)];
+        let width = page_width(1);
+        let untyped = WallpaperPage {
+            entries: &entries,
+            query: "",
+            selected: 0,
+            width,
+            dir: "~/Pictures/Wallpapers",
+        };
+        let layout = layout_wallpaper(&untyped);
+        assert_eq!(layout.clear, None, "no query, no clear button");
+        // A typed query always has one — wallpaper mode starts typed.
+        let page = wall_page(&entries, 0, width, "~/Pictures/Wallpapers");
+        assert!(layout_wallpaper(&page).clear.is_some());
+    }
+
+    #[test]
+    fn a_long_filter_elides_before_the_clear_button() {
+        // The query budget leaves the button's box: a very long filter
+        // elides and never reaches the × (its ink never lands there).
+        let cfg = config();
+        let entries = vec![thumb("alpha.png", false)];
+        let width = page_width(1);
+        let long = format!(">wallpaper {}", "x".repeat(300));
+        let page = WallpaperPage {
+            entries: &entries,
+            query: &long,
+            selected: 0,
+            width,
+            dir: "~/Pictures/Wallpapers",
+        };
+        let mut pixmap =
+            tiny_skia::Pixmap::new(width as u32, measured_wallpaper_height() as u32).expect("page");
+        let mut engine = TextEngine::new();
+        let layout = paint_wallpaper(&mut pixmap, &mut engine, &page, &cfg, 1.0);
+        let clear = layout.clear.expect("the long query still publishes the button");
+        let ink = rgba(LauncherPalette::of(&cfg).ink);
+        let query_ink_in_button = count_where(clear, &pixmap, |p| {
+            p[3] > 0 && p[..3].iter().zip(ink[..3].iter()).all(|(a, b)| a.abs_diff(*b) <= 60)
+        });
+        assert_eq!(query_ink_in_button, 0, "the query never reaches the clear button");
+        // The button itself still painted.
+        let card = rgba(LauncherPalette::of(&cfg).card);
+        let strokes = count_where(clear, &pixmap, |p| p[3] > 0 && p != card);
+        assert!(strokes > 20, "the × paints under the long query, got {strokes}");
     }
 
     #[test]
