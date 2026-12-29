@@ -11,7 +11,10 @@ authoring surface (modules/slots/tokens/expressions — no compiler, instant
 reload planned). Push over poll; no animations by default; single process.
 
 **Positioning**: Quickshell-visuals, waybar-config-simplicity, a footprint
-nobody else measures per feature. niri-first.
+nobody else measures per feature. niri and sway (F17: the backend is
+selected by the environment — `SWAYSOCK` set means sway's i3 IPC, else
+`NIRI_SOCKET` means niri; with neither the bar still runs, one log line,
+no workspace data).
 
 **Status**: F6 complete — **auto-hide**: a bar collapses to a 4px reveal
 strip while the focused window spans the full width of its monitor and
@@ -19,8 +22,15 @@ comes back on hover (opt-in: `[behavior] auto_hide = true`); every
 output can enable/disable its own bar from the settings panel's
 "Monitores" section (live, no restart). Plus everything from F5:
 **one bar per connected output** with hotplug, per-output focused-app
-islands, and the niri event stream consumed as **typed events** (one
-startup snapshot, zero subprocess re-querying). F4 still stands: TOML
+islands, and the compositor event stream consumed as **typed events**
+(one startup snapshot, zero subprocess re-querying — niri's JSON lines,
+or sway's binary i3 protocol mapped onto the same types: sway `visible`
+is the per-output active flag, the tree's focus-stack head supplies each
+workspace's active window, XWayland `window_properties.class` is the
+app-id fallback, and the full-width auto-hide rule reads tiled node
+rects — floating windows never hide the bar). A missing or unreachable
+compositor IPC degrades to one log line; the shell keeps running. F4
+still stands: TOML
 rendering with **live reload**, tray with SVG icons and DBusMenu
 menus, opt-in notifications v1, and the settings panel from the clock
 popout. Idle footprint **15.9MB one bar / 16.4MB two bars / 0.00%
@@ -299,7 +309,9 @@ workspace_click_switch = true  # clicking a workspace chip switches to it
 
 Click-to-switch takes the keyboard to that monitor's workspace (niri
 resolves the index against the focused output, so a click on any
-monitor's bar lands on that monitor's workspace). Both switches also
+monitor's bar lands on that monitor's workspace; sway gets the
+positional-free `workspace number N`, which lands wherever that
+workspace lives). Both switches also
 live in the settings panel: auto-hide is not there (edit the file),
 the click switch is the **Cambio por click** toggle under
 **Comportamiento**.
@@ -412,7 +424,8 @@ breaks.
 
 The rail is interactive: a left press acts like the bar's chips.
 Workspace slots focus that workspace of the rail's own output — real
-workspaces by their stable niri id (one positional-free command), a
+workspaces by their stable id (one positional-free command per backend:
+niri's id reference, sway's `workspace number N` or quoted name), a
 padded placeholder slot via the output-paired number commands — tray
 icons activate their SNI item, the speaker and mic toggle mute whether
 they draw as the status pill's icons or as a configured audio module's
@@ -540,7 +553,8 @@ through an existing command path: level presses send `SetVolume` only
 for available devices, icon presses send `ToggleMute` through the F10
 gating, the switch sends the daemon `SetDnd`, note presses dismiss by
 index (the F9 center's path), and session actions map onto the popout's
-power paths (niri quit, systemctl suspend/reboot/poweroff) — Lock and
+power paths (niri quit, sway `exit`, systemctl suspend/reboot/poweroff)
+— Lock and
 Hibernate have no existing path, so they stay inert instead of inventing
 one. Measured heights (`controls_panel_height`, `notes_panel_height`)
 feed the drawer size re-measure the strips run on every draw: an open
@@ -557,7 +571,8 @@ results · Try searching for something else" state when nothing lists.
 Typing happens IN the drawer, on its own layer surface: the surface is
 created when the drawer opens and destroyed (not hidden) when it closes,
 and it alone takes the keyboard (layer-shell exclusive interactivity —
-niri hands it the focus, so typing works with no extra click) and owns
+the compositor hands it the focus on niri and sway alike, so typing
+works with no extra click) and owns
 the pointer and the outside-click area. The frame strips never take the
 keyboard. Every close path destroys it (Escape, a launch, a pick, the
 logo, another drawer, the leave grace, a config reload, an output going
@@ -671,7 +686,7 @@ apps follow the XDG spec (`XDG_DATA_HOME` + `XDG_DATA_DIRS`,
 `OnlyShowIn`/`NotShowIn` honored) — nothing is installed or indexed ahead
 of time.
 
-### Optional Niri binding
+### Compositor keybindings (oh-launcher)
 
 ```kdl
 // ~/.config/niri/config.kdl
@@ -680,8 +695,13 @@ binds {
 }
 ```
 
-Niri spawns the binary per activation; the overlay maps centered on the
-layer and the process is gone again on Escape or launch.
+```ini
+# ~/.config/sway/config
+bindsym $mod+d exec oh-launcher
+```
+
+The compositor spawns the binary per activation; the overlay maps
+centered on the layer and the process is gone again on Escape or launch.
 
 Resource evidence (open-memory RSS/PSS measured on a virtual KWin session,
 isolated end-to-end runs, suite time) lives in `docs/f12-benchmark.md`.

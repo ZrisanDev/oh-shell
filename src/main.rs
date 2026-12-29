@@ -3,9 +3,11 @@
 //!
 //! Visual target: the user's running quickshell config — transparent top bar,
 //! centered islands (workspaces | focused app | hora·fecha) in Tokyo Night.
-//! Data is pushed the same way quickshell does it: `niri msg --json
-//! event-stream` in a child process triggers re-queries; the clock refreshes
-//! on a 10s cadence. No polling loops, no app-name text on the bar.
+//! Data is pushed the same way quickshell does it: a compositor event stream
+//! (niri's JSON lines via `niri msg`, or the sway binary i3 protocol over
+//! `$SWAYSOCK` — selected by the environment, F17 T1) triggers re-queries;
+//! the clock refreshes on a 10s cadence. No polling loops, no app-name text
+//! on the bar.
 
 #[allow(dead_code)] // API consumed starting T2 (control center panel)
 mod audio;
@@ -25,6 +27,7 @@ mod media_ui;
 mod menu;
 #[allow(dead_code)] // events consumed starting T2 (typed IPC wiring)
 mod niri;
+mod sway;
 mod notifications;
 mod osd;
 mod render;
@@ -587,7 +590,7 @@ fn main() -> Result<()> {
     if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
         state.popup_open = true;
     }
-    snapshot_niri_state(&mut state);
+    snapshot_compositor_state(&mut state);
     update_clock(&mut state);
 
     // Kept for surfaces created after startup: the tray menu popup.
@@ -606,9 +609,11 @@ fn main() -> Result<()> {
     // could not register its repeat source yet; register it now, once.
     state.register_pending_keyboard(&qh);
 
-    // Push feed: typed niri events update state in place — no subprocess.
+    // Push feed: typed compositor events update state in place — no
+    // subprocess re-query (niri child, or the sway i3-IPC thread; a
+    // missing backend only logs, never aborts the shell — F17 T1).
     let (feed_tx, feed_rx) = channel::<FeedMsg>();
-    spawn_event_stream(feed_tx.clone())?;
+    spawn_event_stream(feed_tx.clone());
 
     // Push feed: SNI tray events from the blocking D-Bus client thread, sent
     // into the same calloop channel as niri's (one event-loop thread).
@@ -913,14 +918,43 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Long-running `niri msg --json event-stream`; each line parses into a
-/// typed event — unparseable lines and unknown event names are dropped.
-fn spawn_event_stream(tx: Sender<FeedMsg>) -> Result<()> {
-    let mut child = Command::new("niri")
+/// Long-running compositor event stream (F17 T1): `SWAYSOCK` set means the
+/// sway backend (binary i3 protocol, its own thread), otherwise the niri
+/// `event-stream` child exactly as before. Neither backend is allowed to
+/// kill the shell: a missing binary, an unset or unreachable socket degrades
+/// to one log line and a bar without workspace updates — never an exit.
+fn spawn_event_stream(tx: Sender<FeedMsg>) {
+    if let Some(path) = sway::socket_path() {
+        std::thread::spawn(move || {
+            sway::run_stream(&path, &mut |item| {
+                let msg = match item {
+                    sway::StreamOut::Event(event) => FeedMsg::NiriEvent(event),
+                    sway::StreamOut::Ended => FeedMsg::EventStreamEnded,
+                };
+                let _ = tx.send(msg);
+            });
+        });
+        return;
+    }
+    if std::env::var("NIRI_SOCKET").is_err() {
+        eprintln!(
+            "oh-shell: no compositor IPC (SWAYSOCK/NIRI_SOCKET unset); the bar keeps running without workspace updates"
+        );
+        return;
+    }
+    let spawn = Command::new("niri")
         .args(["msg", "--json", "event-stream"])
         .stdout(Stdio::piped())
-        .spawn()
-        .context("failed to spawn niri event-stream")?;
+        .spawn();
+    let mut child = match spawn {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!(
+                "oh-shell: niri event-stream failed to spawn ({e}); the bar keeps running without workspace updates"
+            );
+            return;
+        }
+    };
     std::thread::spawn(move || {
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
@@ -938,7 +972,6 @@ fn spawn_event_stream(tx: Sender<FeedMsg>) -> Result<()> {
         }
         let _ = tx.send(FeedMsg::EventStreamEnded);
     });
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -2931,6 +2964,30 @@ fn niri_socket_path() -> Option<String> {
     std::env::var("NIRI_SOCKET").ok().filter(|path| !path.is_empty())
 }
 
+/// One click's focus command through the ACTIVE backend: `SWAYSOCK` set
+/// means sway (positional-free `workspace number N`, quoted names, the
+/// placeholder pad as one `;` pairing), otherwise the niri JSON-IPC wire
+/// exactly as before (F17 T1). Re-reads the environment per command so
+/// tests drive the decision; the FIFO worker stays the single
+/// serialization point for both backends.
+fn backend_focus(focus: &RailWorkspaceFocus) -> bool {
+    if let Some(path) = sway::socket_path() {
+        return match focus {
+            RailWorkspaceFocus::ById { id } => sway::focus_workspace_by_id(&path, *id),
+            RailWorkspaceFocus::Placeholder { output, number } => {
+                sway::focus_placeholder(&path, output, *number)
+            }
+        };
+    }
+    let Some(path) = niri_socket_path() else { return false };
+    match focus {
+        RailWorkspaceFocus::ById { id } => niri_send(&path, &niri_focus_workspace_by_id_request(*id)),
+        RailWorkspaceFocus::Placeholder { output, number } => {
+            niri_placeholder_pairing(&path, output, *number)
+        }
+    }
+}
+
 /// R3-2: ONE FIFO worker serializes all focus actions (never a thread
 /// per click): a later click's command runs only after the earlier
 /// click's finished; try_send never blocks and drops on full/closed queues.
@@ -2940,14 +2997,7 @@ fn enqueue_workspace_focus(focus: RailWorkspaceFocus) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(8); // bounded FIFO
         let _ = std::thread::Builder::new().name("niri-focus".into()).spawn(move || {
             for focus in receiver {
-                let Some(path) = niri_socket_path() else { continue };
-                let ok = match &focus {
-                    RailWorkspaceFocus::ById { id } => niri_send(&path, &niri_focus_workspace_by_id_request(*id)),
-                    RailWorkspaceFocus::Placeholder { output, number } => {
-                        niri_placeholder_pairing(&path, output, *number)
-                    }
-                };
-                if !ok { eprintln!("oh-shell: workspace focus failed: {focus:?}"); }
+                if !backend_focus(&focus) { eprintln!("oh-shell: workspace focus failed: {focus:?}"); }
             }
         });
         sender
@@ -3424,6 +3474,35 @@ fn focused_app_for_output(
     Some((app_id, win.title.clone()))
 }
 
+/// One-time startup snapshot, backend-selected (F17 T1): sway answers
+/// GET_WORKSPACES + GET_TREE with the synthesized niri events applied
+/// through the ONE apply path; niri keeps its subprocess queries. An
+/// unreachable compositor degrades to one log line — the shell starts
+/// with an empty workspace model and never exits.
+fn snapshot_compositor_state(state: &mut Shell) {
+    if let Some(path) = sway::socket_path() {
+        let snapshot = sway::SwayIpc::connect(&path).and_then(|mut ipc| sway::snapshot_events(&mut ipc));
+        match snapshot {
+            Ok(events) => {
+                for event in events {
+                    apply_niri_event(state, event);
+                }
+                state.dirty_all();
+                if !state.any_frame_pending() {
+                    state.draw();
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "oh-shell: sway IPC unreachable at {path} ({e}); the bar keeps running without workspace updates"
+                );
+            }
+        }
+        return;
+    }
+    snapshot_niri_state(state);
+}
+
 /// One-time startup snapshot: workspaces + windows are queried once, then
 /// the typed event stream keeps state current with no subprocess (F5 S1).
 fn snapshot_niri_state(state: &mut Shell) {
@@ -3559,7 +3638,7 @@ fn apply_focus_change(state: &mut Shell, id: Option<u64>) {
         Some(wid) => state.windows.contains_key(&wid),
     };
     if !known {
-        snapshot_niri_state(state);
+        snapshot_compositor_state(state);
         if let Some(wid) = id {
             if !state.windows.contains_key(&wid) {
                 return; // still unknown: keep whatever the snapshot derived
@@ -3619,9 +3698,22 @@ fn pretty_app(app: &str) -> String {
 }
 
 /// Power actions, button order: logout, moon, reboot, power (shell.qml).
+/// The logout arm is backend-selected (F17 T1): sway gets the i3 `exit`
+/// command on its own thread (bounded, off the UI loop), niri keeps the
+/// `niri msg action quit` child.
 fn run_power_action(i: usize) {
     let spawned = match i {
-        0 => Command::new("niri").args(["msg", "action", "quit"]).spawn(),
+        0 => {
+            if let Some(path) = sway::socket_path() {
+                std::thread::spawn(move || {
+                    if !sway::sway_send(&path, "exit") {
+                        eprintln!("oh-shell: sway logout failed");
+                    }
+                });
+                return;
+            }
+            Command::new("niri").args(["msg", "action", "quit"]).spawn()
+        }
         1 => Command::new("systemctl").arg("suspend").spawn(),
         2 => Command::new("systemctl").arg("reboot").spawn(),
         _ => Command::new("systemctl").arg("poweroff").spawn(),
@@ -10060,6 +10152,80 @@ mod tests {
             server.join().unwrap(),
             vec!["{\"Action\":{\"FocusMonitor\":{\"output\":\"DP-1\"}}}\n"]
         );
+    }
+
+    #[test]
+    fn sway_backend_focus_routes_the_click_commands_over_the_i3_wire() {
+        // F17 T1: with SWAYSOCK set the SAME click path speaks the binary
+        // i3 protocol instead — a real stable id becomes the
+        // positional-free `workspace number N`, a placeholder pad becomes
+        // the one `;`-paired output+number command. The fake server reads
+        // the raw frame off the wire for the shape assertion.
+        let path = ipc_socket_path("sway-focus");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind sway test socket");
+        listener.set_nonblocking(true).expect("unblock sway test listener");
+        let server = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return received;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => return received,
+                    }
+                };
+                let mut head = [0u8; 14];
+                std::io::Read::read_exact(&mut stream, &mut head).expect("read i3 header");
+                let len = u32::from_le_bytes(head[6..10].try_into().unwrap());
+                let rtype = u32::from_le_bytes(head[10..14].try_into().unwrap());
+                let mut payload = vec![0u8; len as usize];
+                std::io::Read::read_exact(&mut stream, &mut payload).expect("read i3 payload");
+                received.push((rtype, String::from_utf8_lossy(&payload).into_owned()));
+                let reply = r#"[{"success": true}, {"success": true}]"#;
+                let mut frame = Vec::new();
+                frame.extend_from_slice(b"i3-ipc");
+                frame.extend_from_slice(&(reply.len() as u32).to_le_bytes());
+                frame.extend_from_slice(&0u32.to_le_bytes());
+                frame.extend_from_slice(reply.as_bytes());
+                stream.write_all(&frame).expect("reply i3 frame");
+            }
+            received
+        });
+        unsafe { std::env::set_var("SWAYSOCK", &path) };
+        unsafe { std::env::remove_var("NIRI_SOCKET") };
+        // The registry carries exactly what a derivation records: id 5 is
+        // sway workspace "5" (num 5).
+        sway::record_workspace_keys(&[sway::SwayWorkspace {
+            id: Some(5),
+            num: 5,
+            name: Some("5".into()),
+            output: Some("DP-1".into()),
+            focused: true,
+            visible: true,
+            urgent: false,
+        }]);
+        assert!(backend_focus(&RailWorkspaceFocus::ById { id: 5 }));
+        assert!(backend_focus(&RailWorkspaceFocus::Placeholder {
+            output: "DP-1".into(),
+            number: 3
+        }));
+        unsafe { std::env::remove_var("SWAYSOCK") };
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                (0u32, "workspace number 5".to_string()),
+                (0u32, "focus output \"DP-1\"; workspace number 3".to_string()),
+            ]
+        );
+        // Without any socket the decision degrades to a logged false —
+        // never a panic, never an exit.
+        assert!(!backend_focus(&RailWorkspaceFocus::ById { id: 5 }));
     }
 
     #[test]
