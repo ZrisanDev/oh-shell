@@ -52,7 +52,9 @@
 //! Pure — no Wayland, no clock: every rule is pinned by the tests below
 //! against a literal catalog.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use smithay_client_toolkit::seat::keyboard::Keysym;
 
@@ -563,6 +565,119 @@ impl LauncherInput {
 fn tokens_match(lowercased_filter: &str, haystack: &str) -> bool {
     let haystack = haystack.to_lowercase();
     lowercased_filter.split_whitespace().all(|token| haystack.contains(token))
+}
+
+/// The carousel's bounded thumbnail cache (F16 T5).
+///
+/// One cache per output. It owns the in-flight marks, the undecodable
+/// paths and the decoded pixmaps, and its eviction rule is what keeps the
+/// carousel from spinning: a cached thumb the visible window still needs is
+/// NEVER evicted, so accepting one can never immediately re-request it
+/// (decode → evict → decode forever). Only entries outside the window are
+/// dropped, farthest from the selection first.
+#[derive(Debug, Default)]
+pub struct ThumbCache {
+    thumbs: HashMap<PathBuf, Arc<tiny_skia::Pixmap>>,
+    failed: HashSet<PathBuf>,
+    requested: HashSet<PathBuf>,
+}
+
+/// The cache is at least as large as the decode window: with a smaller cap
+/// the window's own entries would have to be evicted.
+pub const WALL_CACHE_MAX: usize = 16;
+
+impl ThumbCache {
+    pub fn new() -> ThumbCache {
+        ThumbCache::default()
+    }
+
+    /// Returns everything the drawer held (the idle-memory rule).
+    pub fn clear(&mut self) {
+        self.thumbs.clear();
+        self.failed.clear();
+        self.requested.clear();
+    }
+
+    pub fn thumb(&self, path: &Path) -> Option<&Arc<tiny_skia::Pixmap>> {
+        self.thumbs.get(path)
+    }
+
+    #[cfg(test)] // the bounded-cache test's probe
+    pub fn cached_len(&self) -> usize {
+        self.thumbs.len()
+    }
+
+    /// The decodes still needed: the bounded window around the selection,
+    /// minus what is cached, failed or already in flight. Marks each
+    /// request so a fast keyboard walk never piles duplicates.
+    pub fn missing(&mut self, input: &LauncherInput) -> Vec<PathBuf> {
+        let mut missing = Vec::new();
+        for path in visible_wallpaper_paths(input) {
+            if self.thumbs.contains_key(&path)
+                || self.failed.contains(&path)
+                || self.requested.contains(&path)
+            {
+                continue;
+            }
+            self.requested.insert(path.clone());
+            missing.push(path);
+        }
+        missing
+    }
+
+    /// One decode landed. A closed drawer accepts nothing; a failure keeps
+    /// the placeholder; a success stays cached while the window needs it.
+    pub fn accept(
+        &mut self,
+        input: &LauncherInput,
+        path: PathBuf,
+        thumb: Option<Arc<tiny_skia::Pixmap>>,
+    ) -> bool {
+        if input.mode() != LauncherMode::Wallpaper {
+            return false;
+        }
+        self.requested.remove(&path);
+        let Some(thumb) = thumb else {
+            self.failed.insert(path);
+            return false;
+        };
+        self.thumbs.insert(path, thumb);
+        let wanted: HashSet<PathBuf> = visible_wallpaper_paths(input).into_iter().collect();
+        while self.thumbs.len() > WALL_CACHE_MAX {
+            let farthest = self
+                .thumbs
+                .keys()
+                .filter(|path| !wanted.contains(*path))
+                .max_by_key(|path| {
+                    input
+                        .wallpapers
+                        .iter()
+                        .position(|wallpaper| wallpaper == *path)
+                        .map(|position| position.abs_diff(input.selected()))
+                        .unwrap_or(usize::MAX)
+                })
+                .cloned();
+            let Some(farthest) = farthest else {
+                // Everything cached is still wanted: keeping it is the whole
+                // point (a bounded window can never exceed the cap).
+                break;
+            };
+            self.thumbs.remove(&farthest);
+        }
+        true
+    }
+}
+
+/// The paths the carousel shows around the selection (the decode window).
+fn visible_wallpaper_paths(input: &LauncherInput) -> Vec<PathBuf> {
+    if input.mode() != LauncherMode::Wallpaper {
+        return Vec::new();
+    }
+    let window = crate::render::launcher::WALL_CACHE_WINDOW as isize;
+    let selected = input.selected() as isize;
+    ((selected - window).max(0)..=(selected + window))
+        .filter_map(|row| input.wallpaper_at(row as usize).cloned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1096,6 +1211,36 @@ mod tests {
         let mut input = typed(">");
         assert!(!input.activate_action("calculator"), "no invented action exists");
         assert_eq!(input.query(), ">");
+    }
+
+    #[test]
+    fn the_thumb_cache_never_re_decodes_a_wanted_entry_forever() {
+        // Walk a long filtered list one selection at a time: every decode
+        // the window asked for is accepted, and the very next probe must
+        // ask for nothing (the L10 loop was decode → evict → decode).
+        let mut input = typed(">wallpaper ");
+        let walls: Vec<PathBuf> = (0..40)
+            .map(|index| PathBuf::from(format!("/tmp/oh-f16-test/walls/w{index:02}.png")))
+            .collect();
+        input.set_wallpapers(walls);
+        let mut cache = ThumbCache::new();
+        for step in 0..60 {
+            let missing = cache.missing(&input);
+            assert!(
+                missing.len() <= 2 * crate::render::launcher::WALL_CACHE_WINDOW + 1,
+                "the decode window stays bounded at step {step}"
+            );
+            for path in missing {
+                let pixmap = Arc::new(tiny_skia::Pixmap::new(1, 1).expect("pixmap"));
+                assert!(cache.accept(&input, path, Some(pixmap)));
+            }
+            assert!(
+                cache.missing(&input).is_empty(),
+                "an accepted wanted thumb is never re-requested at step {step}"
+            );
+            assert!(cache.cached_len() <= WALL_CACHE_MAX, "the cache stays bounded");
+            input.move_selection(1, 10);
+        }
     }
 
     #[test]

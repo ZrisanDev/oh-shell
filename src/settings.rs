@@ -16,6 +16,9 @@
 //! accepted, so a buggy UI cannot rewrite arbitrary config keys.
 
 use std::fmt;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{Color, Document, Value};
 use toml_edit::{DocumentMut, Item, Table};
@@ -289,9 +292,25 @@ pub fn apply_theme<T: AsRef<str>>(text: &str, color_tokens: &[(&str, T)]) -> Res
 pub fn apply_wallpaper_theme(text: &str, palette: &[(String, String)]) -> Result<String> {
     let document = parse_document(text)?;
     let declared: Option<&Table> = document.get("tokens").and_then(|item| item.as_table());
+    // A token's CURRENT value is evaluated before it may be replaced: an
+    // extra token that is a number, a list or a non-color string can feed
+    // other expressions (``x = "pill * 2"``), and retyping it to a hex
+    // color would break the whole document's evaluation. The gallery's
+    // seven core colors keep their documented always-write contract; only
+    // the declared extras are guarded.
+    let evaluated = crate::config::Document::parse(text)
+        .ok()
+        .and_then(|document| document.eval_context().ok());
+    let safe_extra = |name: &str| -> bool {
+        let Some(value) = evaluated.as_ref().and_then(|ctx| ctx.token(name)) else {
+            return false;
+        };
+        value.as_color().is_some()
+            || matches!(value, Value::Str(text) if Color::parse_hex(text).is_ok())
+    };
     let wanted = |name: &str| {
         CORE_THEME_COLORS.contains(&name)
-            || declared.is_some_and(|tokens| tokens.contains_key(name))
+            || (declared.is_some_and(|tokens| tokens.contains_key(name)) && safe_extra(name))
     };
     let pairs: Vec<(&str, &String)> = palette
         .iter()
@@ -325,6 +344,190 @@ fn apply_theme_over<T: AsRef<str>>(
         set_item(tokens, name, toml_edit::value(value.as_ref()));
     }
     Ok(document.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Atomic file replacement (F16 T5)
+// ---------------------------------------------------------------------------
+
+/// Why a config edit was not committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// The filesystem refused the read or the replacement.
+    Io(String),
+    /// The edited candidate does not evaluate: the file is untouched.
+    Rejected(String),
+    /// Somebody else changed the file between our read and our rename.
+    ConcurrentEdit,
+    /// A newer user intent arrived before the replacement: leave the file.
+    Superseded,
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(problem) => write!(f, "cannot write the config: {problem}"),
+            Self::Rejected(problem) => write!(f, "the edited config does not evaluate: {problem}"),
+            Self::ConcurrentEdit => {
+                write!(f, "the config changed on disk while editing; keeping the external edit")
+            }
+            Self::Superseded => write!(f, "a newer edit superseded this one; keeping the file"),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+/// One counter for unique same-directory temp names across threads.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Replaces `path` atomically: a same-directory temp file, then a rename.
+///
+/// The final target is resolved through symlinks, so a symlinked config is
+/// updated in place (the link survives) exactly like an editor would expect.
+/// An existing target's permissions are copied onto the replacement; a new
+/// one keeps the process umask's default.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let target = resolve_write_target(path)?;
+    write_atomic_to(&target, contents, || Ok(()))
+        .map_err(|err| match err {
+            WriteError::Io(problem) => std::io::Error::other(problem),
+            other => std::io::Error::other(other.to_string()),
+        })
+}
+
+/// Reads, edits, validates and atomically replaces a config file.
+///
+/// `edit` sees the current text (the embedded default when the file does
+/// not exist yet), `validate` must fully evaluate the candidate BEFORE it
+/// can replace anything, and `commit` is asked again immediately before
+/// the rename so a newer user intent can still win. The file is re-read
+/// right before the rename too: an external edit made meanwhile is never
+/// silently overwritten.
+///
+/// Returns whether the file changed (`false` = the edit was a no-op).
+pub fn write_config_file<E, V, C>(
+    path: &Path,
+    edit: E,
+    validate: V,
+    mut commit: C,
+) -> std::result::Result<bool, WriteError>
+where
+    E: FnOnce(&str) -> std::result::Result<String, String>,
+    V: FnOnce(&str) -> std::result::Result<(), String>,
+    C: FnMut() -> bool,
+{
+    let target = resolve_write_target(path).map_err(|err| WriteError::Io(err.to_string()))?;
+    let existing = match std::fs::read_to_string(&target) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(WriteError::Io(format!("{}: {err}", target.display()))),
+    };
+    let base = existing
+        .clone()
+        .unwrap_or_else(|| crate::theme::DEFAULT_CONFIG.to_string());
+    let edited = edit(&base).map_err(WriteError::Rejected)?;
+    if existing.as_deref() == Some(edited.as_str()) {
+        return Ok(false);
+    }
+    validate(&edited).map_err(WriteError::Rejected)?;
+    if !commit() {
+        return Err(WriteError::Superseded);
+    }
+    if let Some(parent) = target.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|err| WriteError::Io(err.to_string()))?;
+    }
+    let expected = existing.clone();
+    let check_target = target.clone();
+    write_atomic_to(&target, edited.as_bytes(), move || {
+        if !commit() {
+            return Err(WriteError::Superseded);
+        }
+        let now = std::fs::read_to_string(&check_target);
+        match (&expected, now) {
+            (Some(old), Ok(current)) if current == *old => Ok(()),
+            (None, Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(WriteError::ConcurrentEdit),
+        }
+    })?;
+    Ok(true)
+}
+
+/// Follows a chain of symlinks to the path that actually holds the bytes:
+/// replacing the link itself would detach the user's config.
+fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&current)?;
+                current = if link.is_absolute() {
+                    link
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "too many symlink levels",
+    ))
+}
+
+/// The actual replacement: temp file in the target's directory, checked,
+/// then renamed over the target. `check` runs after the temp is complete
+/// and before the rename; an error removes the temp and keeps the target.
+fn write_atomic_to<F>(
+    target: &Path,
+    contents: &[u8],
+    mut check: F,
+) -> std::result::Result<(), WriteError>
+where
+    F: FnMut() -> std::result::Result<(), WriteError>,
+{
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let permissions = std::fs::metadata(target).ok().map(|meta| meta.permissions());
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    let (temp, mut file) = loop {
+        let ticket = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{file_name}.tmp.{}.{ticket}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(WriteError::Io(err.to_string())),
+        }
+    };
+    let written = (|| -> std::result::Result<(), WriteError> {
+        file.write_all(contents).map_err(|err| WriteError::Io(err.to_string()))?;
+        file.flush().map_err(|err| WriteError::Io(err.to_string()))?;
+        file.sync_all().map_err(|err| WriteError::Io(err.to_string()))?;
+        drop(file);
+        if let Some(permissions) = permissions {
+            std::fs::set_permissions(&temp, permissions)
+                .map_err(|err| WriteError::Io(err.to_string()))?;
+        }
+        check()?;
+        std::fs::rename(&temp, target).map_err(|err| WriteError::Io(err.to_string()))?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 fn set_control(
@@ -1055,6 +1258,162 @@ font_size = 12
                 line_height: 19.0,
                 bar_gap: 6.0,
             }
+        );
+    }
+
+    // -- The atomic config writer (F16 T5) --------------------------------
+
+    /// A private scratch dir per test (system temp, removed by the test).
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oh-settings-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn the_atomic_writer_preserves_permissions_and_a_symlink_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("atomic");
+        let real = dir.join("real.toml");
+        std::fs::write(&real, "[tokens]\nbg = \"#000000\"\n").expect("seed");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        write_atomic(&link, b"[tokens]\nbg = \"#ffffff\"\n").expect("atomic write");
+
+        assert_eq!(
+            std::fs::read_to_string(&real).expect("target read"),
+            "[tokens]\nbg = \"#ffffff\"\n",
+            "bytes land in the symlink's target"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link).expect("link").file_type().is_symlink(),
+            "the symlink itself survives"
+        );
+        let mode = std::fs::metadata(&real).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "the target's permissions survive the replacement");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("list")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp file survives a successful rename");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_invalid_candidate_never_replaces_the_file() {
+        let dir = scratch("validate");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[tokens]\nbg = \"#000000\"\n").expect("seed");
+        let result = write_config_file(
+            &path,
+            |text| Ok(format!("{text}# edited\n")),
+            |_candidate| Err("candidate does not evaluate".to_string()),
+            || true,
+        );
+        assert_eq!(
+            result.expect_err("validation rejects"),
+            WriteError::Rejected("candidate does not evaluate".to_string())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("unchanged"),
+            "[tokens]\nbg = \"#000000\"\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_external_edit_made_meanwhile_is_detected_not_overwritten() {
+        let dir = scratch("concurrent");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[tokens]\nbg = \"#000000\"\n").expect("seed");
+        let result = write_config_file(
+            &path,
+            |text| {
+                // An editor saves between our read and our rename.
+                std::fs::write(&path, "[tokens]\nbg = \"#123456\"\n").expect("external edit");
+                Ok(format!("{text}# edited\n"))
+            },
+            |_candidate| Ok(()),
+            || true,
+        );
+        assert_eq!(result.expect_err("detected"), WriteError::ConcurrentEdit);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("external edit kept"),
+            "[tokens]\nbg = \"#123456\"\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_superseded_edit_never_touches_the_file() {
+        let dir = scratch("superseded");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[tokens]\nbg = \"#000000\"\n").expect("seed");
+        let result = write_config_file(
+            &path,
+            |text| Ok(format!("{text}# stale\n")),
+            |_candidate| Ok(()),
+            || false,
+        );
+        assert_eq!(result.expect_err("superseded"), WriteError::Superseded);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("unchanged"),
+            "[tokens]\nbg = \"#000000\"\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_config_is_materialized_from_the_embedded_default() {
+        let dir = scratch("materialize");
+        let path = dir.join("nested/config.toml");
+        let wrote = write_config_file(
+            &path,
+            |text| Ok(text.replace("font_size = 12", "font_size = 13")),
+            |candidate| crate::theme::evaluate_bar_config(candidate).map(|_| ()),
+            || true,
+        )
+        .expect("materialized");
+        assert!(wrote);
+        let written = std::fs::read_to_string(&path).expect("file exists");
+        assert!(written.contains("font_size = 13"));
+        assert!(written.contains("[tokens]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wallpaper_theme_never_retypes_an_extra_token_that_is_not_a_color() {
+        // `pill` is a number consumed by `odd = "pill * 2"`: replacing
+        // it with a hex color would break the document's evaluation.
+        let text = "[tokens]\npill = 3\nodd = \"pill * 2\"\nbg = \"#000000\"\n";
+        let palette = vec![
+            ("pill".to_string(), "#ff0000".to_string()),
+            ("odd".to_string(), "#00ff00".to_string()),
+            ("bg".to_string(), "#ffffff".to_string()),
+        ];
+        let out = apply_wallpaper_theme(text, &palette).expect("applies");
+        let document = parse(&out);
+        assert_eq!(
+            document.tokens["pill"],
+            Expr::Lit(Lit::Num(3.0)),
+            "a numeric token is never retyped"
+        );
+        assert_eq!(
+            document.tokens["odd"],
+            Expr::Lit(Lit::Str("pill * 2".into())),
+            "a derived expression is never retyped"
+        );
+        assert_eq!(
+            document.tokens["bg"],
+            Expr::Lit(Lit::Color(Color::rgb(0xff, 0xff, 0xff))),
+            "the core color still lands"
         );
     }
 }

@@ -569,16 +569,26 @@ reference's calculator and clipboard rows stay overlay-only: the shell
 has no clipboard history or math evaluator to back them.
 
 Picking a wallpaper pins it (the chosen "Fijar el elegido" behaviour):
-oh-shell stops your `wallpapers-rotate.service` only if it is active
-(never disabled, never edited), draws the image on every output with
-`swaybg -m fill` (replacing only the swaybg processes it started),
-remembers the pick under `$XDG_STATE_HOME/oh-shell/wallpaper`,
-re-applies it at startup, and derives a light theme from the image with
-`matugen`, written through the same comment-preserving `[tokens]` writer
-the settings theme gallery uses. Missing `swaybg`, `systemctl` or
-`matugen` degrades with a log line: the wallpaper applies without the
-theme, and the rotation service is never stopped when the image cannot
-be drawn. To unpin and let the rotation own the wallpaper again:
+oh-shell proves the image decodes and that `swaybg` is executable, starts
+the replacement and confirms it survives, and only then stops your
+`wallpapers-rotate.service` if it is active (never disabled, never
+edited) and replaces the swaybg processes it started itself. The drawn
+wallpaper is never sacrificed for a failed one: a crash-on-start leaves
+the previous image and the rotation untouched, and nothing is persisted
+until the draw succeeded. Each swaybg child exits with oh-shell
+(`PR_SET_PDEATHSIG`), so restarts never accumulate orphans; the startup
+pin re-applies the saved image from the same serialized worker as user
+picks. The pick is remembered atomically under
+`$XDG_STATE_HOME/oh-shell/wallpaper` (raw path bytes), and a light theme
+is derived from the image with `matugen`, written through the same
+atomic, evaluated, comment-preserving `[tokens]` writer the settings
+theme gallery uses. A manual theme change made while matugen runs wins
+over the late palette. Missing `swaybg`, `systemctl` or `matugen`
+degrades with a log line: the wallpaper applies without the theme, and
+the rotation service is never stopped when the image cannot be drawn.
+All wallpaper paths are absolute before they reach a process argument,
+so a folder starting with `-` is never read as an option. To unpin and
+let the rotation own the wallpaper again:
 
 ```sh
 rm "${XDG_STATE_HOME:-$HOME/.local/state}/oh-shell/wallpaper"

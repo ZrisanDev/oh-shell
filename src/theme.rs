@@ -225,6 +225,22 @@ impl Theme {
     }
 }
 
+/// Parses AND fully evaluates one config source: the document, the theme and
+/// the module set must all agree, exactly like a live reload candidate. The one
+/// validator every config writer uses, so a candidate that would be rejected on
+/// reload can never replace the file in the first place.
+pub fn evaluate_bar_config(source: &str) -> Result<crate::render::BarConfig, String> {
+    let (document, notifications) =
+        parse_source(source).map_err(|err| format!("invalid config: {err}"))?;
+    let mut config =
+        crate::render::BarConfig::new(document).map_err(|err| format!("invalid theme: {err}"))?;
+    config.theme.notifications = notifications;
+    if let Err(err) = crate::layout::ModuleSet::from_document(&config.document) {
+        return Err(format!("invalid modules: {err}"));
+    }
+    Ok(config)
+}
+
 /// Parses a config source into the bar document plus its notification gate.
 pub fn parse_source(source: &str) -> Result<(Document, NotificationsConfig), ThemeError> {
     let document = Document::parse(source).map_err(ThemeError::Config)?;

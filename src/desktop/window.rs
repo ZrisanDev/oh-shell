@@ -67,13 +67,12 @@
 //! The horizontal bar path is untouched: the shell creates
 //! [`DesktopFrame`]s instead of bars only when `desktop.enabled` is true.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use crate::desktop::drawer::{self, DrawerSizes, DrawerSpans, DrawerState, KeyboardGrab};
 use crate::desktop::frame::{self, Edge, FrameGeometry, FramePlan, PixelRect, StripPlan};
 use crate::desktop::launcher::{
-    LauncherInput, LauncherKeyOutcome, LauncherMode, LauncherMods, ACTIONS,
+    LauncherInput, LauncherKeyOutcome, LauncherMode, LauncherMods, ThumbCache, ACTIONS,
 };
 use crate::desktop::popout::PopoutPointerHit;
 use crate::desktop::DesktopConfig;
@@ -1625,15 +1624,11 @@ pub struct DesktopFrame {
     /// own it never asserts the grab, whatever its own drawer state says.
     keyboard_owner: bool,
     launcher_layout: Option<LauncherPublished>,
-    /// F16 T5 (S6): the carousel's decoded thumbnails (bounded, keyed by
-    /// path — Arc-cloned into every draw, never a pixel copy) and the
-    /// paths known undecodable (they keep the placeholder). Both clear
-    /// with the drawer (the idle-memory rule).
-    wallpaper_thumbs: HashMap<PathBuf, Arc<tiny_skia::Pixmap>>,
-    wallpaper_failed: HashSet<PathBuf>,
-    /// Paths with a decode in flight (dedupe: a fast keyboard walk must
-    /// not pile decodes of one image).
-    wallpaper_requested: HashSet<PathBuf>,
+    /// F16 T5 (S6): the carousel's bounded thumbnail cache (decoded
+    /// pixmaps Arc-cloned into every draw, undecodable paths keeping the
+    /// placeholder, in-flight marks for dedupe). Clears with the drawer
+    /// (the idle-memory rule); its eviction never drops a wanted thumb.
+    wallpaper_cache: ThumbCache,
     /// The scan state: requested-but-unfulfilled dir, and the dir the
     /// current listing came from (one scan per drawer session; a config
     /// change mid-session re-requests).
@@ -1709,9 +1704,7 @@ impl DesktopFrame {
                     grab_applied: KeyboardGrab::Free,
                     keyboard_owner: false,
                     launcher_layout: None,
-                    wallpaper_thumbs: HashMap::new(),
-                    wallpaper_failed: HashSet::new(),
-                    wallpaper_requested: HashSet::new(),
+                    wallpaper_cache: ThumbCache::new(),
                     wallpaper_scan_requested: None,
                     wallpaper_scan_have: None,
                     compositor: compositor.clone(),
@@ -1756,9 +1749,7 @@ impl DesktopFrame {
             grab_applied: KeyboardGrab::Free,
             keyboard_owner: false,
             launcher_layout: None,
-            wallpaper_thumbs: HashMap::new(),
-            wallpaper_failed: HashSet::new(),
-            wallpaper_requested: HashSet::new(),
+            wallpaper_cache: ThumbCache::new(),
             wallpaper_scan_requested: None,
             wallpaper_scan_have: None,
             compositor: compositor.clone(),
@@ -2279,9 +2270,7 @@ impl DesktopFrame {
         self.launcher_input.reset();
         self.launcher_input.rank_over(&self.launcher_catalog);
         self.launcher_rows_rebuild();
-        self.wallpaper_thumbs.clear();
-        self.wallpaper_failed.clear();
-        self.wallpaper_requested.clear();
+        self.wallpaper_cache.clear();
         self.wallpaper_scan_requested = None;
         self.wallpaper_scan_have = None;
     }
@@ -2343,77 +2332,24 @@ impl DesktopFrame {
     }
 
     /// F16 T5: the decoded thumbnails the carousel still needs — the
-    /// bounded window around the selection (up to
-    /// [`crate::render::launcher::WALL_CACHE_WINDOW`] neighbors each
-    /// side), minus what is cached, failed or already in flight.
-    /// Returns the paths to request (dedupe marks set).
+    /// bounded window around the selection, minus what is cached, failed
+    /// or already in flight (the cache's own rule, see [`ThumbCache`]).
+    /// Returns the paths to request.
     pub fn launcher_missing_thumbs(&mut self) -> Vec<PathBuf> {
-        if self.launcher_mode() != LauncherMode::Wallpaper {
-            return Vec::new();
-        }
-        let selected = self.launcher_input.selected() as isize;
-        let window = launcher::WALL_CACHE_WINDOW as isize;
-        let mut missing = Vec::new();
-        for row in (selected - window).max(0)..=(selected + window) {
-            let Some(path) = self.launcher_input.wallpaper_at(row as usize) else {
-                continue;
-            };
-            let path = path.clone();
-            if self.wallpaper_thumbs.contains_key(&path)
-                || self.wallpaper_failed.contains(&path)
-                || self.wallpaper_requested.contains(&path)
-            {
-                continue;
-            }
-            self.wallpaper_requested.insert(path.clone());
-            missing.push(path);
-        }
-        missing
+        self.wallpaper_cache.missing(&self.launcher_input)
     }
 
     /// F16 T5: one thumbnail landed. Only a live carousel accepts (a
-    /// closed drawer's cache is empty by contract — the event dies
-    /// here). A decode failure marks the path (the placeholder stays,
-    /// no repaint needed); a success inserts, evicts the farthest
-    /// (bounded count) and reports a repaint. In-flight marks clear
-    /// either way.
+    /// closed drawer's cache is empty by contract). A success evicts only
+    /// entries outside the wanted window, so it can never be re-requested
+    /// in a decode loop.
     pub fn launcher_accept_thumb(
         &mut self,
         path: PathBuf,
         thumb: Option<Arc<tiny_skia::Pixmap>>,
     ) -> bool {
-        if self.launcher_mode() != LauncherMode::Wallpaper {
-            return false;
-        }
-        self.wallpaper_requested.remove(&path);
-        let Some(thumb) = thumb else {
-            self.wallpaper_failed.insert(path);
-            return false;
-        };
-        self.wallpaper_thumbs.insert(path, thumb);
-        // Bounded cache: when over the cap, evict whatever sits farthest
-        // from the selection (the window the user is walking).
-        const WALL_CACHE_MAX: usize = 16;
-        while self.wallpaper_thumbs.len() > WALL_CACHE_MAX {
-            let selected = self.launcher_input.selected();
-            let farthest = self
-                .launcher_input
-                .results_iter()
-                .enumerate()
-                .filter_map(|(position, row)| {
-                    self.launcher_input.wallpaper_at(row).map(|path| {
-                        (path.clone(), position.abs_diff(selected))
-                    })
-                })
-                .filter(|(path, _)| self.wallpaper_thumbs.contains_key(path))
-                .max_by_key(|(_, distance)| *distance)
-                .map(|(path, _)| path);
-            let Some(farthest) = farthest else {
-                break;
-            };
-            self.wallpaper_thumbs.remove(&farthest);
-        }
-        true
+        self.wallpaper_cache
+            .accept(&self.launcher_input, path, thumb)
     }
 
     /// F16 T4: whether the typed state still holds anything (the
@@ -2530,7 +2466,7 @@ impl DesktopFrame {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default(),
-                thumb: self.wallpaper_thumbs.get(&path).cloned(),
+                thumb: self.wallpaper_cache.thumb(&path).cloned(),
                 path,
             })
             .collect()

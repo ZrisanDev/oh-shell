@@ -131,15 +131,7 @@ fn default_bar_config() -> render::BarConfig {
 /// the two can never diverge: either the complete document resolves or the
 /// caller keeps what it had (never a partial application).
 fn eval_bar_config(source: &str) -> Result<render::BarConfig, String> {
-    let (document, notifications) =
-        theme::parse_source(source).map_err(|err| format!("invalid config: {err}"))?;
-    let mut config =
-        render::BarConfig::new(document).map_err(|err| format!("invalid theme: {err}"))?;
-    config.theme.notifications = notifications;
-    if let Err(err) = layout::ModuleSet::from_document(&config.document) {
-        return Err(format!("invalid modules: {err}"));
-    }
-    Ok(config)
+    theme::evaluate_bar_config(source)
 }
 
 /// `OH_SHELL_CONFIG`, when set to a non-empty path.
@@ -330,8 +322,11 @@ fn main() -> Result<()> {
     let wallpaper_env = desktop::wallpaper::PickEnv::production();
     let wallpaper_worker = desktop::wallpaper::WallpaperWorker::new(
         move |event| wallpaper_tx.send(event).is_ok(),
-        wallpaper_env.clone(),
+        wallpaper_env,
     );
+    // The shared theme-intent generation: a pick captures it, a manual theme
+    // change or a newer pick bumps it, so a late matugen never wins.
+    let wallpaper_intent = wallpaper_worker.intent_handle();
 
     let mut state = Shell {
         registry_state: RegistryState::new(&globals),
@@ -413,6 +408,7 @@ fn main() -> Result<()> {
         artwork: ArtworkPanel::new(),
         // F16 T5: the wallpaper worker behind the `>wallpaper` picker.
         wallpaper_worker,
+        wallpaper_intent,
         audio_panel_card: None,
         media_status: None,
         notif_history: std::collections::VecDeque::new(),
@@ -680,20 +676,14 @@ fn main() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("failed to register wallpaper feed: {e}"))?;
 
-    // F16 T5: the startup pin — a persisted pick re-applies the same way
-    // (stop the active rotation service, draw with swaybg) so it survives
-    // a reboot. Off the loop, on the worker's own tracker, so a later
-    // pick replaces exactly the swaybg this shell drew. No state file,
-    // gone image, missing swaybg: nothing happens (the rotation keeps
-    // going), and the theme needs no re-derivation — the pick already
-    // wrote it into the config it lives with.
-    {
-        let own = state.wallpaper_worker.own_swaybg_handle();
-        let env = wallpaper_env;
-        std::thread::spawn(move || {
-            let _ = desktop::wallpaper::startup_pin(&env, &own);
-        });
-    }
+    // F16 T5: the startup pin is a worker task, not a second thread: the
+    // restore and every user pick are one FIFO pipeline, so the newest
+    // intent always wins (a restore can never overwrite a pick). No state
+    // file, gone image, missing swaybg: nothing happens (the rotation
+    // keeps going), and the theme needs no re-derivation.
+    state
+        .wallpaper_worker
+        .request(desktop::wallpaper::WallpaperTask::Pin);
     // One audio backend, spawned only while a slot actually composes the
     // audio module (F10 S5); live reloads re-run this gate.
     state.sync_audio_backend();
@@ -3406,41 +3396,6 @@ fn run_power_action(i: usize) {
     }
 }
 
-/// Reads the config file for a settings edit, materializing the embedded
-/// default first when the file does not exist yet (S2: the panel is the first
-/// writer on a fresh install).
-fn read_config_text(path: &str) -> Option<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = std::path::Path::new(path).parent() {
-                if let Err(err) = std::fs::create_dir_all(parent) {
-                    eprintln!(
-                        "oh-shell settings: cannot create {}: {err}",
-                        parent.display()
-                    );
-                    return None;
-                }
-            }
-            if let Err(err) = std::fs::write(path, theme::DEFAULT_CONFIG) {
-                eprintln!("oh-shell settings: cannot materialize {path}: {err}");
-                return None;
-            }
-            match std::fs::read_to_string(path) {
-                Ok(text) => Some(text),
-                Err(err) => {
-                    eprintln!("oh-shell settings: cannot read {path}: {err}");
-                    None
-                }
-            }
-        }
-        Err(err) => {
-            eprintln!("oh-shell settings: cannot read {path}: {err}");
-            None
-        }
-    }
-}
-
 /// One bar surface: everything that exists per connected output (F5 S2).
 /// Data (workspaces, windows, clock, tray) stays global on `Shell` and is
 /// filtered per bar at draw time; gestures are serial (one pointer), so
@@ -3691,6 +3646,8 @@ struct Shell {
     /// — scans, bounded thumbnail decodes and the pick flow, all off the
     /// event loop on its one thread.
     wallpaper_worker: desktop::wallpaper::WallpaperWorker,
+    /// Newest theme intent shared with the worker (see `ThemeWrite`).
+    wallpaper_intent: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// F16 T4 (S5): the seat keyboard this shell registered (kept so a
     /// capability removal can release it and stop its repeat timers).
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -5621,8 +5578,22 @@ impl Shell {
             .drawers_mut()
             .close_direct(desktop::drawer::Drawer::Launcher, now);
         self.apply_desktop_drawers();
-        self.wallpaper_worker
-            .request(desktop::wallpaper::WallpaperTask::Pick { path, derive_theme: true });
+        // The pick captures the current theme intent: a manual theme change
+        // (or a newer pick) made while matugen runs bumps it, and the late
+        // palette is then dropped instead of overwriting the newer intent.
+        let theme = self.settings_config_path().map(|path| {
+            use std::sync::atomic::Ordering;
+            let generation = self.wallpaper_intent.fetch_add(1, Ordering::SeqCst) + 1;
+            desktop::wallpaper::ThemeWrite {
+                generation,
+                config_file: PathBuf::from(path),
+            }
+        });
+        self.wallpaper_worker.request(desktop::wallpaper::WallpaperTask::Pick {
+            path,
+            derive_theme: true,
+            theme,
+        });
     }
 
     /// F16 T5: one wallpaper worker event, on the loop thread. Scans and
@@ -5663,10 +5634,19 @@ impl Shell {
                 }
             }
             desktop::wallpaper::WallpaperEvent::Picked(report) => {
-                if let Some(theme) = report.theme {
-                    // The SAME comment-preserving writer the theme gallery
-                    // uses; a failed edit degrades to a logged no-op there.
-                    self.write_settings(|text| settings::apply_wallpaper_theme(text, &theme));
+                // The worker already did the file IO (atomic, evaluated and
+                // generation-checked); the evaluated config follows in its
+                // own event, so the loop never reads the file.
+                if report.theme_written {
+                    self.refresh_settings_view();
+                    self.redraw_bar();
+                }
+            }
+            desktop::wallpaper::WallpaperEvent::ThemeApplied(config) => {
+                // A watched file reloads through the F3 watcher; an unwatched
+                // one applies the worker's already-evaluated config here.
+                if !self.config_watched {
+                    self.apply_config(*config);
                 }
             }
         }
@@ -5681,14 +5661,18 @@ impl Shell {
         for index in 0..self.desktop_frames.len() {
             if let Some(scan_dir) = dir.as_ref() {
                 if self.desktop_frames[index].launcher_wants_scan(scan_dir) {
-                    self.wallpaper_worker
-                        .request(desktop::wallpaper::WallpaperTask::Scan { dir: scan_dir.clone() });
+                    self.wallpaper_worker.request(desktop::wallpaper::WallpaperTask::Scan {
+                        dir: scan_dir.clone(),
+                        origin: index,
+                    });
                     self.desktop_frames[index].launcher_scan_requested(scan_dir);
                 }
             }
             for path in self.desktop_frames[index].launcher_missing_thumbs() {
-                self.wallpaper_worker
-                    .request(desktop::wallpaper::WallpaperTask::Thumb { path });
+                self.wallpaper_worker.request(desktop::wallpaper::WallpaperTask::Thumb {
+                    path,
+                    origin: index,
+                });
             }
         }
     }
@@ -6500,7 +6484,7 @@ impl Shell {
             }
         }
         let layer_shell = self.layer_shell.as_ref();
-        let mut launcher_closed = false;
+        let mut closed_frames: Vec<usize> = Vec::new();
         for index in 0..self.desktop_frames.len() {
             self.desktop_frames[index].set_keyboard_owner(Some(index) == owner);
             self.desktop_frames[index]
@@ -6513,19 +6497,22 @@ impl Shell {
             // launcher's target is open, None the moment it closes).
             if self.desktop_frames[index].sync_launcher_closed() {
                 self.desktop_frames[index].mark_dirty();
-                launcher_closed = true;
+                closed_frames.push(index);
             }
             self.desktop_frames[index].apply_keyboard_grab();
         }
-        if launcher_closed {
+        if !closed_frames.is_empty() {
             // A closed launcher stops any synthesized repeat with its grab
             // (the compositor's leave/release also stops SCTK's timer).
             if self.launcher_owner.is_none() {
                 self.stop_launcher_repeat();
             }
-            // F16 T5: the closed carousel's queued previews return (the
-            // idle-memory rule); a queued pick still lands.
-            self.wallpaper_worker.cancel();
+            // F16 T5: only the closed frame's queued previews return (the
+            // idle-memory rule); another monitor's scan/decodes and every
+            // queued pick stay.
+            for index in closed_frames {
+                self.wallpaper_worker.cancel_previews(index);
+            }
         }
         self.draw_desktop();
         self.arm_drawer_pace();
@@ -7642,6 +7629,10 @@ impl Shell {
         };
         self.settings.selected_theme = Some(index);
         self.settings.pending_theme = Some(index);
+        // A manual choice is the newest theme intent: any matugen still
+        // running for an older wallpaper pick is superseded.
+        self.wallpaper_intent
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.redraw_bar();
         // Owned values: derived contrast trio entries are computed, not
         // preset literals (apply_theme takes any string-ish value).
@@ -7671,36 +7662,35 @@ impl Shell {
             self.discard_settings_pending();
             return;
         };
-        let Some(text) = read_config_text(&path) else {
-            self.discard_settings_pending();
-            return;
-        };
-        let edited = match edit(&text) {
-            Ok(edited) => edited,
+        // One writer for the panel, the gallery and the wallpaper theme:
+        // the candidate is fully evaluated BEFORE the file is replaced, the
+        // replacement is a same-directory rename (permissions and symlink
+        // targets preserved) and an external edit made meanwhile is never
+        // overwritten.
+        let outcome = settings::write_config_file(
+            std::path::Path::new(&path),
+            |text| edit(text).map_err(|err| err.to_string()),
+            |candidate| {
+                watch::try_reload(candidate, eval_bar_config)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            },
+            || true,
+        );
+        match outcome {
+            Ok(true) => {
+                // A watched file is picked up by the F3 watcher; an
+                // unwatched one goes through the same reload pipeline now.
+                if !self.config_watched {
+                    self.reload_config();
+                }
+            }
+            // Idempotent edit: no write, no spurious watcher reload.
+            Ok(false) => {}
             Err(err) => {
                 eprintln!("oh-shell settings: {err}");
                 self.discard_settings_pending();
-                self.refresh_settings_view();
-                self.redraw_bar();
-                return;
             }
-        };
-        if edited == text {
-            // Idempotent edit (e.g. a debounced slider re-flush of a value the
-            // file already has): no write, so no spurious watcher reload.
-            self.refresh_settings_view();
-            self.redraw_bar();
-            return;
-        }
-        if let Err(err) = std::fs::write(&path, edited) {
-            eprintln!("oh-shell settings: cannot write {path}: {err}");
-            self.discard_settings_pending();
-            self.refresh_settings_view();
-            self.redraw_bar();
-            return;
-        }
-        if !self.config_watched {
-            self.reload_config();
         }
         self.refresh_settings_view();
         self.redraw_bar();
