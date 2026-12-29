@@ -142,7 +142,42 @@ pub struct SwayIpc {
 
 impl SwayIpc {
     pub fn connect(path: &str) -> Result<Self, SwayError> {
-        let stream = UnixStream::connect(path)
+        // Bounded nonblocking connect (the niri_connect_bounded posture):
+        // a listener with a full backlog can block a std connect FOREVER,
+        // and nothing compositor-bound may stall the shell (verifier #1).
+        let addr = match rustix::net::SocketAddrUnix::new(path) {
+            Ok(addr) => addr,
+            Err(e) => return Err(SwayError::Unreachable(format!("{path}: bad socket path: {e}"))),
+        };
+        let fd = match rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
+            None,
+        ) {
+            Ok(fd) => fd,
+            Err(e) => return Err(SwayError::Unreachable(format!("socket: {e}"))),
+        };
+        if let Err(error) = rustix::net::connect(&fd, &addr) {
+            if error != rustix::io::Errno::INPROGRESS {
+                return Err(SwayError::Unreachable(format!("{path}: {error}")));
+            }
+            let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::OUT)];
+            let wait = rustix::event::Timespec {
+                tv_sec: IPC_TIMEOUT.as_secs() as _,
+                tv_nsec: 0,
+            };
+            if rustix::event::poll(&mut fds, Some(&wait)) != Ok(1)
+                || rustix::net::sockopt::socket_error(&fd) != Ok(Ok(()))
+            {
+                return Err(SwayError::Unreachable(format!("{path}: connect timed out or refused")));
+            }
+        }
+        let stream = UnixStream::from(fd);
+        stream
+            .set_nonblocking(false)
+            .and_then(|_| stream.set_read_timeout(Some(IPC_TIMEOUT)))
+            .and_then(|_| stream.set_write_timeout(Some(IPC_TIMEOUT)))
             .map_err(|e| SwayError::Unreachable(format!("{path}: {e}")))?;
         Ok(SwayIpc { stream })
     }
@@ -153,12 +188,20 @@ impl SwayIpc {
         self.stream.set_write_timeout(Some(IPC_TIMEOUT))?;
         self.stream.set_read_timeout(Some(IPC_TIMEOUT))?;
         write_frame(&self.stream, msg_type, payload)?;
-        let (_, reply) = read_frame(&mut self.stream).map_err(|e| match e.kind() {
+        // i3 replies echo the request type in the header: anything else
+        // is not the answer to THIS request (verifier #2 — a frame
+        // slipped in ahead of the reply must never decode as the answer).
+        let (reply_type, reply) = read_frame(&mut self.stream).map_err(|e| match e.kind() {
             std::io::ErrorKind::InvalidData => {
                 SwayError::Protocol(e.to_string())
             }
             _ => SwayError::Io(e),
         })?;
+        if reply_type != msg_type {
+            return Err(SwayError::Protocol(format!(
+                "reply type {reply_type} does not match request {msg_type}"
+            )));
+        }
         Ok(reply)
     }
 
@@ -263,6 +306,9 @@ pub struct SwayNode {
     pub window_properties: Option<SwayWindowProperties>,
     #[serde(default)]
     pub pid: Option<i32>,
+    /// The client shell protocol ("xdg_shell" / "xwayland" on sway).
+    #[serde(default)]
+    pub shell: Option<String>,
     /// Focus stack of child ids: the head is the most recently focused.
     #[serde(default)]
     pub focus: Vec<u64>,
@@ -282,7 +328,13 @@ pub fn is_window_leaf(node: &SwayNode) -> bool {
         && node.floating_nodes.is_empty()
         && (node.app_id.is_some()
             || node.window.is_some()
-            || node.window_properties.is_some())
+            || node.window_properties.is_some()
+            // Advisory: some Wayland clients never set app_id (their
+            // shell protocol is the only identity), and pid covers the
+            // rest — a real window's title and tile rect must reach the
+            // model even when no app name is resolvable.
+            || node.pid.is_some()
+            || node.shell.is_some())
 }
 
 /// Whether an output holds only hidden scratchpad containers (i3 compat).
@@ -290,8 +342,21 @@ fn is_scratchpad_output(name: Option<&str>) -> bool {
     name.is_some_and(|n| n.starts_with("__i3"))
 }
 
-/// The tree workspace node matching one GET_WORKSPACES entry, by number
-/// (numbers are globally unique) or — for unnamed workspaces — by name.
+/// Whether one tree workspace node IS the GET_WORKSPACES entry: the
+/// stable sway id is the key — every named workspace carries num = -1,
+/// so number-based matching aliased every named workspace with the first
+/// one found, even across outputs (verifier #3). Number only for
+/// numbered workspaces (i3 replies carry no id), name last.
+fn tree_workspace_matches(node: &SwayNode, ws: &SwayWorkspace) -> bool {
+    if let Some(id) = ws.id {
+        return node.id == id;
+    }
+    if ws.num >= 0 {
+        return node.num == Some(ws.num);
+    }
+    ws.name.is_some() && node.name == ws.name
+}
+
 fn find_tree_workspace<'a>(tree: &'a SwayNode, ws: &SwayWorkspace) -> Option<&'a SwayNode> {
     for output in &tree.nodes {
         if is_scratchpad_output(output.name.as_deref()) {
@@ -301,9 +366,7 @@ fn find_tree_workspace<'a>(tree: &'a SwayNode, ws: &SwayWorkspace) -> Option<&'a
             if node.node_type.as_deref() != Some("workspace") {
                 continue;
             }
-            if node.num == Some(ws.num)
-                || (ws.num < 0 && ws.name.is_some() && node.name == ws.name)
-            {
+            if tree_workspace_matches(node, ws) {
                 return Some(node);
             }
         }
@@ -574,7 +637,7 @@ fn workspace_node_map(
             if node.node_type.as_deref() != Some("workspace") {
                 continue;
             }
-            if let Some(ws) = raw.iter().find(|ws| Some(ws.num) == node.num) {
+            if let Some(ws) = raw.iter().find(|ws| tree_workspace_matches(node, ws)) {
                 if let Some(id) = ws.id {
                     map.insert(node.id, id);
                 }
@@ -608,13 +671,19 @@ impl SwayState {
 
     /// Maps one live sway event onto synthesized niri events. `None`
     /// means the compositor is shutting down: the stream must stop, not
-    /// reconnect. Round-trip cost per event: workspace
-    /// focus/init/empty/move and window new/focus/move/floating/
-    /// fullscreen/urgent re-derive (GET_WORKSPACES + GET_TREE); urgent
-    /// workspace, window title and window close patch in place with none.
+    /// reconnect. Every re-derivation rides a FRESH, never-subscribed
+    /// query connection (verifier #2: the subscribed socket carries
+    /// events only, so no pushed frame can be mistaken for a query
+    /// reply). Round-trip cost per event: workspace focus/init/empty/
+    /// move and window new/focus/move/floating/fullscreen/urgent
+    /// re-derive (GET_WORKSPACES + GET_TREE); urgent workspace, window
+    /// title and window close patch in place where they carry the whole
+    /// truth — close re-derives AFTER the removal (verifier #4: the
+    /// survivors re-tiled, their old rects would starve the auto-hide
+    /// rule).
     pub fn on_ipc_event(
         &mut self,
-        ipc: &mut SwayIpc,
+        path: &str,
         event_type: u32,
         value: &serde_json::Value,
     ) -> Result<Option<Vec<niri::NiriEvent>>, SwayError> {
@@ -636,7 +705,7 @@ impl SwayState {
                         });
                     return Ok(Some(event.into_iter().collect()));
                 }
-                Ok(Some(self.derive(ipc)?))
+                Ok(Some(self.derive_on(path)?))
             }
             EVENT_WINDOW => {
                 let change = value.get("change").and_then(|v| v.as_str()).unwrap_or("");
@@ -644,12 +713,17 @@ impl SwayState {
                     .get("container")
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
                 match (change, container) {
-                    // A close clears without round trips; the focused
-                    // window's death is handled by the shell's own
-                    // WindowClosed path (island cleared, popout closed).
                     ("close", Some(node)) => {
                         self.window_of_ws.remove(&node.id);
-                        Ok(Some(vec![niri::NiriEvent::WindowClosed { id: node.id }]))
+                        // The removal FIRST: the shell's WindowClosed
+                        // path clears the focused island, closes the
+                        // popout and the menu. THEN a full re-derivation:
+                        // sway re-tiled the survivors, and their stale
+                        // rects would feed the auto-hide rule old
+                        // geometry (verifier #4).
+                        let mut events = vec![niri::NiriEvent::WindowClosed { id: node.id }];
+                        events.extend(self.derive_on(path)?);
+                        Ok(Some(events))
                     }
                     // A title change patches in place — the event carries
                     // no workspace, so the last derivation supplies it.
@@ -659,21 +733,27 @@ impl SwayState {
                             Some(win) => {
                                 Ok(Some(vec![niri::NiriEvent::WindowOpenedOrChanged(win)]))
                             }
-                            None => Ok(Some(self.derive(ipc)?)),
+                            None => Ok(Some(self.derive_on(path)?)),
                         }
                     }
                     // new/focus/move/floating/fullscreen/urgent: geometry
                     // or per-output state may have moved — re-derive.
-                    _ => Ok(Some(self.derive(ipc)?)),
+                    _ => Ok(Some(self.derive_on(path)?)),
                 }
             }
             // Hotplug: the per-output chips refresh from a re-derivation.
-            EVENT_OUTPUT => Ok(Some(self.derive(ipc)?)),
+            EVENT_OUTPUT => Ok(Some(self.derive_on(path)?)),
             // The compositor is going away: stop, keep the last frame.
             EVENT_SHUTDOWN => Ok(None),
             // tick/mode/binding/barconfig/input: parsed but unrendered.
             _ => Ok(Some(Vec::new())),
         }
+    }
+
+    /// One re-derivation on its own fresh query connection.
+    fn derive_on(&mut self, path: &str) -> Result<Vec<niri::NiriEvent>, SwayError> {
+        let mut query = SwayIpc::connect(path)?;
+        self.derive(&mut query)
     }
 }
 
@@ -693,79 +773,91 @@ enum SessionEnd {
     Lost,
 }
 
-/// One stream session on one connection: subscribe, snapshot, then map
-/// live events until shutdown or loss.
+/// One stream session: a SUBSCRIBED socket for events, fresh
+/// never-subscribed query connections for every snapshot (verifier #2),
+/// until shutdown or loss. The bool reports whether the session got
+/// through subscribe + snapshot — the reconnect budget may only reset
+/// after that (verifier #5).
 fn stream_session(
-    ipc: &mut SwayIpc,
+    path: &str,
     state: &mut SwayState,
     out: &mut dyn FnMut(StreamOut),
-) -> SessionEnd {
-    if ipc.subscribe().is_err() {
-        return SessionEnd::Lost;
+) -> (SessionEnd, bool) {
+    let mut events = match SwayIpc::connect(path) {
+        Ok(events) => events,
+        Err(_) => return (SessionEnd::Lost, false),
+    };
+    if events.subscribe().is_err() {
+        return (SessionEnd::Lost, false);
     }
-    match state.derive(ipc) {
-        Ok(events) => {
-            for event in events {
-                out(StreamOut::Event(event));
+    // The startup snapshot rides its own query connection; only after it
+    // succeeded is this session "established".
+    let established = match SwayIpc::connect(path) {
+        Ok(mut query) => match state.derive(&mut query) {
+            Ok(snapshots) => {
+                for event in snapshots {
+                    out(StreamOut::Event(event));
+                }
+                true
             }
-        }
-        Err(_) => return SessionEnd::Lost,
-    }
-    // Events are push: no read timeout — the read blocks until the
-    // compositor sends or the socket dies (then we reconnect).
-    if ipc.stream.set_read_timeout(None).is_err() {
-        return SessionEnd::Lost;
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+    if !established {
+        return (SessionEnd::Lost, false);
     }
     loop {
-        // Every mid-session round trip re-arms a bounded timeout for its
-        // own reply; the event direction is push, so each iteration goes
-        // back to a blocking read — an idle desktop must never look lost.
-        if ipc.stream.set_read_timeout(None).is_err() {
-            return SessionEnd::Lost;
+        // Every mid-session query re-arms a bounded timeout on ITS OWN
+        // connection; the subscribed event direction is push, so each
+        // iteration goes back to a blocking read — an idle desktop must
+        // never look lost.
+        if events.stream.set_read_timeout(None).is_err() {
+            return (SessionEnd::Lost, true);
         }
-        let (event_type, payload) = match read_frame(&mut ipc.stream) {
+        let (event_type, payload) = match read_frame(&mut events.stream) {
             Ok(frame) => frame,
-            Err(_) => return SessionEnd::Lost,
+            Err(_) => return (SessionEnd::Lost, true),
         };
         let value: serde_json::Value = match serde_json::from_slice(&payload) {
             Ok(value) => value,
             Err(_) => continue, // a malformed event body is dropped, not fatal
         };
-        match state.on_ipc_event(ipc, event_type, &value) {
+        match state.on_ipc_event(path, event_type, &value) {
             Ok(Some(events)) => {
                 for event in events {
                     out(StreamOut::Event(event));
                 }
             }
-            Ok(None) => return SessionEnd::Shutdown,
-            Err(_) => return SessionEnd::Lost,
+            Ok(None) => return (SessionEnd::Shutdown, true),
+            Err(_) => return (SessionEnd::Lost, true),
         }
     }
 }
 
-/// The event-stream loop: connect, subscribe, snapshot, map live events,
-/// reconnect on loss. Initial unreachable sockets and permanent failures
-/// end the loop with one log line and [`StreamOut::Ended`] — never a
-/// process exit.
+/// The event-stream loop: subscribe + snapshot, map live events,
+/// reconnect on loss. The failure budget covers BOTH failed connects and
+/// sessions that never got through subscribe + snapshot — a server that
+/// accepts and then drops (or rejects the snapshot) must end in bounded
+/// degradation, so the budget resets ONLY once a session established
+/// (verifier #5). Initial unreachable sockets and permanent failures end
+/// the loop with one log line and [`StreamOut::Ended`] — never a process
+/// exit.
 pub fn run_stream(path: &str, out: &mut dyn FnMut(StreamOut)) {
     let mut state = SwayState::default();
     let mut failures = 0u32;
     loop {
-        match SwayIpc::connect(path) {
-            Ok(mut ipc) => {
-                failures = 0;
-                match stream_session(&mut ipc, &mut state, out) {
-                    SessionEnd::Shutdown => {
-                        out(StreamOut::Ended);
-                        return;
-                    }
-                    SessionEnd::Lost => {
-                        eprintln!("oh-shell: sway event stream lost; reconnecting");
-                    }
-                }
+        match stream_session(path, &mut state, out) {
+            (SessionEnd::Shutdown, _) => {
+                out(StreamOut::Ended);
+                return;
             }
-            Err(_) => {
-                failures += 1;
+            (SessionEnd::Lost, established) => {
+                if established {
+                    failures = 0;
+                } else {
+                    failures += 1;
+                }
                 if failures >= RECONNECT_ATTEMPTS {
                     eprintln!(
                         "oh-shell: sway IPC unavailable at {path}; the bar keeps running without workspace updates"
@@ -773,6 +865,7 @@ pub fn run_stream(path: &str, out: &mut dyn FnMut(StreamOut)) {
                     out(StreamOut::Ended);
                     return;
                 }
+                eprintln!("oh-shell: sway event stream lost; reconnecting");
             }
         }
         std::thread::sleep(RECONNECT_DELAY);
@@ -784,6 +877,52 @@ pub fn run_stream(path: &str, out: &mut dyn FnMut(StreamOut)) {
 /// tree's focused leaf is the startup focus authority, like niri's).
 pub fn snapshot_events(ipc: &mut SwayIpc) -> Result<Vec<niri::NiriEvent>, SwayError> {
     SwayState::default().derive(ipc)
+}
+
+/// One startup snapshot with an OVERALL deadline: the query runs on a
+/// short-lived worker (its own connect is bounded too), and the caller
+/// waits at most `overall` — a wedged compositor can stall focus
+/// recovery by neither a missing connect timeout nor slow replies
+/// (verifier #1). On deadline the call fails with one error; the worker
+/// finishes on its own bounded schedule and its result is dropped.
+pub fn snapshot_events_bounded(
+    path: &str,
+    overall: Duration,
+) -> Result<Vec<niri::NiriEvent>, SwayError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_path = path.to_string();
+    std::thread::Builder::new()
+        .name("sway-snapshot".into())
+        .spawn(move || {
+            let result = SwayIpc::connect(&worker_path)
+                .and_then(|mut ipc| snapshot_events(&mut ipc));
+            let _ = tx.send(result);
+        })
+        .map_err(|_| SwayError::Unreachable("snapshot worker failed to spawn".into()))?;
+    match rx.recv_timeout(overall) {
+        Ok(result) => result,
+        Err(_) => Err(SwayError::Unreachable(
+            "snapshot deadline exceeded; keeping the current model".into(),
+        )),
+    }
+}
+
+/// The smallest workspace number ≥ `min` that NO output currently uses
+/// (verifier #6: sway numbers are GLOBAL — reusing an existing number
+/// would jump to another output's workspace instead of creating the
+/// pad's workspace on the focused output). Named workspaces (num -1)
+/// occupy no number.
+pub fn free_workspace_number(raw: &[SwayWorkspace], min: u32) -> Option<u32> {
+    let used: std::collections::HashSet<u32> = raw
+        .iter()
+        .filter_map(|ws| (ws.num >= 1).then_some(ws.num as u32))
+        .collect();
+    let mut candidate = min.max(1);
+    // `used` is finite: the scan ends within |used| steps.
+    while used.contains(&candidate) {
+        candidate = candidate.checked_add(1)?;
+    }
+    Some(candidate)
 }
 
 /// One RUN_COMMAND to the socket at `path`, each call its own bounded
@@ -804,9 +943,15 @@ pub fn sway_send(path: &str, command: &str) -> bool {
 /// the positional-free sway command. An unknown id (the stream never
 /// populated the registry) fails with one log line, never a panic.
 pub fn focus_workspace_by_id(path: &str, id: u64) -> bool {
+    // Advisory: --no-auto-back-and-forth — clicking the ACTIVE workspace
+    // must stay put, never bounce back to the previous workspace.
     let command = match workspace_key(id) {
-        Some(SwayWsKey::Number(number)) => format!("workspace number {number}"),
-        Some(SwayWsKey::Name(name)) => format!("workspace {}", quote_i3(&name)),
+        Some(SwayWsKey::Number(number)) => {
+            format!("workspace --no-auto-back-and-forth number {number}")
+        }
+        Some(SwayWsKey::Name(name)) => {
+            format!("workspace --no-auto-back-and-forth {}", quote_i3(&name))
+        }
         None => {
             eprintln!("oh-shell: no sway workspace known for id {id}; click dropped");
             return false;
@@ -815,17 +960,37 @@ pub fn focus_workspace_by_id(path: &str, id: u64) -> bool {
     sway_send(path, &command)
 }
 
-/// The placeholder pad pairing: focus the rail's own output, then the
-/// numbered workspace — ONE RUN_COMMAND payload with `;` (sway answers
-/// one reply per command, and both must succeed).
+/// The placeholder pad targeting (verifier #6): pad ordinals are
+/// output-local, but sway numbers are global. ONE bounded connection
+/// probes the live numbers, then sends ONE RUN_COMMAND payload — focus
+/// the pad's own output, then create/focus the smallest number free
+/// GLOBALLY (≥ the ordinal), which therefore lands on that output.
+/// Sway answers one reply per `;` command, and both must succeed.
 pub fn focus_placeholder(path: &str, output: &str, number: u32) -> bool {
-    sway_send(
-        path,
-        &format!(
-            "focus output {}; workspace number {number}",
-            quote_i3(output)
-        ),
-    )
+    let mut ipc = match SwayIpc::connect(path) {
+        Ok(ipc) => ipc,
+        Err(_) => return false,
+    };
+    let target = match ipc.roundtrip(GET_WORKSPACES, b"") {
+        Ok(reply) => serde_json::from_slice::<Vec<SwayWorkspace>>(&reply)
+            .ok()
+            .and_then(|raw| free_workspace_number(&raw, number)),
+        Err(_) => None,
+    };
+    let Some(target) = target else {
+        eprintln!("oh-shell: no free sway workspace number for pad {number}; click dropped");
+        return false;
+    };
+    let command = format!(
+        "focus output {}; workspace --no-auto-back-and-forth number {target}",
+        quote_i3(output)
+    );
+    match ipc.roundtrip(RUN_COMMAND, command.as_bytes()) {
+        Ok(replies) => serde_json::from_slice::<Vec<SwayCommandReply>>(&replies)
+            .map(|replies| !replies.is_empty() && replies.iter().all(|r| r.success))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -857,22 +1022,35 @@ mod tests {
         BadMagicReply,
         /// Sleep before the next op (a quiet compositor gap).
         Gap(Duration),
+        /// Switch the active connection slot: following ops talk to that
+        /// connection (a fresh accept happens on first use).
+        OnConn(usize),
     }
 
     /// Spawns the fake server; returns a handle whose join hands back
-    /// every `(type, payload)` the client sent, in order.
-    fn spawn_fake(path: &str, ops: Vec<FakeOp>) -> std::thread::JoinHandle<Vec<(u32, String)>> {
+    /// every `(conn, type, payload)` the client sent, in order — `conn`
+    /// is the connection slot the exchange rode (verifier #2 needs to
+    /// see WHICH connection carried a query).
+    fn spawn_fake(
+        path: &str,
+        ops: Vec<FakeOp>,
+    ) -> std::thread::JoinHandle<Vec<(usize, u32, String)>> {
         let listener = UnixListener::bind(path).expect("bind fake sway socket");
         listener.set_nonblocking(true).expect("unblock fake listener");
         let ops: std::sync::Arc<Vec<FakeOp>> = std::sync::Arc::new(ops);
         let worker_ops = std::sync::Arc::clone(&ops);
         std::thread::spawn(move || {
             let mut received = Vec::new();
-            let mut stream: Option<UnixStream> = None;
-            let mut ensure = |stream: &mut Option<UnixStream>,
-                              listener: &UnixListener|
+            let mut conns: Vec<Option<UnixStream>> = Vec::new();
+            let mut active = 0usize;
+            let ensure = |conns: &mut Vec<Option<UnixStream>>,
+                          slot: usize,
+                          listener: &UnixListener|
              -> Option<UnixStream> {
-                if let Some(s) = stream.take() {
+                while conns.len() <= slot {
+                    conns.push(None);
+                }
+                if let Some(s) = conns[slot].take() {
                     return Some(s);
                 }
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -895,49 +1073,53 @@ mod tests {
             };
             for op in worker_ops.iter() {
                 match op {
+                    FakeOp::OnConn(slot) => active = *slot,
                     FakeOp::Reply(reply_type, payload) => {
-                        let Some(s) = ensure(&mut stream, &listener) else { break };
+                        let Some(s) = ensure(&mut conns, active, &listener) else { break };
                         let mut reader = BufReader::new(&s);
                         match read_frame(&mut reader) {
-                            Ok((rtype, payload)) => received.push((rtype, String::from_utf8_lossy(&payload).into_owned())),
+                            Ok((rtype, payload)) => received.push((active, rtype, String::from_utf8_lossy(&payload).into_owned())),
                             Err(_) => break,
                         }
                         drop(reader);
                         if write_frame(&s, *reply_type, payload.as_bytes()).is_err() {
                             break;
                         }
-                        stream = Some(s);
+                        conns[active] = Some(s);
                     }
                     FakeOp::Push(event_type, payload) => {
-                        let Some(s) = ensure(&mut stream, &listener) else { break };
+                        let Some(s) = ensure(&mut conns, active, &listener) else { break };
                         if write_frame(&s, *event_type, payload.as_bytes()).is_err() {
                             break;
                         }
-                        stream = Some(s);
+                        conns[active] = Some(s);
                     }
                     FakeOp::Close => {
-                        stream = None; // dropped: the client sees EOF
+                        while conns.len() <= active {
+                            conns.push(None);
+                        }
+                        conns[active] = None; // dropped: the client sees EOF
                     }
                     FakeOp::Gap(delay) => {
                         std::thread::sleep(*delay);
                     }
                     FakeOp::OversizedReply(len) => {
-                        let Some(mut s) = ensure(&mut stream, &listener) else { break };
+                        let Some(mut s) = ensure(&mut conns, active, &listener) else { break };
                         let mut head = Vec::with_capacity(14);
                         head.extend_from_slice(MAGIC);
                         head.extend_from_slice(&len.to_le_bytes());
                         head.extend_from_slice(&GET_WORKSPACES.to_le_bytes());
                         let _ = s.write_all(&head);
-                        stream = Some(s);
+                        conns[active] = Some(s);
                     }
                     FakeOp::BadMagicReply => {
-                        let Some(mut s) = ensure(&mut stream, &listener) else { break };
+                        let Some(mut s) = ensure(&mut conns, active, &listener) else { break };
                         let mut head = Vec::with_capacity(14);
                         head.extend_from_slice(b"nope!!".as_slice());
                         head.extend_from_slice(&2u32.to_le_bytes());
                         head.extend_from_slice(&GET_WORKSPACES.to_le_bytes());
                         let _ = s.write_all(&head);
-                        stream = Some(s);
+                        conns[active] = Some(s);
                     }
                 }
             }
@@ -1060,7 +1242,7 @@ mod tests {
         let reply = ipc.roundtrip(RUN_COMMAND, b"exit").expect("roundtrip");
         assert_eq!(reply, br#"[{"success": true}]"#.to_vec());
         // The wire carried exactly one framed request: RUN_COMMAND, "exit".
-        assert_eq!(server.join().unwrap(), vec![(RUN_COMMAND, "exit".to_string())]);
+        assert_eq!(server.join().unwrap(), vec![(0, RUN_COMMAND, "exit".to_string())]);
     }
 
     #[test]
@@ -1095,6 +1277,7 @@ mod tests {
         assert_eq!(
             server.join().unwrap(),
             vec![(
+                0,
                 SUBSCRIBE,
                 r#"["workspace","window","output","shutdown"]"#.to_string()
             )]
@@ -1177,6 +1360,8 @@ mod tests {
             vec![
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
+                // Verifier #2: the re-derivation rides conn 1.
+                FakeOp::OnConn(1),
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
             ],
@@ -1188,7 +1373,7 @@ mod tests {
         // Urgency is fully carried by the event: NO round trips.
         let urgent = serde_json::from_str::<serde_json::Value>(EVENT_WORKSPACE_URGENT).unwrap();
         let events = state
-            .on_ipc_event(&mut ipc, EVENT_WORKSPACE, &urgent)
+            .on_ipc_event(&path, EVENT_WORKSPACE, &urgent)
             .expect("urgent event");
         assert_eq!(
             events,
@@ -1201,8 +1386,10 @@ mod tests {
         // A focus switch re-derives (GET_WORKSPACES then GET_TREE) so the
         // per-output active flags and the auto-hide rects stay fresh.
         let focus = serde_json::from_str::<serde_json::Value>(EVENT_WORKSPACE_FOCUS).unwrap();
+        // Verifier #2: the derivation opens its own fresh query
+        // connection — observable via the fake's OnConn scripting.
         let events = state
-            .on_ipc_event(&mut ipc, EVENT_WORKSPACE, &focus)
+            .on_ipc_event(&path, EVENT_WORKSPACE, &focus)
             .expect("focus event");
         let events = events.expect("focus is not shutdown");
         assert_eq!(events.len(), 3);
@@ -1228,7 +1415,7 @@ mod tests {
 
         let title = serde_json::from_str::<serde_json::Value>(EVENT_WINDOW_TITLE).unwrap();
         let events = state
-            .on_ipc_event(&mut ipc, EVENT_WINDOW, &title)
+            .on_ipc_event(&path, EVENT_WINDOW, &title)
             .expect("title event")
             .expect("title is not shutdown");
         assert_eq!(events.len(), 1);
@@ -1243,14 +1430,19 @@ mod tests {
     }
 
     #[test]
-    fn window_close_clears_and_an_unknown_title_falls_back_to_derive() {
+    fn window_close_clears_and_re_derives_surviving_geometry() {
         let path = fake_socket_path("close");
         let server = spawn_fake(
             &path,
             vec![
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
-                // The fallback derive of an unknown window's title event.
+                // The close's re-derivation rides conn 1 (verifier #4).
+                FakeOp::OnConn(1),
+                FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
+                FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
+                // The unknown-title fallback derive rides conn 2.
+                FakeOp::OnConn(2),
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
             ],
@@ -1260,20 +1452,29 @@ mod tests {
         let _ = state.derive(&mut ipc).expect("initial derive");
 
         let close = serde_json::from_str::<serde_json::Value>(EVENT_WINDOW_CLOSE).unwrap();
+        // Verifier #4: a close re-derives on its own query connection.
         let events = state
-            .on_ipc_event(&mut ipc, EVENT_WINDOW, &close)
+            .on_ipc_event(&path, EVENT_WINDOW, &close)
             .expect("close event")
             .expect("close is not shutdown");
-        assert_eq!(events, vec![niri::NiriEvent::WindowClosed { id: 14 }]);
+        // Verifier #4: the removal FIRST (island/popout cleanup rides
+        // the existing WindowClosed path), then a full re-derivation so
+        // the surviving tiled windows' rects are fresh for auto-hide.
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0], niri::NiriEvent::WindowClosed { id: 14 });
+        assert!(matches!(events[1], niri::NiriEvent::WorkspacesChanged(_)));
+        assert!(matches!(events[2], niri::NiriEvent::WindowsChanged(_)));
+        assert!(matches!(events[3], niri::NiriEvent::WindowFocusChanged(_)));
 
-        // After the close, a title event for the SAME closed id is
-        // unknown: the recovery valve re-derives instead of patching
-        // blind. (The fixture title names id 6 — still known — so the
-        // fallback event retargets the closed container.)
+        // A title event for an id NO derivation ever saw: the recovery
+        // valve re-derives instead of patching blind. (The fixture tree
+        // still lists id 14, so the close's own re-derivation re-knows
+        // it — the fallback retargets a genuinely foreign container.)
+        // The fallback derive rides a third connection.
         let mut title = serde_json::from_str::<serde_json::Value>(EVENT_WINDOW_TITLE).unwrap();
-        title["container"]["id"] = serde_json::json!(14);
+        title["container"]["id"] = serde_json::json!(777);
         let events = state
-            .on_ipc_event(&mut ipc, EVENT_WINDOW, &title)
+            .on_ipc_event(&path, EVENT_WINDOW, &title)
             .expect("title after close")
             .expect("not shutdown");
         assert_eq!(events.len(), 3);
@@ -1294,12 +1495,12 @@ mod tests {
         let mut state = SwayState::default();
         let _ = state.derive(&mut ipc).expect("initial derive");
         let tick = serde_json::from_str::<serde_json::Value>(EVENT_TICK_EVENT).unwrap();
-        assert_eq!(state.on_ipc_event(&mut ipc, EVENT_TICK, &tick).expect("tick"), Some(vec![]));
+        assert_eq!(state.on_ipc_event(&path, EVENT_TICK, &tick).expect("tick"), Some(vec![]));
         let shutdown = serde_json::from_str::<serde_json::Value>(EVENT_SHUTDOWN_EXIT).unwrap();
         // None = the compositor is going away: the stream must stop, not
         // reconnect.
         assert_eq!(
-            state.on_ipc_event(&mut ipc, EVENT_SHUTDOWN, &shutdown).expect("shutdown"),
+            state.on_ipc_event(&path, EVENT_SHUTDOWN, &shutdown).expect("shutdown"),
             None
         );
         let _ = server.join().unwrap();
@@ -1311,22 +1512,39 @@ mod tests {
         let server = spawn_fake(
             &path,
             vec![
+                // Conn 0: the SUBSCRIBED event socket.
                 FakeOp::Reply(SUBSCRIBE, r#"{"success": true}"#),
+                // Conn 1: the snapshot queries (verifier #2: never on
+                // the subscribed socket).
+                FakeOp::OnConn(1),
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
-                // A live workspace focus: the event drives two more
-                // round trips.
+                // A live workspace focus on the events socket drives a
+                // re-derivation on a fresh query connection (conn 2).
+                FakeOp::OnConn(0),
                 FakeOp::Push(EVENT_WORKSPACE, EVENT_WORKSPACE_FOCUS),
+                FakeOp::OnConn(2),
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
                 // A title patch: no round trips.
+                FakeOp::OnConn(0),
                 FakeOp::Push(EVENT_WINDOW, EVENT_WINDOW_TITLE),
+                FakeOp::OnConn(0),
                 FakeOp::Push(EVENT_SHUTDOWN, EVENT_SHUTDOWN_EXIT),
             ],
         );
         let mut out: Vec<StreamOut> = Vec::new();
         run_stream(&path, &mut |item| out.push(item));
-        server.join().unwrap();
+        let received = server.join().unwrap();
+
+        // Verifier #2: the subscribed connection carried ONLY the
+        // subscribe handshake — no query ever rode it.
+        assert_eq!(received[0], (0, SUBSCRIBE, r#"["workspace","window","output","shutdown"]"#.to_string()));
+        assert!(
+            received.iter().all(|(conn, rtype, _)| *conn != 0 || *rtype == SUBSCRIBE),
+            "queries leaked onto the subscribed socket: {received:?}"
+        );
+        assert_eq!(received.len(), 5);
 
         // 3 snapshot + 3 re-derive + 1 title patch, then Ended.
         let events: Vec<&niri::NiriEvent> = out
@@ -1348,26 +1566,33 @@ mod tests {
         let server = spawn_fake(
             &path,
             vec![
+                FakeOp::OnConn(0),
                 FakeOp::Reply(SUBSCRIBE, r#"{"success": true}"#),
+                FakeOp::OnConn(1),
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
+                // The events socket dies mid-session.
+                FakeOp::OnConn(0),
                 FakeOp::Close,
                 // The reconnect: a fresh subscribe + a fresh snapshot, so
                 // a restarted compositor heals the bar's state.
+                FakeOp::OnConn(0),
                 FakeOp::Reply(SUBSCRIBE, r#"{"success": true}"#),
+                FakeOp::OnConn(2),
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
+                FakeOp::OnConn(0),
                 FakeOp::Push(EVENT_SHUTDOWN, EVENT_SHUTDOWN_EXIT),
             ],
         );
         let mut out: Vec<StreamOut> = Vec::new();
         run_stream(&path, &mut |item| out.push(item));
         let received = server.join().unwrap();
-        // Two connections, each with its own SUBSCRIBE + snapshot pair
+        // Two sessions, each with its own SUBSCRIBE + snapshot pair
         // (events are pushes and record no request).
         assert_eq!(received.len(), 6);
-        assert_eq!(received[0].0, SUBSCRIBE);
-        assert_eq!(received[3].0, SUBSCRIBE);
+        assert_eq!(received[0], (0, SUBSCRIBE, r#"["workspace","window","output","shutdown"]"#.to_string()));
+        assert_eq!(received[3].1, SUBSCRIBE);
         // The second snapshot's events were applied after the loss.
         assert!(matches!(out[3], StreamOut::Event(niri::NiriEvent::WorkspacesChanged(_))));
         assert!(matches!(out[5], StreamOut::Event(niri::NiriEvent::WindowFocusChanged(_))));
@@ -1385,19 +1610,25 @@ mod tests {
         let server = spawn_fake(
             &path,
             vec![
+                FakeOp::OnConn(0),
                 FakeOp::Reply(SUBSCRIBE, r#"{"success": true}"#),
+                FakeOp::OnConn(1),
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
                 // One event that forces a re-derivation (two round
                 // trips, each re-arming the reply timeout).
+                FakeOp::OnConn(0),
                 FakeOp::Push(EVENT_WORKSPACE, EVENT_WORKSPACE_FOCUS),
+                FakeOp::OnConn(2),
                 FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
                 FakeOp::Reply(GET_TREE, TREE_TWO_OUTPUTS),
                 // Then a quiet gap LONGER than the reply timeout, and
                 // only then the next event. A client still reading with
                 // the 2s timeout is already gone when this lands.
+                FakeOp::OnConn(0),
                 FakeOp::Gap(Duration::from_millis(2300)),
                 FakeOp::Push(EVENT_WINDOW, EVENT_WINDOW_TITLE),
+                FakeOp::OnConn(0),
                 FakeOp::Push(EVENT_SHUTDOWN, EVENT_SHUTDOWN_EXIT),
             ],
         );
@@ -1419,6 +1650,199 @@ mod tests {
             2
         );
         assert_eq!(out.iter().filter(|e| **e == StreamOut::Ended).count(), 1);
+    }
+
+    #[test]
+    fn snapshot_events_bounded_times_out_on_a_wedged_server() {
+        // Verifier defect 1: the server accepts and then goes silent —
+        // the bounded wrapper must return within its OVERALL deadline
+        // (the per-op 2s reply timeouts never get a chance to fire), so
+        // focus recovery can never stall the UI thread.
+        let path = fake_socket_path("wedged");
+        // The server accepts (the listen backlog does that) and then
+        // stays silent well past the deadline: only an overall deadline
+        // can save the caller — the per-op 2s reply timeout fires too
+        // late to count.
+        let server = spawn_fake(&path, vec![FakeOp::Gap(Duration::from_millis(2500))]);
+        let started = Instant::now();
+        let result = snapshot_events_bounded(&path, Duration::from_millis(400));
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        assert!(result.is_err(), "a wedged server must hit the deadline");
+        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn snapshot_events_bounded_never_blocks_on_a_wedged_listener() {
+        // Verifier defect 1: connect itself had NO timeout — a listener
+        // whose backlog is full blocks a std connect FOREVER. The bounded
+        // wrapper must return within its deadline regardless.
+        let path = fake_socket_path("wedged-listener");
+        let _listener = UnixListener::bind(&path).expect("bind wedged listener");
+        // Fill the listen backlog (std uses 128) and never accept.
+        let mut sink = Vec::new();
+        for _ in 0..200 {
+            if let Ok(s) = UnixStream::connect(&path) {
+                sink.push(s);
+            } else {
+                break;
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = snapshot_events_bounded(&path, Duration::from_millis(400));
+            let _ = tx.send(result.is_err());
+        });
+        let failed = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("snapshot_events_bounded blocked past the guard deadline");
+        assert!(failed, "the wedged listener must produce a bounded error");
+    }
+
+    #[test]
+    fn snapshot_events_bounded_degrades_promptly_on_an_absent_socket() {
+        // Verifier defect 1: a connect that can never succeed is bounded
+        // too — no unbounded blocking connect on the caller's thread.
+        let path = fake_socket_path("absent-bounded");
+        let started = Instant::now();
+        let result = snapshot_events_bounded(&path, Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        assert!(result.is_err());
+        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn a_reply_of_the_wrong_type_is_a_protocol_error() {
+        // Verifier defect 2: roundtrip validated only the payload, so a
+        // frame slipped in ahead of the reply decoded as the answer. The
+        // reply TYPE must match the request.
+        let path = fake_socket_path("wrong-type");
+        let server = spawn_fake(&path, vec![FakeOp::Reply(SUBSCRIBE, WORKSPACES_TWO_OUTPUTS)]);
+        let mut ipc = SwayIpc::connect(&path).expect("connect fake sway");
+        assert!(matches!(
+            ipc.roundtrip(GET_WORKSPACES, b""),
+            Err(SwayError::Protocol(_))
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn named_workspaces_match_by_stable_id_across_outputs() {
+        // Verifier defect 3: every named workspace carries num = -1, so
+        // number-based matching aliased every named workspace with the
+        // first one found — windows on "mail" inherited "chat"'s chip id
+        // even across outputs. The stable sway id is the key.
+        let tree: SwayNode = serde_json::from_str(r#"{"id":1,"name":"root","type":"root","nodes":[
+            {"id":2,"name":"DP-1","type":"output","nodes":[
+                {"id":99,"num":-1,"name":"chat","type":"workspace","focus":[10],"nodes":[
+                    {"id":10,"name":"Chat","type":"con","app_id":"discord","focused":true,"rect":{"x":0,"y":0,"width":800,"height":600},"nodes":[],"floating_nodes":[],"focus":[]}
+                ],"floating_nodes":[]}
+            ],"floating_nodes":[]},
+            {"id":3,"name":"HDMI-A-1","type":"output","nodes":[
+                {"id":88,"num":-1,"name":"mail","type":"workspace","focus":[11],"nodes":[
+                    {"id":11,"name":"Mail","type":"con","app_id":"thunderbird","rect":{"x":0,"y":0,"width":800,"height":600},"nodes":[],"floating_nodes":[],"focus":[]}
+                ],"floating_nodes":[]}
+            ],"floating_nodes":[]}
+        ],"floating_nodes":[]}"#).unwrap();
+        let raw: Vec<SwayWorkspace> = serde_json::from_str(r#"[
+            {"id":99,"num":-1,"name":"chat","output":"DP-1","visible":true,"focused":true},
+            {"id":88,"num":-1,"name":"mail","output":"HDMI-A-1","visible":true}
+        ]"#).unwrap();
+        let chips = convert_workspaces(&raw, &tree);
+        // Each named workspace resolves ITS OWN focus head.
+        assert_eq!(chips[0].active_window_id, Some(10));
+        assert_eq!(chips[1].active_window_id, Some(11));
+        // Windows inherit the chip id of THEIR workspace, not the first
+        // num=-1 entry in the reply.
+        let windows = convert_tree_windows(&tree, &workspace_node_map(&raw, &tree));
+        assert_eq!(
+            windows.iter().find(|w| w.id == 10).unwrap().workspace_id,
+            Some(99)
+        );
+        assert_eq!(
+            windows.iter().find(|w| w.id == 11).unwrap().workspace_id,
+            Some(88)
+        );
+    }
+
+    #[test]
+    fn accept_then_drop_cycles_end_in_bounded_degradation() {
+        // Verifier defect 5: the retry budget reset right after CONNECT,
+        // so a server that accepts and then drops (or rejects the
+        // snapshot) retried FOREVER. Only a session that got through
+        // subscribe + snapshot may reset the budget.
+        let path = fake_socket_path("accept-drop");
+        let ok = r#"{"success": true}"#;
+        let server = spawn_fake(
+            &path,
+            vec![
+                FakeOp::Reply(SUBSCRIBE, ok),
+                FakeOp::Close,
+                FakeOp::Reply(SUBSCRIBE, ok),
+                FakeOp::Close,
+                FakeOp::Reply(SUBSCRIBE, ok),
+                FakeOp::Close,
+            ],
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            run_stream(&path, &mut |item| {
+                let _ = tx.send(item);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut ended = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(StreamOut::Ended) => {
+                    ended = true;
+                    break;
+                }
+                Ok(_) => {}
+                // Cycles sleep 500ms apart: a quiet second is expected —
+                // only the worker DISAPPEARING ends the wait.
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let received = server.join().unwrap();
+        assert!(
+            ended,
+            "run_stream never ended: the accept-drop cycle retried forever"
+        );
+        // The bound is the ENDING itself: however the ops interleave with
+        // the pending connects, only RECONNECT_ATTEMPTS cycles can run.
+        assert!(received.len() <= 6, "unbounded exchanges: {received:?}");
+    }
+
+    #[test]
+    fn a_wayland_client_without_app_id_keeps_its_title() {
+        // Advisory: some Wayland clients never set app_id (and some
+        // XWayland clients lack window_properties). They are real
+        // windows: the model keeps them — title, focus and tile rect —
+        // instead of dropping them from the tree.
+        let tree: SwayNode = serde_json::from_str(r#"{"id":1,"name":"root","type":"root","nodes":[
+            {"id":2,"name":"DP-1","type":"output","nodes":[
+                {"id":3,"num":1,"name":"1","type":"workspace","focus":[4],"nodes":[
+                    {"id":4,"name":"Minecraft","type":"con","app_id":null,"pid":4242,"shell":"xdg_shell","focused":true,"rect":{"x":0,"y":0,"width":1920,"height":1040},"nodes":[],"floating_nodes":[],"focus":[]}
+                ],"floating_nodes":[]}
+            ],"floating_nodes":[]}
+        ],"floating_nodes":[]}"#).unwrap();
+        let raw: Vec<SwayWorkspace> = serde_json::from_str(
+            r#"[{"id":3,"num":1,"name":"1","output":"DP-1","visible":true,"focused":true}]"#,
+        )
+        .unwrap();
+        let chips = convert_workspaces(&raw, &tree);
+        assert_eq!(chips[0].active_window_id, Some(4));
+        let windows = convert_tree_windows(&tree, &workspace_node_map(&raw, &tree));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].title.as_deref(), Some("Minecraft"));
+        assert!(windows[0].is_focused);
+        assert_eq!(
+            windows[0].layout.as_ref().and_then(|l| l.tile_size),
+            Some((1920.0, 1040.0))
+        );
+        assert_eq!(focused_window_id(&tree), Some(4));
     }
 
     #[test]
@@ -1444,7 +1868,7 @@ mod tests {
         assert!(sway_send(&path, "workspace number 2"));
         assert_eq!(
             server.join().unwrap(),
-            vec![(RUN_COMMAND, "workspace number 2".to_string())]
+            vec![(0, RUN_COMMAND, "workspace number 2".to_string())]
         );
 
         let path = fake_socket_path("send-fail");
@@ -1503,9 +1927,11 @@ mod tests {
         let path = fake_socket_path("focus-number");
         let server = spawn_fake(&path, vec![FakeOp::Reply(RUN_COMMAND, r#"[{"success": true}]"#)]);
         assert!(focus_workspace_by_id(&path, 4));
+        // Advisory: --no-auto-back-and-forth — clicking the ACTIVE
+        // workspace must stay put, never bounce to the previous one.
         assert_eq!(
             server.join().unwrap(),
-            vec![(RUN_COMMAND, "workspace number 1".to_string())]
+            vec![(0, RUN_COMMAND, "workspace --no-auto-back-and-forth number 1".to_string())]
         );
 
         let path = fake_socket_path("focus-name");
@@ -1513,7 +1939,7 @@ mod tests {
         assert!(focus_workspace_by_id(&path, 21));
         assert_eq!(
             server.join().unwrap(),
-            vec![(RUN_COMMAND, "workspace \"chat\"".to_string())]
+            vec![(0, RUN_COMMAND, "workspace --no-auto-back-and-forth \"chat\"".to_string())]
         );
 
         // An id the stream never saw: a log + false, never a bogus command.
@@ -1522,18 +1948,78 @@ mod tests {
         assert!(!focus_workspace_by_id(&path, 777));
         server.join().unwrap();
 
-        // The placeholder pad pairing: output first, then the number, in
-        // ONE payload — sway answers one reply per `;` command.
+        // The placeholder pad targeting (verifier #6): pad numbers are
+        // output-LOCAL ordinals but sway numbers are GLOBAL — the pad
+        // queries the live numbers and targets the smallest number free
+        // GLOBALLY (≥ the pad ordinal), so after `focus output` the
+        // workspace is created on THAT output, never an existing
+        // workspace on another one.
         let path = fake_socket_path("focus-placeholder");
-        let server = spawn_fake(&path, vec![FakeOp::Reply(RUN_COMMAND, r#"[{"success": true}, {"success": true}]"#)]);
-        assert!(focus_placeholder(&path, "DP-1", 3));
+        let server = spawn_fake(
+            &path,
+            vec![
+                FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
+                FakeOp::Reply(RUN_COMMAND, r#"[{"success": true}, {"success": true}]"#),
+            ],
+        );
+        // Pad ordinal 2 on DP-1: numbers 1, 2, 3 are all taken globally →
+        // the smallest free number ≥ 2 is 4, created on the focused output.
+        assert!(focus_placeholder(&path, "DP-1", 2));
         assert_eq!(
             server.join().unwrap(),
-            vec![(
-                RUN_COMMAND,
-                "focus output \"DP-1\"; workspace number 3".to_string()
-            )]
+            vec![
+                (0, GET_WORKSPACES, "".to_string()),
+                (
+                    0,
+                    RUN_COMMAND,
+                    "focus output \"DP-1\"; workspace --no-auto-back-and-forth number 4".to_string()
+                ),
+            ]
         );
+
+        // Pad ordinal 1 with 1 taken: still skips to the free number.
+        let path = fake_socket_path("focus-placeholder-1");
+        let server = spawn_fake(
+            &path,
+            vec![
+                FakeOp::Reply(GET_WORKSPACES, WORKSPACES_TWO_OUTPUTS),
+                FakeOp::Reply(RUN_COMMAND, r#"[{"success": true}, {"success": true}]"#),
+            ],
+        );
+        assert!(focus_placeholder(&path, "HDMI-A-1", 1));
+        assert_eq!(
+            server.join().unwrap()[1],
+            (
+                0,
+                RUN_COMMAND,
+                "focus output \"HDMI-A-1\"; workspace --no-auto-back-and-forth number 4".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn free_workspace_number_skips_globally_used_numbers() {
+        // Verifier #6: the pad must land on a number NO output uses, or
+        // `workspace number N` would jump to another output's workspace.
+        let used = |nums: &[i32]| -> Vec<SwayWorkspace> {
+            nums.iter()
+                .enumerate()
+                .map(|(i, num)| SwayWorkspace {
+                    id: Some(i as u64),
+                    num: *num,
+                    name: Some(num.to_string()),
+                    output: Some("DP-1".into()),
+                    focused: false,
+                    visible: false,
+                    urgent: false,
+                })
+                .collect()
+        };
+        assert_eq!(free_workspace_number(&used(&[1, 2, 3]), 2), Some(4));
+        assert_eq!(free_workspace_number(&used(&[1, 3]), 2), Some(2));
+        assert_eq!(free_workspace_number(&used(&[]), 1), Some(1));
+        // Named workspaces (num -1) occupy no number.
+        assert_eq!(free_workspace_number(&used(&[-1]), 1), Some(1));
     }
 
     #[test]

@@ -587,10 +587,16 @@ fn main() -> Result<()> {
     state.osd.observe_brightness(state.brightness, Instant::now());
 
     // Initial data load, like quickshell's triggeredOnStart handlers.
+    // F17 verifier #1: under sway NOTHING compositor-bound runs on the
+    // UI thread at startup — the event stream thread snapshots right
+    // after subscribe and delivers through the feed below. Niri keeps
+    // its synchronous startup snapshot.
     if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
         state.popup_open = true;
     }
-    snapshot_compositor_state(&mut state);
+    if sway::socket_path().is_none() {
+        snapshot_niri_state(&mut state);
+    }
     update_clock(&mut state);
 
     // Kept for surfaces created after startup: the tray menu popup.
@@ -3474,15 +3480,16 @@ fn focused_app_for_output(
     Some((app_id, win.title.clone()))
 }
 
-/// One-time startup snapshot, backend-selected (F17 T1): sway answers
-/// GET_WORKSPACES + GET_TREE with the synthesized niri events applied
-/// through the ONE apply path; niri keeps its subprocess queries. An
-/// unreachable compositor degrades to one log line — the shell starts
-/// with an empty workspace model and never exits.
-fn snapshot_compositor_state(state: &mut Shell) {
+/// The rare recovery valve when a focus event names an unknown window
+/// (the stream normally delivers WindowOpenedOrUpdated first). Backend
+/// selected: sway runs GET_WORKSPACES + GET_TREE on a WORKER with an
+/// overall deadline (F17 verifier #1 — a wedged compositor must never
+/// stall focus recovery), niri keeps its subprocess queries; a failure
+/// degrades to one log line and the current model stands.
+fn snapshot_for_focus_recovery(state: &mut Shell) {
     if let Some(path) = sway::socket_path() {
-        let snapshot = sway::SwayIpc::connect(&path).and_then(|mut ipc| sway::snapshot_events(&mut ipc));
-        match snapshot {
+        const SWAY_RECOVERY_DEADLINE: Duration = Duration::from_secs(2);
+        match sway::snapshot_events_bounded(&path, SWAY_RECOVERY_DEADLINE) {
             Ok(events) => {
                 for event in events {
                     apply_niri_event(state, event);
@@ -3494,7 +3501,7 @@ fn snapshot_compositor_state(state: &mut Shell) {
             }
             Err(e) => {
                 eprintln!(
-                    "oh-shell: sway IPC unreachable at {path} ({e}); the bar keeps running without workspace updates"
+                    "oh-shell: sway snapshot for focus recovery failed ({e}); keeping the current model"
                 );
             }
         }
@@ -3638,7 +3645,7 @@ fn apply_focus_change(state: &mut Shell, id: Option<u64>) {
         Some(wid) => state.windows.contains_key(&wid),
     };
     if !known {
-        snapshot_compositor_state(state);
+        snapshot_for_focus_recovery(state);
         if let Some(wid) = id {
             if !state.windows.contains_key(&wid) {
                 return; // still unknown: keep whatever the snapshot derived
@@ -10166,34 +10173,63 @@ mod tests {
         listener.set_nonblocking(true).expect("unblock sway test listener");
         let server = std::thread::spawn(move || {
             let mut received = Vec::new();
-            for _ in 0..2 {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            if Instant::now() >= deadline {
-                                return received;
+            // Answer up to 3 framed exchanges; a connection is reused for
+            // as many frames as the client pipelines on it (the sway
+            // placeholder runs its probe and its command on ONE conn).
+            let mut current: Option<std::os::unix::net::UnixStream> = None;
+            let mut exchanges = 0;
+            while exchanges < 3 {
+                let mut stream = match current.take() {
+                    Some(s) => s,
+                    None => {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        loop {
+                            match listener.accept() {
+                                Ok((stream, _)) => break stream,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    if Instant::now() >= deadline {
+                                        return received;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                Err(_) => return received,
                             }
-                            std::thread::sleep(Duration::from_millis(2));
                         }
-                        Err(_) => return received,
                     }
                 };
                 let mut head = [0u8; 14];
-                std::io::Read::read_exact(&mut stream, &mut head).expect("read i3 header");
+                if std::io::Read::read_exact(&mut stream, &mut head).is_err() {
+                    // The client closed this one (each sway command runs
+                    // on its own connection): move on to the next — this
+                    // does NOT count as an exchange.
+                    continue;
+                }
                 let len = u32::from_le_bytes(head[6..10].try_into().unwrap());
                 let rtype = u32::from_le_bytes(head[10..14].try_into().unwrap());
                 let mut payload = vec![0u8; len as usize];
-                std::io::Read::read_exact(&mut stream, &mut payload).expect("read i3 payload");
+                if std::io::Read::read_exact(&mut stream, &mut payload).is_err() {
+                    continue;
+                }
                 received.push((rtype, String::from_utf8_lossy(&payload).into_owned()));
-                let reply = r#"[{"success": true}, {"success": true}]"#;
+                // Answer by request type: a GET_WORKSPACES probe gets the
+                // live numbers, a RUN_COMMAND gets all-success replies.
+                let reply = if rtype == 1 {
+                    r#"[{"id":4,"num":1,"name":"1","output":"DP-1"},
+                        {"id":8,"num":2,"name":"2","output":"HDMI-A-1"},
+                        {"id":10,"num":3,"name":"3","output":"DP-1"}]"#
+                } else {
+                    r#"[{"success": true}, {"success": true}]"#
+                };
                 let mut frame = Vec::new();
                 frame.extend_from_slice(b"i3-ipc");
                 frame.extend_from_slice(&(reply.len() as u32).to_le_bytes());
-                frame.extend_from_slice(&0u32.to_le_bytes());
+                frame.extend_from_slice(&rtype.to_le_bytes());
                 frame.extend_from_slice(reply.as_bytes());
-                stream.write_all(&frame).expect("reply i3 frame");
+                if stream.write_all(&frame).is_err() {
+                    continue;
+                }
+                exchanges += 1;
+                current = Some(stream);
             }
             received
         });
@@ -10210,19 +10246,27 @@ mod tests {
             visible: true,
             urgent: false,
         }]);
+        // A real stable id: ONE positional-free command, flag and all.
         assert!(backend_focus(&RailWorkspaceFocus::ById { id: 5 }));
+        // A placeholder pad on DP-1: pad ordinal 3 is output-LOCAL, but
+        // numbers 1-3 are all taken globally — the command must probe the
+        // live numbers and target the free number 4 so it lands on DP-1,
+        // never on HDMI-A-1's workspace 2 (verifier #6).
         assert!(backend_focus(&RailWorkspaceFocus::Placeholder {
             output: "DP-1".into(),
             number: 3
         }));
         unsafe { std::env::remove_var("SWAYSOCK") };
-        assert_eq!(
-            server.join().unwrap(),
-            vec![
-                (0u32, "workspace number 5".to_string()),
-                (0u32, "focus output \"DP-1\"; workspace number 3".to_string()),
-            ]
-        );
+        let received = server.join().unwrap();
+        assert!(received.contains(&(
+            0u32,
+            "workspace --no-auto-back-and-forth number 5".to_string()
+        )));
+        assert!(received.contains(&(1u32, "".to_string())));
+        assert!(received.contains(&(
+            0u32,
+            "focus output \"DP-1\"; workspace --no-auto-back-and-forth number 4".to_string()
+        )));
         // Without any socket the decision degrades to a logged false —
         // never a panic, never an exit.
         assert!(!backend_focus(&RailWorkspaceFocus::ById { id: 5 }));

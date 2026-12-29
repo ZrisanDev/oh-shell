@@ -425,8 +425,12 @@ breaks.
 The rail is interactive: a left press acts like the bar's chips.
 Workspace slots focus that workspace of the rail's own output — real
 workspaces by their stable id (one positional-free command per backend:
-niri's id reference, sway's `workspace number N` or quoted name), a
-padded placeholder slot via the output-paired number commands — tray
+niri's id reference, sway's `workspace --no-auto-back-and-forth number N`
+or quoted name — the flag keeps a click on the ACTIVE workspace from
+bouncing away), a padded placeholder slot via the output-paired number
+commands (under sway pad numbers are resolved against the LIVE global
+numbers — the smallest free one ≥ the ordinal is created on the pad's
+own output, so a pad can never jump to another monitor's workspace) — tray
 icons activate their SNI item, the speaker and mic toggle mute whether
 they draw as the status pill's icons or as a configured audio module's
 chips (each pill icon is its own hit target, ready for the hover
