@@ -81,7 +81,7 @@ use ureq::unversioned::transport::{Connector, NextTimeout, RustlsConnector, TcpC
 use ureq::{Agent, Error as UreqError};
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::zune_core::options::{DecoderOptions, JpegScale};
 use zune_jpeg::JpegDecoder;
 
 /// Untrusted URLs longer than this are rejected outright.
@@ -542,20 +542,27 @@ fn png_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 /// premultiplied pixels — the same representation the tray's raster icons
 /// use, so T4 draws it through the usual path.
 pub fn decode_artwork(bytes: &[u8]) -> Result<Pixmap, ArtworkError> {
-    decode_image_bounded(bytes, MAX_DIMENSION, MAX_PIXELS)
+    decode_image_bounded(bytes, MAX_DIMENSION, MAX_PIXELS, None)
 }
 
 /// The bounded decode with explicit bounds (the thumbnail path's looser
 /// local caps; the cover path keeps [`MAX_DIMENSION`]/[`MAX_PIXELS`]).
+///
+/// `thumb_box` is the local-thumbnail decode's wish: when set, a JPEG may
+/// decode through zune-jpeg's reduced-IDCT path at the coarsest n/8 ratio
+/// whose output still covers that box (see [`thumbnail_jpeg_scale`]). PNG
+/// has no reduced decode here: it always decodes full size within the
+/// same caps and the caller refits it.
 fn decode_image_bounded(
     bytes: &[u8],
     max_dimension: u32,
     max_pixels: u64,
+    thumb_box: Option<u32>,
 ) -> Result<Pixmap, ArtworkError> {
     if is_png(bytes) {
         decode_png_bounded(bytes, max_dimension, max_pixels)
     } else if is_jpeg(bytes) {
-        decode_jpeg_bounded(bytes, max_dimension, max_pixels)
+        decode_jpeg_bounded(bytes, max_dimension, max_pixels, thumb_box)
     } else {
         Err(ArtworkError::UnsupportedFormat)
     }
@@ -600,32 +607,83 @@ fn map_jpeg_header_error(err: zune_jpeg::errors::DecodeErrors) -> ArtworkError {
 }
 
 /// Bounded JPEG decode through zune-jpeg (minimal dependency, zero deps of
-/// its own; the `scaled` feature is disabled in the manifest).
+/// its own).
 ///
 /// Header-first: `decode_headers` reads the SOF dimensions without decoding
 /// pixels; the bounds are enforced BEFORE `decode` may allocate. Output is
 /// forced to RGB and converted to opaque premultiplied RGBA (covers are
 /// opaque, so premultiplied == straight).
 fn decode_jpeg(bytes: &[u8]) -> Result<Pixmap, ArtworkError> {
-    decode_jpeg_bounded(bytes, MAX_DIMENSION, MAX_PIXELS)
+    decode_jpeg_bounded(bytes, MAX_DIMENSION, MAX_PIXELS, None)
+}
+
+/// The smallest zune-jpeg reduced-IDCT ratio (1/8, 1/4 or 1/2 of the coded
+/// size, each dimension rounded up) whose output still covers a `min_box`
+/// long side. The caller refits the decoded pixmap into the thumbnail box
+/// afterwards, so a reduced decode carries no visible cost — but its decode
+/// buffers shrink by the ratio's square: the 58 MP corpus JPEG lands as
+/// 1218×750 instead of 9744×6000 (~4 MB of buffers instead of ~409 MB).
+/// `None` = the coded size itself is the smallest ratio that still covers
+/// the box (small images decode full size, exactly as before).
+fn thumbnail_jpeg_scale(width: u32, height: u32, min_box: u32) -> Option<JpegScale> {
+    const COARSEST_FIRST: [JpegScale; 3] =
+        [JpegScale::Eighth, JpegScale::Quarter, JpegScale::Half];
+    let long_side = width.max(height) as usize;
+    COARSEST_FIRST.into_iter().find(|scale| {
+        (long_side * scale.numerator()).div_ceil(scale.denominator()) >= min_box as usize
+    })
+}
+
+/// Decodes packed RGB at the decoder's configured OUTPUT geometry — reduced
+/// when a scale is set (`output_dimensions`), coded otherwise — and converts
+/// it to opaque premultiplied RGBA (covers are opaque, so premultiplied ==
+/// straight).
+fn decode_jpeg_rgb(decoder: &mut JpegDecoder<ZCursor<&[u8]>>) -> Result<Pixmap, ArtworkError> {
+    let Some((width, height)) = decoder.output_dimensions() else {
+        return Err(ArtworkError::DecodeFailed("jpeg header"));
+    };
+    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Err(ArtworkError::BadDimensions);
+    };
+    if width == 0 || height == 0 {
+        return Err(ArtworkError::BadDimensions);
+    }
+    let pixels = decoder.decode().map_err(|_| ArtworkError::DecodeFailed("jpeg"))?;
+    let expected = width as usize * height as usize * 3; // forced RGB output
+    if pixels.len() != expected {
+        return Err(ArtworkError::DecodeFailed("jpeg size"));
+    }
+    let mut pixmap =
+        Pixmap::new(width, height).ok_or(ArtworkError::DecodeFailed("jpeg alloc"))?;
+    for (pixel, chunk) in pixmap.pixels_mut().iter_mut().zip(pixels.chunks_exact(3)) {
+        // Covers are opaque; alpha 255 makes premultiplied == straight.
+        *pixel = PremultipliedColorU8::from_rgba(chunk[0], chunk[1], chunk[2], 255)
+            .ok_or(ArtworkError::DecodeFailed("jpeg"))?;
+    }
+    Ok(pixmap)
 }
 
 /// Bounded JPEG decode through zune-jpeg (minimal dependency, zero deps of
-/// its own; the `scaled` feature is disabled in the manifest).
+/// its own).
 ///
 /// Header-first: `decode_headers` reads the SOF dimensions without decoding
-/// pixels; the bounds are enforced BEFORE `decode` may allocate. Output is
-/// forced to RGB and converted to opaque premultiplied RGBA (covers are
-/// opaque, so premultiplied == straight).
+/// pixels; the bounds are enforced BEFORE any pixel buffer can be allocated.
+/// With `thumb_box` set and the coded size large enough, the pixel decode
+/// runs through zune-jpeg's reduced-IDCT path at the ratio chosen by
+/// [`thumbnail_jpeg_scale`] — chosen only AFTER the coded dims passed the
+/// caps, and always ≤ coded, so the hostile-header policy is unchanged (the
+/// second decoder parses the same bounded bytes; its coded dims are
+/// re-asserted against the ones the caps were computed from).
 fn decode_jpeg_bounded(
     bytes: &[u8],
     max_dimension: u32,
     max_pixels: u64,
+    thumb_box: Option<u32>,
 ) -> Result<Pixmap, ArtworkError> {
     // No decoder-level dimension caps: the loader's header-first check
     // below is the single authority and runs before any decode allocation.
-    let options = DecoderOptions::new_safe().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let base_options = DecoderOptions::new_safe().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), base_options);
     // Header-first: SOF dimensions are read WITHOUT decoding pixels, so the
     // bounds are enforced before any pixel buffer can be allocated.
     decoder
@@ -645,19 +703,22 @@ fn decode_jpeg_bounded(
     {
         return Err(ArtworkError::BadDimensions);
     }
-    let pixels = decoder.decode().map_err(|_| ArtworkError::DecodeFailed("jpeg"))?;
-    let expected = width as usize * height as usize * 3; // forced RGB output
-    if pixels.len() != expected {
+    let Some(scale) = thumb_box.and_then(|box_| thumbnail_jpeg_scale(width, height, box_)) else {
+        // Full-size decode on the headers-already-parsed decoder (covers,
+        // small thumbnails): the pre-reduced-IDCT path, byte for byte.
+        return decode_jpeg_rgb(&mut decoder);
+    };
+    let options = base_options.jpeg_set_scale(scale);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder
+        .decode_headers()
+        .map_err(map_jpeg_header_error)?;
+    // The second parse saw the same bytes: its coded dims must agree with
+    // the ones the caps above were computed from.
+    if decoder.dimensions() != Some((width as usize, height as usize)) {
         return Err(ArtworkError::DecodeFailed("jpeg size"));
     }
-    let mut pixmap =
-        Pixmap::new(width, height).ok_or(ArtworkError::DecodeFailed("jpeg alloc"))?;
-    for (pixel, chunk) in pixmap.pixels_mut().iter_mut().zip(pixels.chunks_exact(3)) {
-        // Covers are opaque; alpha 255 makes premultiplied == straight.
-        *pixel = PremultipliedColorU8::from_rgba(chunk[0], chunk[1], chunk[2], 255)
-            .ok_or(ArtworkError::DecodeFailed("jpeg"))?;
-    }
-    Ok(pixmap)
+    decode_jpeg_rgb(&mut decoder)
 }
 
 /// The panel's artwork square is 56 logical px (render.rs `MEDIA_ART`); at
@@ -751,7 +812,7 @@ fn halve_pixmap(pixmap: &Pixmap) -> Pixmap {
 /// see `open_local_file`. Only files that DECODE as images are accepted;
 /// raw bytes are never handed to anyone.
 fn load_local_file(path: &Path) -> Result<Pixmap, ArtworkError> {
-    load_local_file_bounded(path, MAX_BYTES, MAX_DIMENSION, MAX_PIXELS)
+    load_local_file_bounded(path, MAX_BYTES, MAX_DIMENSION, MAX_PIXELS, None)
 }
 
 /// The same bounded pipeline with explicit bounds: the wallpaper
@@ -767,8 +828,13 @@ fn load_local_file(path: &Path) -> Result<Pixmap, ArtworkError> {
 /// cannot allocate past it).
 pub(crate) const THUMB_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// The thumbnail decode's pixel budget: up to 10K-class wallpapers fit
-/// (the real corpus's largest is 9744x6000 = 58.5 MP). Worst-case RGBA
-/// decode buffer ≈ 234 MB, transient, worker-side, one decode at a time.
+/// (the real corpus's largest is 9744x6000 = 58.5 MP). The budget caps
+/// the CODED dims the way it always did; the decode buffers themselves
+/// are far smaller now — JPEGs decode through zune-jpeg's reduced-IDCT
+/// path at ≤1/2 linear size (the 58 MP file lands as 1218×750 ≈ 4 MB of
+/// buffers), and PNG keeps its full RGBA decode (worst case within the
+/// budget ≈ 234 MB transient; the real corpus's largest PNG is 4K ≈ 33
+/// MB), worker-side, one decode at a time.
 pub(crate) const THUMB_MAX_PIXELS: u64 = 64_000_000;
 /// The thumbnail decode's per-side cap (12000 covers any realistic
 /// wallpaper; the cover path's own 4096 cap stays untouched).
@@ -779,6 +845,7 @@ fn load_local_file_bounded(
     max_bytes: usize,
     max_dimension: u32,
     max_pixels: u64,
+    thumb_box: Option<u32>,
 ) -> Result<Pixmap, ArtworkError> {
     let (file, len) = open_local_file_bounded(path, max_bytes)?;
     let mut bytes = Vec::with_capacity(len);
@@ -790,7 +857,7 @@ fn load_local_file_bounded(
     if bytes.len() > max_bytes {
         return Err(ArtworkError::TooLarge);
     }
-    decode_image_bounded(&bytes, max_dimension, max_pixels)
+    decode_image_bounded(&bytes, max_dimension, max_pixels, thumb_box)
 }
 
 /// Reads and decodes a LOCAL image file by path through the same bounded
@@ -802,15 +869,19 @@ pub(crate) fn read_local_image(path: &Path) -> Result<Pixmap, ArtworkError> {
     load_local_file(path)
 }
 
-/// [`read_local_image`] with explicit bounds — the wallpaper carousel's
-/// looser local caps (`crate::desktop::wallpaper::decode_thumbnail_file`).
-pub(crate) fn read_local_image_bounded(
-    path: &Path,
-    max_bytes: usize,
-    max_dimension: u32,
-    max_pixels: u64,
-) -> Result<Pixmap, ArtworkError> {
-    load_local_file_bounded(path, max_bytes, max_dimension, max_pixels)
+/// [`read_local_image`] for the wallpaper carousel's thumbnails: the same
+/// looser local caps (`THUMB_*`) PLUS zune-jpeg's reduced-IDCT decode for
+/// JPEGs — `thumb_box` is the long side the refitted thumbnail must still
+/// cover (see [`thumbnail_jpeg_scale`]); PNGs have no reduced decode and
+/// always take the full-size path within the same caps.
+pub(crate) fn read_local_thumbnail(path: &Path, thumb_box: u32) -> Result<Pixmap, ArtworkError> {
+    load_local_file_bounded(
+        path,
+        THUMB_MAX_BYTES,
+        THUMB_MAX_DIMENSION,
+        THUMB_MAX_PIXELS,
+        Some(thumb_box),
+    )
 }
 
 /// Opens a local source without blocking and without path re-resolution:
@@ -1910,6 +1981,79 @@ mod tests {
     fn truncated_jpeg_fails_decode_not_format() {
         let truncated = &JPEG_FIXTURE_7X5[..JPEG_FIXTURE_7X5.len() / 2];
         assert!(matches!(decode_artwork(truncated).unwrap_err(), ArtworkError::DecodeFailed(_)));
+    }
+
+    // ---- JPEG thumbnail decode (reduced-IDCT, F17 memory task) ----------
+
+    #[test]
+    fn thumbnail_jpeg_scale_picks_the_coarsest_ratio_still_covering_the_box() {
+        const BOX: u32 = 768;
+        // The 58 MP corpus file: 1/8 keeps a 1218 long side (≥ 768).
+        assert_eq!(thumbnail_jpeg_scale(9744, 6000, BOX), Some(JpegScale::Eighth));
+        // 8K-class: 960 at 1/8.
+        assert_eq!(thumbnail_jpeg_scale(7680, 4032, BOX), Some(JpegScale::Eighth));
+        // 5K/4K-class: 1/8 dips under the box (625/480), 1/4 covers it.
+        assert_eq!(thumbnail_jpeg_scale(5000, 3000, BOX), Some(JpegScale::Quarter));
+        assert_eq!(thumbnail_jpeg_scale(3840, 2160, BOX), Some(JpegScale::Quarter));
+        // Portrait: the LONG side decides (5796/8 = 725 < 768).
+        assert_eq!(thumbnail_jpeg_scale(4096, 5796, BOX), Some(JpegScale::Quarter));
+        // Just above 2×box: only 1/2 covers.
+        assert_eq!(thumbnail_jpeg_scale(2000, 1200, BOX), Some(JpegScale::Half));
+        assert_eq!(thumbnail_jpeg_scale(1536, 864, BOX), Some(JpegScale::Half));
+        // Coded size itself is the smallest ratio covering the box: full.
+        assert_eq!(thumbnail_jpeg_scale(1520, 900, BOX), None);
+        assert_eq!(thumbnail_jpeg_scale(768, 432, BOX), None);
+        assert_eq!(thumbnail_jpeg_scale(7, 5, BOX), None);
+    }
+
+    #[test]
+    fn reduced_idct_decode_roundtrips_the_fixture_color() {
+        // The scaled machinery end-to-end on the synthetic fixture: a 7×5
+        // image decodes at 1/8 as ceil(7/8)×ceil(5/8) = 1×1 (the crate's
+        // own rounding-up rule) and the solid color survives the reduced
+        // IDCT within lossy-JPEG tolerance.
+        let options = DecoderOptions::new_safe()
+            .jpeg_set_out_colorspace(ColorSpace::RGB)
+            .jpeg_set_scale(JpegScale::Eighth);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(JPEG_FIXTURE_7X5), options);
+        decoder.decode_headers().unwrap();
+        let pixmap = decode_jpeg_rgb(&mut decoder).unwrap();
+        assert_eq!((pixmap.width(), pixmap.height()), (1, 1));
+        let pixel = pixmap.pixel(0, 0).unwrap();
+        let (r, g, b) = (pixel.red(), pixel.green(), pixel.blue());
+        assert!((i32::from(r) - 201).abs() <= 6, "red {r}");
+        assert!((i32::from(g) - 40).abs() <= 6, "green {g}");
+        assert!((i32::from(b) - 20).abs() <= 6, "blue {b}");
+        assert_eq!(pixel.alpha(), 255);
+    }
+
+    #[test]
+    fn thumbnail_decode_still_rejects_huge_coded_jpegs_before_any_scaled_decode() {
+        // The reduced-IDCT path must never loosen the coded-dims policy:
+        // patched headers past the thumbnail budget are rejected before
+        // any scaled decoder exists.
+        let hostile = jpeg_with_patched_dims(12000, 12000);
+        assert_eq!(
+            decode_image_bounded(&hostile, THUMB_MAX_DIMENSION, THUMB_MAX_PIXELS, Some(768))
+                .unwrap_err(),
+            ArtworkError::BadDimensions
+        );
+        let wide = jpeg_with_patched_dims(13000, 10);
+        assert_eq!(
+            decode_image_bounded(&wide, THUMB_MAX_DIMENSION, THUMB_MAX_PIXELS, Some(768))
+                .unwrap_err(),
+            ArtworkError::BadDimensions
+        );
+        // Hostile dims WITHIN the caps pass the checks and reach the scaled
+        // decode; zune-jpeg's tolerant mode synthesizes pixels for the lying
+        // headers, and the output is the REDUCED geometry (1125×750), never
+        // the coded 9000×6000 — the decode buffer stays bounded by the
+        // ratio even for lying headers.
+        let in_bounds = jpeg_with_patched_dims(9000, 6000);
+        let pixmap =
+            decode_image_bounded(&in_bounds, THUMB_MAX_DIMENSION, THUMB_MAX_PIXELS, Some(768))
+                .expect("within-caps headers decode through the reduced path");
+        assert_eq!((pixmap.width(), pixmap.height()), (1125, 750));
     }
 
     /// The real fixture with its SOF height/width patched to hostile values:

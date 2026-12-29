@@ -42,10 +42,15 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 # artwork resolver screens every resolved address before any socket opens.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 # F11 T3: bounded JPEG cover decoding (Spotify/YouTube). default-features off
-# drops the `scaled` decoding feature (unused); std + CPU intrinsics stay.
-# Header-first API: dimensions are read before any pixel buffer is allocated,
-# and the decoder's own width/height caps back the loader's bounds.
-zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86", "neon"] }
+# drops the machinery we do not use; std + CPU intrinsics stay. The `scaled`
+# feature enables zune-jpeg's reduced-IDCT output (all n/8 ratios): the local
+# wallpaper THUMBNAILS decode at the coarsest ratio that still covers the
+# thumbnail box, so a 58 MP JPEG allocates ~4 MB of decode buffer instead of
+# ~409 MB (F17 memory task). Header-first API: dimensions are read before any
+# pixel buffer is allocated, the decoder's own width/height caps back the
+# loader's bounds, and the reduced output is chosen only from dims that
+# already passed those bounds. The network cover path never sets a scale.
+zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86", "neon", "scaled"] }
 
 [profile.release]
 lto = "fat"

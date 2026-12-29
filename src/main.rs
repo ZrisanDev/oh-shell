@@ -7715,6 +7715,17 @@ impl Shell {
         for frame in &mut self.desktop_frames {
             frame.retire_launcher_page();
         }
+        // F17 memory task: the closing launcher freed its shm pools and the
+        // carousel's decoded thumbnails (`launcher_reset` clears the cache
+        // on the same close). glibc otherwise keeps those heap pages
+        // resident — the same rule the settings panel applies above — so
+        // hand them back and the shell's RSS follows what the drawer
+        // actually holds. Cheap when there is nothing to release (the
+        // other close paths that tear the launcher down for hotplug or
+        // shutdown just run a no-op trim).
+        unsafe {
+            libc::malloc_trim(0);
+        }
     }
 
     /// Re-applies the launcher surface's input region: the whole output once

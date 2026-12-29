@@ -162,12 +162,15 @@ pub fn decode_thumbnail_file(path: &Path) -> Result<tiny_skia::Pixmap, crate::ar
     // cover path — the real wallpapers folder holds 4K/8K PNGs and large
     // JPEGs the cover caps reject wholesale (the placeholder painted for
     // most of the carousel). Still bounded: see `THUMB_MAX_PIXELS`.
-    crate::artwork::read_local_image_bounded(
-        path,
-        crate::artwork::THUMB_MAX_BYTES,
-        crate::artwork::THUMB_MAX_DIMENSION,
-        crate::artwork::THUMB_MAX_PIXELS,
-    )
+    // F17 memory task: JPEGs decode through zune-jpeg's reduced-IDCT
+    // path at the coarsest ratio whose output still covers `THUMB_BOX`
+    // — the 58 MP corpus file decodes as 1218×750 (~4 MB of decode
+    // buffers) instead of full size (~409 MB), and the pick flow's
+    // validity gate (`apply_pick`) rides the same cheaper decode. The
+    // thumbnail is refitted to the box afterwards, so the reduced
+    // decode is visually free; PNG has no reduced decode and keeps its
+    // full-size bounded decode.
+    crate::artwork::read_local_thumbnail(path, THUMB_BOX)
         .map(|pixmap| crate::artwork::fit_pixmap_into(pixmap, THUMB_BOX))
 }
 
@@ -2580,5 +2583,78 @@ mod tests {
         // Test scratch lives in the system temp dir; tests remove what
         // they created (the task's temp-dir rule).
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // -----------------------------------------------------------------
+    // Headless peak-RSS measurement over the REAL wallpapers folder.
+    // Read-only: the folder is only listed and decoded, never written.
+    // F17 memory task: local thumbnail decodes peaked ~400 MB on the
+    // 58 MP JPEG; this harness measures the process high-water mark
+    // (`/proc/self/status` VmHWM) before and after each decode, with a
+    // glibc trim between files so every file's peak is its own. Print
+    // only — the assertion-free run IS the measurement.
+    // -----------------------------------------------------------------
+
+    /// One memory figure from `/proc/self/status`, in kB.
+    fn status_vmem_kb(key: &str) -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix(key)
+                && let Some(rest) = rest.trim_start().strip_prefix(':') {
+                    let rest = rest.trim().trim_end_matches(" kB").trim();
+                    return rest.parse().unwrap_or(0);
+                }
+        }
+        0
+    }
+
+    #[test]
+    #[ignore = "headless measurement over the user's real wallpapers folder (read-only)"]
+    fn wallpaper_thumbnail_peak_rss_over_real_folder() {
+        let Some(home) = std::env::var_os("HOME") else {
+            eprintln!("no HOME; nothing to measure");
+            return;
+        };
+        let dir = PathBuf::from(home).join("Pictures/Wallpapers");
+        let paths = scan_wallpaper_dir(&dir);
+        assert!(
+            !paths.is_empty(),
+            "the measurement needs the real wallpapers folder ({})",
+            dir.display()
+        );
+        eprintln!(
+            "== thumbnail peak RSS over {} ({} files, read-only) ==",
+            dir.display(),
+            paths.len()
+        );
+        let mut worst_growth_kb = (0u64, String::new());
+        for path in &paths {
+            let before_hwm = status_vmem_kb("VmHWM");
+            let decoded = decode_thumbnail_file(path);
+            let after_hwm = status_vmem_kb("VmHWM");
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let dims = decoded
+                .as_ref()
+                .map(|pixmap| format!("{}x{}", pixmap.width(), pixmap.height()))
+                .unwrap_or_else(|_| "UNDECODABLE".to_string());
+            let growth = after_hwm.saturating_sub(before_hwm);
+            unsafe { libc::malloc_trim(0) };
+            let rss_after_trim = status_vmem_kb("VmRSS");
+            eprintln!(
+                "  HWM {after_hwm:>8} kB (+{growth:>6} kB)  rss-after-trim {rss_after_trim:>8} kB  {dims:>10}  {name}"
+            );
+            if growth > worst_growth_kb.0 {
+                worst_growth_kb = (growth, name);
+            }
+        }
+        eprintln!(
+            "== final HWM {} kB; worst single-decode growth {} kB ({}) ==",
+            status_vmem_kb("VmHWM"),
+            worst_growth_kb.0,
+            worst_growth_kb.1
+        );
     }
 }
