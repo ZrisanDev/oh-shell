@@ -6528,7 +6528,11 @@ impl Shell {
 
     /// Re-applies the launcher surface's input region: the whole output once
     /// the launcher is engaged (an outside click closes and is consumed),
-    /// only the page plus the hot-edge path while it is an untouched peek.
+    /// only the page plus the hot-edge path while it is an untouched peek,
+    /// and NOTHING while no page is visible in the current buffer (the
+    /// surface's own rule: no input without a painted page). The page box is
+    /// laid out from the surface's configured size, never the frame's
+    /// possibly stale output size.
     fn sync_launcher_input(&mut self) {
         let Some(owner) = self.launcher_owner else {
             return;
@@ -6543,47 +6547,70 @@ impl Shell {
             desktop::launcher_surface::LauncherInputScope::Peek
         };
         let desktop = &self.bar_config.document.desktop;
-        let rects = desktop::launcher_surface::input_rects(
-            frame.screen(),
-            scope,
-            frame.launcher_page_box(desktop),
-            frame.launcher_hot_edge_rect(desktop),
-        );
+        // Speak the scope BEFORE computing its region: the region must be
+        // the CURRENT scope, never the previous one (a peek that just
+        // engaged widens in this same drive).
+        let screen = match self.launcher_surface.as_mut() {
+            Some(surface) => {
+                surface.set_scope(scope);
+                surface.size()
+            }
+            None => return,
+        };
+        // The surface's own page rule decides: no visible page, no input.
+        let rects = match self.launcher_surface.as_ref() {
+            Some(surface) => surface.input(
+                frame.launcher_page_box(desktop, screen),
+                frame.launcher_hot_edge_rect(desktop, screen),
+            ),
+            None => return,
+        };
         let Some(surface) = self.launcher_surface.as_mut() else {
             return;
         };
-        surface.set_scope(scope);
         if let Some(compositor) = self.compositor.as_ref() {
             surface.set_input(compositor, rects);
         }
     }
 
     /// Paints and commits the launcher surface when it owes a frame. The
-    /// page is painted by the owning frame into the full-output canvas.
+    /// ONE request is the owning frame's launcher dirty flag (never a
+    /// surface-local flag), and the page is painted at the surface's own
+    /// configured size. A paint that could not produce a page releases the
+    /// input region and the keyboard instead of keeping an invisible
+    /// Exclusive overlay.
     fn draw_launcher_surface(&mut self) {
-        if self
-            .launcher_surface
-            .as_ref()
-            .is_none_or(|surface| !surface.wants_draw())
-        {
-            return;
-        }
         let Some(owner) = self.launcher_owner else {
             return;
         };
+        let Some(frame) = self.desktop_frames.get(owner) else {
+            return;
+        };
+        let dirty = frame.launcher_wants_draw();
+        let Some(surface) = self.launcher_surface.as_mut() else {
+            return;
+        };
+        if !surface.wants_draw(dirty) {
+            return;
+        }
+        let screen = surface.size();
         let shm = &self.shm;
         let config = &self.bar_config;
         let scale = self.scale;
         let engine = &mut self.engine;
-        let Some(surface) = self.launcher_surface.as_mut() else {
-            return;
-        };
         let Some(frame) = self.desktop_frames.get_mut(owner) else {
             return;
         };
-        surface.draw(shm, scale, |pixmap| {
-            frame.paint_launcher_surface(pixmap, engine, config, scale)
+        let painted = surface.draw(shm, scale, |pixmap| {
+            frame.paint_launcher_surface(pixmap, engine, config, scale, screen)
         });
+        if !painted {
+            if let Some(compositor) = self.compositor.as_ref() {
+                surface.release_control(compositor);
+            }
+        }
+        // The committed page is the only input authority: apply or release.
+        self.sync_launcher_input();
     }
 
     /// Removes one desktop frame and rebases every index that referenced it
@@ -8617,6 +8644,17 @@ impl OutputHandler for Shell {
                     &self.qh,
                 );
                 self.draw_desktop();
+                // The launcher page is laid out from its surface's
+                // configured size, but its drawer spans are measured off
+                // this frame: a late output update must repaint it, in
+                // whichever order the configure and the report arrived.
+                if self.launcher_owner == Some(idx) {
+                    if let Some(frame) = self.desktop_frames.get_mut(idx) {
+                        frame.mark_launcher_dirty();
+                    }
+                    self.sync_launcher_input();
+                    self.draw_launcher_surface();
+                }
             }
         }
     }
@@ -8757,14 +8795,27 @@ impl LayerShellHandler for Shell {
         }
         // F16 T4: the launcher surface's configure is the moment it may
         // attach its first buffer (the bufferless initial commit asked for
-        // it); the input region applies with that same commit.
+        // it); the input region applies with that same commit. A configure
+        // is a repaint request for the OWNER FRAME's one dirty flag (the
+        // surface has no second flag), and a size change retires the old
+        // page first: input and keyboard stay released until a page is
+        // painted at the new size.
         if self
             .launcher_surface
             .as_ref()
             .is_some_and(|surface| surface.owns(layer))
         {
-            if let Some(surface) = self.launcher_surface.as_mut() {
-                surface.configure(configure.new_size);
+            let changed = self
+                .launcher_surface
+                .as_mut()
+                .is_some_and(|surface| surface.configure(configure.new_size));
+            if let Some(index) = self.launcher_owner {
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    if changed {
+                        frame.retire_launcher_page();
+                    }
+                    frame.mark_launcher_dirty();
+                }
             }
             self.sync_launcher_input();
             self.draw_launcher_surface();

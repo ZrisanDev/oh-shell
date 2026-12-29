@@ -1133,6 +1133,69 @@ fn paint_wallpaper_page(
     Some(translate_wallpaper_layout(&layout, origin))
 }
 
+/// F16 T4/T5: paints the launcher page for `snapshot` onto the launcher
+/// surface's full-output canvas, laid out from the SURFACE's own configured
+/// `screen` (a configure may arrive before the frame's output update, so the
+/// frame's screen can be stale: the page must stay on-canvas either way).
+/// Returns exactly the hit-test layout it painted, `None` when nothing was
+/// shown or any allocation failed (fail closed: the caller publishes only
+/// what this returns).
+#[allow(clippy::too_many_arguments)]
+fn paint_launcher_page_at(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    config: &BarConfig,
+    snapshot: &LauncherSnapshot,
+    screen: (u32, u32),
+    sizes: &DrawerSizes,
+    drawers: &DrawerState,
+    scale: u32,
+) -> Option<LauncherPublished> {
+    let desktop = &config.document.desktop;
+    let spans = drawer::frame_spans(desktop, screen, sizes, drawers)?;
+    if spans.bottom == frame::Span::CLOSED {
+        return None;
+    }
+    let (origin, shown) =
+        launcher_page_placement(spans.bottom, (0, 0), screen.1 as f32, scale);
+    if shown.0 <= 0.0 || shown.1 <= 0.0 {
+        return None;
+    }
+    match snapshot {
+        LauncherSnapshot::Apps { .. } => paint_launcher_page(
+            pixmap,
+            engine,
+            &snapshot.page(),
+            config,
+            origin,
+            shown,
+            spans.bottom_radius,
+            scale.max(1) as f32,
+        )
+        .map(LauncherPublished::Apps),
+        LauncherSnapshot::Wallpaper { entries, query, selected, width, dir } => {
+            let page = WallpaperPage {
+                entries,
+                query,
+                selected: *selected,
+                width: *width,
+                dir,
+            };
+            paint_wallpaper_page(
+                pixmap,
+                engine,
+                &page,
+                config,
+                origin,
+                shown,
+                spans.bottom_radius,
+                scale.max(1) as f32,
+            )
+            .map(LauncherPublished::Wallpaper)
+        }
+    }
+}
+
 /// F16 T3: paints the popout page into a strip pixmap — the edge pages'
 /// scratch-and-mask convention: the page lands on a scratch at its
 /// measured box, composites masked to the eased shown box, and the
@@ -2562,17 +2625,22 @@ impl DesktopFrame {
         self.launcher_dirty = false;
     }
 
-    /// The page's drawn box in output-local logical px (the launcher
-    /// surface is the whole output, so output-local IS surface-local):
+    /// The page's drawn box in output-local logical px, laid out from the
+    /// launcher surface's OWN configured `screen` (never the frame's possibly
+    /// stale output size: a configure can arrive before the output update):
     /// the eased bottom span's placement. `None` while the drawer is fully
     /// closed. The input region and the click-outside test share it.
-    pub fn launcher_page_box(&self, desktop: &DesktopConfig) -> Option<(i32, i32, u32, u32)> {
-        let spans = drawer::frame_spans(desktop, self.screen, &self.drawer_sizes, &self.drawers)?;
+    pub fn launcher_page_box(
+        &self,
+        desktop: &DesktopConfig,
+        screen: (u32, u32),
+    ) -> Option<(i32, i32, u32, u32)> {
+        let spans = drawer::frame_spans(desktop, screen, &self.drawer_sizes, &self.drawers)?;
         if spans.bottom == frame::Span::CLOSED {
             return None;
         }
         let (origin, shown) =
-            launcher_page_placement(spans.bottom, (0, 0), self.screen.1 as f32, self.scale);
+            launcher_page_placement(spans.bottom, (0, 0), screen.1 as f32, self.scale);
         if shown.0 <= 0.0 || shown.1 <= 0.0 {
             return None;
         }
@@ -2584,85 +2652,55 @@ impl DesktopFrame {
     }
 
     /// The hot-edge path that peeks the launcher open, in output-local
-    /// logical px (the bottom frame band under the launcher's trigger).
-    /// `None` when hot edges are off or the trigger does not exist.
-    pub fn launcher_hot_edge_rect(&self, desktop: &DesktopConfig) -> Option<(i32, i32, u32, u32)> {
-        let trigger = drawer::hot_edge_triggers(desktop, self.screen, &self.drawer_sizes)
+    /// logical px on the launcher surface's own configured `screen` (the
+    /// bottom frame band under the launcher's trigger). `None` when hot
+    /// edges are off or the trigger does not exist.
+    pub fn launcher_hot_edge_rect(
+        &self,
+        desktop: &DesktopConfig,
+        screen: (u32, u32),
+    ) -> Option<(i32, i32, u32, u32)> {
+        let trigger = drawer::hot_edge_triggers(desktop, screen, &self.drawer_sizes)
             .into_iter()
             .find(|trigger| trigger.drawer == drawer::Drawer::Launcher)?;
         let border = desktop.frame.border;
         (border > 0 && trigger.extent > 0).then_some((
             trigger.offset as i32,
-            self.screen.1 as i32 - border as i32,
+            screen.1 as i32 - border as i32,
             trigger.extent,
             border,
         ))
     }
 
     /// Paints the launcher page onto the launcher surface's full-output
-    /// canvas and publishes exactly what it painted (the fail-closed page
-    /// rule). Returns whether a page was painted; `launcher_layout` is
-    /// `None` when nothing was.
+    /// canvas at the surface's OWN configured `screen` and publishes exactly
+    /// what it painted (the fail-closed page rule). Returns whether a page
+    /// was painted; `launcher_layout` is `None` when nothing was, and the
+    /// repaint request is only consumed by a painted page (a failed paint
+    /// keeps it owed).
     pub fn paint_launcher_surface(
         &mut self,
         pixmap: &mut tiny_skia::Pixmap,
         engine: &mut TextEngine,
         config: &BarConfig,
         scale: u32,
+        screen: (u32, u32),
     ) -> bool {
-        let desktop = &config.document.desktop;
-        let Some(spans) =
-            drawer::frame_spans(desktop, self.screen, &self.drawer_sizes, &self.drawers)
-        else {
-            self.launcher_layout = None;
-            return false;
-        };
-        if spans.bottom == frame::Span::CLOSED {
-            self.launcher_layout = None;
-            return false;
-        }
-        let (origin, shown) =
-            launcher_page_placement(spans.bottom, (0, 0), self.screen.1 as f32, scale);
-        if shown.0 <= 0.0 || shown.1 <= 0.0 {
-            self.launcher_layout = None;
-            return false;
-        }
-        let snapshot = self.launcher_snapshot(desktop.frame.border);
-        let painted = match &snapshot {
-            LauncherSnapshot::Apps { .. } => paint_launcher_page(
-                pixmap,
-                engine,
-                &snapshot.page(),
-                config,
-                origin,
-                shown,
-                spans.bottom_radius,
-                scale.max(1) as f32,
-            )
-            .map(LauncherPublished::Apps),
-            LauncherSnapshot::Wallpaper { entries, query, selected, width, dir } => {
-                let page = WallpaperPage {
-                    entries,
-                    query,
-                    selected: *selected,
-                    width: *width,
-                    dir,
-                };
-                paint_wallpaper_page(
-                    pixmap,
-                    engine,
-                    &page,
-                    config,
-                    origin,
-                    shown,
-                    spans.bottom_radius,
-                    scale.max(1) as f32,
-                )
-                .map(LauncherPublished::Wallpaper)
-            }
-        };
+        let snapshot = self.launcher_snapshot(config.document.desktop.frame.border);
+        let painted = paint_launcher_page_at(
+            pixmap,
+            engine,
+            config,
+            &snapshot,
+            screen,
+            &self.drawer_sizes,
+            &self.drawers,
+            scale,
+        );
         self.launcher_layout = painted;
-        self.launcher_dirty = false;
+        if self.launcher_layout.is_some() {
+            self.launcher_dirty = false;
+        }
         self.launcher_layout.is_some()
     }
 
@@ -4597,6 +4635,103 @@ mod policy_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_configure_before_the_output_update_paints_at_the_surface_size_and_retypes_republish() {
+        // L20-2: the launcher surface can configure the new output size
+        // before the frame's own output update lands. The page must be laid
+        // out from the SURFACE size (bottom-anchored there), never the
+        // stale frame one, and typing must republish fresh hit targets.
+        let desktop = scale_one_config();
+        let surface = (1280u32, 800u32);
+        let entries = launcher_entries();
+        let mut drawers = DrawerState::new(desktop.motion.clone());
+        drawers.open_direct(drawer::Drawer::Launcher, Duration::from_secs(0));
+        drawers.tick(Duration::from_secs(10));
+        let first = LauncherSnapshot::Apps {
+            rows: entries.clone(),
+            query: String::new(),
+            selected: None,
+            first_row: 0,
+            viewport: 7,
+        };
+        let sizes = DrawerSizes {
+            launcher_width: first.measured().0,
+            launcher_height: first.measured().1,
+            ..DrawerSizes::reference()
+        };
+        let config = dash_config();
+        let mut engine = TextEngine::new();
+        let mut canvas = tiny_skia::Pixmap::new(surface.0, surface.1).expect("surface canvas");
+        let painted = paint_launcher_page_at(
+            &mut canvas,
+            &mut engine,
+            &config,
+            &first,
+            surface,
+            &sizes,
+            &drawers,
+            1,
+        )
+        .expect("an open launcher paints at the surface size");
+        let LauncherPublished::Apps(first_layout) = &painted else {
+            panic!("the app page publishes an app layout");
+        };
+        // The page bottom rides the SURFACE's bottom edge, not the stale
+        // 1080-high frame screen.
+        assert!(
+            (painted.hole().1 + painted.hole().3 - surface.1 as f32).abs() < 1.0,
+            "the page is bottom-anchored on the configured surface, got {:?}",
+            painted.hole()
+        );
+        // Typing changes the page: the next paint republishes fresh hits.
+        let typed = LauncherSnapshot::Apps {
+            rows: entries[..1].to_vec(),
+            query: "f".to_string(),
+            selected: Some(0),
+            first_row: 0,
+            viewport: 7,
+        };
+        let mut canvas = tiny_skia::Pixmap::new(surface.0, surface.1).expect("surface canvas");
+        let repainted = paint_launcher_page_at(
+            &mut canvas,
+            &mut engine,
+            &config,
+            &typed,
+            surface,
+            &sizes,
+            &drawers,
+            1,
+        )
+        .expect("the typed page repaints");
+        let LauncherPublished::Apps(typed_layout) = &repainted else {
+            panic!("the typed app page publishes an app layout");
+        };
+        assert_eq!(typed_layout.items.len(), 1, "the typed page published its one row");
+        assert_ne!(
+            typed_layout.items, first_layout.items,
+            "typing republished the hit targets"
+        );
+        // A closed drawer paints nothing: the caller publishes no page and
+        // the surface keeps no input.
+        let mut closed = DrawerState::new(desktop.motion.clone());
+        closed.close_direct(drawer::Drawer::Launcher, Duration::from_secs(0));
+        let mut canvas = tiny_skia::Pixmap::new(surface.0, surface.1).expect("surface canvas");
+        assert!(
+            paint_launcher_page_at(
+                &mut canvas,
+                &mut engine,
+                &config,
+                &typed,
+                surface,
+                &sizes,
+                &closed,
+                1,
+            )
+            .is_none(),
+            "a closed launcher publishes no page"
+        );
     }
 
     #[test]

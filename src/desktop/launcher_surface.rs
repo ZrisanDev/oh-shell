@@ -191,6 +191,100 @@ pub fn press_route(has_slot: bool, inside_page: bool, engaged: bool) -> PressRou
 // Live surface
 // ---------------------------------------------------------------------------
 
+/// One output-local logical input rectangle `(x, y, width, height)`.
+pub type InputRect = (i32, i32, u32, u32);
+
+/// The launcher surface's committed page state: the ONE place that decides
+/// whether a frame is due and whether the committed buffer may keep input and
+/// the keyboard. The repaint REQUEST itself is the owning desktop frame's
+/// launcher dirty flag (`launcher_dirty`), never duplicated here: every change
+/// (typing, selection, hover, wheel, a landed scan or thumbnail, a theme or
+/// animation step, a configure) marks that one flag, and this state only
+/// records what was actually committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherPage {
+    size: (u32, u32),
+    configured: bool,
+    /// The surface size the visible buffer was painted for. `None` means no
+    /// page is visible in the current buffer: never painted, a failed paint,
+    /// a configure at a new size, or a retired surface.
+    published: Option<(u32, u32)>,
+    scope: LauncherInputScope,
+}
+
+impl LauncherPage {
+    pub fn new() -> Self {
+        Self {
+            size: (0, 0),
+            configured: false,
+            published: None,
+            scope: LauncherInputScope::Peek,
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.configured
+    }
+
+    /// Adopts a configure. A size change invalidates the visible page (the
+    /// buffer was painted for the old size), so input and the keyboard are
+    /// released until a page is painted again. Returns whether the size
+    /// changed.
+    pub fn configure(&mut self, size: (u32, u32)) -> bool {
+        self.configured = true;
+        if size == self.size {
+            return false;
+        }
+        self.size = size;
+        self.published = None;
+        true
+    }
+
+    /// One frame is due exactly when the surface can paint AND the owning
+    /// frame asked for a repaint. There is no second request flag: the
+    /// frame's launcher dirty state is the only source of truth.
+    pub fn wants_frame(&self, dirty: bool) -> bool {
+        self.configured && dirty && self.size.0 > 0 && self.size.1 > 0
+    }
+
+    /// A page is visible only when the committed buffer was painted for the
+    /// CURRENT surface size.
+    pub fn visible(&self) -> bool {
+        self.size.0 > 0 && self.size.1 > 0 && self.published == Some(self.size)
+    }
+
+    pub fn scope(&self) -> LauncherInputScope {
+        self.scope
+    }
+
+    pub fn set_scope(&mut self, scope: LauncherInputScope) {
+        self.scope = scope;
+    }
+
+    /// One committed paint outcome: only a painted page becomes visible; a
+    /// failed paint retires it (input and keyboard follow `visible`).
+    pub fn commit(&mut self, painted: bool) {
+        self.published = painted.then_some(self.size);
+    }
+
+    pub fn retire(&mut self) {
+        self.published = None;
+    }
+
+    /// The input region a committed page may keep: nothing while no page is
+    /// visible (fail closed), the policy rects otherwise.
+    pub fn input(&self, page: Option<InputRect>, hot_edge: Option<InputRect>) -> Vec<InputRect> {
+        if !self.visible() {
+            return Vec::new();
+        }
+        input_rects(self.size, self.scope, page, hot_edge)
+    }
+}
+
 /// The launcher's live overlay: one layer surface, its shm pool, the
 /// committed input region and the last configured size. Dropping it
 /// destroys the layer surface (SCTK's `Drop` sends the layer-surface
@@ -200,18 +294,19 @@ pub struct LauncherSurface {
     output: Option<wl_output::WlOutput>,
     pool: Option<SlotPool>,
     pool_bytes: usize,
-    /// Logical size from the compositor's configure.
-    size: (u32, u32),
-    configured: bool,
-    mapped: bool,
-    /// Reused full-output painting canvas (bounded while open).
     scratch: Option<tiny_skia::Pixmap>,
     /// The committed input region (kept alive: `Region` destroys the
     /// wl_region on drop).
     region: Option<Region>,
-    input: Vec<(i32, i32, u32, u32)>,
-    scope: LauncherInputScope,
-    dirty: bool,
+    input: Vec<InputRect>,
+    /// The ONE page state: size, visibility and scope. Input and the
+    /// keyboard follow it; the repaint request lives in the owner frame.
+    page: LauncherPage,
+    /// Whether the surface currently asks for the keyboard (what was last
+    /// requested, applied on the next commit).
+    keyboard: bool,
+    /// A buffer was committed at least once (region commits are live).
+    mapped: bool,
 }
 
 impl LauncherSurface {
@@ -241,23 +336,22 @@ impl LauncherSurface {
         layer.set_margin(0, 0, 0, 0);
         layer.set_size(0, 0);
         layer.set_exclusive_zone(-1);
-        // The launcher is the ONLY keyboard surface: Exclusive while it
-        // exists; destroying it gives the keyboard back.
-        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        // No keyboard until a page is actually visible: the draw takes it
+        // together with the first committed page, and a failed paint never
+        // leaves an invisible Exclusive surface behind.
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.commit();
         Self {
             layer,
             output,
             pool: None,
             pool_bytes: 0,
-            size: (0, 0),
-            configured: false,
-            mapped: false,
             scratch: None,
             region: None,
             input: Vec::new(),
-            scope: LauncherInputScope::Peek,
-            dirty: false,
+            page: LauncherPage::new(),
+            keyboard: false,
+            mapped: false,
         }
     }
 
@@ -277,19 +371,16 @@ impl LauncherSurface {
         self.output.as_ref() == output
     }
 
-    /// The compositor's configure: adopt the real size and owe a frame.
-    /// A zero dimension falls back to the last known size (the fill anchor
-    /// reports nonzero extents on a real output). Returns whether it was a
-    /// size change.
+    /// The compositor's configure: adopt the real size. A zero dimension
+    /// falls back to the last known size (the fill anchor reports nonzero
+    /// extents on a real output). Returns whether it was a size change.
     pub fn configure(&mut self, new_size: (u32, u32)) -> bool {
+        let last = self.page.size();
         let size = (
-            if new_size.0 == 0 { self.size.0.max(1) } else { new_size.0 },
-            if new_size.1 == 0 { self.size.1.max(1) } else { new_size.1 },
+            if new_size.0 == 0 { last.0 } else { new_size.0 },
+            if new_size.1 == 0 { last.1 } else { new_size.1 },
         );
-        let changed = size != self.size;
-        self.size = size;
-        self.configured = true;
-        self.dirty = true;
+        let changed = self.page.configure(size);
         if changed {
             // The pool and canvas follow the configured size.
             self.pool = None;
@@ -299,77 +390,121 @@ impl LauncherSurface {
         changed
     }
 
+    /// The compositor's last configured logical size.
+    pub fn size(&self) -> (u32, u32) {
+        self.page.size()
+    }
+
+    /// The input region this surface may keep right now: nothing without a
+    /// visible page, the page/hot-edge policy otherwise.
+    pub fn input(
+        &self,
+        page: Option<InputRect>,
+        hot_edge: Option<InputRect>,
+    ) -> Vec<InputRect> {
+        self.page.input(page, hot_edge)
+    }
+
     /// The input scope the surface last spoke.
     pub fn scope(&self) -> LauncherInputScope {
-        self.scope
+        self.page.scope()
     }
 
     /// Records the input scope (the region itself goes through
     /// [`Self::set_input`]).
     pub fn set_scope(&mut self, scope: LauncherInputScope) {
-        self.scope = scope;
+        self.page.set_scope(scope);
     }
 
-    /// Whether a frame is owed.
-    pub fn wants_draw(&self) -> bool {
-        self.configured && self.dirty
+    /// Whether a frame is owed: the surface is configured and the OWNER
+    /// FRAME asked for a repaint. Never a surface-local request flag.
+    pub fn wants_draw(&self, dirty: bool) -> bool {
+        self.page.wants_frame(dirty)
+    }
+
+    /// Requests the keyboard (applied on the next commit). Returns whether
+    /// the request changed.
+    fn set_keyboard(&mut self, exclusive: bool) -> bool {
+        if self.keyboard == exclusive {
+            return false;
+        }
+        self.keyboard = exclusive;
+        self.layer.set_keyboard_interactivity(if exclusive {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        });
+        true
     }
 
     /// Replaces the input region. Before the first mapped frame it is only
     /// remembered (the first buffer commit applies it together, so a
     /// bufferless region-only commit can never unmap the surface); once
-    /// mapped it is committed at once, even when a page repaint is also
-    /// pending (a failed paint must never leave the old input scope).
-    /// Empty rects commit an EMPTY region on purpose (fail closed). Returns
+    /// mapped it is committed at once. Without a visible page the region is
+    /// EMPTY and the keyboard is released, whatever the caller computed (the
+    /// configure-before-output-update order included): fail closed. Returns
     /// whether the region changed.
-    pub fn set_input(
-        &mut self,
-        compositor: &CompositorState,
-        rects: Vec<(i32, i32, u32, u32)>,
-    ) -> bool {
-        if self.region.is_some() && self.input == rects {
-            return false;
-        }
-        let Ok(region) = Region::new(compositor) else {
-            // Fail closed: keep the old region (or none, which blocks the
-            // first draw) rather than falling back to the whole surface.
-            return false;
+    pub fn set_input(&mut self, compositor: &CompositorState, rects: Vec<InputRect>) -> bool {
+        let visible = self.page.visible();
+        let rects = if visible { rects } else { Vec::new() };
+        // Keyboard first: even a failed region allocation must never keep
+        // the keyboard without a visible page.
+        let keyboard_changed = self.set_keyboard(visible);
+        let region_changed = if self.region.is_some() && self.input == rects {
+            false
+        } else {
+            let Ok(region) = Region::new(compositor) else {
+                // Fail closed: keep the old region (or none, which blocks the
+                // first draw) rather than falling back to the whole surface.
+                return false;
+            };
+            for (x, y, width, height) in &rects {
+                region.add(*x, *y, *width as i32, *height as i32);
+            }
+            self.region = Some(region);
+            self.input = rects;
+            true
         };
-        for (x, y, width, height) in &rects {
-            region.add(*x, *y, *width as i32, *height as i32);
-        }
-        self.region = Some(region);
-        self.input = rects;
-        if self.mapped {
-            // The input scope must follow engagement even if the page paint
-            // fails: an engaged launcher that could not repaint still owns
-            // its outside-click area. The frame commit then re-applies it.
-            if let Some(region) = self.region.as_ref() {
-                let surface = self.layer.wl_surface();
-                surface.set_input_region(Some(region.wl_region()));
+        if self.mapped && (region_changed || keyboard_changed) {
+            if region_changed {
+                if let Some(region) = self.region.as_ref() {
+                    let surface = self.layer.wl_surface();
+                    surface.set_input_region(Some(region.wl_region()));
+                }
             }
             self.layer.commit();
         }
-        true
+        region_changed
+    }
+
+    /// Releases everything a page owns: no input, no keyboard. Called when
+    /// a paint fails (or before one is known to succeed), so an invisible
+    /// Exclusive overlay can never survive a configure/output race.
+    pub fn release_control(&mut self, compositor: &CompositorState) {
+        self.page.retire();
+        self.set_input(compositor, Vec::new());
     }
 
     /// Paints and commits one frame at the configured size. `paint` draws
     /// into the full-output RGBA canvas (device pixels) and returns false
     /// when there is nothing to show: no buffer is committed then, so the
-    /// previous frame (or no frame) stays. A missing input region refuses
-    /// the draw (fail closed: never a surface with the default whole input).
+    /// previous frame (or no frame) stays and the page state stays/returns
+    /// not visible (input and keyboard release). A missing input region
+    /// refuses the draw (fail closed: never a surface with the default whole
+    /// input).
     pub fn draw<F>(&mut self, shm: &Shm, scale: u32, paint: F) -> bool
     where
         F: FnOnce(&mut tiny_skia::Pixmap) -> bool,
     {
-        if !self.configured || self.size.0 == 0 || self.size.1 == 0 {
+        let size = self.page.size();
+        if !self.page.is_configured() || size.0 == 0 || size.1 == 0 {
             return false;
         }
         if self.region.is_none() {
             return false;
         }
         let scale = scale.max(1);
-        let (width, height) = (self.size.0 * scale, self.size.1 * scale);
+        let (width, height) = (size.0 * scale, size.1 * scale);
         let stride = (width * 4) as i32;
         let bytes = width as usize * height as usize * 4 * POOL_SLOTS;
         if self.pool.is_none() || self.pool_bytes != bytes {
@@ -380,6 +515,7 @@ impl LauncherSurface {
                 }
                 Err(err) => {
                     eprintln!("oh-shell launcher: cannot create the surface pool: {err}");
+                    self.page.commit(false);
                     return false;
                 }
             }
@@ -392,14 +528,18 @@ impl LauncherSurface {
             self.scratch = tiny_skia::Pixmap::new(width, height);
         }
         let Some(pixmap) = self.scratch.as_mut() else {
+            self.page.commit(false);
             return false;
         };
         pixmap.fill(tiny_skia::Color::TRANSPARENT);
         if !paint(pixmap) {
-            // Nothing painted: keep the last committed frame.
+            // Nothing painted: keep the last committed frame but never claim
+            // the page is visible (input and keyboard release).
+            self.page.commit(false);
             return false;
         }
         let Some(pool) = self.pool.as_mut() else {
+            self.page.commit(false);
             return false;
         };
         let (buffer, canvas) = match pool.create_buffer(
@@ -411,23 +551,28 @@ impl LauncherSurface {
             Ok(pair) => pair,
             Err(err) => {
                 eprintln!("oh-shell launcher: cannot create the surface buffer: {err}");
+                self.page.commit(false);
                 return false;
             }
         };
         rgba_to_bgra(pixmap.data(), canvas);
+        if let Err(err) = buffer.attach_to(self.layer.wl_surface()) {
+            eprintln!("oh-shell launcher: cannot attach the surface buffer: {err}");
+            self.page.commit(false);
+            return false;
+        }
+        // The page becomes visible with this commit: the keyboard and the
+        // input region are committed together with it.
+        self.set_keyboard(true);
         let surface = self.layer.wl_surface();
         surface.set_buffer_scale(scale as i32);
         if let Some(region) = self.region.as_ref() {
             surface.set_input_region(Some(region.wl_region()));
         }
         surface.damage_buffer(0, 0, width as i32, height as i32);
-        if let Err(err) = buffer.attach_to(surface) {
-            eprintln!("oh-shell launcher: cannot attach the surface buffer: {err}");
-            return false;
-        }
         self.layer.commit();
         self.mapped = true;
-        self.dirty = false;
+        self.page.commit(true);
         true
     }
 }
@@ -602,5 +747,65 @@ mod tests {
             "an untouched peek catches no outside click"
         );
         assert_eq!(press_route(false, false, true), PressRoute::Outside);
+    }
+
+    #[test]
+    fn a_page_repaints_across_open_paint_type_repaint() {
+        // The real decision sequence: the frame's dirty flag is the only
+        // repaint request, and only a committed paint makes the page visible
+        // (input and keyboard follow it).
+        let mut page = LauncherPage::new();
+        // Open: the surface exists but is not configured yet. Nothing paints.
+        assert!(!page.wants_frame(true), "unconfigured never paints");
+        assert!(!page.visible());
+        // Configure at the output size: it becomes paintable, but a
+        // configure alone is not a repaint request.
+        assert!(page.configure((1920, 1080)));
+        page.set_scope(LauncherInputScope::Engaged);
+        assert!(!page.wants_frame(false), "configure is not the request");
+        // The open drive marks the frame dirty: the first paint is due.
+        assert!(page.wants_frame(true));
+        // Paint commits and publishes: the page is visible, the request is
+        // consumed by the frame (not by this state).
+        page.commit(true);
+        assert!(page.visible());
+        assert!(
+            !page.input(None, None).is_empty(),
+            "an engaged full-output page keeps its whole input"
+        );
+        // Typing marks the same frame flag again: a repaint is due even
+        // though the surface itself saw no configure.
+        assert!(page.wants_frame(true), "typing must repaint");
+        // A failed repaint never claims the page: input and keyboard release.
+        page.commit(false);
+        assert!(!page.visible());
+        assert!(page.input(Some((0, 0, 10, 10)), None).is_empty());
+        assert!(page.wants_frame(true), "a failed paint keeps the request");
+        // The retried paint publishes the fresh page.
+        page.commit(true);
+        assert!(page.visible());
+        // A configure at a new size invalidates the old buffer: no input
+        // until the page is painted at the new size, whatever the order of
+        // configure and output update.
+        assert!(page.configure((1280, 800)));
+        assert!(!page.visible());
+        assert!(page.input(Some((0, 0, 10, 10)), None).is_empty());
+        assert!(page.wants_frame(true));
+        page.commit(true);
+        assert!(page.visible());
+        assert_eq!(page.size(), (1280, 800));
+    }
+
+    #[test]
+    fn an_unconfigured_or_zero_sized_page_never_keeps_input() {
+        let mut page = LauncherPage::new();
+        page.set_scope(LauncherInputScope::Engaged);
+        assert!(page.input(Some((0, 0, 100, 100)), None).is_empty());
+        page.configure((0, 0));
+        page.commit(true);
+        assert!(!page.visible(), "a zero-sized surface has no page");
+        assert!(page.input(Some((0, 0, 100, 100)), None).is_empty());
+        page.retire();
+        assert!(!page.visible());
     }
 }
