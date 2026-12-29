@@ -245,6 +245,9 @@ pub struct TrackMeta {
     pub art_url: String,
     /// `mpris:length` in microseconds, when declared and non-negative.
     pub length_micros: Option<u64>,
+    /// `mpris:trackid` object path, when declared: the MPRIS
+    /// `SetPosition` target.
+    pub track_id: Option<String>,
 }
 
 impl TrackMeta {
@@ -256,6 +259,7 @@ impl TrackMeta {
             album: string_property(map, "xesam:album").unwrap_or_default(),
             art_url: string_property(map, "mpris:artUrl").unwrap_or_default(),
             length_micros: u64_property(map, "mpris:length"),
+            track_id: track_id_property(map),
         }
     }
 }
@@ -285,6 +289,8 @@ pub struct PlayerState {
     pub can_go_next: bool,
     /// `CanGoPrevious`.
     pub can_go_previous: bool,
+    /// `CanSeek`.
+    pub can_seek: bool,
 }
 
 impl PlayerState {
@@ -315,6 +321,7 @@ impl PlayerState {
             can_pause: bool_property(props, "CanPause"),
             can_go_next: bool_property(props, "CanGoNext"),
             can_go_previous: bool_property(props, "CanGoPrevious"),
+            can_seek: bool_property(props, "CanSeek"),
         }
     }
 
@@ -328,6 +335,59 @@ impl PlayerState {
     pub fn is_playing(&self) -> bool {
         self.status == PlaybackStatus::Playing
     }
+}
+
+/// Advances the estimated position of every Playing player by
+/// `elapsed_micros`, capped at its declared length. Returns whether any
+/// player moved. The dashboard's 500ms tick calls this only while it is
+/// open; a real `Position`/`Seeked` event overwrites the estimate, so the
+/// drift can never outlive the next signal.
+pub fn advance_positions(players: &mut [PlayerState], elapsed_micros: u64) -> bool {
+    let mut moved = false;
+    for player in players.iter_mut() {
+        if player.status != PlaybackStatus::Playing {
+            continue;
+        }
+        let Some(position) = player.position_micros else {
+            continue;
+        };
+        let mut next = position.saturating_add(elapsed_micros);
+        if let Some(length) = player.track.length_micros {
+            // Never past the end, and never backwards for a player that
+            // already reports a position beyond its length.
+            next = next.min(length).max(position);
+        }
+        if next != position {
+            player.position_micros = Some(next);
+            moved = true;
+        }
+    }
+    moved
+}
+
+/// The artwork source for the displayed player: its own `mpris:artUrl`,
+/// else the art of another player that provably represents the SAME
+/// playback (same declared length and same playback status) and exposes
+/// one. Browsers are the motivating case: Brave and
+/// plasma-browser-integration are one playback, but only one of them
+/// carries the cover. Returns a borrowed URL for the loader.
+pub fn artwork_source<'a>(
+    players: &'a [PlayerState],
+    displayed: &'a PlayerState,
+) -> Option<&'a str> {
+    if !displayed.track.art_url.is_empty() {
+        return Some(displayed.track.art_url.as_str());
+    }
+    let length = displayed.track.length_micros?;
+    players
+        .iter()
+        .filter(|player| player.identity != displayed.identity)
+        .filter(|player| {
+            player.track.length_micros == Some(length) && player.status == displayed.status
+        })
+        .filter(|player| !player.track.art_url.is_empty())
+        .min_by(|a, b| a.identity.cmp(&b.identity))
+        .map(|player| player.track.art_url.as_str())
 }
 
 /// Read one string-typed property (copy of `tray`'s helper).
@@ -359,6 +419,15 @@ fn string_list_property(map: &HashMap<String, OwnedValue>, key: &str) -> Vec<Str
 fn u64_property(map: &HashMap<String, OwnedValue>, key: &str) -> Option<u64> {
     let value = map.get(key)?.try_clone().ok()?;
     i64::try_from(value).ok()?.try_into().ok()
+}
+
+/// Read `mpris:trackid` as its object-path text. A malformed or wrongly
+/// typed value is no track id (the seek press stays inert).
+fn track_id_property(map: &HashMap<String, OwnedValue>) -> Option<String> {
+    let value = map.get("mpris:trackid")?.try_clone().ok()?;
+    zbus::zvariant::ObjectPath::try_from(value)
+        .ok()
+        .map(|path| path.to_string())
 }
 
 /// Read one `b` property (`false` when missing — capabilities are never
@@ -411,6 +480,8 @@ pub enum MediaCommandKind {
     Next,
     Previous,
     Stop,
+    /// MPRIS `SetPosition`: the seek slider's committed value.
+    SetPosition,
 }
 
 impl MediaCommandKind {
@@ -423,6 +494,7 @@ impl MediaCommandKind {
             MediaCommandKind::Next => "Next",
             MediaCommandKind::Previous => "Previous",
             MediaCommandKind::Stop => "Stop",
+            MediaCommandKind::SetPosition => "SetPosition",
         }
     }
 }
@@ -441,6 +513,13 @@ pub enum MediaCommand {
     Next { identity: String, owner: String },
     Previous { identity: String, owner: String },
     Stop { identity: String, owner: String },
+    /// Seek the exact drawn player to `position_micros` of `track_id`.
+    SetPosition {
+        identity: String,
+        owner: String,
+        track_id: String,
+        position_micros: u64,
+    },
 }
 
 impl MediaCommand {
@@ -457,6 +536,9 @@ impl MediaCommand {
                 (identity, owner, MediaCommandKind::Previous)
             }
             MediaCommand::Stop { identity, owner } => (identity, owner, MediaCommandKind::Stop),
+            MediaCommand::SetPosition { identity, owner, .. } => {
+                (identity, owner, MediaCommandKind::SetPosition)
+            }
         }
     }
 }
@@ -1153,14 +1235,82 @@ fn serve(
         if control.is_cancelled() {
             return Ok(());
         }
-        match command_call(backend, owner, kind) {
-            Ok(()) => {}
+        let outcome = match &command {
+            MediaCommand::SetPosition { track_id, position_micros, .. } => {
+                set_position(backend, owner, track_id, *position_micros)
+            }
+            _ => command_call(backend, owner, kind),
+        };
+        match outcome {
+            Ok(()) => {
+                // One rule: the controls always reflect the CURRENT state
+                // of the current player after every change. Players do not
+                // always emit a PropertiesChanged for a capability that
+                // moved across a track change (CanGoNext momentarily false
+                // and never signalled true again is the observed case), so
+                // after a successful command the backend re-reads the
+                // player once and publishes the result. The UI's next frame
+                // re-derives every button from it.
+                refresh_after_command(&events, control, backend, identity, owner, kind);
+            }
             Err(err) => {
                 connection = None;
                 command_failed(&events, control, identity, kind, bounded_reason(format!("{err:#}")));
             }
         }
     }
+}
+
+/// How long the command worker lets a player settle before the
+/// convergence read: long enough for a track switch to finish, short
+/// enough that queued presses stay responsive.
+const REFRESH_SETTLE: Duration = Duration::from_millis(200);
+
+/// Re-reads the commanded player and publishes the fresh state. Bounded and
+/// best-effort: a failed read leaves the last good state in place (the
+/// watcher's next signal will retry), and it never reports CommandFailed.
+fn refresh_after_command(
+    events: &Sender<MediaEvent>,
+    control: &WatchControl,
+    connection: &zbus::blocking::Connection,
+    identity: &str,
+    owner: &str,
+    kind: MediaCommandKind,
+) {
+    // A seek already has its mandated Seeked signal and a re-read could
+    // race the player's asynchronous position update (a visible jump
+    // back), so only transport commands converge here.
+    if kind == MediaCommandKind::SetPosition {
+        return;
+    }
+    std::thread::sleep(REFRESH_SETTLE);
+    if control.is_cancelled() {
+        return;
+    }
+    let Ok(props) = read_properties(connection, owner) else {
+        return;
+    };
+    let state = PlayerState::from_properties(identity, owner, &props);
+    let _ = events.send(MediaEvent::Updated(state));
+}
+
+/// Seek one player: MPRIS `SetPosition(TrackId, Position)`. The destination
+/// is the command's captured owner, like every transport call.
+fn set_position(
+    connection: &zbus::blocking::Connection,
+    captured_owner: &str,
+    track_id: &str,
+    position_micros: u64,
+) -> Result<()> {
+    let proxy =
+        zbus::blocking::Proxy::new(connection, captured_owner, PLAYER_PATH, PLAYER_INTERFACE)
+            .with_context(|| format!("create the MPRIS proxy for {captured_owner}"))?;
+    let track = zbus::zvariant::ObjectPath::try_from(track_id)
+        .with_context(|| format!("invalid MPRIS track id {track_id}"))?;
+    let position = i64::try_from(position_micros).context("position out of range")?;
+    proxy
+        .call::<_, _, ()>("SetPosition", &(track, position))
+        .with_context(|| format!("call SetPosition on {captured_owner}"))
 }
 
 /// Execute one transport command against the player's CAPTURED owner. The
@@ -1204,6 +1354,8 @@ fn command_failed(
     {
         control.cancel();
     }
+
+
 }
 
 #[cfg(test)]
@@ -1368,6 +1520,73 @@ mod tests {
     }
 
     #[test]
+    fn positions_advance_only_while_playing_and_never_past_the_length() {
+        let mut playing = PlayerState {
+            identity: "a".into(),
+            status: PlaybackStatus::Playing,
+            track: TrackMeta { length_micros: Some(5_000), ..Default::default() },
+            position_micros: Some(1_000),
+            ..Default::default()
+        };
+        let paused = PlayerState {
+            identity: "b".into(),
+            status: PlaybackStatus::Paused,
+            position_micros: Some(1_000),
+            ..Default::default()
+        };
+        let mut players = vec![playing.clone(), paused.clone()];
+        assert!(advance_positions(&mut players, 500));
+        assert_eq!(players[0].position_micros, Some(1_500));
+        assert_eq!(players[1].position_micros, Some(1_000), "paused stays put");
+        // Capped at the declared length, and no motion past it.
+        assert!(advance_positions(&mut players, 10_000));
+        assert_eq!(players[0].position_micros, Some(5_000));
+        assert!(!advance_positions(&mut players, 500));
+        // A player that declares no position never gets an invented one.
+        playing.position_micros = None;
+        let mut unknown = vec![playing];
+        assert!(!advance_positions(&mut unknown, 500));
+        assert_eq!(unknown[0].position_micros, None);
+    }
+
+    #[test]
+    fn artwork_source_borrows_from_the_same_playback_only() {
+        let displayed = PlayerState {
+            identity: "brave".into(),
+            status: PlaybackStatus::Playing,
+            track: TrackMeta { length_micros: Some(240_000_000), ..Default::default() },
+            ..Default::default()
+        };
+        let twin = PlayerState {
+            identity: "plasma".into(),
+            status: PlaybackStatus::Playing,
+            track: TrackMeta {
+                length_micros: Some(240_000_000),
+                art_url: "file:///tmp/cover.jpg".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Brave exposes no art; the identical playback's player does.
+        assert_eq!(
+            artwork_source(&[displayed.clone(), twin.clone()], &displayed),
+            Some("file:///tmp/cover.jpg")
+        );
+        // A different length is a different playback: never borrowed.
+        let mut other = twin.clone();
+        other.track.length_micros = Some(1);
+        assert_eq!(artwork_source(&[displayed.clone(), other], &displayed), None);
+        // A different status is not the same playback either.
+        let mut paused = twin;
+        paused.status = PlaybackStatus::Paused;
+        assert_eq!(artwork_source(&[displayed.clone(), paused], &displayed), None);
+        // The player's own art always wins.
+        let mut own = displayed.clone();
+        own.track.art_url = "https://cdn.example/own.png".into();
+        assert_eq!(artwork_source(&[own.clone(), displayed], &own), Some("https://cdn.example/own.png"));
+    }
+
+    #[test]
     fn signals_are_classified() {
         assert_eq!(
             classify_signal(Some(PROPERTIES_INTERFACE), Some("PropertiesChanged")),
@@ -1476,6 +1695,11 @@ mod tests {
         calls: Vec<MediaCommandKind>,
         position: i64,
         getter_parks: u64,
+        can_go_next: bool,
+        last_track_id: Option<String>,
+        /// When set, a command mutates state without emitting
+        /// PropertiesChanged (the incomplete-signal player).
+        silent: bool,
     }
 
     impl FakePlayerState {
@@ -1485,6 +1709,9 @@ mod tests {
                 calls: Vec::new(),
                 position: 0,
                 getter_parks: 0,
+                can_go_next: true,
+                last_track_id: None,
+                silent: false,
             }
         }
     }
@@ -1520,9 +1747,13 @@ mod tests {
                         }
                     }
                     MediaCommandKind::Next | MediaCommandKind::Previous => state.status,
+                    MediaCommandKind::SetPosition => state.status,
                 };
                 state.status
             };
+            if fake_lock(&self.state).silent {
+                return;
+            }
             // Test-only hold: keep the D-Bus reply (and therefore the command
             // worker) pending until released. Bounded below METHOD_TIMEOUT so
             // the worker unblocks even if the test forgets to release.
@@ -1596,6 +1827,13 @@ mod tests {
             self.apply(MediaCommandKind::Stop, &emitter).await;
         }
 
+        async fn set_position(&self, track_id: zbus::zvariant::ObjectPath<'_>, position: i64) {
+            let mut state = fake_lock(&self.state);
+            state.calls.push(MediaCommandKind::SetPosition);
+            state.position = position;
+            state.last_track_id = Some(track_id.to_string());
+        }
+
         #[zbus(property)]
         fn playback_status(&self) -> String {
             fake_lock(&self.state).getter_parks += 1;
@@ -1614,6 +1852,13 @@ mod tests {
                 ("xesam:artist", Value::from(vec!["Fake Artist".to_string()])),
                 ("mpris:artUrl", Value::from("https://example.com/cover.jpg")),
                 ("mpris:length", Value::from(240_000_000i64)),
+                (
+                    "mpris:trackid",
+                    Value::from(zbus::zvariant::ObjectPath::try_from(
+                        "/org/mpris/MediaPlayer2/Track/1",
+                    )
+                    .expect("static track id")),
+                ),
             ])
         }
 
@@ -1634,11 +1879,16 @@ mod tests {
 
         #[zbus(property)]
         fn can_go_next(&self) -> bool {
-            true
+            fake_lock(&self.state).can_go_next
         }
 
         #[zbus(property)]
         fn can_go_previous(&self) -> bool {
+            true
+        }
+
+        #[zbus(property)]
+        fn can_seek(&self) -> bool {
             true
         }
     }
@@ -2670,6 +2920,7 @@ mod tests {
             can_pause: true,
             can_go_next: true,
             can_go_previous: true,
+            can_seek: true,
         };
         assert_eq!(
             sequence,
@@ -2691,5 +2942,67 @@ mod tests {
             album: String::new(),
             art_url: "https://example.com/cover.jpg".to_string(),
             length_micros: Some(240_000_000),
+            track_id: Some("/org/mpris/MediaPlayer2/Track/1".to_string()),
         }
-}}
+    }
+
+    #[test]
+    fn backend_seeks_the_captured_owner_and_reports_the_new_position() {
+        let bus = spawn_private_bus();
+        let fake = serve_fake(&bus, "amberol", PlaybackStatus::Playing);
+        let (rx, handle, _control) = backend_on(&bus);
+        let started = expect_event(&rx, "Started", |event| matches!(event, MediaEvent::Started(_)));
+        let MediaEvent::Started(players) = started else { unreachable!() };
+        let player = &players[0];
+        let owner = player.owner.clone();
+        let track_id = player.track.track_id.clone().expect("the fake names its track");
+
+        assert!(handle.send(MediaCommand::SetPosition {
+            identity: "amberol".into(),
+            owner: owner.clone(),
+            track_id: track_id.clone(),
+            position_micros: 42_000_000,
+        }));
+        expect_condition("SetPosition applied to the fake", || {
+            let state = fake_lock(&fake.state);
+            state.position == 42_000_000
+                && state.last_track_id.as_deref() == Some(track_id.as_str())
+                && state.calls.contains(&MediaCommandKind::SetPosition)
+        });
+        // The player's mandated Seeked signal carries the new position to
+        // the UI (a seek is not re-read: that could race the update).
+        fake.emit_seeked(42_000_000);
+        let seeked = expect_event(&rx, "Seeked after SetPosition", |event| {
+            matches!(event, MediaEvent::Seeked { position_micros: 42_000_000, .. })
+        });
+        assert!(matches!(seeked, MediaEvent::Seeked { position_micros: 42_000_000, .. }));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_command_re_reads_a_capability_the_player_never_signalled() {
+        let bus = spawn_private_bus();
+        let fake = serve_fake(&bus, "amberol", PlaybackStatus::Playing);
+        fake_lock(&fake.state).can_go_next = false;
+        let (rx, handle, _control) = backend_on(&bus);
+        let started = expect_event(&rx, "Started", |event| matches!(event, MediaEvent::Started(_)));
+        let MediaEvent::Started(players) = started else { unreachable!() };
+        assert!(!players[0].can_go_next, "the UI saw the momentary false");
+        let owner = players[0].owner.clone();
+
+        // The player flips CanGoNext back to true but emits nothing, and
+        // the Next command is silent too: only the post-command re-read
+        // can bring the current state back to the controls.
+        fake_lock(&fake.state).can_go_next = true;
+        fake_lock(&fake.state).silent = true;
+        assert!(handle.send(MediaCommand::Next { identity: "amberol".into(), owner }));
+        let updated = expect_event(&rx, "converged Updated", |event| {
+            matches!(event, MediaEvent::Updated(player) if player.can_go_next)
+        });
+        let MediaEvent::Updated(player) = updated else { unreachable!() };
+        assert!(player.can_go_next, "controls re-derive from the current state");
+        handle.shutdown();
+    }
+
+
+}

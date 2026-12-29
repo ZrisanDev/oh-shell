@@ -1517,6 +1517,7 @@ mod tests {
             tray: Vec::new(),
             audio: audio(),
             media: Vec::new(),
+            media_art: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),

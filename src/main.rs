@@ -398,6 +398,8 @@ fn main() -> Result<()> {
         osd_drag: None,
         // F16 T3: no popout drag in flight, no tray-menu popout target.
         popout_drag: None,
+        // F16 S15: no seek drag in flight.
+        dash_seek_drag: None,
         popout_menu_target: None,
         desktop_pointer: None,
         audio_status: None,
@@ -727,6 +729,7 @@ fn main() -> Result<()> {
         .handle()
         .insert_source(Timer::from_duration(Duration::from_millis(500)), |_, (), state| {
             state.osd_tick();
+            state.dash_seek_tick();
             TimeoutAction::ToDuration(Duration::from_millis(500))
         })
         .map_err(|e| anyhow::anyhow!("failed to register brightness timer: {e}"))?;
@@ -1652,6 +1655,17 @@ struct OsdDrag {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PopoutDrag {
     frame: usize,
+}
+
+/// F16 S15: the dashboard's seek drag in flight (the OSD drag's mirror:
+/// the frame whose published groove steers, the exact player the groove
+/// was drawn for, and the last pointer fraction).
+#[derive(Clone, Debug, PartialEq)]
+struct DashSeekDrag {
+    frame: usize,
+    identity: String,
+    owner: String,
+    fraction: f32,
 }
 
 /// T2 S3: the volume drag's write state machine — the ONE production
@@ -2846,9 +2860,9 @@ fn rail_media_command(
 /// repaints nothing), a transport press binds the EXACT player the card
 /// rendered — identity + owner verbatim, capability-gated by that
 /// player's own state, never retargeted to another player — and the
-/// slider press is consumed with no command yet
-/// (`media::MediaCommand` has no SetPosition; the seek slice wires the
-/// value). This is where the rail's pause-only contract completes: the
+/// slider press starts a seek drag bound to the exact drawn player
+/// (CanSeek, length and track id gating it). This is where the rail's
+/// pause-only contract completes: the
 /// rail press only ever pauses; a PAUSED player resumes here (CanPlay).
 fn dash_press_decision(
     slot: Option<desktop::window::DashSlot>,
@@ -2859,7 +2873,22 @@ fn dash_press_decision(
         return DashPress::Outside;
     };
     match slot {
-        desktop::window::DashSlot::Slider => DashPress::Inert,
+        desktop::window::DashSlot::Slider { value, identity, owner } => {
+            // The slider binds the player the groove was drawn for, by
+            // identity + owner (never a retarget); a dead player or a
+            // missing CanSeek/length/track id is inert.
+            match model
+                .media
+                .iter()
+                .find(|player| player.identity == identity && player.owner == owner)
+            {
+                Some(player) => match render::dashboard::seek_command(player, value) {
+                    Some(_) => DashPress::Seek { identity, owner, fraction: value },
+                    None => DashPress::Inert,
+                },
+                None => DashPress::Inert,
+            }
+        }
         desktop::window::DashSlot::Target(render::dashboard::DashTarget::Tab(tab)) => {
             if tab == current_tab {
                 DashPress::Inert
@@ -2905,8 +2934,11 @@ enum DashPress {
     SwitchTab(render::dashboard::DashTab),
     /// Send this transport command to the exact drawn player.
     Command(media::MediaCommand),
+    /// Start a seek drag on the exact drawn player: the fraction updates
+    /// with the pointer and the release commits it.
+    Seek { identity: String, owner: String, fraction: f32 },
     /// Consumed inside the page but nothing to do: a same-tab press, a
-    /// missing capability, a dead player, or the seek slider.
+    /// missing capability, a dead player, or a slider without a seek.
     Inert,
     /// Page pixels outside every routable region.
     Outside,
@@ -3593,6 +3625,8 @@ struct Shell {
     osd_drag: Option<OsdDrag>,
     /// F16 T3: the popout's live volume drag in flight, if any.
     popout_drag: Option<PopoutDrag>,
+    /// F16 S15: the dashboard seek drag in flight, if any.
+    dash_seek_drag: Option<DashSeekDrag>,
     /// F16 T3/S10: the frame index, tray key and `(service, menu path)`
     /// the menu worker is fetching for (the popout's menu, not the
     /// floating popup). The identity pins late answers to the menu that
@@ -3879,6 +3913,7 @@ impl Shell {
                 .collect(),
             audio: self.audio_state.clone(),
             media: self.media.players.clone(),
+            media_art: self.artwork.art(),
             audio_mic_stale: self.audio_mic_stale,
             audio_panel: self.audio_panel_open.then(|| render::AudioPanelModel {
                 // T2 S3: the drawn value prefers the live drag and, after
@@ -4081,7 +4116,7 @@ impl Shell {
         }
         // T4: the card's artwork loads on demand — one sync per open; the
         // loader lives exactly as long as the panel (L14).
-        if self.sync_panel_artwork() {
+        if self.sync_displayed_artwork() {
             self.dirty_all();
         }
         self.mark_active_dirty();
@@ -4517,11 +4552,11 @@ impl Shell {
             // (like the audio write-failure line); the next applied state
             // event re-proves the card and clears the line.
             status_row_after_media_event(failed, &mut self.media_status);
-            // The displayed card may have changed (track change, source
-            // loss, pause): one artwork sync per applied event.
-            if self.sync_panel_artwork() {
-                self.dirty_all();
-            }
+        }
+        // The shown media surface may have changed (track change, source
+        // loss, pause, player switch): one artwork sync per applied event.
+        if self.sync_displayed_artwork() {
+            self.dirty_all();
         }
         self.dirty_all();
         if !self.any_frame_pending() {
@@ -4533,10 +4568,15 @@ impl Shell {
     /// (and its source) come from the SAME pure selection the renderer
     /// uses ([`media_panel::panel_player`]), so the requested source is
     /// always the displayed one. Returns whether the image changed.
-    fn sync_panel_artwork(&mut self) -> bool {
-        let wanted = media_panel::panel_player(&self.media.players)
-            .map(|p| p.track.art_url.as_str())
-            .filter(|url| !url.is_empty());
+    fn sync_displayed_artwork(&mut self) -> bool {
+        // The artwork belongs to whichever media surface is showing: the
+        // audio panel on the horizontal bar or the dashboard drawer on the
+        // desktop. Closed surfaces want nothing, so nothing is fetched and
+        // an in-flight load is cancelled (L14) — no wakeup outlives them.
+        let wanted = (self.audio_panel_open || self.dashboard_open())
+            .then(|| media_panel::panel_player(&self.media.players))
+            .flatten()
+            .and_then(|player| media::artwork_source(&self.media.players, player));
         let events = self.artwork_events.clone();
         self.artwork
             .sync(wanted, || artwork::ArtworkLoader::new(events.clone()))
@@ -4616,7 +4656,7 @@ impl Shell {
         // a media failure line about a dead player clears.
         if self.audio_panel_open {
             self.media_status = None;
-            if self.sync_panel_artwork() {
+            if self.sync_displayed_artwork() {
                 self.dirty_all();
             }
         }
@@ -4773,6 +4813,14 @@ impl Shell {
     /// output. Strips whose configure has not landed yet stay parked (the
     /// lifecycle gate) and draw on their configure instead.
     fn draw_desktop(&mut self) {
+        // The dashboard's cover art follows its openness: opening starts
+        // one fetch, closing cancels it. Synced before the models are
+        // built so this very frame paints the art that already loaded.
+        if self.sync_displayed_artwork() {
+            for frame in &mut self.desktop_frames {
+                frame.mark_dirty();
+            }
+        }
         for idx in 0..self.desktop_frames.len() {
             if !self.desktop_frames[idx].any_dirty() {
                 continue;
@@ -5380,10 +5428,10 @@ impl Shell {
     /// F15 T6: one dashboard page press: a changed tab repaints that
     /// output's frame only (a same-tab press repaints nothing), a
     /// transport press sends the capability-gated command to the exact
-    /// drawn player (the backend echo repaints through the model
-    /// sweep), and slider presses stay consumed-but-inert until the
-    /// seek slice. The rail's pause-only press is untouched: resume
-    /// lives here, on the dashboard.
+    /// drawn player (the backend echo and convergence read repaint
+    /// through the model sweep), and a slider press starts the seek drag
+    /// whose release commits. The rail's pause-only press is untouched:
+    /// resume lives here, on the dashboard.
     fn desktop_dashboard_press(&mut self, index: usize, slot: desktop::window::DashSlot) {
         let Some(frame) = self.desktop_frames.get(index) else {
             return;
@@ -5404,6 +5452,18 @@ impl Shell {
                     // (inherent method resolution would bypass it).
                     MediaBackendHandle::send(backend, command);
                 }
+                // One rule: the controls reflect the current player at
+                // once; the backend's post-command convergence read
+                // repaints again with the settled state.
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.mark_dirty();
+                }
+                self.draw_desktop();
+            }
+            DashPress::Seek { identity, owner, fraction } => {
+                // Press starts the drag; motion steers it; the release
+                // commits the final fraction (click and drag alike).
+                self.dash_seek_drag = Some(DashSeekDrag { frame: index, identity, owner, fraction });
             }
             DashPress::Inert | DashPress::Outside => {}
         }
@@ -6008,6 +6068,92 @@ impl Shell {
     fn desktop_popout_drag_release(&mut self) {
         if self.popout_drag.take().is_some() {
             self.finish_audio_drag();
+        }
+    }
+
+    /// F16 S15: steers an in-flight dashboard seek drag from pointer
+    /// motion on the top strip. Returns whether a drag consumed the
+    /// event (the caller then freezes the drawer routing). The fraction
+    /// is clamped to the published groove, so a drag that strays still
+    /// lands on its ends.
+    fn desktop_dash_drag_motion(
+        &mut self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> bool {
+        let Some(drag) = self.dash_seek_drag.as_ref() else {
+            return false;
+        };
+        let Some(frame) = self.desktop_frames.get(drag.frame) else {
+            self.dash_seek_drag = None;
+            return false;
+        };
+        match frame.dash_steering_fraction(surface, position.0) {
+            Some(fraction) => {
+                if let Some(drag) = self.dash_seek_drag.as_mut() {
+                    drag.fraction = fraction;
+                }
+                true
+            }
+            // A vanished page finishes the drag: nothing left to commit.
+            None => {
+                self.dash_seek_drag = None;
+                true
+            }
+        }
+    }
+
+    /// F16 S15: the seek drag's release (or leave) commits the final
+    /// fraction to the exact player the groove was drawn for. Click and
+    /// drag are one path: a press with no motion commits the press value.
+    fn desktop_dash_drag_release(&mut self) {
+        let Some(drag) = self.dash_seek_drag.take() else {
+            return;
+        };
+        let output_name = self
+            .desktop_frames
+            .get(drag.frame)
+            .and_then(|frame| frame.output_name().map(str::to_string));
+        let model = self.model_for_output(output_name.as_deref());
+        // Never retarget: the drawn player or nothing.
+        let Some(player) = model
+            .media
+            .iter()
+            .find(|player| player.identity == drag.identity && player.owner == drag.owner)
+        else {
+            return;
+        };
+        let Some(command) = render::dashboard::seek_command(player, drag.fraction) else {
+            return;
+        };
+        if let Some(backend) = &self.media.backend {
+            MediaBackendHandle::send(backend, command);
+        }
+    }
+
+    /// Whether any output shows the dashboard drawer.
+    fn dashboard_open(&self) -> bool {
+        self.desktop_frames
+            .iter()
+            .any(|frame| frame.drawers().is_open(desktop::drawer::Drawer::Dashboard))
+    }
+
+    /// F16 S15: the 500ms dashboard tick (riding the OSD timer, so no extra
+    /// wakeup source). While a dashboard is open and a displayed player is
+    /// playing, the estimated position advances and the page repaints;
+    /// closed, this is a no-op. A real Position/Seeked event overwrites the
+    /// estimate.
+    fn dash_seek_tick(&mut self) {
+        let open = self
+            .desktop_frames
+            .iter()
+            .any(|frame| frame.drawers().is_open(desktop::drawer::Drawer::Dashboard));
+        if !open {
+            return;
+        }
+        if media::advance_positions(&mut self.media.players, 500_000) {
+            self.dirty_all();
+            self.draw();
         }
     }
 
@@ -8579,6 +8725,7 @@ impl PointerHandler for Shell {
                         // outside it.
                         if !self.desktop_osd_drag_motion(&event.surface, event.position)
                             && !self.desktop_popout_drag_motion(&event.surface, event.position)
+                            && !self.desktop_dash_drag_motion(&event.surface, event.position)
                         {
                             self.desktop_drawer_motion(&event.surface, event.position);
                         }
@@ -8589,6 +8736,7 @@ impl PointerHandler for Shell {
                         // (the F13 settle rules own the commit).
                         self.desktop_osd_drag_release();
                         self.desktop_popout_drag_release();
+                        self.desktop_dash_drag_release();
                     }
                     PointerEventKind::Leave { .. } => {
                         // F16 S7/T3: a drag that leaves mid-gesture
@@ -8596,6 +8744,7 @@ impl PointerHandler for Shell {
                         // then the leave routes the drawer memory as usual.
                         self.desktop_osd_drag_release();
                         self.desktop_popout_drag_release();
+                        self.desktop_dash_drag_release();
                         if self
                             .desktop_pointer
                             .as_ref()
@@ -9646,12 +9795,14 @@ mod tests {
                 album: "Silk Road".into(),
                 art_url: String::new(),
                 length_micros: Some(180_000_000),
+                track_id: None,
             },
             position_micros: Some(90_000_000),
             can_play: true,
             can_pause: true,
             can_go_next: true,
             can_go_previous: true,
+        can_seek: false,
         }
     }
 
@@ -9689,6 +9840,7 @@ mod tests {
                 ..Default::default()
             },
             media: players,
+            media_art: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),
@@ -9938,14 +10090,48 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_slider_and_outside_presses_stay_inert() {
-        let model = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
-        // The slider carries no command yet (media::MediaCommand has no
-        // SetPosition): consumed, nothing to send — the seek slice
-        // wires the value.
+    fn dashboard_slider_starts_a_seek_bound_to_the_drawn_player() {
+        let mut seeking = dash_player("mpd", media::PlaybackStatus::Playing);
+        seeking.can_seek = true;
+        seeking.track.track_id = Some("/org/mpris/MediaPlayer2/Track/1".into());
+        let model = dash_model(vec![seeking]);
+        // A slider press carries the fraction and the exact drawn player:
+        // the release commits it (never a retarget).
         assert_eq!(
             dash_press_decision(
-                Some(desktop::window::DashSlot::Slider),
+                Some(desktop::window::DashSlot::Slider {
+                    value: 0.25,
+                    identity: "mpd".into(),
+                    owner: ":1.2".into(),
+                }),
+                &model,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Seek { identity: "mpd".into(), owner: ":1.2".into(), fraction: 0.25 }
+        );
+        // Without CanSeek the press stays inert.
+        let no_seek = dash_model(vec![dash_player("mpd", media::PlaybackStatus::Playing)]);
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Slider {
+                    value: 0.5,
+                    identity: "mpd".into(),
+                    owner: ":1.2".into(),
+                }),
+                &no_seek,
+                render::dashboard::DashTab::Media
+            ),
+            DashPress::Inert
+        );
+        // A player that left between draw and press is never replaced by
+        // another one.
+        assert_eq!(
+            dash_press_decision(
+                Some(desktop::window::DashSlot::Slider {
+                    value: 0.5,
+                    identity: "gone".into(),
+                    owner: ":9.9".into(),
+                }),
                 &model,
                 render::dashboard::DashTab::Media
             ),
@@ -11278,6 +11464,7 @@ mod audio_pipeline {
                 tray: Vec::new(),
                 audio: self.state.clone(),
                 media: Vec::new(),
+                media_art: None,
                 audio_mic_stale: self.mic_stale,
                 audio_panel: self.panel_open.then(|| render::AudioPanelModel {
                     slider_drag: self.drag,
@@ -12037,6 +12224,7 @@ mod media_pipeline {
             tray: Vec::new(),
             audio: audio::AudioState::default(),
             media: players.to_vec(),
+            media_art: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),

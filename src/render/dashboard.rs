@@ -3,8 +3,8 @@
 //! rendering machinery, the same move [`crate::render::rail`] made for the
 //! reference bar.
 //!
-//! The reference drawer is one clip box with three tab pages inside it
-//! (Dashboard, Media, Performance); the box stays put while the page
+//! The reference drawer is one clip box with a tab page inside it
+//! (Dashboard or Media); the box stays put while the page
 //! hangs from the screen edge, so a tab change keeps the header still and
 //! an open animation just reveals the page row by row. This module owns
 //! that page: [`layout_dashboard`] is pure page-local geometry for hit
@@ -17,27 +17,33 @@
 //! clock and month calendar ([`BarModel::time_text`], [`BarModel::today`]
 //! through `calendar_grid`, Monday-first like the reference), the media
 //! card and page (the exact player `panel_player` displays — title,
-//! album, artists, progress ring and slider from `position_micros` /
-//! `length_micros`, the player chip, "now playing"/"quiet") and the
-//! transport. Waiting for state, drawn as the reference draws missing
-//! data: the weather card shows the pinned UNSET look, the user card and
-//! the performance gauges show the "—" no-data dash, the resources bars
-//! draw tracks without fills, and the battery slot stays hidden (the
-//! reference hides it when absent). Nothing is invented.
+//! album, artists, cover art, progress ring and slider from
+//! `position_micros` / `length_micros`, the player chip, "now playing"/
+//! "quiet") and the transport. The user card shows the reference's own
+//! no-user fallback initial with a no-data dash per row. Nothing is
+//! invented.
+//!
+//! F16 S12 removed the weather card and the performance tab/page: the
+//! shell has no weather or system-stats backend, and the reference's
+//! own "unset"/"no data" looks were the only thing those surfaces could
+//! draw. The Dashboard page reflows without the holes they left (user
+//! card across the left column, clock + calendar beneath it, the media
+//! card down the right), and the header carries exactly two tabs.
 //!
 //! Deliberate divergences, all documented:
 //!
 //! - The drawer hole keeps the pinned Dashboard tab's 800×446 box
 //!   (`drawer::DASHBOARD_SIZE`); the reference reshapes it per tab
-//!   (Media 800×392, Performance 800×360). Per-tab boxes need a
+//!   (Media 800×392). Per-tab boxes need a
 //!   `DrawerSizes` change (`src/desktop/drawer.rs`); the T6 wiring
 //!   shipped with the pinned box and the divergence stands — the
 //!   shorter pages hang from the screen edge inside the taller box,
 //!   paper below them, while the page-local layout already sizes each
 //!   tab ([`DashTab::size`]).
-//! - Artwork: [`BarModel::media`] carries no decoded pixmaps, so the art
-//!   circles draw the reference's own folder-music fallback. The
-//!   art_url→pixmap hand-off joins with the artwork cache wiring.
+//! - Artwork: [`BarModel::media_art`] carries the decoded cover the
+//!   artwork loader produced for the displayed player's source; while
+//!   nothing has loaded the art circles draw the reference's own
+//!   folder-music fallback.
 //! - Icons are hand-drawn glyphs (rail convention) instead of theme
 //!   lookups: deterministic pixels in every test environment.
 //! - The reference's `medium` weight and tabular-number font features
@@ -47,9 +53,9 @@
 //!   static track ring at the spectrum's base radius. Hover fills and
 //!   keyboard tab-cycling are not routed: the wiring landed with
 //!   presses only, and the drawer hovers as a whole.
-//! - Seek commands do not exist yet (`media::MediaCommand` has no
-//!   SetPosition); the slider draws real progress and exposes
-//!   [`DashLayout::slider_value_at`] for the seek slice.
+//! - The seek slider commits on release: [`seek_command`] builds the
+//!   MPRIS `SetPosition` from the drawn player's track id and length,
+//!   and the shell sends it when the drag ends (click and drag both).
 //!
 //! The press contract completes the rail's pause-only rule: a rail press
 //! only ever pauses (`main::rail_media_command`), and the dashboard's
@@ -91,11 +97,9 @@ pub const CARD_RADIUS: f32 = 18.0;
 const BODY_GAP: f32 = 13.0;
 
 // Dashboard tab cards: (width, height) pairs, pinned.
-const WEATHER_SIZE: (f32, f32) = (226.0, 104.0);
-const USER_SIZE: (f32, f32) = (329.0, 104.0);
+const USER_SIZE: (f32, f32) = (568.0, 104.0);
 const CLOCK_SIZE_CARD: (f32, f32) = (96.0, 247.0);
-const CALENDAR_SIZE: (f32, f32) = (338.0, 247.0);
-const RESOURCES_SIZE: (f32, f32) = (108.0, 247.0);
+const CALENDAR_SIZE: (f32, f32) = (459.0, 247.0);
 const MEDIA_CARD_SIZE: (f32, f32) = (187.0, 364.0);
 /// The dashboard tab's left column (`dash_body`).
 const DASH_BODY_W: f32 = 568.0;
@@ -107,14 +111,9 @@ const BIG_BUTTON: f32 = 46.0;
 const SMALL_BUTTON: f32 = 32.0;
 const SLIDER_W: f32 = 210.0;
 
-// Performance page (the reference `performance`, width 768 height 278).
-const PERF_PAGE_SIZE: (f32, f32) = (768.0, 278.0);
-/// The reference's gauge radii: GPU 86, CPU 108, Memory 86.
-const GAUGE_RADII: [f32; 3] = [86.0, 108.0, 86.0];
-/// The dial: a 270° arc with its opening on the right, as a C.
-const GAUGE_START: f32 = 35.0;
-const GAUGE_SWEEP: f32 = 290.0;
-const GAUGE_STROKE: f32 = 8.0;
+/// The seek slider's drag band: the groove plus this margin on every
+/// side, so the 4px track is grabbable without pixel hunting.
+pub const SLIDER_GRAB: f32 = 8.0;
 
 /// A progress ring's radius (the dashboard-tab card: 132/2 − 3).
 const CARD_RING_R: f32 = 63.0;
@@ -158,9 +157,7 @@ struct DashPalette {
     on_accent: Rgba,
     /// Token `track` (reference TRACK): ring/slider/gauge grooves.
     track: Rgba,
-    /// Token `umber` (reference UMBER): the memory bar.
-    umber: Rgba,
-    /// Token `olive` (reference OLIVE): the disk bar, the uptime icon.
+    /// Token `olive` (reference OLIVE): the uptime icon.
     olive: Rgba,
 }
 
@@ -185,7 +182,6 @@ impl DashPalette {
             accent_deep: or("accent_deep", theme.accent),
             on_accent: or("on_accent", theme.on_accent),
             track: or("track", theme.hover),
-            umber: or("umber", theme.muted),
             olive: or("olive", theme.muted),
         }
     }
@@ -193,35 +189,33 @@ impl DashPalette {
 
 // --- model --------------------------------------------------------------
 
-/// The dashboard's three tabs (reference `Tab`).
+/// The dashboard's two tabs (reference `Tab`, minus the weather and
+/// performance pages the shell has no backend for).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DashTab {
     Dashboard,
     Media,
-    Performance,
 }
 
 impl DashTab {
-    /// Reference `Tab::ALL` order.
-    pub const ALL: [DashTab; 3] = [DashTab::Dashboard, DashTab::Media, DashTab::Performance];
+    /// Reference `Tab::ALL` order, restricted to the backed pages.
+    pub const ALL: [DashTab; 2] = [DashTab::Dashboard, DashTab::Media];
 
     /// The header label (reference `Tab::name`).
     pub fn name(self) -> &'static str {
         match self {
             DashTab::Dashboard => "Dashboard",
             DashTab::Media => "Media",
-            DashTab::Performance => "Performance",
         }
     }
 
     /// The reference page box, border band included (`Tab::size`). The
     /// shell's drawer hole stays the Dashboard tab's box for now (see the
-    /// module docs); the shorter pages still draw at these heights.
+    /// module docs); the shorter Media page still draws at this height.
     pub fn size(self) -> (f32, f32) {
         match self {
             DashTab::Dashboard => (800.0, 446.0),
             DashTab::Media => (800.0, 392.0),
-            DashTab::Performance => (800.0, 360.0),
         }
     }
 }
@@ -264,8 +258,8 @@ pub struct DashCard {
 }
 
 /// The media tab's slider: groove rect plus the exact player it displays.
-/// The value comes from [`DashLayout::slider_value_at`]; Seek commands
-/// land with the seek slice (see the module docs).
+/// The value comes from [`DashLayout::slider_value_at`]; the release
+/// commits it through [`seek_command`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DashSlider {
     pub groove: Rect,
@@ -357,25 +351,6 @@ fn fmt_time(micros: Option<u64>) -> String {
     }
 }
 
-/// The performance figures the gauges show. Every slot waits for a stats
-/// backend; this seam is where the values land (the rail's
-/// only-real-state rule: until then the gauges draw the "—" no-data look
-/// with an empty arc, never an invented 0%).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DashStats {
-    gpu_temp: Option<f32>,
-    gpu_load: Option<f32>,
-    cpu_temp: Option<f32>,
-    cpu_load: Option<f32>,
-    memory_used_gib: Option<f32>,
-    memory_fraction: Option<f32>,
-    disk_fraction: Option<f32>,
-}
-
-fn stats(_model: &BarModel) -> DashStats {
-    DashStats::default()
-}
-
 /// The transport command one media-button press means for the EXACT
 /// player the card rendered. This is where the rail's pause-only contract
 /// completes: a playing player pauses (CanPause), a PAUSED PLAYER RESUMES
@@ -427,6 +402,29 @@ pub fn transport_press(
         }
         _ => None,
     }
+}
+
+/// The seek command one slider release means for the EXACT drawn player:
+/// MPRIS `SetPosition` at `fraction` of the declared length, only when the
+/// player advertises `CanSeek` and names its track id. Identity and owner
+/// travel verbatim (the never-retarget rule); a missing capability, length
+/// or track id is an inert press.
+pub fn seek_command(
+    player: &crate::media::PlayerState,
+    fraction: f32,
+) -> Option<crate::media::MediaCommand> {
+    if !player.can_seek {
+        return None;
+    }
+    let length = player.track.length_micros.filter(|length| *length > 0)?;
+    let track_id = player.track.track_id.clone()?;
+    let target = (f64::from(fraction.clamp(0.0, 1.0)) * length as f64).round() as u64;
+    Some(crate::media::MediaCommand::SetPosition {
+        identity: player.identity.clone(),
+        owner: player.owner.clone(),
+        track_id,
+        position_micros: target,
+    })
 }
 
 /// The dashboard's layout for one tab: pure page-local geometry (no
@@ -521,7 +519,6 @@ pub fn paint_dashboard(
     match tab {
         DashTab::Dashboard => draw_dashboard_tab(&mut page, config, model, &plan),
         DashTab::Media => draw_media_tab(&mut page, config, model, &plan),
-        DashTab::Performance => draw_performance_tab(&mut page, config, model),
     }
     layout
 }
@@ -564,28 +561,21 @@ fn transport_items(player: Option<&crate::media::PlayerState>, row: [(f32, f32, 
     ]
 }
 
-/// The pinned card grid, page-local. Row one: weather + user + the media
-/// card down the right; row two: clock + calendar + resources. The gaps
-/// are the reference's 13.
+/// The pinned card grid, page-local. Row one: the user card across the
+/// left column; row two: clock + calendar filling it exactly. The media
+/// card runs down the right for both rows. The gaps are the reference's
+/// 13, and 104 + 13 + 247 = 364 matches the media card's height, so the
+/// page closes with no empty hole.
 fn dashboard_cards() -> Vec<DashCard> {
-    let (ww, wh) = WEATHER_SIZE;
     let (uw, uh) = USER_SIZE;
     let (cw, ch) = CLOCK_SIZE_CARD;
     let (kw, kh) = CALENDAR_SIZE;
-    let (rw, rh) = RESOURCES_SIZE;
     let (mw, mh) = MEDIA_CARD_SIZE;
+    let row2 = BODY_TOP + uh + BODY_GAP;
     vec![
-        DashCard { name: "weather", rect: (PAD, BODY_TOP, ww, wh) },
-        DashCard { name: "user", rect: (PAD + ww + BODY_GAP, BODY_TOP, uw, uh) },
-        DashCard { name: "clock", rect: (PAD, BODY_TOP + wh + BODY_GAP, cw, ch) },
-        DashCard {
-            name: "calendar",
-            rect: (PAD + cw + BODY_GAP, BODY_TOP + wh + BODY_GAP, kw, kh),
-        },
-        DashCard {
-            name: "resources",
-            rect: (PAD + cw + BODY_GAP + kw + BODY_GAP, BODY_TOP + wh + BODY_GAP, rw, rh),
-        },
+        DashCard { name: "user", rect: (PAD, BODY_TOP, uw, uh) },
+        DashCard { name: "clock", rect: (PAD, row2, cw, ch) },
+        DashCard { name: "calendar", rect: (PAD + cw + BODY_GAP, row2, kw, kh) },
         DashCard {
             name: "media",
             rect: (PAD + DASH_BODY_W + BODY_GAP, BODY_TOP, mw, mh),
@@ -612,30 +602,14 @@ fn page_transport_row() -> [(f32, f32, f32, f32); 3] {
     ]
 }
 
-/// The performance dials, space-evenly across the 768px body row.
-fn gauge_stacks() -> [(f32, f32, f32, f32); 3] {
-    let d0 = GAUGE_RADII[0] * 2.0 + 16.0;
-    let d1 = GAUGE_RADII[1] * 2.0 + 16.0;
-    let d2 = GAUGE_RADII[2] * 2.0 + 16.0;
-    // Each dial's stack is `d + 40` wide: the arc box plus the side
-    // column that leans into the dial's opening (the reference's Stack).
-    let total = (d0 + 40.0) + (d1 + 40.0) + (d2 + 40.0);
-    let gap = (PERF_PAGE_SIZE.0 - total) / 4.0;
-    let y0 = BODY_TOP + (PERF_PAGE_SIZE.1 - d1) / 2.0;
-    [
-        (PAD + gap, y0 + (d1 - d0) / 2.0, d0 + 40.0, d0),
-        (PAD + gap + d0 + 40.0 + gap, y0, d1 + 40.0, d1),
-        (PAD + gap + d0 + 40.0 + gap + d1 + 40.0 + gap, y0 + (d1 - d2) / 2.0, d2 + 40.0, d2),
-    ]
-}
-
+/// The media page's controls column origin: past the art ring stack.
 const CONTROLS_X: f32 = PAD + 16.0 + RING_STACK.0 + 30.0;
 
 fn plan_page(config: &BarConfig, model: &BarModel, tab: DashTab) -> PagePlan {
     let _ = config;
     let player = displayed_player(model);
     let mut plan = PagePlan::default();
-    // The header: three contiguous 256x40 cells across the inner width.
+    // The header: contiguous cells across the inner width, one per tab.
     let cell = (tab.size().0 - 2.0 * PAD) / DashTab::ALL.len() as f32;
     for (index, page) in DashTab::ALL.iter().enumerate() {
         plan.items.push(tab_item(*page, PAD + index as f32 * cell, 8.0, cell, TAB_H));
@@ -669,14 +643,6 @@ fn plan_page(config: &BarConfig, model: &BarModel, tab: DashTab) -> PagePlan {
                     owner: player.owner.clone(),
                 });
             }
-        }
-        DashTab::Performance => {
-            let stacks = gauge_stacks();
-            plan.cards = vec![
-                DashCard { name: "gpu", rect: stacks[0] },
-                DashCard { name: "cpu", rect: stacks[1] },
-                DashCard { name: "memory", rect: stacks[2] },
-            ];
         }
     }
     plan
@@ -775,34 +741,57 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// Fills one closed polygon through the clip mask.
-    fn fill_polygon(&mut self, pts: &[(f32, f32)], color: [u8; 4]) {
-        if pts.len() < 3 {
-            return;
-        }
-        let mut pb = PathBuilder::new();
-        pb.move_to(self.dx(pts[0].0), self.dy(pts[0].1));
-        for p in &pts[1..] {
-            pb.line_to(self.dx(p.0), self.dy(p.1));
-        }
-        pb.close();
-        if let Some(path) = pb.finish() {
-            self.pixmap.fill_path(
-                &path,
-                &solid_paint(color),
-                tiny_skia::FillRule::Winding,
-                tiny_skia::Transform::identity(),
-                Some(self.mask),
-            );
-        }
-    }
-
     /// Whether a page-local rect fits fully inside the shown hole. The
     /// reused unmasked glyph painters (transport glyphs, note fallback)
     /// only draw when their whole box is inside — never a leak past the
     /// box walls mid-animation.
     fn fits(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
         (self.ox + x + w) * self.s <= self.wall * self.s && (y + h) * self.s <= self.clip
+    }
+
+    /// Draws decoded cover art centered at (`cx`, `cy`) in a `size`
+    /// square, clipped to the disc's circle: the art is scaled into a
+    /// scratch canvas, pixels outside the circle are cleared, and the
+    /// result is blitted through the hole mask. Used by both art discs.
+    fn art(&mut self, art: &tiny_skia::Pixmap, cx: f32, cy: f32, size: f32) {
+        let side = (size * self.s).ceil().max(1.0) as u32;
+        let Some(mut scratch) = tiny_skia::Pixmap::new(side, side) else { return };
+        let scale = (side as f32 / art.width() as f32)
+            .min(side as f32 / art.height() as f32);
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let dx = (side as f32 - art.width() as f32 * scale) / 2.0;
+        let dy = (side as f32 - art.height() as f32 * scale) / 2.0;
+        let paint = tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..tiny_skia::PixmapPaint::default()
+        };
+        let transform = tiny_skia::Transform::from_translate(dx, dy).pre_scale(scale, scale);
+        scratch.draw_pixmap(0, 0, art.as_ref(), &paint, transform, None);
+        // Circular clip (premultiplied RGBA: clearing all four channels is
+        // the transparent pixel).
+        let radius = side as f32 / 2.0;
+        let data = scratch.data_mut();
+        for y in 0..side {
+            for x in 0..side {
+                let (px, py) = (x as f32 + 0.5 - radius, y as f32 + 0.5 - radius);
+                if px * px + py * py > radius * radius {
+                    let at = ((y * side + x) * 4) as usize;
+                    data[at..at + 4].fill(0);
+                }
+            }
+        }
+        let ox = (self.dx(cx) - radius).round() as i32;
+        let oy = (self.dy(cy) - radius).round() as i32;
+        self.pixmap.draw_pixmap(
+            ox,
+            oy,
+            scratch.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            Some(self.mask),
+        );
     }
 
     /// One glyph from the horizontal bar's media set, drawn at its own
@@ -976,7 +965,7 @@ fn solid_paint(color: [u8; 4]) -> tiny_skia::Paint<'static> {
     }
 }
 
-/// The header: three tab buttons (icon 18 + gap 8 + label), the 1px
+/// The header: one tab button per page (icon 18 + gap 8 + label), the 1px
 /// divider rule and the active tab's 3px accent underline spanning icon +
 /// gap + label — the reference `header`.
 fn draw_header(p: &mut Page, config: &BarConfig, tab: DashTab) {
@@ -1034,8 +1023,8 @@ fn fill_top_rounded(p: &mut Page, x: f32, y: f32, w: f32, h: f32, r: f32, color:
     }
 }
 
-/// The header's hand-drawn 18px glyphs: a view grid, the eighth note (the
-/// rail's media stand-in) and a bolt for the performance profile.
+/// The header's hand-drawn 18px glyphs: a view grid and the eighth note
+/// (the rail's media stand-in).
 fn draw_tab_icon(p: &mut Page, tab: DashTab, cx: f32, cy: f32, color: [u8; 4]) {
     match tab {
         DashTab::Dashboard => {
@@ -1047,19 +1036,6 @@ fn draw_tab_icon(p: &mut Page, tab: DashTab, cx: f32, cy: f32, color: [u8; 4]) {
             p.fill_circle(cx - 2.2, cy + 4.2, 2.8, color);
             p.stroke_polyline(&[(cx + 0.4, cy + 3.8), (cx + 0.4, cy - 5.5)], 1.6, color);
             p.stroke_polyline(&[(cx + 0.4, cy - 5.5), (cx + 5.2, cy - 3.4)], 1.6, color);
-        }
-        DashTab::Performance => {
-            p.fill_polygon(
-                &[
-                    (cx + 3.0, cy - 8.0),
-                    (cx - 6.0, cy + 1.0),
-                    (cx - 1.5, cy + 1.0),
-                    (cx - 3.0, cy + 8.0),
-                    (cx + 6.0, cy - 1.0),
-                    (cx + 1.5, cy - 1.0),
-                ],
-                color,
-            );
         }
     }
 }
@@ -1073,45 +1049,16 @@ fn draw_dashboard_tab(
     plan: &PagePlan,
 ) {
     let pal = p.palette;
-    let card_model = displayed_player(model).map(|player| media_panel::panel_card(player, None));
+    let card_model = displayed_player(model)
+        .map(|player| media_panel::panel_card(player, model.media_art.clone()));
     for card in &plan.cards {
         let (x, y, w, h) = card.rect;
         p.fill_rounded(x, y, w, h, CARD_RADIUS, rgba(pal.card));
     }
-    draw_weather_unset(p, config);
     draw_user_placeholder(p, config);
     draw_clock_card(p, config, model);
     draw_calendar_card(p, config, model);
-    draw_resources_card(p);
     draw_media_card(p, config, model, card_model.as_ref());
-}
-
-/// The weather card's pinned UNSET look — the reference's own no-state
-/// state. The "Set location" button waits for a weather backend: without
-/// one it would be a dead control, and the shell draws no dead controls.
-fn draw_weather_unset(p: &mut Page, config: &BarConfig) {
-    let pal = p.palette;
-    let sans24 = sans_spec(config, 24.0);
-    let sans11 = sans_spec(config, 11.0);
-    let temp_w = p.engine.measure("--\u{b0}C", sans24, p.s) / p.s;
-    let unset_w = p.engine.measure("UNSET", sans11, p.s) / p.s;
-    let col_w = temp_w.max(unset_w);
-    let row_w = 34.0 + 12.0 + col_w;
-    let row_h = line_height(24.0) + 1.0 + line_height(11.0);
-    let x0 = PAD + (WEATHER_SIZE.0 - row_w) / 2.0;
-    let y0 = BODY_TOP + (WEATHER_SIZE.1 - row_h) / 2.0;
-    draw_cloud(p, x0 + 17.0, y0 + row_h / 2.0, 34.0, rgba(pal.faint));
-    p.text("--\u{b0}C", x0 + 46.0, y0, sans24, rgba(pal.muted));
-    p.text("UNSET", x0 + 46.0, y0 + line_height(24.0) + 1.0, sans11, rgba(pal.faint));
-}
-
-/// The weather-few-clouds silhouette: three bumps over a base bar.
-fn draw_cloud(p: &mut Page, cx: f32, cy: f32, size: f32, color: [u8; 4]) {
-    let u = size / 34.0;
-    p.fill_circle(cx - 8.0 * u, cy + 2.0 * u, 6.5 * u, color);
-    p.fill_circle(cx + 2.0 * u, cy - 3.0 * u, 8.5 * u, color);
-    p.fill_circle(cx + 10.0 * u, cy + 2.0 * u, 6.0 * u, color);
-    p.fill_rounded(cx - 14.0 * u, cy + 3.0 * u, 30.0 * u, 6.5 * u, 3.0 * u, color);
 }
 
 /// The user card with the shell's honest no-data rows: the avatar keeps
@@ -1120,8 +1067,16 @@ fn draw_cloud(p: &mut Page, cx: f32, cy: f32, size: f32, color: [u8; 4]) {
 /// values do.
 fn draw_user_placeholder(p: &mut Page, config: &BarConfig) {
     let pal = p.palette;
-    let x0 = PAD + WEATHER_SIZE.0 + BODY_GAP;
     let avatar_r = 38.0;
+    let sans16 = sans_spec(config, 16.0);
+    let sans15 = sans_spec(config, 15.0);
+    let colon = p.engine.measure(":", sans16, p.s) / p.s;
+    let dash = p.engine.measure("\u{2014}", sans15, p.s) / p.s;
+    // The card spans the whole left column now; center the avatar + rows
+    // group so the wider card reads as one balanced block.
+    let rows_w = 24.0 + colon + 8.0 + dash;
+    let group_w = 14.0 + avatar_r * 2.0 + 16.0 + rows_w;
+    let x0 = PAD + (DASH_BODY_W - group_w) / 2.0;
     let avatar_cx = x0 + 14.0 + avatar_r;
     let avatar_cy = BODY_TOP + 14.0 + avatar_r;
     p.fill_circle(avatar_cx, avatar_cy, avatar_r, rgba(pal.accent));
@@ -1135,9 +1090,6 @@ fn draw_user_placeholder(p: &mut Page, config: &BarConfig) {
         rgba(pal.on_accent),
     );
     let rows_x = x0 + 14.0 + avatar_r * 2.0 + 16.0;
-    let sans16 = sans_spec(config, 16.0);
-    let sans15 = sans_spec(config, 15.0);
-    let colon = p.engine.measure(":", sans16, p.s) / p.s;
     for (row, (tint, glyph)) in [
         (rgba(pal.accent), Glyph16::Ring),
         (rgba(pal.accent), Glyph16::Multitask),
@@ -1166,7 +1118,7 @@ fn draw_clock_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
     let date = (words.len() >= 2)
         .then(|| format!("{}, {}", words[0], words[words.len() - 2]));
     let x0 = PAD;
-    let card_y = BODY_TOP + WEATHER_SIZE.1 + BODY_GAP;
+    let card_y = BODY_TOP + USER_SIZE.1 + BODY_GAP;
     let big = sans_spec(config, 30.0);
     let deep = rgba(pal.accent_deep);
     let accent = rgba(pal.accent);
@@ -1193,7 +1145,7 @@ fn draw_clock_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
 fn draw_calendar_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
     let pal = p.palette;
     let x0 = PAD + CLOCK_SIZE_CARD.0 + BODY_GAP;
-    let card_y = BODY_TOP + WEATHER_SIZE.1 + BODY_GAP;
+    let card_y = BODY_TOP + USER_SIZE.1 + BODY_GAP;
     let col = (CALENDAR_SIZE.0 - 2.0 * 12.0) / 7.0;
     let sans15 = sans_spec(config, 15.0);
     let headers_y = card_y + (CALENDAR_SIZE.1 - (29.0 + 6.0 * 31.0)) / 2.0 + (29.0 - line_height(15.0)) / 2.0;
@@ -1232,26 +1184,6 @@ fn draw_calendar_card(p: &mut Page, config: &BarConfig, model: &BarModel) {
     }
 }
 
-/// The resources card: the three pinned tracks (computer/memory/disk)
-/// with their own-color icons. The fills wait for a stats backend — no
-/// invented 0% — and the battery slot stays hidden, the reference's own
-/// rule when no battery is present.
-fn draw_resources_card(p: &mut Page) {
-    let pal = p.palette;
-    let x0 = PAD + CLOCK_SIZE_CARD.0 + BODY_GAP + CALENDAR_SIZE.0 + BODY_GAP;
-    let bars: [(f32, Glyph16, [u8; 4]); 3] = [
-        (x0 + 21.0, Glyph16::Monitor, rgba(pal.accent)),
-        (x0 + 49.0, Glyph16::Flash, rgba(pal.umber)),
-        (x0 + 77.0, Glyph16::Drive, rgba(pal.olive)),
-    ];
-    let track_y = BODY_TOP + WEATHER_SIZE.1 + BODY_GAP
-        + (RESOURCES_SIZE.1 - (184.0 + 10.0 + 16.0)) / 2.0;
-    for (cx, glyph, icon_tint) in bars {
-        p.fill_rounded(cx - 5.0, track_y, 10.0, 184.0, 5.0, rgba(pal.track));
-        draw_glyph16(p, glyph, cx, track_y + 184.0 + 10.0 + 8.0, icon_tint);
-    }
-}
-
 /// The dashboard tab's media card: the progress ring around the art disc,
 /// the track's three lines, the transport row and the name seal.
 fn draw_media_card(
@@ -1279,7 +1211,7 @@ fn draw_media_card(
     }
     // Artwork rides with the art hand-off; the reference's own folder-music
     // fallback draws until then.
-    draw_art_disc(p, stack_cx, stack_cy, 112.0);
+    draw_art_disc(p, stack_cx, stack_cy, 112.0, model.media_art.as_deref());
     let sans16 = sans_spec(config, 16.0);
     let sans14 = sans_spec(config, 14.0);
     let sans15 = sans_spec(config, 15.0);
@@ -1312,13 +1244,17 @@ fn draw_media_card(
     draw_seal(p, x0 + 12.0 + (163.0 - 46.0) / 2.0, 358.0, 46.0);
 }
 
-/// One art disc: the CARD circle with the note fallback. Artwork rides
-/// with the art hand-off (the model carries no decoded pixmaps yet).
-fn draw_art_disc(p: &mut Page, cx: f32, cy: f32, size: f32) {
+/// One art disc: the CARD circle with the loaded cover, or the reference's
+/// note fallback while nothing has loaded.
+fn draw_art_disc(p: &mut Page, cx: f32, cy: f32, size: f32, art: Option<&tiny_skia::Pixmap>) {
     let pal = p.palette;
     p.fill_circle(cx, cy, size / 2.0, rgba(pal.card));
-    if p.fits(cx - size / 2.0, cy - size / 2.0, size, size) {
-        draw_note_placeholder(
+    if !p.fits(cx - size / 2.0, cy - size / 2.0, size, size) {
+        return;
+    }
+    match art {
+        Some(art) => p.art(art, cx, cy, size),
+        None => draw_note_placeholder(
             p.pixmap,
             p.dx(cx - size / 2.0),
             p.dy(cy - size / 2.0),
@@ -1326,7 +1262,7 @@ fn draw_art_disc(p: &mut Page, cx: f32, cy: f32, size: f32) {
             size * p.s,
             rgba(pal.faint),
             p.s,
-        );
+        ),
     }
 }
 
@@ -1407,17 +1343,7 @@ fn draw_media_tab(p: &mut Page, config: &BarConfig, model: &BarModel, plan: &Pag
     // The art disc with its 4px surface border.
     p.fill_circle(157.0, 223.0, 70.0, rgba(pal.card));
     p.stroke_arc(157.0, 223.0, 70.0, 0.0, 360.0, 4.0, rgba(pal.surface));
-    if p.fits(87.0, 153.0, 140.0, 140.0) {
-        draw_note_placeholder(
-            p.pixmap,
-            p.dx(87.0),
-            p.dy(153.0),
-            140.0 * p.s,
-            140.0 * p.s,
-            rgba(pal.faint),
-            p.s,
-        );
-    }
+    draw_art_disc(p, 157.0, 223.0, 140.0, model.media_art.as_deref());
     let sans17 = sans_spec(config, 17.0);
     let sans14 = sans_spec(config, 14.0);
     let sans13 = sans_spec(config, 13.0);
@@ -1491,45 +1417,6 @@ fn draw_media_tab(p: &mut Page, config: &BarConfig, model: &BarModel, plan: &Pag
     p.centered(status, 656.0, 100.0, 273.0, sans14, rgba(pal.muted));
 }
 
-// -------------------------------------------------------------- performance
-
-fn draw_performance_tab(p: &mut Page, config: &BarConfig, model: &BarModel) {
-    let pal = p.palette;
-    let st = stats(model);
-    let sans34 = sans_spec(config, 34.0);
-    let sans16 = sans_spec(config, 16.0);
-    let sans14 = sans_spec(config, 14.0);
-    let deg = |value: Option<f32>| value.map_or_else(|| "\u{2014}".to_string(), |c| format!("{c:.0}\u{b0}C"));
-    let pct = |value: Option<f32>| value.map_or_else(|| "\u{2014}".to_string(), |v| format!("{v:.0}%"));
-    let gib = |value: Option<f32>| value.map_or_else(|| "\u{2014}".to_string(), |v| format!("{v:.1}GiB"));
-    let dials = [
-        (st.gpu_temp, GAUGE_RADII[0], "GPU temp", pct(st.gpu_load), "Usage"),
-        (st.cpu_temp, GAUGE_RADII[1], "CPU temp", pct(st.cpu_load), "Usage"),
-        (st.memory_fraction, GAUGE_RADII[2], "Memory", pct(st.disk_fraction), "Storage"),
-    ];
-    for (index, (value, radius, label, side, side_label)) in dials.into_iter().enumerate() {
-        let stack = gauge_stacks()[index];
-        let d = radius * 2.0 + 16.0;
-        let (cx, cy) = (stack.0 + d / 2.0, stack.1 + d / 2.0);
-        p.stroke_arc(cx, cy, radius, GAUGE_START, GAUGE_START + GAUGE_SWEEP, GAUGE_STROKE, rgba(pal.track));
-        if let Some(v) = value {
-            if v > 0.003 {
-                p.stroke_arc(cx, cy, radius, GAUGE_START, GAUGE_START + GAUGE_SWEEP * v, GAUGE_STROKE, rgba(pal.accent));
-            }
-        }
-        let big = match label {
-            "Memory" => gib(value),
-            _ => deg(value),
-        };
-        let big_y = stack.1 + d / 2.0 - 34.0 * 0.85;
-        p.centered(&big, stack.0, d, big_y, sans34, rgba(pal.ink));
-        p.centered(label, stack.0, d, big_y + line_height(34.0), sans16, rgba(pal.muted));
-        let side_x = stack.0 + d - 30.0;
-        p.centered(&side, side_x, 70.0, stack.1 + d / 2.0 + 8.0, sans16, rgba(pal.ink));
-        p.centered(side_label, side_x, 70.0, stack.1 + d / 2.0 + 8.0 + line_height(16.0), sans14, rgba(pal.muted));
-    }
-}
-
 // ----------------------------------------------------------------- glyphs
 
 /// The 16px hand-drawn glyphs the cards use.
@@ -1538,9 +1425,6 @@ enum Glyph16 {
     Ring,
     Multitask,
     Alarm,
-    Monitor,
-    Flash,
-    Drive,
 }
 
 fn draw_glyph16(p: &mut Page, glyph: Glyph16, cx: f32, cy: f32, color: [u8; 4]) {
@@ -1562,49 +1446,6 @@ fn draw_glyph16(p: &mut Page, glyph: Glyph16, cx: f32, cy: f32, color: [u8; 4]) 
             p.stroke_arc(cx, cy, 6.0, 0.0, 360.0, 1.6, color);
             p.stroke_polyline(&[(cx, cy), (cx, cy - 3.6)], 1.6, color);
             p.stroke_polyline(&[(cx, cy), (cx + 3.2, cy + 1.6)], 1.6, color);
-        }
-        Glyph16::Monitor => {
-            p.stroke_polyline(
-                &[
-                    (cx - 6.5, cy - 4.5),
-                    (cx + 6.5, cy - 4.5),
-                    (cx + 6.5, cy + 2.5),
-                    (cx - 6.5, cy + 2.5),
-                    (cx - 6.5, cy - 4.5),
-                ],
-                1.4,
-                color,
-            );
-            p.stroke_polyline(&[(cx, cy + 2.5), (cx, cy + 5.0)], 1.4, color);
-            p.stroke_polyline(&[(cx - 3.0, cy + 5.5), (cx + 3.0, cy + 5.5)], 1.4, color);
-        }
-        Glyph16::Flash => {
-            p.stroke_polyline(
-                &[
-                    (cx - 3.5, cy - 6.0),
-                    (cx + 3.5, cy - 6.0),
-                    (cx + 3.5, cy + 6.0),
-                    (cx - 3.5, cy + 6.0),
-                    (cx - 3.5, cy - 6.0),
-                ],
-                1.4,
-                color,
-            );
-            p.stroke_polyline(&[(cx - 1.5, cy - 3.5), (cx + 1.5, cy - 3.5)], 1.4, color);
-        }
-        Glyph16::Drive => {
-            p.stroke_polyline(
-                &[
-                    (cx - 6.5, cy - 3.0),
-                    (cx + 6.5, cy - 3.0),
-                    (cx + 6.5, cy + 3.0),
-                    (cx - 6.5, cy + 3.0),
-                    (cx - 6.5, cy - 3.0),
-                ],
-                1.4,
-                color,
-            );
-            p.fill_circle(cx + 3.5, cy, 1.2, color);
         }
     }
 }
@@ -1657,12 +1498,14 @@ mod tests {
                 album: "Silk Road".into(),
                 art_url: String::new(),
                 length_micros: Some(180_000_000),
+                track_id: None,
             },
             position_micros: Some(90_000_000),
             can_play: true,
             can_pause: true,
             can_go_next: true,
             can_go_previous: true,
+    can_seek: false,
         }
     }
 
@@ -1686,6 +1529,7 @@ mod tests {
             tray: Vec::new(),
             audio: audio(),
             media: vec![player("mpd", PlaybackStatus::Playing)],
+            media_art: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),
@@ -1781,18 +1625,20 @@ mod tests {
     fn tabs_match_the_pinned_header_cells() {
         let config = config();
         let layout = layout_dashboard(&config, &quiet_model(), DashTab::Dashboard);
-        // Three 256x40 cells at y 8, the header's `padding_top(BORDER+2)`.
-        let expected_x = [16.0, 16.0 + 256.0, 16.0 + 512.0];
+        // Two 384x40 cells at y 8, the header's `padding_top(BORDER+2)`:
+        // exactly the backed pages, contiguous across the inner width.
+        let expected_x = [16.0, 16.0 + 384.0];
         for (index, tab) in DashTab::ALL.iter().enumerate() {
             let hit = layout
                 .hit_at(expected_x[index] + 10.0, 20.0)
                 .expect("every tab cell hits");
             assert_eq!(hit.target, DashTarget::Tab(*tab));
-            assert_eq!(hit.rect, (expected_x[index], 8.0, 256.0, 40.0));
+            assert_eq!(hit.rect, (expected_x[index], 8.0, 384.0, 40.0));
         }
         // The cells are contiguous across the inner width (no gaps), and
         // nothing outside the header hits.
-        assert_eq!(layout.hit_at(271.5, 20.0).unwrap().target, DashTarget::Tab(DashTab::Dashboard));
+        assert_eq!(layout.hit_at(399.5, 20.0).unwrap().target, DashTarget::Tab(DashTab::Dashboard));
+        assert_eq!(layout.hit_at(400.5, 20.0).unwrap().target, DashTarget::Tab(DashTab::Media));
         assert!(layout.hit_at(5.0, 20.0).is_none());
         assert!(layout.hit_at(400.0, 60.0).is_none());
     }
@@ -1806,18 +1652,18 @@ mod tests {
         let divider = token(&config, "divider");
         // The 3px accent underline rides at y 52 under the ACTIVE tab
         // only, spanning icon + gap + label.
-        let under = count_where((272.0, 50.0, 256.0, 6.0), &pixmap, |p| p == accent);
+        let under = count_where((400.0, 50.0, 384.0, 6.0), &pixmap, |p| p == accent);
         assert!(under > 40, "active (Media) tab underline, got {under}");
-        let idle = count_where((16.0, 50.0, 256.0, 6.0), &pixmap, |p| p == accent);
+        let idle = count_where((16.0, 50.0, 384.0, 6.0), &pixmap, |p| p == accent);
         assert_eq!(idle, 0, "inactive (Dashboard) tab has no underline");
         // The 1px divider rule crosses the inner width at y 55.
         let rule = count_where((16.0, 54.0, 768.0, 2.0), &pixmap, |p| p == divider);
         assert!(rule > 700, "header divider rule, got {rule}");
         // Active tab ink is accent, inactive tabs paint plain ink.
         let active_accent =
-            count_where((272.0, 8.0, 256.0, 40.0), &pixmap, |p| p == accent);
+            count_where((400.0, 8.0, 384.0, 40.0), &pixmap, |p| p == accent);
         let inactive_accent =
-            count_where((16.0, 8.0, 256.0, 40.0), &pixmap, |p| p == accent);
+            count_where((16.0, 8.0, 384.0, 40.0), &pixmap, |p| p == accent);
         assert!(active_accent > inactive_accent + 20, "accent lands on the active cell");
     }
 
@@ -1829,12 +1675,10 @@ mod tests {
     fn dashboard_tab_cards_match_the_pinned_grid() {
         let config = config();
         let layout = layout_dashboard(&config, &quiet_model(), DashTab::Dashboard);
-        let expected: [(&str, Rect); 6] = [
-            ("weather", (16.0, 68.0, 226.0, 104.0)),
-            ("user", (255.0, 68.0, 329.0, 104.0)),
+        let expected: [(&str, Rect); 4] = [
+            ("user", (16.0, 68.0, 568.0, 104.0)),
             ("clock", (16.0, 185.0, 96.0, 247.0)),
-            ("calendar", (125.0, 185.0, 338.0, 247.0)),
-            ("resources", (476.0, 185.0, 108.0, 247.0)),
+            ("calendar", (125.0, 185.0, 459.0, 247.0)),
             ("media", (597.0, 68.0, 187.0, 364.0)),
         ];
         for (name, rect) in expected {
@@ -1872,7 +1716,7 @@ mod tests {
         // The reference grid: December 2026 starts on Tuesday, so the
         // first row is Mon 30 Nov ... Fri 4 Dec. Header cells at x
         // 137 + col * 44.857..., body rows at a 31 pitch below.
-        let cell_cx = |col: f32| cal.0 + 12.0 + (col + 0.5) * ((338.0 - 24.0) / 7.0);
+        let cell_cx = |col: f32| cal.0 + 12.0 + (col + 0.5) * ((cal.2 - 24.0) / 7.0);
         let row0_cy = cal.1 + (247.0 - (29.0 + 6.0 * 31.0)) / 2.0 + 29.0 + 15.5;
         // Today's disc: accent inside the disc but clear of the centered
         // digit (the reference centers the day text on the disc).
@@ -1886,7 +1730,7 @@ mod tests {
         assert_ne!(plain, accent, "a plain day draws no disc");
         // Weekday headers draw ink.
         let ink = rgba(config.theme.fg);
-        let headers = count_near((cal.0 + 12.0, cal.1 + 24.0, 314.0, 10.0), &pixmap, ink, 40);
+        let headers = count_near((cal.0 + 12.0, cal.1 + 24.0, cal.2 - 24.0, 10.0), &pixmap, ink, 40);
         assert!(headers > 30, "Mon..Sun header labels, got {headers}");
 
         // No `today` in the model: the grid body stays empty (no month
@@ -1896,29 +1740,6 @@ mod tests {
         let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
         let bare = count_where(cal, &pixmap, |p| p == accent);
         assert_eq!(bare, 0, "no month, no disc");
-    }
-
-    #[test]
-    fn resources_card_tracks_have_no_invented_fills() {
-        let config = config();
-        let model = quiet_model();
-        let (pixmap, layout) = paint_page(&model, &config, DashTab::Dashboard);
-        let res = card(&layout, "resources").rect;
-        let track = token(&config, "track");
-        // The three tracks draw in TRACK.
-        let tracks = count_where(res, &pixmap, |p| p == track);
-        assert!(tracks > 300, "three empty tracks, got {tracks}");
-        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
-        // No stats backend: the memory (umber) and disk (olive) FILLS and
-        // the battery slot never draw an invented value. The bands cover
-        // the tracks only — the tracks' own-color icons draw below them.
-        let umber = token(&config, "umber");
-        let olive = token(&config, "olive");
-        let deep = token(&config, "accent_deep");
-        let bars = (res.0, res.1 + 18.0, res.2, 186.0);
-        assert_eq!(count_where(bars, &pixmap, |p| p == umber), 0, "no invented memory fill");
-        assert_eq!(count_where(bars, &pixmap, |p| p == olive), 0, "no invented disk fill");
-        assert_eq!(count_where(res, &pixmap, |p| p == deep), 0, "battery hidden without state");
     }
 
     // -----------------------------------------------------------------
@@ -2038,6 +1859,66 @@ mod tests {
     }
 
     #[test]
+    fn loaded_art_paints_inside_the_disc() {
+        let config = config();
+        let mut model = full_model();
+        let mut art = tiny_skia::Pixmap::new(64, 64).expect("art canvas");
+        art.fill(tiny_skia::Color::from_rgba8(10, 200, 10, 255));
+        model.media_art = Some(std::sync::Arc::new(art));
+
+        // The Media page's 140px disc: green inside the circle…
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Media);
+        let green = |p: [u8; 4]| p[1] > 150 && p[0] < 80 && p[2] < 80;
+        let inside = count_where((127.0, 193.0, 60.0, 60.0), &pixmap, green);
+        assert!(inside > 2000, "art inside the disc, got {inside}");
+        // …and nothing at the square's corners (the circular clip).
+        let corner = px(&pixmap, 88, 154);
+        assert!(!green(corner), "the square corner is clipped, got {corner:?}");
+
+        // The Dashboard card's 112px disc paints the same art.
+        let (pixmap, _) = paint_page(&model, &config, DashTab::Dashboard);
+        let inside = count_where((685.0, 151.0, 50.0, 50.0), &pixmap, green);
+        assert!(inside > 1500, "card art inside the disc, got {inside}");
+    }
+
+    #[test]
+    fn seek_command_requires_capability_length_and_track_id() {
+        let mut player = player("mpd", PlaybackStatus::Playing);
+        player.track.length_micros = Some(180_000_000);
+        player.track.track_id = Some("/org/mpris/MediaPlayer2/Track/1".into());
+        player.can_seek = true;
+        assert_eq!(
+            seek_command(&player, 0.25),
+            Some(crate::media::MediaCommand::SetPosition {
+                identity: "mpd".into(),
+                owner: ":1.2".into(),
+                track_id: "/org/mpris/MediaPlayer2/Track/1".into(),
+                position_micros: 45_000_000,
+            })
+        );
+        // Clamped at both ends.
+        assert_eq!(
+            seek_command(&player, 2.0),
+            Some(crate::media::MediaCommand::SetPosition {
+                identity: "mpd".into(),
+                owner: ":1.2".into(),
+                track_id: "/org/mpris/MediaPlayer2/Track/1".into(),
+                position_micros: 180_000_000,
+            })
+        );
+        // Missing pieces are inert presses, never invented seeks.
+        let mut no_seek = player.clone();
+        no_seek.can_seek = false;
+        assert_eq!(seek_command(&no_seek, 0.5), None);
+        let mut no_length = player.clone();
+        no_length.track.length_micros = None;
+        assert_eq!(seek_command(&no_length, 0.5), None);
+        let mut no_track = player;
+        no_track.track.track_id = None;
+        assert_eq!(seek_command(&no_track, 0.5), None);
+    }
+
+    #[test]
     fn media_tab_slider_reads_real_progress() {
         let config = config();
         let model = full_model(); // 90s of 180s
@@ -2084,38 +1965,6 @@ mod tests {
         // The player chip names the displayed player either way.
         let chip = count_where((312.0, 240.0, 236.0, 40.0), &playing, is_dark);
         assert!(chip > 20, "the player chip draws its identity, got {chip}");
-    }
-
-    // -----------------------------------------------------------------
-    // Performance tab: the pinned dials, honest placeholders
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn performance_tab_gauges_match_the_pinned_dials() {
-        let config = config();
-        let model = quiet_model();
-        let layout = layout_dashboard(&config, &model, DashTab::Performance);
-        // The three dial stacks, space-evenly across the body.
-        assert_eq!(card(&layout, "gpu").rect, (26.0, 113.0, 228.0, 188.0));
-        assert_eq!(card(&layout, "cpu").rect, (264.0, 91.0, 272.0, 232.0));
-        assert_eq!(card(&layout, "memory").rect, (546.0, 113.0, 228.0, 188.0));
-
-        let (pixmap, _) = paint_page(&model, &config, DashTab::Performance);
-        let track = token(&config, "track");
-        let accent = rgba(config.theme.accent);
-        // The CPU dial (r 108) draws its 290° TRACK arc around
-        // (380, 207); no stats means no ACCENT arc and "—" in ink.
-        let ring = count_where((264.0, 91.0, 272.0, 232.0), &pixmap, |p| p == track);
-        assert!(ring > 200, "cpu dial track arc, got {ring}");
-        let filled = count_where((264.0, 91.0, 272.0, 232.0), &pixmap, |p| p == accent);
-        assert_eq!(filled, 0, "no invented value arc");
-        let dash = count_where((264.0 + 76.0, 91.0 + 78.0, 120.0, 50.0), &pixmap, is_dark);
-        assert!(dash > 20, "the no-data dash, got {dash}");
-        // Labels sit under every dial's big value ("GPU temp", "Memory").
-        for rect in [(26.0, 113.0, 188.0, 188.0), (546.0, 113.0, 188.0, 188.0)] {
-            let label = count_near((rect.0, rect.1 + 100.0, rect.2, 30.0), &pixmap, rgba(config.theme.muted), 40);
-            assert!(label > 20, "dial label, got {label}");
-        }
     }
 
     // -----------------------------------------------------------------
@@ -2241,7 +2090,7 @@ mod tests {
             DashHole::full(PAGE_W, PAGE_H),
             2.0,
         );
-        // The weather card's surface at logical (50, 120) sits at (100, 240).
+        // The user card's surface at logical (50, 120) sits at (100, 240).
         assert_eq!(px(&pixmap, 100, 240), rgba(config.theme.card));
         // And its surface sits exactly at 2 * the card's interior.
         assert_eq!(px(&pixmap, 2 * 16 + 14, 2 * 68 + 14), rgba(config.theme.card));

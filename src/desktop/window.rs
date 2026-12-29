@@ -619,12 +619,16 @@ fn park_blinds_rail(edge: Edge) -> bool {
 
 /// F15 T6: the dashboard slot a top-strip press resolves to. `Target`
 /// is a routable hit off the published page layout; `Slider` is the
-/// media page's seek slider (no command exists for it yet — the seek
-/// slice wires the value).
+/// media page's seek slider carrying the press fraction (0..=1), the
+/// value a release commits.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DashSlot {
     Target(DashTarget),
-    Slider,
+    Slider {
+        value: f32,
+        identity: String,
+        owner: String,
+    },
 }
 
 /// F15 T6/T7: one page's PUBLISHED hit-test layout after one strip draw
@@ -2010,7 +2014,7 @@ impl DesktopFrame {
 
     /// The dashboard slot a pointer press on this frame's strips
     /// resolves to: a hit target off the PUBLISHED page layout, the
-    /// seek slider (no command exists yet — the seek slice), or `None`
+    /// seek slider with its press fraction, or `None`
     /// (a rail pixel, a strip before its first page draw, or page
     /// pixels outside every routable region). Fail-closed like the
     /// rail: only a committed top draw routes. The top strip's surface
@@ -2035,11 +2039,43 @@ impl DesktopFrame {
         if let Some(item) = layout.hit_at(x, y) {
             return Some(DashSlot::Target(item.target.clone()));
         }
-        layout
-            .slider
-            .as_ref()
-            .filter(|slider| crate::render::rect_contains(slider.groove, x, y))
-            .map(|_| DashSlot::Slider)
+        // The seek slider's drag band: the 4px groove plus a margin, so
+        // the thin track is grabbable.
+        let slider = layout.slider.as_ref()?;
+        let (gx, gy, gw, gh) = slider.groove;
+        let band = crate::render::dashboard::SLIDER_GRAB;
+        if x >= gx - band && x <= gx + gw + band && y >= gy - band && y <= gy + gh + band {
+            return Some(DashSlot::Slider {
+                value: ((x - gx) / gw.max(1.0)).clamp(0.0, 1.0),
+                identity: slider.identity.clone(),
+                owner: slider.owner.clone(),
+            });
+        }
+        None
+    }
+
+    /// F16 S15: the clamped seek fraction for an in-flight dashboard drag
+    /// at a surface point. Steering reads THIS, never the contained slot:
+    /// a drag that strays off the slider still lands on its clamped ends
+    /// (the implicit pointer grab keeps the motion arriving on the
+    /// pressed surface). `None` off the top strip or without a committed
+    /// page draw.
+    pub fn dash_steering_fraction(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+    ) -> Option<f32> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Top {
+            return None;
+        }
+        let slider = self.dash_layout.as_ref()?.slider.as_ref()?;
+        let (gx, gw) = (slider.groove.0, slider.groove.2);
+        Some(((x as f32 - gx) / gw.max(1.0)).clamp(0.0, 1.0))
     }
 
     /// F15 T7: the panel slot a pointer press on this frame's strips
@@ -4098,13 +4134,16 @@ mod policy_tests {
                     album: "Silk Road".into(),
                     art_url: String::new(),
                     length_micros: Some(180_000_000),
+                    track_id: None,
                 },
                 position_micros: Some(90_000_000),
                 can_play: true,
                 can_pause: true,
                 can_go_next: true,
                 can_go_previous: true,
+                can_seek: false,
             }],
+            media_art: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),

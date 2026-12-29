@@ -1691,13 +1691,16 @@ mod tests {
                     album: String::new(),
                     art_url: String::new(),
                     length_micros: None,
+                    track_id: None,
                 },
                 position_micros: None,
                 can_play: true,
                 can_pause: true,
                 can_go_next: true,
                 can_go_previous: true,
+                can_seek: false,
             }],
+            media_art: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),
@@ -2240,12 +2243,14 @@ mod tests {
                 album: String::new(),
                 art_url: String::new(),
                 length_micros: None,
+                track_id: None,
             },
             position_micros: None,
             can_play: true,
             can_pause: true,
             can_go_next: true,
             can_go_previous: true,
+            can_seek: false,
         });
         let layout = layout_rail(&legacy, &deep, 660.0);
         let bottom = layout.items.iter().map(|i| i.rect.1 + i.rect.3).fold(0.0, f32::max);
@@ -2534,12 +2539,14 @@ mod tests {
                 album: String::new(),
                 art_url: String::new(),
                 length_micros: None,
+                track_id: None,
             },
             position_micros: None,
             can_play: true,
             can_pause: true,
             can_go_next: true,
             can_go_previous: true,
+            can_seek: false,
         });
         let layout = layout_rail(&legacy, &model, 1080.0);
         assert!(!layout.items.iter().any(|item| item.module == "media"));

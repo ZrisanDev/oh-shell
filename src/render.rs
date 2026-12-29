@@ -179,6 +179,10 @@ pub struct BarModel {
     /// F11 S2: tracked MPRIS players; the island shows the active one and
     /// hides while none is playing (paused players retained for T4).
     pub media: Vec<media::PlayerState>,
+    /// F16 S15: the decoded cover art for the displayed player's source,
+    /// shared with the loader (an `Arc` clone per frame). `None` draws the
+    /// reference's folder-music fallback.
+    pub media_art: Option<crate::media_panel::SharedArt>,
     /// F10 R1-1: whether the mic's snapshot went stale (event stream
     /// lost). `true` draws unknown instead of a mute we cannot back.
     pub audio_mic_stale: bool,
@@ -3659,6 +3663,7 @@ mod tests {
             tray: Vec::new(),
             audio: audio::AudioState::default(),
             media: Vec::new(),
+            media_art: None,
             audio_mic_stale: false,
             audio_panel: None,
             output_bars: Vec::new(),
