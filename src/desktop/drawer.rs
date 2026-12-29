@@ -226,6 +226,18 @@ impl DrawerState {
         true
     }
 
+    /// F16 T3/F16 S9: marks the popout's current page renderable (a tray
+    /// menu's layout arrived) or not (its fetch started). A not-ready box
+    /// is suppressed, never an empty paper rectangle.
+    pub fn set_popout_ready(&mut self, ready: bool, now: Duration) {
+        self.popout.set_ready(ready, now);
+    }
+
+    /// F16 S9: the current page's measured height, morphed by the box.
+    pub fn set_popout_extent(&mut self, height: f32, now: Duration) {
+        self.popout.set_extent(height, now);
+    }
+
     /// F16 T3: the pointer is back on the current popout's rail item —
     /// an armed grace cancels, the center refreshes.
     pub fn keep_popout(&mut self, center: f32, now: Duration) {
@@ -776,15 +788,17 @@ pub fn frame_spans(
     // rail and vertically centered on the hovered rail item (`center`),
     // clamped into the screen like every box. The controls drawer wins
     // the edge (modal blocks the popout's state anyway); one left box at
-    // every instant, the session/osd rule.
-    let popout = if controls_shows {
+    // every instant, the session/osd rule. F16 S9: the box's own height
+    // morphs between pages and a not-ready page (a tray menu fetching)
+    // shows nothing.
+    let popout = if controls_shows || !state.popout.ready() {
         frame::Span::CLOSED
     } else {
         let eased = state.popout.eased().max(0.0);
-        centered_span(
+        centered_span_clamped(
             side_run,
             state.popout.center(),
-            sizes.popout.1,
+            state.popout.height_or(sizes.popout.1),
             rail + eased * sizes.popout.0,
             0.0,
             w - rail,
@@ -937,6 +951,30 @@ fn centered_span(
         return frame::Span::CLOSED;
     }
     frame::Span { from, to, depth, radius }
+}
+
+/// One drawer box that slides to stay inside its edge: `extent` centered
+/// on `center`, the CENTER clamped into the run so the box keeps its full
+/// extent at the screen edge (the reference `ClipWrapper`'s y rule: shift,
+/// never squash). Falls back to [`centered_span`]'s shrink when the run
+/// itself is shorter than the box.
+fn centered_span_clamped(
+    run: (f32, f32),
+    center: f32,
+    extent: f32,
+    depth: f32,
+    radius: f32,
+    depth_max: f32,
+    thickness: f32,
+) -> frame::Span {
+    let length = (run.1 - run.0).max(0.0);
+    let extent = extent.min(length);
+    let center = if length >= extent {
+        center.clamp(run.0 + extent / 2.0, run.1 - extent / 2.0)
+    } else {
+        (run.0 + run.1) / 2.0
+    };
+    centered_span(run, center, extent, depth, radius, depth_max, thickness)
 }
 
 /// A hot-edge hover zone: `offset` along `edge` from its start (x for
@@ -2160,16 +2198,46 @@ mod tests {
     #[test]
     fn the_popout_clamps_near_the_bottom_of_a_720px_screen() {
         // A tray chip near the bottom: its centered box must clamp into
-        // the edge's run instead of running off the screen.
+        // the edge's run instead of running off the screen, and it KEEPS
+        // its full extent (the reference shifts the box, it never
+        // squashes it).
         let mut s = state();
         s.focus_popout(Popout::TrayMenu { key: "nm".into() }, 660.0, ms(0));
         s.tick(ms(1_000));
         let spans = spans_with_popout(&s, (1280, 720));
         assert!(spans.popout != frame::Span::CLOSED);
         assert!(spans.popout.from >= 6.0 && spans.popout.to <= 714.0);
-        assert!(spans.popout.to > spans.popout.from, "a clamped box still shows");
+        assert_eq!(
+            spans.popout.to - spans.popout.from,
+            popout_height(),
+            "the clamped box keeps its full height"
+        );
+        assert_eq!(spans.popout.to, 714.0, "pushed up to the screen edge");
         let center = (spans.popout.from + spans.popout.to) / 2.0;
         assert!(center < 660.0, "clamped toward the screen's center: {center}");
+        // The same rule at the top: pushed down, never cut off.
+        let mut s = state();
+        s.focus_popout(Popout::TrayMenu { key: "nm".into() }, 20.0, ms(0));
+        s.tick(ms(1_000));
+        let spans = spans_with_popout(&s, (1280, 720));
+        assert_eq!(spans.popout.from, 6.0);
+        assert_eq!(spans.popout.to - spans.popout.from, popout_height());
+    }
+
+    #[test]
+    fn a_not_ready_popout_shows_no_box_until_its_content_arrives() {
+        let mut s = state();
+        s.focus_popout(Popout::TrayMenu { key: "updater".into() }, 540.0, ms(0));
+        s.set_popout_ready(false, ms(0));
+        s.tick(ms(1_000));
+        assert_eq!(
+            spans_with_popout(&s, screen()).popout,
+            frame::Span::CLOSED,
+            "no empty paper box while the menu loads"
+        );
+        s.set_popout_ready(true, ms(1_000));
+        s.tick(ms(2_000));
+        assert!(spans_with_popout(&s, screen()).popout != frame::Span::CLOSED);
     }
 
     #[test]

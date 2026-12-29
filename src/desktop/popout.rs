@@ -49,6 +49,12 @@ struct Leg {
     duration: Duration,
 }
 
+/// The content cross-fade's pace (the reference `Anim.DefaultEffects`
+/// duration): a switched page fades in over this while the outgoing one
+/// fades out. Independent of the drawer motion, exactly like the
+/// reference's effects tokens.
+const CROSSFADE_MS: u64 = 200;
+
 /// Per-output popout state: which popout the box holds, how far it has
 /// animated, the rail item center it hangs from, the box hover, and the
 /// pending leave grace.
@@ -60,7 +66,25 @@ pub struct PopoutState {
     hovered: bool,
     leave: Option<Duration>,
     leg: Option<Leg>,
+    /// The box center (output-space y), animated toward the hovered item.
     center: f32,
+    center_leg: Option<Leg>,
+    /// The box height, morphed between pages (`None` = never measured, the
+    /// frame falls back to its measured size).
+    height: Option<f32>,
+    height_leg: Option<Leg>,
+    /// The last measured page height (a reopen reuses it until the next
+    /// draw measures the new page).
+    page_height: f32,
+    /// The content cross-fade: 1 settled, 0 just switched.
+    fade: f32,
+    fade_leg: Option<Leg>,
+    /// Whether the current page has renderable content. A tray menu waits
+    /// for its DBusMenu layout: until then the box is suppressed so it can
+    /// never show an empty paper rectangle.
+    ready: bool,
+    /// The open target (a close retargets the height toward zero too).
+    target_open: bool,
 }
 
 impl PopoutState {
@@ -79,6 +103,14 @@ impl PopoutState {
             leave: None,
             leg: None,
             center: 0.0,
+            center_leg: None,
+            height: None,
+            height_leg: None,
+            page_height: 0.0,
+            fade: 1.0,
+            fade_leg: None,
+            ready: true,
+            target_open: false,
         }
     }
 
@@ -89,9 +121,28 @@ impl PopoutState {
         self.current.as_ref()
     }
 
-    /// The rail item center (output-space y) the box hangs from.
+    /// The rail item center (output-space y) the box hangs from, at its
+    /// animated position (a switch slides from the current value, never
+    /// jumping).
     pub fn center(&self) -> f32 {
-        self.center
+        eased_scalar(self.center, self.center_leg)
+    }
+
+    /// The animated box height, or `fallback` before the first page was
+    /// measured.
+    pub fn height_or(&self, fallback: f32) -> f32 {
+        self.height.map_or(fallback, |height| eased_scalar(height, self.height_leg))
+    }
+
+    /// The content cross-fade fraction: 1 settled, 0 just switched.
+    pub fn fade(&self) -> f32 {
+        eased_scalar(self.fade, self.fade_leg)
+    }
+
+    /// Whether the current page has renderable content (a tray menu waits
+    /// for its layout).
+    pub fn ready(&self) -> bool {
+        self.ready
     }
 
     /// Whether the pointer hovers the box.
@@ -130,7 +181,7 @@ impl PopoutState {
     /// settled — driving this state would be a wasted wakeup.
     pub fn next_wakeup(&self) -> Option<Duration> {
         let mut earliest: Option<Duration> = None;
-        if let Some(leg) = self.leg {
+        for leg in [self.leg, self.center_leg, self.height_leg, self.fade_leg].into_iter().flatten() {
             let at = leg.start + leg.duration;
             if earliest.is_none_or(|current| at < current) {
                 earliest = Some(at);
@@ -154,7 +205,7 @@ impl PopoutState {
     /// grace. Refusal is the caller's job (a modal drawer suppresses
     /// popouts), so the event stays honest here.
     pub fn focus(&mut self, popout: Popout, center: f32, now: Duration) {
-        self.center = center;
+        let was_active = self.active();
         self.leave = None;
         if self.current.as_ref() != Some(&popout) {
             self.current = Some(popout);
@@ -167,16 +218,30 @@ impl PopoutState {
             if !opening {
                 self.set_target(true, now);
             }
+            // The content cross-fade (only when a box already showed):
+            // the new page fades in while the outgoing one (kept by the
+            // renderer) fades out.
+            if was_active {
+                self.fade = 0.0;
+                self.fade_leg = Some(Leg {
+                    from: 0.0,
+                    to: 1.0,
+                    start: now,
+                    duration: Duration::from_millis(CROSSFADE_MS),
+                });
+            }
         }
+        self.retarget_center(center, now, was_active);
     }
 
     /// The pointer is back on the rail item of the CURRENT popout (the
     /// crossing-out-and-back): the armed grace cancels and the center
     /// refreshes — the box follows its item.
-    pub fn keep(&mut self, center: f32, _now: Duration) {
+    pub fn keep(&mut self, center: f32, now: Duration) {
         if self.current.is_some() {
-            self.center = center;
+            let was_active = self.active();
             self.leave = None;
+            self.retarget_center(center, now, was_active);
         }
     }
 
@@ -200,17 +265,73 @@ impl PopoutState {
     }
 
     /// A direct close (a drawer opened over it — the drawers'
-    /// `close_all` path): the box animates shut from its current depth.
+    /// `close_all` path): the box animates shut from its current depth,
+    /// its height collapsing with it (the reference's `implicitHeight`
+    /// Behavior).
     pub fn close(&mut self, now: Duration) {
         self.set_target(false, now);
+        if self.height.is_some() {
+            self.retarget_height(0.0, now);
+        }
     }
 
-    /// Fires the grace deadline when it has come due.
+    /// Fires the grace deadline when it has come due. A not-yet-ready page
+    /// (a tray menu still fetching) drops its identity instead of waiting
+    /// forever: a late answer must never reopen a popout the pointer left.
     pub fn expire_due_leave(&mut self, now: Duration) {
         let due = matches!(self.leave, Some(at) if at <= now);
         if due {
             self.leave = None;
+            if !self.ready {
+                self.current = None;
+            }
             self.set_target(false, now);
+        }
+    }
+
+    /// Marks the current page renderable (a tray menu's layout arrived) or
+    /// not (its fetch started). While not ready the box stays suppressed;
+    /// the open restarts from zero when the content finally lands, so a
+    /// late answer never paints one full-size frame.
+    pub fn set_ready(&mut self, ready: bool, now: Duration) {
+        if self.ready == ready {
+            return;
+        }
+        self.ready = ready;
+        if ready {
+            if self.current.is_some() {
+                self.set_target(true, now);
+                // No outgoing page survives the wait (the box was
+                // suppressed), so the arriving page shows directly as the
+                // box opens.
+                self.fade = 1.0;
+                self.fade_leg = None;
+            }
+        } else {
+            // Hide until the content arrives: no empty paper box, and no
+            // half-grown box snapped to full size on the late answer.
+            self.progress = 0.0;
+            self.leg = None;
+            self.height = None;
+            self.height_leg = None;
+            self.center_leg = None;
+            self.fade = 1.0;
+            self.fade_leg = None;
+        }
+    }
+
+    /// The current page's measured height (the wiring passes the render
+    /// page's `page_size`): morphs between pages, snaps when nothing
+    /// shows so an idle popout never wakes up.
+    pub fn set_extent(&mut self, height: f32, now: Duration) {
+        self.page_height = height.max(0.0);
+        let target = if self.target_open { self.page_height } else { 0.0 };
+        match self.height {
+            // First measurement: no growth from zero on the first open
+            // (the reference sets the item's height before its box has
+            // any width).
+            None => self.height = Some(target),
+            Some(_) => self.retarget_height(target, now),
         }
     }
 
@@ -226,12 +347,21 @@ impl PopoutState {
                 self.progress = leg.from + (leg.to - leg.from) * fraction;
             }
         }
+        advance_scalar(&mut self.center, &mut self.center_leg, now);
+        advance_scalar(&mut self.fade, &mut self.fade_leg, now);
+        if let Some(height) = &mut self.height {
+            advance_scalar(height, &mut self.height_leg, now);
+        }
     }
 
-    /// Whether a box open/close leg is in flight (the pace timer's
-    /// bounded-cadence signal; graces wait for their exact deadline).
+    /// Whether a box open/close, center, height or cross-fade leg is in
+    /// flight (the pace timer's bounded-cadence signal; graces wait for
+    /// their exact deadline).
     pub fn is_animating(&self) -> bool {
         self.leg.is_some()
+            || self.center_leg.is_some()
+            || self.height_leg.is_some()
+            || self.fade_leg.is_some()
     }
 
     /// Adopts reloaded motion timings, preserving every bit of state.
@@ -241,9 +371,10 @@ impl PopoutState {
 
     // -- Internals ---------------------------------------------------------
 
-    /// Arms the `leave_ms` grace — but only while something can close.
+    /// Arms the `leave_ms` grace — but only while something can close (or
+    /// a not-yet-ready page is still waiting for its answer).
     fn arm_leave(&mut self, now: Duration) {
-        if self.active() {
+        if self.active() || (!self.ready && self.current.is_some()) {
             self.leave = Some(now + Duration::from_millis(self.motion.leave_ms as u64));
         }
     }
@@ -252,6 +383,7 @@ impl PopoutState {
     /// CURRENT depth over the new target's duration; a retarget that
     /// would not cross the epsilon is a snap that arms no wakeup.
     fn set_target(&mut self, open: bool, now: Duration) {
+        self.target_open = open;
         let to = if open { 1.0 } else { 0.0 };
         let from = self.progress;
         if (to - from).abs() <= Self::EPSILON {
@@ -262,6 +394,78 @@ impl PopoutState {
         let ms = if open { self.motion.open_ms } else { self.motion.close_ms } as u64;
         self.leg = Some(Leg { from, to, start: now, duration: Duration::from_millis(ms) });
     }
+
+    /// Moves the box center: a snapped value while nothing showed (the
+    /// first open), a morph from the current position on a switch.
+    fn retarget_center(&mut self, center: f32, now: Duration, animate: bool) {
+        if !animate {
+            self.center = center;
+            self.center_leg = None;
+            return;
+        }
+        retarget_scalar(&mut self.center, &mut self.center_leg, center, now, self.motion.open_ms);
+    }
+
+    /// Morphs the height toward `target` (the open/close pace by
+    /// direction), from the value currently displayed.
+    fn retarget_height(&mut self, target: f32, now: Duration) {
+        let Some(current) = &self.height else {
+            return;
+        };
+        let ms = if target > eased_scalar(*current, self.height_leg) {
+            self.motion.open_ms
+        } else {
+            self.motion.close_ms
+        };
+        let mut height = *current;
+        retarget_scalar(&mut height, &mut self.height_leg, target, now, ms);
+        self.height = Some(height);
+    }
+}
+
+/// The displayed value of an animated scalar: the leg's timeline through
+/// the pinned spatial curve, settled targets exact.
+fn eased_scalar(value: f32, leg: Option<Leg>) -> f32 {
+    match leg {
+        Some(leg) if leg.to != leg.from => {
+            let q = ((value - leg.from) / (leg.to - leg.from)).clamp(0.0, 1.0);
+            leg.from + (leg.to - leg.from) * drawer::eased(q, true)
+        }
+        _ => value,
+    }
+}
+
+/// Advances one linear scalar leg to `now`, retiring it at its deadline.
+fn advance_scalar(value: &mut f32, leg: &mut Option<Leg>, now: Duration) {
+    let Some(current) = *leg else {
+        return;
+    };
+    let elapsed = now.saturating_sub(current.start);
+    if elapsed >= current.duration {
+        *value = current.to;
+        *leg = None;
+    } else {
+        let fraction = elapsed.as_secs_f32() / current.duration.as_secs_f32();
+        *value = current.from + (current.to - current.from) * fraction;
+    }
+}
+
+/// Retargets one scalar from its displayed value (a mid-flight retarget
+/// never jumps back to the linear base). A zero-duration move snaps.
+fn retarget_scalar(value: &mut f32, leg: &mut Option<Leg>, target: f32, now: Duration, ms: u32) {
+    let current = eased_scalar(*value, *leg);
+    *value = current;
+    if ms == 0 || (target - current).abs() <= PopoutState::EPSILON {
+        *value = target;
+        *leg = None;
+        return;
+    }
+    *leg = Some(Leg {
+        from: current,
+        to: target,
+        start: now,
+        duration: Duration::from_millis(ms as u64),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -414,12 +618,15 @@ mod tests {
         s.tick(ms(105)); // a quarter open
         s.focus(Popout::ActiveWindow, 500.0, ms(105));
         assert_eq!(s.current(), Some(&Popout::ActiveWindow));
-        assert_eq!(s.center(), 500.0);
+        // The center morphs from where it was, never jumping to the new item.
+        assert_eq!(s.center(), 300.0);
         close_to(s.progress, 0.25);
-        // The open leg continues: the same deadline completes it.
-        assert_eq!(s.next_wakeup(), Some(ms(420)));
+        // The open leg continues and the cross-fade runs alongside it.
+        assert_eq!(s.next_wakeup(), Some(ms(305)), "the cross-fade's earlier deadline");
         s.tick(ms(420));
         close_to(s.progress, 1.0);
+        s.tick(ms(525));
+        close_to(s.center(), 500.0);
     }
 
     #[test]
@@ -429,7 +636,63 @@ mod tests {
         s.tick(ms(420));
         s.focus(mic(), 340.0, ms(420));
         assert_eq!(s.current(), Some(&mic()));
-        assert_eq!(s.center(), 340.0);
+        assert_eq!(s.center(), 300.0, "the switch slides from the old item");
+        s.tick(ms(840));
+        close_to(s.center(), 340.0);
+    }
+
+    #[test]
+    fn switching_content_cross_fades_from_zero_and_settles() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(420));
+        close_to(s.fade(), 1.0);
+        s.focus(mic(), 300.0, ms(420));
+        close_to(s.fade(), 0.0);
+        s.tick(ms(520));
+        let mid = s.fade();
+        assert!(mid > 0.0 && mid < 1.0, "mid cross-fade, got {mid}");
+        s.tick(ms(620));
+        close_to(s.fade(), 1.0);
+    }
+
+    #[test]
+    fn the_page_height_snaps_first_and_morphs_between_pages() {
+        let mut s = state();
+        s.focus(audio(), 300.0, ms(0));
+        s.tick(ms(1));
+        s.set_extent(100.0, ms(1));
+        close_to(s.height_or(0.0), 100.0);
+        // A taller page morphs from the current height.
+        s.set_extent(260.0, ms(500));
+        close_to(s.height_or(0.0), 100.0);
+        s.tick(ms(710));
+        let mid = s.height_or(0.0);
+        assert!(mid > 100.0 && mid < 260.0, "mid morph, got {mid}");
+        s.tick(ms(920));
+        close_to(s.height_or(0.0), 260.0);
+        // A close collapses it, and nothing wakes once settled.
+        s.close(ms(920));
+        s.tick(ms(1_160));
+        close_to(s.height_or(0.0), 0.0);
+        assert_eq!(s.next_wakeup(), None);
+    }
+
+    #[test]
+    fn a_not_ready_page_is_suppressed_and_reopens_from_zero() {
+        let mut s = state();
+        s.focus(Popout::TrayMenu { key: "updater".into() }, 600.0, ms(0));
+        s.set_ready(false, ms(0));
+        s.tick(ms(420));
+        assert!(!s.ready());
+        assert!(!s.showing(), "no empty box while the menu loads");
+        s.set_ready(true, ms(420));
+        assert!(s.ready());
+        s.tick(ms(630));
+        let mid = s.progress;
+        assert!(mid > 0.0 && mid < 1.0, "the box opens from zero, got {mid}");
+        s.tick(ms(840));
+        close_to(s.progress, 1.0);
     }
 
     #[test]
