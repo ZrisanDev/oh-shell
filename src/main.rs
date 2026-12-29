@@ -46,6 +46,7 @@ mod settings;
 mod stats;
 mod spectrum;
 mod theme;
+mod trace;
 mod themes;
 mod tray;
 mod watch;
@@ -2645,6 +2646,20 @@ fn tray_menu_identity(items: &[tray::TrayItem], key: &str) -> Option<(String, St
             .clone()
             .map(|path| (item.service.clone(), path))
     })
+}
+
+/// Whether one tray item's hover routes its DBusMenu: the SNI `Menu`
+/// property decides, except an identity this frame already saw answer
+/// EMPTY — the title tip is the honest answer from then on (F17 T11 S14:
+/// the live Cachy-Update applet exports `Menu=/MenuBar` whose layout is
+/// permanently empty, so the property alone stranded the popout after one
+/// show). Pure so tests pin it.
+fn tray_hover_has_menu(menu: Option<(&str, &str)>, known_empty: Option<(&str, &str)>) -> bool {
+    match (menu, known_empty) {
+        (Some(_), None) => true,
+        (Some(identity), Some(empty)) => identity != empty,
+        (None, _) => false,
+    }
 }
 
 /// F16 T3 (S1): the popout one rail item's HOVER opens — the reference
@@ -7328,12 +7343,22 @@ impl Shell {
                 let item = frame.rail_layout().and_then(|rail| rail.hit_at(point.0, point.1));
                 match item {
                     Some(item) => {
+                        // S14: an identity this frame saw answer EMPTY routes
+                        // the tip, never another doomed fetch (the live
+                        // Cachy-Update applet's permanently empty menu).
+                        let known_empty =
+                            frame.drawers().popout().tray_menu_known_empty_state();
                         let tray_has_menu = match &item.target {
-                            render::rail::RailTarget::Tray { key } => self
-                                .tray_items
-                                .iter()
-                                .find(|tray| &tray.key == key)
-                                .is_some_and(|tray| tray.menu.is_some()),
+                            render::rail::RailTarget::Tray { key } => {
+                                let menu = self.tray_items.iter().find(|tray| &tray.key == key).and_then(
+                                    |tray| {
+                                        tray.menu
+                                            .as_deref()
+                                            .map(|path| (tray.service.as_str(), path))
+                                    },
+                                );
+                                tray_hover_has_menu(menu, known_empty)
+                            }
                             _ => false,
                         };
                         match rail_popout_focus(
@@ -7354,13 +7379,16 @@ impl Shell {
         };
         let (hit, center) = match decision {
             RailDecision::Box => (Some(desktop::popout::PopoutPointerHit::Box), None),
-            RailDecision::Item(popout, center) => (
-                Some(desktop::popout::PopoutPointerHit::Rail(popout)),
-                Some(center),
-            ),
+            RailDecision::Item(popout, center) => {
+                trace::hover_line(|| {
+                    format!("[hover] rail hit -> {popout:?} center={center:.0}")
+                });
+                (Some(desktop::popout::PopoutPointerHit::Rail(popout)), Some(center))
+            }
             RailDecision::Blank => (Some(desktop::popout::PopoutPointerHit::RailBlank), None),
         };
         let events = self.desktop_frames[index].route_popout_hit(hit);
+        trace::hover_line(|| format!("[hover] routed {events:?}"));
         self.apply_popout_events(index, events, center);
     }
 
@@ -7451,6 +7479,9 @@ impl Shell {
                 frame.drawers().popout().current()
                     == Some(&desktop::popout::Popout::TrayMenu { key: key.clone() })
                     && !frame.has_tray_menu(&key, &service, &path)
+            });
+            trace::hover_line(|| {
+                format!("[hover] menu fetch key={key} service={service} path={path} wanted={wanted}")
             });
             if wanted {
                 // No empty box while the layout loads: the box stays
@@ -8552,17 +8583,45 @@ impl Shell {
                 return;
             };
             let outcome = frame.set_tray_menu(&key, (&service, &path), tree.clone());
+            let mut converted = false;
             if outcome == crate::desktop::window::TrayMenuAdoption::Adopted {
                 frame.drawers_mut().set_popout_ready(true, now);
+                trace::hover_line(|| {
+                    format!("[hover] menu adopted key={key} service={service} path={path}")
+                });
             } else if outcome == crate::desktop::window::TrayMenuAdoption::Empty {
-                // No menu, no popout: never an empty box. The watch stays
-                // alive for a late answer (many menus fill on LayoutUpdated
-                // after AboutToShow); leaving the item closes it.
-                frame.reset_popout_routing();
+                // No menu, no popout: never an empty box. S14: the live
+                // updater's menu is PERMANENTLY empty (root children-display,
+                // zero children, AboutToShow=false) — remember the identity
+                // (the rail decision routes the tip from now on) and convert
+                // the open popout to the item's title tip at once, so the
+                // hover still answers.
+                let title = self.tray_items.iter().find(|item| item.key == key).map(|item| {
+                    if item.title.is_empty() { item.id.clone() } else { item.title.clone() }
+                });
+                frame.drawers_mut().note_tray_menu_empty(&service, &path);
+                converted = title
+                    .map(|title| frame.fallback_tray_menu_to_tip(&key, &title, now))
+                    .unwrap_or_else(|| {
+                        // The item vanished mid-fetch: nothing to show.
+                        frame.reset_popout_routing();
+                        false
+                    });
+                trace::hover_line(|| {
+                    format!(
+                        "[hover] menu empty key={key} service={service} path={path} converted={converted}"
+                    )
+                });
             }
-            if outcome == crate::desktop::window::TrayMenuAdoption::Adopted {
-                // Re-plan and arm the pace: the box opens from zero now.
+            if outcome == crate::desktop::window::TrayMenuAdoption::Adopted || converted {
+                // Re-plan and arm the pace: the box opens from zero now
+                // (the tip conversion drives the same drawer sync, which
+                // also retires the worker watch — no TrayMenu is live).
                 self.apply_desktop_drawers();
+            } else if outcome == crate::desktop::window::TrayMenuAdoption::Empty {
+                // Refused with nothing to show: still retire the watch
+                // through the sync (no TrayMenu is live any more).
+                self.sync_popout_menu_state();
             }
             return;
         }
@@ -10575,6 +10634,89 @@ mod tests {
                 "{target:?} is a click-only target"
             );
         }
+    }
+
+    #[test]
+    fn the_updaters_second_hover_answers_with_the_tip_after_an_empty_menu() {
+        use desktop::popout::Popout;
+        fn ms(value: u64) -> Duration {
+            Duration::from_millis(value)
+        }
+        // F17 T11 S14, the LIVE item's shape (introspected read-only over
+        // the session bus): ItemIsMenu=false yet Menu="/MenuBar" exported,
+        // and a DBusMenu whose root carries `children-display: submenu`
+        // with ZERO children — AboutToShow answers false and the layout
+        // never fills. The old chain routed the menu on the bare property,
+        // suppressed the box, refused the empty layout… and then the
+        // router kept re-asserting the dead not-ready TrayMenu: the popout
+        // showed once (the tip, before a refresh picked the Menu up) and
+        // never again. This walks hover #1 and hover #2 over the pure chain.
+        let key = "org.kde.StatusNotifierItem-2020-1";
+        let identity = (":1.35", "/MenuBar");
+        let motion =
+            crate::desktop::MotionConfig { open_ms: 420, close_ms: 240, leave_ms: 220 };
+
+        // -- Hover #1: the SNI Menu property routes the menu.
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::Tray { key: key.into() }, "", true, true),
+            Some(Popout::TrayMenu { key: key.into() })
+        );
+        // The router opens it; the wiring suppresses the box while the
+        // fetch runs.
+        let mut popout = desktop::popout::PopoutState::new(motion);
+        popout.focus(Popout::TrayMenu { key: key.into() }, 540.0, ms(0));
+        popout.set_ready(false, ms(0));
+        assert!(!popout.ready() && popout.wants_content(), "suppressed while fetching");
+        // The fetch answers EMPTY (the real shape): refused — never an
+        // empty box.
+        assert_eq!(
+            desktop::window::tray_menu_adoption(true, None, identity, true),
+            desktop::window::TrayMenuAdoption::Empty
+        );
+        // THE FIX: the empty answer is remembered as the item's known-empty
+        // menu identity and the open popout converts to the title tip at
+        // once, so hover #1 still answers.
+        popout.note_tray_menu_empty(identity.0, identity.1);
+        popout.focus(Popout::TrayTip { key: key.into() }, 540.0, ms(2));
+        popout.set_ready(true, ms(2));
+        assert!(popout.ready(), "hover #1 answers: the tip is renderable");
+
+        // -- Hover #2 (leave and return): the decision folds the
+        // known-empty identity — the bare Menu property no longer routes
+        // the menu.
+        assert!(tray_hover_has_menu(Some(identity), None), "an unknown identity still routes the menu");
+        assert!(
+            !tray_hover_has_menu(None, None),
+            "menu-less stays tip"
+        );
+        assert!(
+            tray_hover_has_menu(Some((":1.35", "/MenuBar")), Some((":1.35", "/Other"))),
+            "a different path is a different menu"
+        );
+        assert!(
+            !tray_hover_has_menu(Some(identity), Some(identity)),
+            "the known-empty identity routes the tip instead"
+        );
+        let second = rail_popout_focus(
+            &render::rail::RailTarget::Tray { key: key.into() },
+            "",
+            tray_hover_has_menu(Some(identity), Some(identity)),
+            true,
+        );
+        assert_eq!(second, Some(Popout::TrayTip { key: key.into() }));
+        // …and the router re-asserts the LIVING tip instead of re-opening
+        // a suppressed fetch: one Keep, the content stays renderable.
+        let events = desktop::popout::popout_pointer_events(
+            &popout,
+            None,
+            Some(desktop::popout::PopoutPointerHit::Rail(second.unwrap())),
+        );
+        assert_eq!(
+            events,
+            vec![desktop::popout::PopoutPointerEvent::Keep],
+            "the second hover keeps a living tip"
+        );
+        assert!(popout.ready(), "the second hover never suppresses the tip");
     }
 
     #[test]

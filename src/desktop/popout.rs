@@ -64,6 +64,12 @@ const CROSSFADE_MS: u64 = 200;
 /// pending leave grace.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopoutState {
+    /// A menu identity `(service, object path)` whose DBusMenu answered
+    /// EMPTY (F17 T11 S14: the live Cachy-Update applet exports
+    /// `Menu=/MenuBar` whose layout is permanently empty). The rail decision
+    /// folds it into `tray_hover_has_menu`, so the item's hover routes the
+    /// title tip from then on instead of a fetch that can never fill a box.
+    tray_menu_empty: Option<(String, String)>,
     motion: MotionConfig,
     current: Option<Popout>,
     progress: f32,
@@ -100,6 +106,7 @@ impl PopoutState {
     /// A fresh, idle, closed state for one output.
     pub fn new(motion: MotionConfig) -> Self {
         Self {
+            tray_menu_empty: None,
             motion,
             current: None,
             progress: 0.0,
@@ -147,6 +154,32 @@ impl PopoutState {
     /// for its layout).
     pub fn ready(&self) -> bool {
         self.ready
+    }
+
+    /// Records the menu identity that just answered EMPTY. A fact about
+    /// the ITEM's menu, not about the box: `dismiss` and the leave-expiry
+    /// never unlearn it (the menu stays empty; a re-registered identity
+    /// simply no longer matches).
+    pub fn note_tray_menu_empty(&mut self, service: &str, path: &str) {
+        self.tray_menu_empty = Some((service.to_string(), path.to_string()));
+    }
+
+    /// Whether `(service, path)` is the identity already seen answering
+    /// EMPTY (the rail decision's `tray_hover_has_menu` input).
+    pub fn tray_menu_known_empty(&self, service: &str, path: &str) -> bool {
+        match &self.tray_menu_empty {
+            Some((empty_service, empty_path)) => empty_service == service && empty_path == path,
+            None => false,
+        }
+    }
+
+    /// The stored known-empty identity, borrowed for the rail decision
+    /// (`main.rs` `desktop_popout_motion` folds it through
+    /// `tray_hover_has_menu`).
+    pub fn tray_menu_known_empty_state(&self) -> Option<(&str, &str)> {
+        self.tray_menu_empty
+            .as_ref()
+            .map(|(service, path)| (service.as_str(), path.as_str()))
     }
 
     /// Whether the pointer hovers the box.
@@ -341,6 +374,9 @@ impl PopoutState {
             return;
         }
         self.ready = ready;
+        crate::trace::hover_line(|| {
+            format!("[hover] state ready={ready} current={:?}", self.current)
+        });
         if ready {
             if self.current.is_some() {
                 self.set_target(true, now);
@@ -436,10 +472,22 @@ impl PopoutState {
         if (to - from).abs() <= Self::EPSILON {
             self.progress = to;
             self.leg = None;
+            crate::trace::hover_line(|| {
+                format!(
+                    "[hover] state target={} snapped progress={to}",
+                    if open { "open" } else { "close" }
+                )
+            });
             return;
         }
         let ms = if open { self.motion.open_ms } else { self.motion.close_ms } as u64;
         self.leg = Some(Leg { from, to, start: now, duration: Duration::from_millis(ms) });
+        crate::trace::hover_line(|| {
+            format!(
+                "[hover] state target={} leg {from:.2}->{to:.2} over {ms}ms",
+                if open { "open" } else { "close" }
+            )
+        });
     }
 
     /// Moves the box center: a snapped value while nothing showed (the
@@ -897,6 +945,53 @@ mod tests {
         let mut s = state();
         let events = popout_pointer_events(&s, None, Some(RailBlank));
         assert_eq!(events, vec![PopoutPointerEvent::Blank]);
+    }
+
+    #[test]
+    fn a_known_empty_menu_identity_is_remembered_per_item() {
+        // F17 T11 S14: the live Cachy-Update applet's Menu=/MenuBar answered
+        // EMPTY. The identity is remembered so the rail decision routes the
+        // title tip from then on; a different service or path is a different
+        // menu and never matches.
+        let mut s = state();
+        assert!(!s.tray_menu_known_empty(":1.35", "/MenuBar"));
+        s.note_tray_menu_empty(":1.35", "/MenuBar");
+        assert!(s.tray_menu_known_empty(":1.35", "/MenuBar"));
+        assert!(!s.tray_menu_known_empty(":1.35", "/Other"), "another path is another menu");
+        assert!(!s.tray_menu_known_empty(":1.99", "/MenuBar"), "another service is another menu");
+    }
+
+    #[test]
+    fn the_known_empty_memory_survives_a_dropped_popout() {
+        // The empty answer is a fact about the ITEM's menu, not about the
+        // box: dropping the popout (leave-expiry, dismiss) never unlearns it,
+        // so a reopen routes the tip instead of a fetch that stays empty.
+        let mut s = state();
+        s.focus(Popout::TrayMenu { key: "u".into() }, 100.0, ms(0));
+        s.note_tray_menu_empty(":1.35", "/MenuBar");
+        s.dismiss();
+        assert!(s.tray_menu_known_empty(":1.35", "/MenuBar"));
+    }
+
+    #[test]
+    fn an_empty_menu_answer_converts_the_open_popout_to_the_tip() {
+        // The real chain, state level: hover #1 routes the menu, the box is
+        // suppressed while the fetch runs, the answer is EMPTY — and the tip
+        // must take over at once so the hover still answers (S14).
+        let mut s = state();
+        s.focus(Popout::TrayMenu { key: "u".into() }, 540.0, ms(0));
+        s.set_ready(false, ms(0));
+        assert!(!s.ready() && s.wants_content(), "suppressed while fetching");
+        s.note_tray_menu_empty(":1.35", "/MenuBar");
+        // The wiring refocuses the tip (ready by default) and re-arms ready.
+        s.focus(Popout::TrayTip { key: "u".into() }, 540.0, ms(2));
+        s.set_ready(true, ms(2));
+        assert!(s.ready(), "hover #1 answers with the tip");
+        // Hover #2 re-asserts the living tip: one Keep, no re-fetch, and
+        // the box is never suppressed again.
+        let events = popout_pointer_events(&s, None, Some(Rail(Popout::TrayTip { key: "u".into() })));
+        assert_eq!(events, vec![PopoutPointerEvent::Keep], "the second hover keeps a living tip");
+        assert!(s.ready());
     }
 
     #[test]

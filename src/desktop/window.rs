@@ -921,7 +921,7 @@ fn tray_source_matches(stored: Option<(&str, &str)>, source: (&str, &str)) -> bo
 /// The S10 rule for one arriving layout: only the open popout's own menu
 /// identity may fill it, and a layout with no visible row is never shown
 /// (no menu, no popout). Pure so tests pin it.
-fn tray_menu_adoption(
+pub(crate) fn tray_menu_adoption(
     is_current: bool,
     stored: Option<(&str, &str)>,
     source: (&str, &str),
@@ -2360,6 +2360,33 @@ impl DesktopFrame {
         }
     }
 
+    /// F17 T11 S14: converts the open tray-menu popout into the item's
+    /// title tip (a fetch that answered EMPTY for the current popout — the
+    /// live Cachy-Update applet's permanently empty menu). The stored menu
+    /// state clears (the wiring's sync then stops the worker watch), the
+    /// tip content lands before the next draw, and the box re-foczes on the
+    /// TrayTip identity ready to paint. Refused under a modal drawer (the
+    /// caller's routing reset makes the next motion re-decide). Returns
+    /// whether the conversion happened.
+    pub fn fallback_tray_menu_to_tip(&mut self, key: &str, title: &str, now: Duration) -> bool {
+        self.tray_menu = None;
+        self.tray_menu_key = None;
+        self.tray_menu_source = None;
+        self.tray_menu_path = Vec::new();
+        self.set_tray_tip(key, title);
+        let center = self.drawers.popout().center();
+        let converted = self.drawers.focus_popout(
+            crate::desktop::popout::Popout::TrayTip { key: key.to_string() },
+            center,
+            now,
+        );
+        if converted {
+            self.drawers.set_popout_ready(true, now);
+        }
+        self.mark_dirty();
+        converted
+    }
+
     /// F16 T3: clears the stored tray menu (the popout closed or
     /// switched away). Marks the frame dirty when a menu was stored.
     pub fn clear_tray_menu(&mut self) {
@@ -3417,6 +3444,17 @@ impl DesktopFrame {
         // render yet (a tray menu before its tree arrives) is suppressed
         // by its readiness bit instead of showing an empty rectangle.
         let popout_content = self.popout_content(model);
+        crate::trace::hover_line(|| {
+            let popout = self.drawers.popout();
+            format!(
+                "[hover] draw current={:?} ready={} showing={} progress={:.2} content={}",
+                popout.current(),
+                popout.ready(),
+                popout.showing(),
+                popout.eased(),
+                popout_content.is_some(),
+            )
+        });
         if let Some(content) = &popout_content {
             let (_, page_height) = render_popout::page_size(content);
             self.drawers.set_popout_extent(page_height, now);

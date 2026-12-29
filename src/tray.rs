@@ -1968,6 +1968,123 @@ mod tests {
         session.stop();
     }
 
+    /// The LIVE Cachy-Update applet's DBusMenu (F17 T11 S14, introspected
+    /// read-only over the session bus): GetLayout answers the root with
+    /// `children-display: submenu` and ZERO children at revision 2, and
+    /// AboutToShow answers false — the layout never fills. The node rides
+    /// the same wire type the client deserializes (`menu.rs` `RawNode`).
+    type LayoutNode = (i32, std::collections::HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
+    struct RealShapeMenu;
+
+    #[zbus::interface(name = "com.canonical.dbusmenu")]
+    impl RealShapeMenu {
+        fn get_layout(
+            &self,
+            _parent: i32,
+            _recursion_depth: i32,
+            _property_names: Vec<String>,
+        ) -> (u32, LayoutNode) {
+            let mut properties: std::collections::HashMap<String, OwnedValue> =
+                std::collections::HashMap::new();
+            properties.insert("children-display".to_string(), string_value("submenu"));
+            (2, (0, properties, Vec::new()))
+        }
+
+        fn about_to_show(&self, _id: i32) -> bool {
+            false
+        }
+    }
+
+    /// The LIVE Cachy-Update applet's SNI item, verbatim: `ItemIsMenu`
+    /// is false yet `Menu=/MenuBar` is still exported — the shape that
+    /// routes the hover to a menu fetch that can never fill a box.
+    struct RealShapeItem;
+
+    #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+    impl RealShapeItem {
+        #[zbus(property)]
+        fn id(&self) -> String {
+            "Cachy-Update".to_string()
+        }
+
+        #[zbus(property)]
+        fn title(&self) -> String {
+            "Cachy-Update".to_string()
+        }
+
+        #[zbus(property)]
+        fn status(&self) -> String {
+            "Active".to_string()
+        }
+
+        #[zbus(property)]
+        fn icon_name(&self) -> String {
+            "cachy-update_updates-available-blue".to_string()
+        }
+
+        #[zbus(property)]
+        fn item_is_menu(&self) -> bool {
+            false
+        }
+
+        #[zbus(property)]
+        fn menu(&self) -> zbus::zvariant::ObjectPath<'static> {
+            "/MenuBar".try_into().expect("static path")
+        }
+    }
+
+    impl RealShapeItem {
+        fn start(bus: &TestBus, service: &str) -> Connection {
+            let connection = bus.connect();
+            connection.object_server().at(ITEM_PATH, RealShapeItem).unwrap();
+            connection.object_server().at("/MenuBar", RealShapeMenu).unwrap();
+            let reply = connection
+                .request_name_with_flags(service, RequestNameFlags::DoNotQueue.into())
+                .unwrap();
+            assert!(matches!(
+                reply,
+                RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner
+            ));
+            connection
+        }
+    }
+
+    #[test]
+    fn the_live_updater_item_exports_a_menu_whose_layout_is_empty() {
+        // The REAL item's shape over a private bus: the watcher resolves
+        // Menu=Some("/MenuBar") (so the hover routes the menu, never the
+        // tip), and the menu answers an EMPTY layout with AboutToShow=false
+        // — the state that stranded the popout after one show.
+        let bus = TestBus::start();
+        let connection = RealShapeItem::start(&bus, "org.kde.StatusNotifierItem-2020-1");
+        let _watcher = WatcherPeer::start(&bus, vec!["org.kde.StatusNotifierItem-2020-1".to_string()]);
+        let session = Session::start(&bus);
+        let items = session.next_started();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.id, "Cachy-Update");
+        assert_eq!(item.title, "Cachy-Update");
+        assert_eq!(
+            item.menu.as_deref(),
+            Some("/MenuBar"),
+            "the Menu property reaches the shell despite ItemIsMenu=false"
+        );
+        // The menu answers read-only exactly like the live one.
+        let client = crate::menu::MenuClient::new(&connection, item.service.clone(), "/MenuBar");
+        assert_eq!(
+            client.about_to_show(0).unwrap(),
+            false,
+            "AboutToShow: no update pending, the layout stays empty"
+        );
+        let tree = client.fetch_layout().expect("the real shape always parses");
+        assert!(
+            crate::render::popout::menu_rows(&tree, &[]).is_empty(),
+            "the layout has zero visible rows"
+        );
+        session.stop();
+    }
+
     #[test]
     fn watcher_hands_off_to_a_replacement_without_duplicate_icons() {
         let bus = TestBus::start();

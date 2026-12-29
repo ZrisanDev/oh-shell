@@ -233,6 +233,12 @@ impl DrawerState {
         self.popout.set_ready(ready, now);
     }
 
+    /// F17 T11 S14: records the tray-menu identity that just answered
+    /// EMPTY (the rail decision routes that item's tip from now on).
+    pub fn note_tray_menu_empty(&mut self, service: &str, path: &str) {
+        self.popout.note_tray_menu_empty(service, path);
+    }
+
     /// F16 S9: the current page's measured height, morphed by the box.
     pub fn set_popout_extent(&mut self, height: f32, now: Duration) {
         self.popout.set_extent(height, now);
