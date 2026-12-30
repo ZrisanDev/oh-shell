@@ -440,9 +440,7 @@ fn main() -> Result<()> {
         weather_feed: None,
         weather_last_failure: None,
         user_info: render::UserInfo::default(),
-        bongo_decode_logged: false,
-        avatar_requested: false,
-        bongo_decode_attempted: false,
+        latches: DashboardLatches::default(),
         avatar: None,
         avatar_feed: None,
         bongo_frames: None,
@@ -4064,6 +4062,66 @@ struct NotifEntry {
     at: Instant,
 }
 
+/// F17 T12: the dashboard drawer's request latches — the pure decision
+/// core of [`Shell::sync_dashboard_state`], extracted so the open/close
+/// cycles test without a Wayland connection. The decoded assets
+/// themselves (the avatar pixmap, the bongo frames) stay on `Shell`;
+/// the machine holds only the latches gating (re)fetching them and
+/// answers the actions each sync must perform.
+#[derive(Default)]
+struct DashboardLatches {
+    /// The avatar worker latch: one request per drawer open — a
+    /// missing `~/.face` answers None once and the latch holds until
+    /// the drawer closes (never a per-frame spawn).
+    avatar_requested: bool,
+    /// The bongo decode latch: one decode attempt while the frames
+    /// are absent (the ~7 KB embedded stream decodes in ~1 ms).
+    bongo_decode_attempted: bool,
+    /// One-log-per-session: an undecodable bongo asset logs exactly
+    /// one line, across every drawer open of the session.
+    bongo_decode_logged: bool,
+}
+
+impl DashboardLatches {
+    /// The drawer closed: mirrors the closed branch of
+    /// [`Shell::sync_dashboard_state`] — the per-open request latches
+    /// reset for the next open; the session-wide log flag survives
+    /// (one line per session).
+    fn closed(&mut self) {
+        self.avatar_requested = false;
+        self.bongo_decode_attempted = false;
+    }
+
+    /// The Dashboard tab shows: decide the avatar request. The latch
+    /// sets only when the request actually goes out (a missing feed or
+    /// HOME keeps the latch open, so a later sync retries).
+    fn avatar_request(&mut self, has_avatar: bool, feed_ready: bool, home_ready: bool) -> bool {
+        if !has_avatar && !self.avatar_requested && feed_ready && home_ready {
+            self.avatar_requested = true;
+            return true;
+        }
+        false
+    }
+
+    /// The Dashboard tab shows: decide the bongo decode attempt. The
+    /// latch sets when the attempt is decided — production decodes
+    /// right after; a failure asks the session's one log line.
+    fn bongo_decode(&mut self, enabled: bool, has_frames: bool) -> bool {
+        if enabled && !has_frames && !self.bongo_decode_attempted {
+            self.bongo_decode_attempted = true;
+            return true;
+        }
+        false
+    }
+
+    /// A decode failed: answer whether this session's one line is due.
+    fn log_decode_failure(&mut self) -> bool {
+        let first = !self.bongo_decode_logged;
+        self.bongo_decode_logged = true;
+        first
+    }
+}
+
 struct Shell {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -4199,15 +4257,9 @@ struct Shell {
     /// F17 T12: the user card's rows — distro and compositor cached at
     /// startup, uptime refreshed on the dashboard tick (one /proc read).
     user_info: render::UserInfo,
-    /// F17 T12: one-log-per-session flag for an undecodable bongo asset.
-    bongo_decode_logged: bool,
-    /// The avatar load request latch: one worker read per dashboard
-    /// open — a missing `~/.face` answers None once and the latch holds
-    /// until the drawer closes (never a per-frame spawn).
-    avatar_requested: bool,
-    /// The bongo decode latch: the embedded asset decodes once per
-    /// session even on failure (the log line is the same latch's twin).
-    bongo_decode_attempted: bool,
+    /// F17 T12: the dashboard drawer's request latches (the avatar
+    /// worker, the bongo decode, the session-wide decode-failure log).
+    latches: DashboardLatches,
     /// F17 T12: the decoded `~/.face` avatar (worker-loaded) and the
     /// bongo cat's frames (decoded from the embedded asset on the first
     /// dashboard open). Both drop when the last dashboard closes.
@@ -7178,20 +7230,24 @@ impl Shell {
     /// * the avatar — one bounded worker read of `~/.face` while none
     ///   is loaded (a missing face answers None once per open, and no
     ///   file IO ever runs on the UI thread);
-    /// * the bongo frames — decoded from the embedded asset the first
-    ///   time a Dashboard tab opens with the toggle on (the 7 KB stream
-    ///   decodes in ~1 ms; the frames live for the drawer's lifetime);
+    /// * the bongo frames — decoded from the embedded asset every time
+    ///   a Dashboard tab opens with the toggle on (the 7 KB stream
+    ///   decodes in ~1 ms; the frames live for the drawer's lifetime
+    ///   and the next open re-decodes them);
     /// * the bongo pace timer — armed only while the tab is visible AND
     ///   media is playing.
     ///
     /// A closed dashboard drops the avatar, the frames and the pace
-    /// (memory freed on close); the weather cache survives with its TTL.
+    /// (memory freed on close) and resets the per-open request latches
+    /// (the avatar worker, the bongo decode — the session-wide
+    /// decode-failure log line survives); the weather cache survives
+    /// with its TTL.
     fn sync_dashboard_state(&mut self) {
         if !self.dashboard_open() {
             // Freed on close: no drawer, no decoded pixels, no timer, and
             // the request latches reset for the next open.
+            self.latches.closed();
             self.avatar = None;
-            self.avatar_requested = false;
             self.bongo_frames = None;
             self.bongo_frame = 0;
             self.disarm_bongo_pace();
@@ -7199,20 +7255,22 @@ impl Shell {
         }
         if self.dashboard_tab_visible() {
             self.sync_weather();
-            if self.avatar.is_none() && !self.avatar_requested {
-                if let Some(feed) = self.avatar_feed.clone() {
-                    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-                    if let Some(home) = home {
-                        self.avatar_requested = true;
-                        sysinfo::spawn_avatar_load(home, feed);
-                    }
-                }
+            let home_ready = std::env::var_os("HOME").is_some();
+            if self.latches.avatar_request(
+                self.avatar.is_some(),
+                self.avatar_feed.is_some(),
+                home_ready,
+            ) {
+                // The latch only set because the feed and HOME both exist.
+                let home =
+                    std::path::PathBuf::from(std::env::var_os("HOME").expect("latch-checked"));
+                let feed = self.avatar_feed.clone().expect("latch-checked");
+                sysinfo::spawn_avatar_load(home, feed);
             }
-            if self.bar_config.document.dashboard.bongo_cat
-                && self.bongo_frames.is_none()
-                && !self.bongo_decode_attempted
-            {
-                self.bongo_decode_attempted = true;
+            if self.latches.bongo_decode(
+                self.bar_config.document.dashboard.bongo_cat,
+                self.bongo_frames.is_some(),
+            ) {
                 match crate::gif::decode(crate::gif::BONGO_ASSET) {
                     Ok(gif) => {
                         let frames: Vec<tiny_skia::Pixmap> = gif
@@ -7225,9 +7283,10 @@ impl Shell {
                     }
                     Err(err) => {
                         // One line per session: the card keeps the seal.
-                        if !self.bongo_decode_logged {
-                            self.bongo_decode_logged = true;
-                            eprintln!("oh-shell: bongo asset undecodable ({err}) — the media card keeps its seal");
+                        if self.latches.log_decode_failure() {
+                            eprintln!(
+                                "oh-shell: bongo asset undecodable ({err}) — the media card keeps its seal"
+                            );
                         }
                     }
                 }
@@ -14827,6 +14886,143 @@ mod audio_drag_machine {
     }
 }
 
+
+/// F17 T12: the dashboard drawer's request latches — the pure decision
+/// core of `sync_dashboard_state`, driven directly (no Wayland
+/// connection): the open/close cycles, the bongo toggle and the
+/// one-log-per-session flag, all through the production machine.
+#[cfg(test)]
+mod dashboard_latches {
+    use super::*;
+
+    /// The rig mirrors the production sync shape: `open_tab` runs the
+    /// latch decisions for a visible Dashboard tab (deciding the bongo
+    /// decode, then resolving it like `crate::gif::decode` would) and
+    /// `close` runs the closed branch (latches reset, assets dropped).
+    struct Rig {
+        latches: DashboardLatches,
+        has_frames: bool,
+        has_avatar: bool,
+        fail_decode: bool,
+        /// Cumulative decode attempts (successes and failures).
+        decode_attempts: u32,
+        /// Cumulative avatar worker requests.
+        avatar_requests: u32,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self {
+                latches: DashboardLatches::default(),
+                has_frames: false,
+                has_avatar: false,
+                fail_decode: false,
+                decode_attempts: 0,
+                avatar_requests: 0,
+            }
+        }
+
+        /// One sync with the drawer open and the Dashboard tab showing.
+        fn open_tab(&mut self, bongo_enabled: bool) {
+            if self.latches.bongo_decode(bongo_enabled, self.has_frames) {
+                self.decode_attempts += 1;
+                if !self.fail_decode {
+                    self.has_frames = true;
+                }
+            }
+            if self.latches.avatar_request(self.has_avatar, true, true) {
+                self.avatar_requests += 1;
+                self.has_avatar = true;
+            }
+        }
+
+        /// The drawer closed: the closed branch of the sync.
+        fn close(&mut self) {
+            self.latches.closed();
+            self.has_frames = false;
+            self.has_avatar = false;
+        }
+    }
+
+    /// THE bug this seam pins: the close used to leave the decode latch
+    /// set, so the bongo cat showed only until the first drawer close
+    /// and never came back. The latch resets with the drawer.
+    #[test]
+    fn open_close_open_decodes_the_bongo_again() {
+        let mut rig = Rig::new();
+
+        rig.open_tab(true);
+        assert!(rig.has_frames, "the first open decodes the bongo");
+        assert_eq!(rig.decode_attempts, 1);
+
+        rig.close();
+        assert!(!rig.has_frames, "the close frees the frames");
+
+        rig.open_tab(true);
+        assert_eq!(rig.decode_attempts, 2, "the second open decodes again");
+        assert!(rig.has_frames, "the bongo cat is back after the close");
+    }
+
+    /// The bongo toggle off/on while the drawer stays open: the decoded
+    /// frames hold across the toggle — the ~1 ms decode runs per drawer
+    /// open, not per toggle flick.
+    #[test]
+    fn bongo_toggle_off_on_holds_the_frames_without_a_redecode() {
+        let mut rig = Rig::new();
+        rig.open_tab(true);
+        assert!(rig.has_frames);
+
+        rig.open_tab(false); // the toggle goes off, the drawer stays open
+        assert!(rig.has_frames, "the toggle off keeps the decoded frames");
+
+        rig.open_tab(true); // and back on
+        assert_eq!(rig.decode_attempts, 1, "no re-decode: the frames held");
+        assert!(rig.has_frames);
+    }
+
+    /// The decode latch's twin: a failing asset logs exactly one line
+    /// per SESSION — the close must not resurrect the log flag either.
+    #[test]
+    fn a_failing_decode_logs_once_per_session_across_reopens() {
+        let mut rig = Rig::new();
+        rig.fail_decode = true;
+
+        rig.open_tab(true);
+        assert_eq!(rig.decode_attempts, 1, "the attempt happens even on failure");
+        assert!(rig.latches.log_decode_failure(), "the first failure logs");
+
+        rig.close();
+        rig.open_tab(true);
+        assert_eq!(rig.decode_attempts, 2, "the reopen still attempts");
+        assert!(
+            !rig.latches.log_decode_failure(),
+            "the second failure stays silent — one line per session"
+        );
+    }
+
+    /// The sibling latch: the avatar worker request resets with the
+    /// drawer too (the same closed branch) and holds while the tab
+    /// stays visible — exactly one worker read per drawer open.
+    #[test]
+    fn the_avatar_latch_resets_with_the_drawer_and_holds_while_open() {
+        let mut rig = Rig::new();
+
+        rig.open_tab(true);
+        assert_eq!(rig.avatar_requests, 1, "one worker read per open");
+        rig.open_tab(true);
+        assert_eq!(
+            rig.avatar_requests, 1,
+            "the latch holds while the drawer stays open"
+        );
+
+        rig.close();
+        rig.open_tab(true);
+        assert_eq!(
+            rig.avatar_requests, 2,
+            "the close resets the request latch — the avatar refetches"
+        );
+    }
+}
 
 /// F11 S2 decision-layer tests — driven through the PRODUCTION reducer and
 /// sync gate (`apply_media_event`, `media_sync`, `media_event_is_current`),
