@@ -946,6 +946,135 @@ pub(crate) fn tray_menu_adoption(
     }
 }
 
+/// The tray-menu store: the layout one frame's tray-menu popout can
+/// paint, with the identity it belongs to. Pure state (the drawers'
+/// own pattern): the wiring feeds adoptions and clears, the draw reads
+/// the paintable page. Kept out of [`DesktopFrame`] so the
+/// hover → close → hover lifecycle stays unit-testable without
+/// Wayland (S14).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrayMenuStore {
+    /// The fetched tree the popout's rows render from.
+    tree: Option<crate::menu::MenuTree>,
+    /// The tray item key the stored tree belongs to (a switched popout
+    /// never renders the previous item's menu).
+    key: Option<String>,
+    /// The `(service, menu path)` the stored tree came from: a tray item
+    /// that re-registers its menu under the same key must refetch, and a
+    /// late answer from the old menu is rejected (never stale rows).
+    source: Option<(String, String)>,
+    /// The menu view path: the ids of the opened submenu levels (the
+    /// reference TrayMenu's StackView, as a plain id stack).
+    path: Vec<u32>,
+}
+
+impl TrayMenuStore {
+    /// Whether a stored layout belongs to `key`'s current menu identity
+    /// (the wiring checks before re-requesting a fetch; a re-registered
+    /// item under the same key refetches).
+    pub fn is_stored(&self, key: &str, service: &str, path: &str) -> bool {
+        self.key.as_deref() == Some(key)
+            && tray_source_matches(
+                self.source
+                    .as_ref()
+                    .map(|(s, p)| (s.as_str(), p.as_str())),
+                (service, path),
+            )
+    }
+
+    /// One arriving layout for the open tray popout: only the current
+    /// popout's own menu identity may fill it, and a layout with no
+    /// visible row is refused (never an empty box). Pure-decision input
+    /// `is_current` rides the open popout's identity.
+    pub fn adopt(
+        &mut self,
+        is_current: bool,
+        key: &str,
+        source: (&str, &str),
+        tree: crate::menu::MenuTree,
+    ) -> TrayMenuAdoption {
+        let stored = self
+            .source
+            .as_ref()
+            .map(|(service, path)| (service.as_str(), path.as_str()));
+        let outcome = tray_menu_adoption(
+            is_current,
+            stored,
+            source,
+            render_popout::menu_rows(&tree, &[]).is_empty(),
+        );
+        if outcome != TrayMenuAdoption::Adopted {
+            return outcome;
+        }
+        self.tree = Some(tree);
+        self.key = Some(key.to_string());
+        self.source = Some((source.0.to_string(), source.1.to_string()));
+        self.path = Vec::new();
+        TrayMenuAdoption::Adopted
+    }
+
+    /// Drops everything stored. Returns whether anything was stored (the
+    /// caller's draw covers the repaint).
+    ///
+    /// S14: BOTH halves always run. The old `if a.take().is_some() ||
+    /// b.take().is_some()` short-circuited whenever a tree was stored —
+    /// the normal close after one successful hover — so the KEY survived
+    /// the clear while the tree was dropped. `is_stored` then lied (the
+    /// key matched; the source was `None`, which matches anything), the
+    /// next hover routed no fetch, and the popout opened an EMPTY box
+    /// with its readiness bit still set: "solo aparece 1 vez el hover".
+    pub fn clear(&mut self) -> bool {
+        let tree = self.tree.take();
+        let key = self.key.take();
+        self.source = None;
+        self.path = Vec::new();
+        tree.is_some() || key.is_some()
+    }
+
+    /// The page the popout can paint for `key`, or `None` — nothing
+    /// stored yet, another identity (a switched popout never renders the
+    /// previous item's menu), or no visible row at the view level (the
+    /// S14 paintability gate: the popout is never an empty box).
+    pub fn page(&self, key: &str) -> Option<render_popout::Content> {
+        let tree = self.tree.as_ref()?;
+        if self.key.as_deref() != Some(key)
+            || render_popout::menu_rows(tree, &self.path).is_empty()
+        {
+            return None;
+        }
+        Some(render_popout::Content::Menu {
+            tree: tree.clone(),
+            path: self.path.clone(),
+        })
+    }
+
+    /// The stored tree, cloned for the press decision (a submenu row's
+    /// expansion resolves against the drawn tree).
+    pub fn tree(&self) -> Option<crate::menu::MenuTree> {
+        self.tree.clone()
+    }
+
+    /// Pushes a submenu level (a parent row's press). Returns whether
+    /// the row actually opens a submenu in the stored tree (fail-closed:
+    /// an unknown id decides nothing).
+    pub fn open_level(&mut self, id: u32) -> bool {
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        let opens = tree.find(id).is_some_and(|node| node.opens_submenu());
+        if opens {
+            self.path.push(id);
+        }
+        opens
+    }
+
+    /// Pops one submenu level (the Back row's press); a root view has
+    /// nothing to pop.
+    pub fn close_level(&mut self) -> bool {
+        self.path.pop().is_some()
+    }
+}
+
 /// F16 T3: one popout page press's slot. `Row` carries the drawn row's
 /// own slot (device radio, menu leaf, Back); `Volume` is a slider press
 /// with the groove fraction resolved from the published groove.
@@ -1714,24 +1843,14 @@ pub struct DesktopFrame {
     /// controls page and the popout never publish together (the popout
     /// yields to the controls drawer).
     popout_layout: Option<PopoutLayout>,
-    /// F16 T3: the tray menu tree the worker fetched for the currently
-    /// open tray-menu popout (the popout's rows render from it). `None`
-    /// while no menu popout is open or before the tree arrives.
-    tray_menu: Option<crate::menu::MenuTree>,
-    /// The tray item key the stored tree belongs to (a switched popout
-    /// never renders the previous item's menu).
-    tray_menu_key: Option<String>,
+    /// S14: the tray-menu store — the fetched layout the popout can
+    /// paint, with the identity (key, service/path) and the open
+    /// submenu levels it belongs to.
+    tray_menu: TrayMenuStore,
     /// A menu-less tray item's hover tip (F17 T6 S6): the key it belongs
     /// to and the SNI Title the wiring resolved at focus time.
     tray_tip_key: Option<String>,
     tray_tip_title: String,
-    /// The `(service, menu path)` the stored tree came from: a tray item
-    /// that re-registers its menu under the same key must refetch, and a
-    /// late answer from the old menu is rejected (never stale rows).
-    tray_menu_source: Option<(String, String)>,
-    /// The menu view path: the ids of the opened submenu levels (the
-    /// reference TrayMenu's StackView, as a plain id stack).
-    tray_menu_path: Vec<u32>,
     /// F16 S9: the page currently painted and the one it replaced while
     /// the content cross-fade runs (the reference Loaders' opacity
     /// transitions). Both are content snapshots, not live state.
@@ -1832,10 +1951,7 @@ impl DesktopFrame {
                     session_layout: None,
                     osd_layout: None,
                     popout_layout: None,
-                    tray_menu: None,
-                    tray_menu_key: None,
-                    tray_menu_source: None,
-                    tray_menu_path: Vec::new(),
+                    tray_menu: TrayMenuStore::default(),
                     tray_tip_key: None,
                     tray_tip_title: String::new(),
                     popout_shown: None,
@@ -1884,10 +2000,7 @@ impl DesktopFrame {
             session_layout: None,
             osd_layout: None,
             popout_layout: None,
-            tray_menu: None,
-            tray_menu_key: None,
-            tray_menu_source: None,
-            tray_menu_path: Vec::new(),
+            tray_menu: TrayMenuStore::default(),
             tray_tip_key: None,
             tray_tip_title: String::new(),
             popout_shown: None,
@@ -2299,13 +2412,7 @@ impl DesktopFrame {
                 })
             }
             crate::desktop::popout::Popout::TrayMenu { key } => {
-                let tree = self.tray_menu.as_ref()?;
-                (self.tray_menu_key.as_deref() == Some(key.as_str())).then(|| {
-                    render_popout::Content::Menu {
-                        tree: tree.clone(),
-                        path: self.tray_menu_path.clone(),
-                    }
-                })
+                self.tray_menu.page(key)
             }
             crate::desktop::popout::Popout::TrayTip { key } => {
                 // F17 T6 S6: the tip's title the wiring stored at focus
@@ -2331,17 +2438,13 @@ impl DesktopFrame {
     /// current menu identity (the wiring checks before re-requesting a
     /// fetch; a re-registered item under the same key refetches).
     pub fn has_tray_menu(&self, key: &str, service: &str, path: &str) -> bool {
-        self.tray_menu_key.as_deref() == Some(key)
-            && tray_source_matches(
-                self.tray_menu_source.as_ref().map(|(service, path)| (service.as_str(), path.as_str())),
-                (service, path),
-            )
+        self.tray_menu.is_stored(key, service, path)
     }
 
     /// F16 T3: the stored tray menu tree, cloned for the press decision
     /// (a submenu row's expansion resolves against the drawn tree).
     pub fn tray_menu_tree(&self) -> Option<crate::menu::MenuTree> {
-        self.tray_menu.clone()
+        self.tray_menu.tree()
     }
 
     /// F16 T3/S10: stores the fetched menu tree for `key`'s
@@ -2357,46 +2460,29 @@ impl DesktopFrame {
     ) -> TrayMenuAdoption {
         let matches_current =
             matches!(&self.drawers.popout().current(), Some(crate::desktop::popout::Popout::TrayMenu { key: current }) if current == key);
-        let stored = self
-            .tray_menu_source
-            .as_ref()
-            .map(|(service, path)| (service.as_str(), path.as_str()));
-        let outcome = tray_menu_adoption(
-            matches_current,
-            stored,
-            source,
-            render_popout::menu_rows(&tree, &[]).is_empty(),
-        );
-        if outcome != TrayMenuAdoption::Adopted {
-            return outcome;
+        let outcome = self.tray_menu.adopt(matches_current, key, source, tree);
+        if outcome == TrayMenuAdoption::Adopted {
+            self.mark_dirty();
         }
-        self.tray_menu = Some(tree);
-        self.tray_menu_key = Some(key.to_string());
-        self.tray_menu_source = Some((source.0.to_string(), source.1.to_string()));
-        self.tray_menu_path = Vec::new();
-        self.mark_dirty();
-        TrayMenuAdoption::Adopted
+        outcome
     }
 
     /// F16 T3: pushes a submenu level (a parent row's press) and marks
     /// the frame dirty. Returns whether the row actually opens a submenu
     /// in the stored tree (fail-closed: an unknown id decides nothing).
     pub fn push_tray_menu_path(&mut self, id: u32) -> bool {
-        let Some(tree) = self.tray_menu.as_ref() else {
-            return false;
-        };
-        let opens = tree.find(id).is_some_and(|node| node.opens_submenu());
-        if opens {
-            self.tray_menu_path.push(id);
+        if self.tray_menu.open_level(id) {
             self.mark_dirty();
+            true
+        } else {
+            false
         }
-        opens
     }
 
     /// F16 T3: pops one submenu level (the Back row's press); a root
     /// view has nothing to pop. Marks the frame dirty when it popped.
     pub fn pop_tray_menu_path(&mut self) -> bool {
-        if self.tray_menu_path.pop().is_some() {
+        if self.tray_menu.close_level() {
             self.mark_dirty();
             true
         } else {
@@ -2413,10 +2499,7 @@ impl DesktopFrame {
     /// caller's routing reset makes the next motion re-decide). Returns
     /// whether the conversion happened.
     pub fn fallback_tray_menu_to_tip(&mut self, key: &str, title: &str, now: Duration) -> bool {
-        self.tray_menu = None;
-        self.tray_menu_key = None;
-        self.tray_menu_source = None;
-        self.tray_menu_path = Vec::new();
+        self.tray_menu.clear();
         self.set_tray_tip(key, title);
         let center = self.drawers.popout().center();
         let converted = self.drawers.focus_popout(
@@ -2434,9 +2517,7 @@ impl DesktopFrame {
     /// F16 T3: clears the stored tray menu (the popout closed or
     /// switched away). Marks the frame dirty when a menu was stored.
     pub fn clear_tray_menu(&mut self) {
-        if self.tray_menu.take().is_some() || self.tray_menu_key.take().is_some() {
-            self.tray_menu_source = None;
-            self.tray_menu_path = Vec::new();
+        if self.tray_menu.clear() {
             self.mark_dirty();
         }
     }
@@ -3503,6 +3584,19 @@ impl DesktopFrame {
         // render yet (a tray menu before its tree arrives) is suppressed
         // by its readiness bit instead of showing an empty rectangle.
         let popout_content = self.popout_content(model);
+        // S14, the invariant at the point of painting: a tray-menu page
+        // with no visible row is never shown — whatever dropped the rows
+        // (a refused answer, an identity that lost its tree, a level that
+        // paints nothing), the box is suppressed here and the readiness
+        // bit says so, so no later draw can paint an empty rectangle.
+        if matches!(
+            self.drawers.popout().current(),
+            Some(crate::desktop::popout::Popout::TrayMenu { .. })
+        ) && popout_content.is_none()
+            && self.drawers.popout().ready()
+        {
+            self.drawers.set_popout_ready(false, now);
+        }
         crate::trace::hover_line(|| {
             let popout = self.drawers.popout();
             format!(

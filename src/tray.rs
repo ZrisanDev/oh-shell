@@ -1968,12 +1968,28 @@ mod tests {
         session.stop();
     }
 
-    /// The LIVE Cachy-Update applet's DBusMenu (F17 T11 S14, introspected
-    /// read-only over the session bus): GetLayout answers the root with
-    /// `children-display: submenu` and ZERO children at revision 2, and
-    /// AboutToShow answers false — the layout never fills. The node rides
-    /// the same wire type the client deserializes (`menu.rs` `RawNode`).
+    /// The LIVE Cachy-Update applet's DBusMenu (F17 T11 S14, re-introspected
+    /// read-only over the session bus during S14's retest: busctl call
+    /// … GetLayout 0 3 0, the reply's verbatim ids and labels). The root
+    /// carries `children-display: submenu` and VISIBLE children — a header
+    /// row and a packages submenu with nested rows — while updates are
+    /// pending. (At T11's introspection the same menu answered zero
+    /// children: the layout is dynamic, the shell must answer both
+    /// shapes.) Children ride the `av` (array-of-variant) wire type, the
+    /// nested submenu's children included. The node rides the same wire
+    /// type the client deserializes (`menu.rs` `RawNode`).
     type LayoutNode = (i32, std::collections::HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
+    /// One layout node exactly as a child variant off the bus:
+    /// `(id, properties, children)` with `av` children. Built as owned
+    /// values, then handed to the wire type at the boundary.
+    fn layout_node(id: i32, properties: Vec<(&str, &str)>, children: Vec<Value<'static>>) -> Value<'static> {
+        let mut map = std::collections::HashMap::new();
+        for (key, value) in properties {
+            map.insert(key.to_string(), value.to_string());
+        }
+        Value::from((id, map, children))
+    }
 
     struct RealShapeMenu;
 
@@ -1985,10 +2001,28 @@ mod tests {
             _recursion_depth: i32,
             _property_names: Vec<String>,
         ) -> (u32, LayoutNode) {
-            let mut properties: std::collections::HashMap<String, OwnedValue> =
+            let mut root: std::collections::HashMap<String, OwnedValue> =
                 std::collections::HashMap::new();
-            properties.insert("children-display".to_string(), string_value("submenu"));
-            (2, (0, properties, Vec::new()))
+            root.insert("children-display".to_string(), string_value("submenu"));
+            let packages = layout_node(
+                270,
+                vec![("children-display", "submenu"), ("label", "Todo (65)")],
+                vec![
+                    layout_node(271, vec![("label", "amd-ucode 1:20261124-1 -> 1:20261224-3")], vec![]),
+                    layout_node(272, vec![("label", "archlinux-appstream-data 20261017-1 -> 20261227-1")], vec![]),
+                    layout_node(273, vec![("label", "archlinux-contrib 20261025-2 -> 20261227-1")], vec![]),
+                ],
+            );
+            let header =
+                layout_node(269, vec![("label", "65 actualizaciones disponibles")], vec![]);
+            (
+                2,
+                (
+                    0,
+                    root,
+                    vec![OwnedValue::try_from(header).expect("owned header node"), OwnedValue::try_from(packages).expect("owned submenu node")],
+                ),
+            )
         }
 
         fn about_to_show(&self, _id: i32) -> bool {
@@ -2051,11 +2085,13 @@ mod tests {
     }
 
     #[test]
-    fn the_live_updater_item_exports_a_menu_whose_layout_is_empty() {
+    fn the_live_updater_item_exports_a_menu_with_visible_rows() {
         // The REAL item's shape over a private bus: the watcher resolves
         // Menu=Some("/MenuBar") (so the hover routes the menu, never the
-        // tip), and the menu answers an EMPTY layout with AboutToShow=false
-        // — the state that stranded the popout after one show.
+        // tip), and the menu answers the measured reply — visible rows at
+        // the root, the packages submenu nested below (S14 retest; at T11
+        // the same menu answered an empty layout, so the shell must
+        // answer both shapes).
         let bus = TestBus::start();
         let connection = RealShapeItem::start(&bus, "org.kde.StatusNotifierItem-2020-1");
         let _watcher = WatcherPeer::start(&bus, vec!["org.kde.StatusNotifierItem-2020-1".to_string()]);
@@ -2072,17 +2108,130 @@ mod tests {
         );
         // The menu answers read-only exactly like the live one.
         let client = crate::menu::MenuClient::new(&connection, item.service.clone(), "/MenuBar");
-        assert_eq!(
-            client.about_to_show(0).unwrap(),
-            false,
-            "AboutToShow: no update pending, the layout stays empty"
-        );
         let tree = client.fetch_layout().expect("the real shape always parses");
-        assert!(
-            crate::render::popout::menu_rows(&tree, &[]).is_empty(),
-            "the layout has zero visible rows"
-        );
+        let rows = crate::render::popout::menu_rows(&tree, &[]);
+        assert_eq!(rows.len(), 2, "header row and packages submenu at the root");
+        assert_eq!(rows[0].label, "65 actualizaciones disponibles");
+        assert!(rows[1].submenu, "Todo (65) opens its nested level");
+        let nested = crate::render::popout::menu_rows(&tree, &[270]);
+        assert_eq!(nested.len(), 3, "the nested package rows arrive inline");
         session.stop();
+    }
+
+    /// S14: the REAL reply shape drove hover 1 to a real adoption — and
+    /// every later hover to an EMPTY box (live.log: `menu fetch …
+    /// wanted=false`, then every draw `ready=true … content=false`). The
+    /// close-time clear must leave no identity behind, so the next hover
+    /// routes a fresh fetch and paints rows again; and a stored page is
+    /// paintable rows or nothing.
+    #[test]
+    fn every_hover_after_the_close_paints_the_menu_again() {
+        let bus = TestBus::start();
+        let connection = RealShapeItem::start(&bus, "org.kde.StatusNotifierItem-2020-1");
+        let _watcher =
+            WatcherPeer::start(&bus, vec!["org.kde.StatusNotifierItem-2020-1".to_string()]);
+        // The worker's fetch, replayed read-only against the real shape.
+        let client =
+            crate::menu::MenuClient::new(&connection, "org.kde.StatusNotifierItem-2020-1", "/MenuBar");
+        let tree = client.fetch_layout().expect("the real shape always parses");
+
+        let key = "org.kde.StatusNotifierItem-2020-1/StatusNotifierItem".to_string();
+        let service = "org.kde.StatusNotifierItem-2020-1";
+        let path = "/MenuBar";
+        let mut drawers = crate::desktop::drawer::DrawerState::new(crate::desktop::MotionConfig {
+            open_ms: 420,
+            close_ms: 240,
+            leave_ms: 220,
+        });
+        let mut store = crate::desktop::window::TrayMenuStore::default();
+
+        // HOVER 1: the rail routes Open, the fetch lands, the popout
+        // adopts and opens over the rows (the live log's first hover).
+        assert!(drawers.focus_popout(
+            crate::desktop::popout::Popout::TrayMenu { key: key.clone() },
+            540.0,
+            Duration::from_millis(0),
+        ));
+        assert_eq!(
+            store.adopt(true, &key, (service, path), tree.clone()),
+            crate::desktop::window::TrayMenuAdoption::Adopted,
+        );
+        drawers.set_popout_ready(true, Duration::from_millis(0));
+
+        // LEAVE: the grace closes the box; the drawer drive then stops
+        // the watch and clears the store (the wiring's single choke
+        // point, `sync_popout_menu_state`).
+        drawers.close_popout(Duration::from_millis(1000));
+        assert!(!drawers.popout().wants_content(), "the close retires the watch");
+        store.clear();
+
+        // HOVER 2, same identity: the store must be CLEAN — the wiring
+        // routes a fresh fetch (no stored identity to trust), the fresh
+        // answer re-adopts, and the page paints rows again. The
+        // regression this pins: a clear that dropped the tree but kept
+        // the KEY let `is_stored` lie, no fetch was routed, and the
+        // popout opened an empty box.
+        assert!(drawers.focus_popout(
+            crate::desktop::popout::Popout::TrayMenu { key: key.clone() },
+            540.0,
+            Duration::from_millis(2000),
+        ));
+        assert!(
+            !store.is_stored(&key, service, path),
+            "a cleared store must route a fresh fetch on the next hover"
+        );
+        assert_eq!(
+            store.adopt(true, &key, (service, path), tree),
+            crate::desktop::window::TrayMenuAdoption::Adopted,
+        );
+        drawers.set_popout_ready(true, Duration::from_millis(2000));
+        let page = store
+            .page(&key)
+            .expect("the second hover paints the menu again, never an empty box");
+        let crate::render::popout::Content::Menu { tree: page_tree, path: page_path } = page
+        else {
+            panic!("expected a tray-menu page, got {page:?}");
+        };
+        assert!(
+            crate::render::popout::menu_rows(&page_tree, &page_path).len() >= 2,
+            "visible rows on the second hover"
+        );
+    }
+
+    /// S14, the paintability gate at the store: a refused (empty) layout
+    /// is never a stored page, and a stored page answers rows or `None`
+    /// — the popout's readiness rides this, so the box can never paint
+    /// an empty rectangle.
+    #[test]
+    fn the_stored_page_paints_only_visible_rows() {
+        let mut store = crate::desktop::window::TrayMenuStore::default();
+        // The T11 shape: a root-only layout is refused outright.
+        assert_eq!(
+            store.adopt(true, "key", (":1.35", "/MenuBar"), crate::menu::MenuTree::default()),
+            crate::desktop::window::TrayMenuAdoption::Empty,
+            "a layout with zero visible rows is refused, never stored"
+        );
+        assert!(store.page("key").is_none(), "no page from a refused layout");
+
+        // A stored page answers its rows...
+        let mut tree = crate::menu::MenuTree::default();
+        tree.children.push(crate::menu::MenuTree {
+            id: 269,
+            label: "65 actualizaciones disponibles".to_string(),
+            ..crate::menu::MenuTree::default()
+        });
+        store = crate::desktop::window::TrayMenuStore::default();
+        assert_eq!(
+            store.adopt(true, "key", (":1.35", "/MenuBar"), tree.clone()),
+            crate::desktop::window::TrayMenuAdoption::Adopted,
+        );
+        assert!(store.page("key").is_some(), "rows paint");
+        // ...another identity answers nothing (a switched popout never
+        // renders the previous item's menu)...
+        assert!(store.page("other").is_none());
+        // ...and a cleared store answers nothing (the close's rule).
+        store.clear();
+        assert!(store.page("key").is_none(), "a cleared store paints nothing");
     }
 
     #[test]

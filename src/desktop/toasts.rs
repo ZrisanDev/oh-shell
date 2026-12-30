@@ -48,6 +48,12 @@ impl ToastState {
     /// threshold, so the corner's half-pixel rules hold for toasts too.
     const EPSILON: f32 = 1e-3;
 
+    /// The close leg's pace in ms (S19 follow-up, «que la animacion de
+    /// cerrar sea mas rapida»): toasts collapse at a pinned fast pace,
+    /// faster than the configured close curve the panels keep, whatever
+    /// the config says. The open leg stays at the configured pace.
+    const CLOSE_MS: u32 = 120;
+
     /// A fresh, idle, closed state for one output.
     pub fn new(motion: MotionConfig) -> Self {
         Self {
@@ -124,12 +130,12 @@ impl ToastState {
         self.set_target(false, now);
     }
 
-    /// Morphs the stack depth toward `target` — the open/close pace by
-    /// direction, from the value currently displayed (a second toast
-    /// never jumps the corner's height).
+    /// Morphs the stack depth toward `target` — the open pace growing,
+    /// the pinned fast close pace shrinking — from the value currently
+    /// displayed (a second toast never jumps the corner's height).
     pub fn set_extent(&mut self, target: f32, now: Duration) {
         let current = self.extent_or(target);
-        let ms = if target > current { self.motion.open_ms } else { self.motion.close_ms };
+        let ms = if target > current { self.motion.open_ms } else { Self::CLOSE_MS };
         self.extent = Some(current);
         retarget_scalar(&mut self.extent, &mut self.extent_leg, target, now, ms);
     }
@@ -152,14 +158,15 @@ impl ToastState {
 
     /// Retargets the presence from the displayed depth (a mid-flight
     /// retarget never jumps back to the linear base). A zero-duration
-    /// move snaps.
+    /// move snaps. Opening rides the configured pace; closing rides the
+    /// pinned fast toast pace (`Self::CLOSE_MS`, toasts only — the
+    /// panels keep the configured close curve).
     fn set_target(&mut self, open: bool, now: Duration) {
         self.target_open = open;
         let current = self.eased();
         self.progress = current;
         let target = if open { 1.0 } else { 0.0 };
-        let ms =
-            if open { self.motion.open_ms } else { self.motion.close_ms };
+        let ms = if open { self.motion.open_ms } else { Self::CLOSE_MS };
         if ms == 0 || (target - current).abs() <= Self::EPSILON {
             self.progress = target;
             self.leg = None;
@@ -237,8 +244,39 @@ mod tests {
         Duration::from_millis(value)
     }
 
+    /// S14 follow-up («que la animacion de cerrar sea mas rapida»): the
+    /// toast stack's close leg runs at the pinned fast pace — 120 ms —
+    /// NOT the configured close pace the panels keep, whatever the
+    /// config says.
     #[test]
-    fn presence_follows_the_rows_with_the_configured_pace() {
+    fn the_toast_close_leg_runs_at_the_fast_pace() {
+        let mut toasts = ToastState::new(MotionConfig { open_ms: 300, close_ms: 240, leave_ms: 150 });
+        toasts.show(ms(0));
+        toasts.drive(ms(300));
+        assert_eq!(toasts.eased(), 1.0);
+
+        toasts.hide(ms(1000));
+        assert_eq!(
+            toasts.next_wakeup(),
+            Some(ms(1120)),
+            "the presence close leg is 120 ms, not the configured close_ms"
+        );
+        toasts.drive(ms(1120));
+        assert_eq!(toasts.eased(), 0.0, "closed exactly");
+
+        // The stack depth shrinks at the same fast close leg.
+        toasts.set_extent(220.0, ms(2000));
+        toasts.drive(ms(2300));
+        toasts.set_extent(150.0, ms(2500));
+        assert_eq!(
+            toasts.next_wakeup(),
+            Some(ms(2620)),
+            "the extent shrink leg is 120 ms too"
+        );
+    }
+
+    #[test]
+    fn presence_opens_at_the_configured_pace_and_closes_fast() {
         let mut toasts = ToastState::new(motion());
         assert!(!toasts.showing());
         assert_eq!(toasts.next_wakeup(), None, "idle: no wakeups");
@@ -254,8 +292,12 @@ mod tests {
         assert_eq!(toasts.next_wakeup(), None, "settled: no wakeups");
 
         toasts.hide(ms(1000));
-        assert_eq!(toasts.next_wakeup(), Some(ms(1180)), "close_ms arms the wakeup");
-        toasts.drive(ms(1180));
+        assert_eq!(
+            toasts.next_wakeup(),
+            Some(ms(1120)),
+            "the close leg is the pinned fast 120 ms, not close_ms"
+        );
+        toasts.drive(ms(1120));
         assert_eq!(toasts.eased(), 0.0, "closed exactly");
         assert!(!toasts.showing());
         assert_eq!(toasts.next_wakeup(), None);
@@ -292,21 +334,31 @@ mod tests {
         toasts.drive(ms(1300));
         assert_eq!(toasts.extent_or(0.0), 220.0);
 
-        // Shrinking runs at the close pace (the shorter leg).
+        // Shrinking runs at the pinned fast close leg.
         toasts.set_extent(150.0, ms(2000));
-        assert_eq!(toasts.next_wakeup(), Some(ms(2180)));
+        assert_eq!(toasts.next_wakeup(), Some(ms(2120)));
     }
 
     #[test]
-    fn reload_keeps_the_presence_and_adopts_the_new_pace() {
+    fn reload_keeps_the_presence_and_adopts_the_open_pace() {
         let mut toasts = ToastState::new(motion());
         toasts.show(ms(0));
         toasts.drive(ms(300));
         let mut fresh = MotionConfig { open_ms: 200, close_ms: 100, leave_ms: 150 };
         toasts.reload_motion(fresh.clone());
+        // The reload retunes the OPEN leg; the close leg stays the
+        // pinned fast 120 ms whatever the config says.
         toasts.hide(ms(10));
-        assert_eq!(toasts.next_wakeup(), Some(ms(110)), "the new close_ms drives");
-        assert!(toasts.showing(), "the presence itself survived the reload");
+        assert_eq!(
+            toasts.next_wakeup(),
+            Some(ms(130)),
+            "the close stays at the fast 120 ms after a reload"
+        );
+        toasts.drive(ms(130));
+        assert!(!toasts.showing());
+        toasts.show(ms(200));
+        assert_eq!(toasts.next_wakeup(), Some(ms(400)), "the new open_ms drives");
+        assert!(toasts.is_animating(), "the presence itself survived the reload");
         let _ = &mut fresh;
     }
 }
