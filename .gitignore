@@ -7,3 +7,6 @@
 /packaging/arch/pkg/
 /packaging/arch/*.pkg.tar.zst
 /packaging/arch/*.pkg.tar
+
+# Local feature logs (verbatim requests); kept out of the public repo
+odd/tasks/
