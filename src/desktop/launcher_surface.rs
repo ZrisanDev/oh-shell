@@ -35,6 +35,8 @@ use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Dispatch, Proxy, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
+use super::window::commit_checked;
+
 // ---------------------------------------------------------------------------
 // Pure policies
 // ---------------------------------------------------------------------------
@@ -340,7 +342,9 @@ impl LauncherSurface {
         // together with the first committed page, and a failed paint never
         // leaves an invisible Exclusive surface behind.
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.commit();
+        // Anchored on every edge, so the compositor-assigned 0x0 is valid
+        // (the one commit gate: both axes carry their opposite anchors).
+        commit_checked(&layer, Anchor::all(), (0, 0));
         Self {
             layer,
             output,
@@ -472,7 +476,9 @@ impl LauncherSurface {
                     surface.set_input_region(Some(region.wl_region()));
                 }
             }
-            self.layer.commit();
+            // The launcher is anchored on every edge: any size (its
+            // (0, 0) request included) commits validly.
+            commit_checked(&self.layer, Anchor::all(), (0, 0));
         }
         region_changed
     }
@@ -570,7 +576,7 @@ impl LauncherSurface {
             surface.set_input_region(Some(region.wl_region()));
         }
         surface.damage_buffer(0, 0, width as i32, height as i32);
-        self.layer.commit();
+        commit_checked(&self.layer, Anchor::all(), (0, 0));
         self.mapped = true;
         self.page.commit(true);
         true

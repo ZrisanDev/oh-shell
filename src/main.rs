@@ -2267,6 +2267,62 @@ fn settings_reuse_plan(
     }
 }
 
+/// One wire-level step of a sheet open, in commit order. Pure data so
+/// [`settings_sheet_requests`] pins the exact request sequence the
+/// interpreter in [`Shell::ensure_settings_surface`] puts on the wire,
+/// and the L32 test can replay it against a smithay-faithful server
+/// model (the sheet is always top-anchored; margins/zone/interactivity
+/// ride the [`SheetStep::AnchorTop`] step).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SheetStep {
+    /// Re-assert the sheet's live state: anchor TOP, no keyboard
+    /// interactivity, exclusive zone -1, the open's margins.
+    AnchorTop,
+    /// Request a size (the re-arm's 1x1 or the open's real size).
+    Size(u32, u32),
+    /// wl_surface.attach(None): the explicit no-buffer marker the
+    /// re-arm commit rides.
+    AttachNone,
+    /// A commit without a buffer (the re-arm unmap or the sizing
+    /// commit that licenses the following configure).
+    Commit,
+}
+
+/// The exact wire order one sheet open emits. The compositor RESETS a
+/// layer surface's pending state to the defaults (no anchor, 0x0) when
+/// the surface unmaps (smithay's `got_unmapped` handler, the layer
+/// shell niri links: `*guard_layer.pending() = Default::default()`),
+/// so a parked sheet's first commit MUST ride a re-asserted valid
+/// state — anchor and 1x1 size before the null commit — never the
+/// bare defaults (L32: "width 0 requested without setting left and
+/// right anchors"). Pure so the sequence is replayable.
+fn settings_sheet_requests(
+    parked: bool,
+    configured: Option<(u32, u32)>,
+    wanted: (u32, u32),
+) -> Vec<SheetStep> {
+    let (fresh_map, resize) = settings_reuse_plan(parked, configured, wanted);
+    let mut steps = Vec::new();
+    if fresh_map {
+        // RE-ARM (parked sheet): the unmap reset the compositor's
+        // pending layer state to the defaults, so the re-arm commit
+        // must ride a re-asserted VALID state — anchor and 1x1 — never
+        // the bare defaults (L32: "width 0 requested without setting
+        // left and right anchors"). The null commit then re-arms the
+        // initial configure handshake exactly as F17 T6 S5 intended.
+        steps.push(SheetStep::AnchorTop);
+        steps.push(SheetStep::Size(1, 1));
+        steps.push(SheetStep::AttachNone);
+        steps.push(SheetStep::Commit);
+    }
+    steps.push(SheetStep::AnchorTop);
+    if resize {
+        steps.push(SheetStep::Size(wanted.0, wanted.1));
+        steps.push(SheetStep::Commit);
+    }
+    steps
+}
+
 /// F10: tags one backend's events with its spawn generation on the way
 /// into the shared channel. The backend sends into a fresh, never-
 /// registered calloop channel; this thread blocks on [`Channel::recv`]
@@ -2508,7 +2564,7 @@ fn create_bar(
     layer.set_exclusive_zone(bar_height as i32);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     // Initial commit without a buffer; the compositor answers with a configure.
-    layer.commit();
+    desktop::window::commit_checked(&layer, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, initial_h));
     let output_name = output.and_then(|o| output_state.info(o).and_then(|i| i.name));
     let pool = SlotPool::new(
         (MAX_POOL_WIDTH * bar_height * 4 * POOL_SLOTS * scale) as usize,
@@ -4668,10 +4724,11 @@ impl Shell {
         if let Some(bar) = self.bars.get_mut(self.center_bar) {
             let h = render::center_surface_height(rows);
             bar.layer.set_size(0, h);
-            bar.layer.commit();
             // R3-2: the configure may lag the request; track the request
             // so a close before delivery still restores.
-            bar.requested.record_height(h);
+            if desktop::window::commit_checked(&bar.layer, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, h)) {
+                bar.requested.record_height(h);
+            }
         }
     }
 
@@ -4721,10 +4778,11 @@ impl Shell {
         if let Some(bar) = self.bars.get_mut(self.audio_panel_bar) {
             let h = render::audio_panel_surface_height(self.bar_height);
             bar.layer.set_size(0, h);
-            bar.layer.commit();
             // R3-2: the configure may lag the request; track the request
             // so a close before delivery still restores.
-            bar.requested.record_height(h);
+            if desktop::window::commit_checked(&bar.layer, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, h)) {
+                bar.requested.record_height(h);
+            }
         }
     }
 
@@ -5427,7 +5485,7 @@ impl Shell {
         if let Some(layer) = &self.banner_layer {
             layer.set_size(size.0, size.1);
             if action == BannerConfigureAction::Reconfigure {
-                layer.commit();
+                desktop::window::commit_checked(layer, Anchor::TOP | Anchor::RIGHT, size);
             }
         }
         if action == BannerConfigureAction::Draw {
@@ -5441,9 +5499,9 @@ impl Shell {
             // Never unmap a banner that was never shown: it holds (0,0)
             // against a top-right anchor, and that commit is a protocol
             // error.
-            if self.banner_configure.hide_commit().is_some() {
+            if let Some(size) = self.banner_configure.hide_commit() {
                 layer.wl_surface().attach(None, 0, 0);
-                layer.commit();
+                desktop::window::commit_checked(layer, Anchor::TOP | Anchor::RIGHT, size);
             }
         }
         self.banner = None;
@@ -5584,7 +5642,7 @@ impl Shell {
             eprintln!("oh-shell notifications: cannot attach banner buffer: {err}");
             return;
         }
-        layer.commit();
+        desktop::window::commit_checked(layer, Anchor::TOP | Anchor::RIGHT, banner.size);
     }
 
     /// Renders the bar into a pooled shm buffer and commits it. Arms a frame
@@ -5719,7 +5777,9 @@ impl Shell {
         buffer
             .attach_to(bar.layer.wl_surface())
             .expect("failed to attach buffer");
-        bar.layer.commit();
+        // The bar keeps width 0 (both side anchors stretch it) and the
+        // configured height.
+        desktop::window::commit_checked(&bar.layer, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, bar.height));
         bar.dirty = false;
         // T4 (L19 blocker 1): the press-target snapshot binds ONLY on an
         // actual HOST panel frame submission. Non-host draws are not
@@ -5933,9 +5993,10 @@ impl Shell {
         if open {
             if let Some(bar) = self.bars.get_mut(self.popup_bar) {
                 bar.layer.set_size(0, h);
-                bar.layer.commit();
                 // R3-2: track the request; the configure may lag it.
-                bar.requested.record_height(h);
+                if desktop::window::commit_checked(&bar.layer, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, h)) {
+                    bar.requested.record_height(h);
+                }
             }
         } else {
             // Verifier final block: the close lands height AND exclusive
@@ -6048,17 +6109,16 @@ impl Shell {
             if let Some(bar) = self.bars.get_mut(idx) {
                 // The one layer-surface rule: never commit a zero height
                 // without top+bottom anchors. The bar is top-anchored, so a
-                // degenerate target keeps the strip's last height instead.
-                if let Some((_, (width, height))) = desktop::window::layer_request(
-                    Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
-                    (0, target),
-                ) {
-                    bar.layer.set_size(width, height);
+                // degenerate target keeps the strip's last height instead
+                // (nothing is sent at all).
+                if desktop::window::layer_request(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, target)).is_some() {
+                    bar.layer.set_size(0, target);
                     bar.layer.set_exclusive_zone(exclusive);
-                    bar.layer.commit();
-                    // Record the request so the next decision compares both
-                    // halves against it; bar.height stays with the configure.
-                    bar.requested.record(target, exclusive);
+                    if desktop::window::commit_checked(&bar.layer, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, target)) {
+                        // Record the request so the next decision compares both
+                        // halves against it; bar.height stays with the configure.
+                        bar.requested.record(target, exclusive);
+                    }
                 }
             }
         }
@@ -9176,7 +9236,8 @@ impl Shell {
         let needs_configure = self.menu_configured != Some(size);
         if needs_configure {
             layer.set_size(size.0, size.1);
-            layer.commit(); // the compositor answers with a configure
+            // The compositor answers with a configure.
+            desktop::window::commit_checked(layer, Anchor::TOP | Anchor::LEFT, size);
         }
         if !needs_configure {
             self.draw_menu();
@@ -9297,7 +9358,7 @@ impl Shell {
             eprintln!("oh-shell menu: cannot attach menu buffer: {err}");
             return;
         }
-        layer.commit();
+        desktop::window::commit_checked(&layer, Anchor::TOP | Anchor::LEFT, (logical_w, logical_h));
     }
 
     /// Highlights the menu row under the pointer.
@@ -9346,7 +9407,7 @@ impl Shell {
             // compositor.
             layer.set_size(1, 1);
             layer.wl_surface().attach(None, 0, 0);
-            layer.commit();
+            desktop::window::commit_checked(layer, Anchor::TOP | Anchor::LEFT, (1, 1));
         }
     }
 
@@ -9441,9 +9502,10 @@ impl Shell {
         if let Some(bar) = self.bars.get_mut(self.popup_bar) {
             let h = render::settings_surface_height(self.settings.output_bars.len());
             bar.layer.set_size(0, h);
-            bar.layer.commit();
             // R3-2: track the request; the configure may lag it.
-            bar.requested.record_height(h);
+            if desktop::window::commit_checked(&bar.layer, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, h)) {
+                bar.requested.record_height(h);
+            }
         }
     }
 
@@ -9560,7 +9622,7 @@ impl Shell {
             if let Some(old) = self.settings_layer.take() {
                 old.set_size(1, 1);
                 old.wl_surface().attach(None, 0, 0);
-                old.commit();
+                desktop::window::commit_checked(&old, Anchor::TOP, (1, 1));
             }
             self.settings_layer_output = None;
             self.settings_configured = None;
@@ -9586,24 +9648,43 @@ impl Shell {
             // resize; a bare resize commit on a parked surface relies on
             // compositor-specific remap behavior and is what died on the
             // live test's second gear press.
-            let (fresh_map, resize) =
-                settings_reuse_plan(self.settings_parked, self.settings_configured, wanted);
-            if fresh_map {
-                layer.wl_surface().attach(None, 0, 0);
-                layer.commit();
+            let rearm = self.settings_parked;
+            let steps =
+                settings_sheet_requests(self.settings_parked, self.settings_configured, wanted);
+            if rearm {
                 self.settings_parked = false;
                 self.settings_configured = None;
             }
-            layer.set_anchor(Anchor::TOP);
-            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-            layer.set_exclusive_zone(-1);
-            // The surface IS the panel: centered like the bar path's
-            // sheet via the left margin, a hand's width below the top.
-            layer.set_margin(SETTINGS_TOP_MARGIN, 0, 0, x.round() as i32);
-            if resize {
-                self.settings_configured = None;
-                layer.set_size(wanted.0, wanted.1);
-                layer.commit(); // the compositor answers with a configure
+            // The interpreter tracks the pending state exactly like the
+            // compositor does, so every commit is validated against what
+            // it really carries (never against a stale assumption).
+            let mut pending = (Anchor::TOP, (0u32, 0u32));
+            for step in steps {
+                match step {
+                    SheetStep::AnchorTop => {
+                        layer.set_anchor(Anchor::TOP);
+                        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                        layer.set_exclusive_zone(-1);
+                        // The surface IS the panel: centered like the bar
+                        // path's sheet via the left margin, a hand's width
+                        // below the top.
+                        layer.set_margin(SETTINGS_TOP_MARGIN, 0, 0, x.round() as i32);
+                        pending.0 = Anchor::TOP;
+                    }
+                    SheetStep::Size(w, h) => {
+                        layer.set_size(w, h);
+                        pending.1 = (w, h);
+                        // The old configure describes a size this open is
+                        // about to replace: never draw from it.
+                        self.settings_configured = None;
+                    }
+                    SheetStep::AttachNone => {
+                        layer.wl_surface().attach(None, 0, 0);
+                    }
+                    SheetStep::Commit => {
+                        desktop::window::commit_checked(layer, pending.0, pending.1);
+                    }
+                }
             }
         }
         let needed =
@@ -9636,10 +9717,13 @@ impl Shell {
         self.settings_configured = None;
         if let Some(layer) = &self.settings_layer {
             // Park 1x1 so the next open is always a state change for the
-            // compositor (close_menu's rule).
+            // compositor (close_menu's rule). The commit rides the
+            // re-asserted 1x1 + the sheet's top anchor — after the
+            // unmap the compositor resets its pending state to the
+            // defaults, so the reopen re-arms with a valid state (L32).
             layer.set_size(1, 1);
             layer.wl_surface().attach(None, 0, 0);
-            layer.commit();
+            desktop::window::commit_checked(layer, Anchor::TOP, (1, 1));
             // The sheet is now unmapped: the next open runs the fresh
             // map cycle (F17 T6 S5).
             self.settings_parked = true;
@@ -9706,7 +9790,7 @@ impl Shell {
             eprintln!("oh-shell settings: cannot attach the panel buffer: {err}");
             return;
         }
-        layer.commit();
+        desktop::window::commit_checked(&layer, Anchor::TOP, (logical_w, logical_h));
     }
 
     /// Repaints whichever surface hosts the open panel (F17 T2): the
@@ -13258,6 +13342,172 @@ mod tests {
             (false, true),
             "an unconfigured live sheet waits for its configure"
         );
+    }
+
+    /// A smithay-faithful model of the compositor side of one layer
+    /// surface — the layer shell niri 26.04 actually links (smithay @
+    /// ff5fa7d, src/wayland/shell/wlr_layer/mod.rs, `pre_commit_hook`):
+    ///
+    /// * pending layer state starts at the DEFAULTS on a fresh surface
+    ///   (no anchors, 0x0);
+    /// * set_anchor/set_size write the pending state;
+    /// * EVERY commit validates the pending state first: `width 0
+    ///   requested without setting left and right anchors` (the exact
+    ///   string in the installed niri binary and in the live crash log
+    ///   /tmp/oh-f17/crash-bongo.log), likewise for height/top+bottom;
+    /// * a commit that unmaps (surface had a buffer, commits without
+    ///   one) RESETS the pending state to the defaults — the
+    ///   `got_unmapped` branch's `role.reset()` plus
+    ///   `*guard_layer.pending() = Default::default()`. A first commit
+    ///   without a buffer does NOT count as an unmap (smithay keeps the
+    ///   waybar reproducer working).
+    ///
+    /// The ack_configure gate is outside this model: the L32 crash fires
+    /// in the size validation, before any configure bookkeeping.
+    #[derive(Default)]
+    struct LayerServerModel {
+        anchor_top: bool,
+        anchor_bottom: bool,
+        anchor_left: bool,
+        anchor_right: bool,
+        width: u32,
+        height: u32,
+        mapped: bool,
+        protocol_error: Option<&'static str>,
+    }
+
+    impl LayerServerModel {
+        fn set_anchor_top(&mut self) {
+            self.anchor_top = true;
+            self.anchor_bottom = false;
+            self.anchor_left = false;
+            self.anchor_right = false;
+        }
+
+        fn set_size(&mut self, width: u32, height: u32) {
+            self.width = width;
+            self.height = height;
+        }
+
+        fn commit(&mut self, with_buffer: bool) {
+            if self.protocol_error.is_some() {
+                return; // a poisoned surface raises nothing further
+            }
+            if self.width == 0 && !(self.anchor_left && self.anchor_right) {
+                self.protocol_error =
+                    Some("width 0 requested without setting left and right anchors");
+                return;
+            }
+            if self.height == 0 && !(self.anchor_top && self.anchor_bottom) {
+                self.protocol_error =
+                    Some("height 0 requested without setting top and bottom anchors");
+                return;
+            }
+            let got_unmapped = self.mapped && !with_buffer;
+            self.mapped = with_buffer;
+            if got_unmapped {
+                // role.reset() + `*guard_layer.pending() = Default::default()`
+                self.anchor_top = false;
+                self.anchor_bottom = false;
+                self.anchor_left = false;
+                self.anchor_right = false;
+                self.width = 0;
+                self.height = 0;
+            }
+        }
+    }
+
+    /// Replays one sheet open's wire order against the server model.
+    fn replay_sheet_open(server: &mut LayerServerModel, steps: &[SheetStep]) {
+        for step in steps {
+            match *step {
+                SheetStep::AnchorTop => server.set_anchor_top(),
+                SheetStep::Size(w, h) => server.set_size(w, h),
+                SheetStep::AttachNone => {}
+                SheetStep::Commit => server.commit(false),
+            }
+        }
+    }
+
+    #[test]
+    fn the_sheet_reopen_after_a_park_never_rides_the_unmap_reset_defaults() {
+        // L32 live crash: toggle «Gato bongo» (a plain live redraw),
+        // close the framed desktop's settings sheet (park), reopen —
+        // the shell died on niri with "width 0 requested without
+        // setting left and right anchors". Mechanism: the park's unmap
+        // makes the compositor RESET the sheet's pending layer state to
+        // the defaults; the reopen's first commit must ride a
+        // re-asserted valid state, never those defaults. The toggle is
+        // incidental — ANY close→reopen cycle does this — so the
+        // sequence below drives the whole story through the real wire
+        // order (`settings_sheet_requests`) without any toggle-specific
+        // state.
+        let wanted = (360u32, 644u32);
+        let mut server = LayerServerModel::default();
+
+        // Open #1 (fresh surface: not parked, nothing configured).
+        replay_sheet_open(&mut server, &settings_sheet_requests(false, None, wanted));
+        assert_eq!(server.protocol_error, None, "the first open commits a valid state");
+        // The configure answers, the draw maps the sheet (buffered commit).
+        server.commit(true);
+        assert_eq!(server.protocol_error, None);
+
+        // The «Gato bongo» toggle: a live redraw at the same size.
+        server.commit(true);
+        assert_eq!(server.protocol_error, None, "a live redraw commits nothing suspicious");
+
+        // Close: park 1x1 + null-buffer unmap (close_desktop_settings),
+        // then the compositor resets the pending state.
+        server.set_size(1, 1);
+        server.commit(false);
+        assert_eq!(server.protocol_error, None);
+        assert!(!server.mapped, "the park unmaps the sheet");
+        assert_eq!(
+            (server.width, server.height, server.anchor_top),
+            (0, 0, false),
+            "the unmap reset the compositor-side pending state to the defaults"
+        );
+
+        // Reopen: parked=true, configured=None — the commit sequence
+        // that killed the live session.
+        replay_sheet_open(&mut server, &settings_sheet_requests(true, None, wanted));
+        assert_eq!(
+            server.protocol_error,
+            None,
+            "the reopen must re-assert a valid state before its first commit"
+        );
+        assert_eq!(
+            (server.width, server.height),
+            wanted,
+            "the reopen still lands the real size"
+        );
+    }
+
+    #[test]
+    fn a_fresh_sheet_open_never_depends_on_stale_surface_state() {
+        // The first open ever (and a rebind's fresh surface) commits
+        // anchor + size before its first commit: a brand-new surface's
+        // defaults are the same 0x0/no-anchor state an unmap leaves.
+        let wanted = (360u32, 588u32);
+        let mut server = LayerServerModel::default();
+        replay_sheet_open(&mut server, &settings_sheet_requests(false, None, wanted));
+        assert_eq!(server.protocol_error, None);
+        assert_eq!((server.width, server.height), wanted);
+        assert!(server.anchor_top, "the sheet rides its top anchor");
+    }
+
+    #[test]
+    fn a_live_same_size_sheet_open_commits_nothing() {
+        // Gear pressed while the panel is open at the wanted size: the
+        // plan re-asserts state and commits nothing.
+        let wanted = (360u32, 644u32);
+        let mut server = LayerServerModel::default();
+        server.set_anchor_top();
+        server.set_size(wanted.0, wanted.1);
+        server.commit(true);
+        replay_sheet_open(&mut server, &settings_sheet_requests(false, Some(wanted), wanted));
+        assert_eq!(server.protocol_error, None);
+        assert!(server.mapped, "no commit, so the sheet stays mapped");
     }
 
     #[test]

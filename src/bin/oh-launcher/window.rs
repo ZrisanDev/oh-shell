@@ -41,7 +41,7 @@ use smithay_client_toolkit::{
     },
     shell::{
         wlr_layer::{
-            KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
             LayerSurfaceConfigure,
         },
         WaylandSurface,
@@ -58,6 +58,27 @@ use crate::catalog::Catalog;
 use crate::input::{self, Action};
 use crate::launch;
 use crate::view::LauncherView;
+
+/// The one layer-surface commit gate (oh-shell's
+/// `desktop::window::commit_checked`, duplicated here because a bin
+/// crate cannot see the main crate's modules): a commit whose width
+/// (height) is zero without both left+right (top+bottom) anchors is a
+/// compositor protocol error that kills the event loop — refused here
+/// instead, with the offending state logged. Returns whether the
+/// commit was sent.
+fn commit_checked(layer: &LayerSurface, anchor: Anchor, size: (u32, u32)) -> bool {
+    let width_ok = size.0 > 0 || anchor.contains(Anchor::LEFT | Anchor::RIGHT);
+    let height_ok = size.1 > 0 || anchor.contains(Anchor::TOP | Anchor::BOTTOM);
+    if !(width_ok && height_ok) {
+        eprintln!(
+            "oh-launcher: refusing a layer-surface commit at {}x{} without both opposite anchors",
+            size.0, size.1
+        );
+        return false;
+    }
+    layer.commit();
+    true
+}
 
 /// Requested logical size; an unanchored layer surface is centered. The
 /// compositor may configure a different size — the buffer always follows
@@ -155,7 +176,7 @@ pub fn run() -> anyhow::Result<()> {
     layer.set_size(LAUNCHER_WIDTH, LAUNCHER_HEIGHT);
     layer.set_exclusive_zone(-1);
     layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-    layer.commit();
+    commit_checked(&layer, Anchor::empty(), (LAUNCHER_WIDTH, LAUNCHER_HEIGHT));
     app.layer = Some(layer);
 
     // Configure (and the seat's capabilities) arrive on this first roundtrip.
@@ -242,7 +263,7 @@ impl App {
             eprintln!("oh-launcher: cannot attach buffer: {err}");
             return;
         }
-        layer.commit();
+        commit_checked(layer, Anchor::empty(), (width, height));
     }
 
     /// Runs the key through the input mapping and executes its action.

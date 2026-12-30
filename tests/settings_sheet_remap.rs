@@ -1,12 +1,20 @@
-//! F17 T6 S5 probe: the desktop settings sheet's open→close→open layer
-//! handshake against a REAL compositor (niri/smithay layer shell).
+//! F17 L32 probe: the desktop settings sheet's open → live redraw →
+//! close → reopen layer handshake against a REAL compositor (the niri/
+//! smithay layer shell).
 //!
-//! The close parks the sheet (1×1 + null-buffer commit); the reopen
-//! re-requests the panel size and waits for a matching configure before
-//! drawing (`settings_draw_size`, L8 S3 #4). This probe drives the exact
-//! wire sequence standalone and prints every configure it receives, so
-//! the compositor's answer to a reused unmapped sheet is observable
-//! without clicking the real shell.
+//! The close parks the sheet (1×1 + null-buffer commit). The compositor
+//! RESETS a layer surface's pending state to the defaults when it
+//! unmaps (smithay's `got_unmapped` handler), so the reopen's first
+//! commit must ride a re-asserted VALID state — anchor + 1×1 — before
+//! the null commit re-arms the configure handshake. The pre-fix
+//! sequence (a bare null commit) is exactly what killed the live
+//! session: "Protocol error on zwlr_layer_surface_v1: width 0 requested
+//! without setting left and right anchors" (/tmp/oh-f17/crash-bongo.log
+//! — the «Gato bongo» toggle was incidental; any close→reopen dies).
+//!
+//! This probe drives the fixed wire sequence standalone and fails (or
+//! dies with the compositor's protocol error) if the reopen does not
+//! land the panel configure again.
 //!
 //! Needs an ISOLATED nested/headless compositor socket — never a desktop
 //! session:
@@ -237,6 +245,14 @@ fn the_settings_sheet_reopen_handshake_survives_a_close() {
     println!("=== mapped (open #1 drew) ===");
     drain(&conn, &mut event_queue, &mut state, Duration::from_millis(300));
 
+    // --- the «Gato bongo» toggle: a live redraw at the same size ---
+    // (the settings_press → redraw_settings_host sequence: buffer attach
+    // + commit, no renegotiation).
+    buffer.attach_to(&surface).expect("toggle attach");
+    layer.commit();
+    drain(&conn, &mut event_queue, &mut state, Duration::from_millis(300));
+    println!("=== live toggle redraw committed ===");
+
     // --- close: the close_desktop_settings sequence ---
     layer.set_size(1, 1);
     surface.attach(None, 0, 0);
@@ -246,48 +262,41 @@ fn the_settings_sheet_reopen_handshake_survives_a_close() {
     let configures_at_close = state.configures.clone();
     println!("configures so far: {:?}", configures_at_close);
 
-    // --- reopen #2: the ensure_settings_surface reuse path (bare resize) ---
-    println!("=== reopen #2 (bare resize): waiting for configure {:?}", PANEL);
+    // --- reopen: the FIXED ensure_settings_surface sequence (F17 L32) ---
+    //
+    // The close's unmap made the compositor RESET the sheet's pending
+    // layer state to the defaults (smithay's got_unmapped handler), so
+    // the old probe paths both die here on niri 26.04 with "width 0
+    // requested without setting left and right anchors": a bare resize
+    // commit and the old bare null commit both rode those defaults.
+    // The fixed re-arm re-asserts a VALID state first — anchor + 1x1 —
+    // then the null commit re-arms the configure handshake, then the
+    // real size request lands the panel configure again.
+    println!("=== reopen (fixed re-arm): waiting for configure {:?}", PANEL);
     layer.set_anchor(Anchor::TOP);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.set_exclusive_zone(-1);
     layer.set_margin(12, 0, 0, 100);
+    layer.set_size(1, 1);
+    surface.attach(None, 0, 0);
+    layer.commit();
+    event_queue
+        .roundtrip(&mut state)
+        .expect("the re-arm commit survived the compositor (L32: never the unmap-reset defaults)");
     layer.set_size(PANEL.0, PANEL.1);
     layer.commit();
     drain(&conn, &mut event_queue, &mut state, Duration::from_secs(3));
-    let bare_len = state.configures.len() - configures_at_close.len();
-    let bare: Vec<(u32, u32)> = state.configures[configures_at_close.len()..].to_vec();
-    let bare_got = bare.contains(&PANEL);
-    println!(
-        "reopen #2 (bare resize) configures: {:?} -> {}",
-        bare,
-        if bare_got { "GOT the panel configure" } else { "NO panel configure" }
+    let reopened: Vec<(u32, u32)> = state.configures[configures_at_close.len()..].to_vec();
+    assert!(
+        reopened.contains(&PANEL),
+        "the fixed reopen never received the panel configure {:?}; got {:?}",
+        PANEL,
+        reopened
     );
-
-    if !bare_got {
-        // --- reopen #3: the parent-hint fix (fresh null commit first) ---
-        println!("=== reopen #3 (fresh null commit first): waiting for configure {:?}", PANEL);
-        surface.attach(None, 0, 0);
-        layer.commit();
-        event_queue.roundtrip(&mut state).expect("null commit roundtrip");
-        layer.set_size(PANEL.0, PANEL.1);
-        layer.commit();
-        drain(&conn, &mut event_queue, &mut state, Duration::from_secs(3));
-        let fresh: Vec<(u32, u32)> = state.configures[configures_at_close.len() + bare_len..].to_vec();
-        let fresh_got = fresh.contains(&PANEL);
-        println!(
-            "reopen #3 (fresh null commit) configures: {:?} -> {}",
-            fresh,
-            if fresh_got { "GOT the panel configure" } else { "NO panel configure" }
-        );
-        println!(
-            "VERDICT: bare resize = {}, fresh null commit = {}",
-            if bare_got { "works" } else { "DEAD (no configure)" },
-            if fresh_got { "re-arms the handshake" } else { "also dead" }
-        );
-    } else {
-        println!("VERDICT: bare resize already re-arms the configure handshake on this compositor");
-    }
+    println!(
+        "VERDICT: the fixed re-arm (anchor + 1x1 before the null commit) re-armed the handshake; configures {:?}",
+        reopened
+    );
 }
 
 /// Dispatches until `timeout` elapses, flushing between iterations.

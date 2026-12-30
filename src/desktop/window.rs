@@ -2076,8 +2076,9 @@ impl DesktopFrame {
         );
         apply_placement(&layer, &placement);
         // Initial commit without a buffer; the compositor answers with a
-        // configure (the bar's first-commit convention).
-        layer.commit();
+        // configure (the bar's first-commit convention). The placement is
+        // already validated above; the funnel is the commit gate.
+        commit_checked(&layer, placement.anchor, placement.size);
         self.lifecycle[index].on_request();
         self.strips[index] =
             Some(Strip { edge, layer, pool, region: Some(region), placement });
@@ -3373,7 +3374,10 @@ impl DesktopFrame {
                 // proxy leaves an inert server-side surface behind.
                 if let Some(strip) = self.strips[index].take() {
                     strip.layer.wl_surface().attach(None, 0, 0);
-                    strip.layer.commit();
+                    // The unmap rides the strip's placement: a valid,
+                    // non-zero state (the gate never created anything
+                    // else), never the unmap-reset defaults.
+                    commit_checked(&strip.layer, strip.placement.anchor, strip.placement.size);
                 }
                 self.lifecycle[index] = StripLifecycle::new();
                 // The page surfaces are gone: no routable pages on a
@@ -3402,7 +3406,7 @@ impl DesktopFrame {
                     if strip.placement != strip_placement {
                         if apply_placement(&strip.layer, &strip_placement) {
                             strip.placement = strip_placement;
-                            strip.layer.commit();
+                            commit_checked(&strip.layer, strip.placement.anchor, strip.placement.size);
                             self.lifecycle[index].on_request();
                         } else {
                             eprintln!(
@@ -3515,7 +3519,9 @@ impl DesktopFrame {
         for index in 0..EDGES.len() {
             if let Some(strip) = self.strips[index].take() {
                 strip.layer.wl_surface().attach(None, 0, 0);
-                strip.layer.commit();
+                // The unmap rides the strip's placement (valid by
+                // construction), never the unmap-reset defaults.
+                commit_checked(&strip.layer, strip.placement.anchor, strip.placement.size);
             }
             self.lifecycle[index] = StripLifecycle::new();
         }
@@ -3932,7 +3938,7 @@ impl DesktopFrame {
                     eprintln!("oh-shell desktop: cannot attach {edge:?} buffer: {err}");
                     break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
                 }
-                strip.layer.commit();
+                commit_checked(&strip.layer, strip.placement.anchor, strip.placement.size);
                 self.lifecycle[index].drawn();
                 drew = true;
                 strip_draw = StripDrawOutcome::Committed;
@@ -4072,6 +4078,30 @@ pub fn layer_request(anchor: Anchor, size: (u32, u32)) -> Option<(Anchor, (u32, 
     let width_ok = size.0 > 0 || anchor.contains(Anchor::LEFT | Anchor::RIGHT);
     let height_ok = size.1 > 0 || anchor.contains(Anchor::TOP | Anchor::BOTTOM);
     (width_ok && height_ok).then_some((anchor, size))
+}
+
+/// The one layer-surface commit funnel (F16 ac0f5fc generalized, F17
+/// L32): every layer-surface commit in the shell goes through here
+/// with the anchor and size its pending state carries. A commit whose
+/// width (height) is zero without both left+right (top+bottom)
+/// anchors is a compositor protocol error that kills the event loop —
+/// the live crash class — so it is refused here instead, and the
+/// offending state logged. Returns whether the commit was sent.
+pub fn commit_checked(layer: &LayerSurface, anchor: Anchor, size: (u32, u32)) -> bool {
+    // The one rule, inline and verbatim (the tripwire test pins this
+    // wording across every funnel): [`layer_request`] stays the
+    // placement-time validator, this is the commit-time gate.
+    let width_ok = size.0 > 0 || anchor.contains(Anchor::LEFT | Anchor::RIGHT);
+    let height_ok = size.1 > 0 || anchor.contains(Anchor::TOP | Anchor::BOTTOM);
+    if !(width_ok && height_ok) {
+        eprintln!(
+            "oh-shell: refusing a layer-surface commit at {}x{} without both opposite anchors",
+            size.0, size.1
+        );
+        return false;
+    }
+    layer.commit();
+    true
 }
 
 /// Builds a strip's input region from its surface-local rects.

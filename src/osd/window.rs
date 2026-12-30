@@ -278,10 +278,8 @@ impl OsdOverlay {
                 // The one rule: never commit a zero dimension without both
                 // matching anchors (the pill is bottom-anchored, so its
                 // size must be real).
-                if let Some((_, size)) = layer_request(Anchor::BOTTOM, g.logical) {
-                    layer.set_size(size.0, size.1);
-                    layer.commit();
-                }
+                layer.set_size(g.logical.0, g.logical.1);
+                commit_checked(layer, Anchor::BOTTOM, g.logical);
             }
             OsdConfigureAction::Ignore => {}
         }
@@ -294,9 +292,9 @@ impl OsdOverlay {
             // Only a sized surface can be unmapped: a never-shown overlay
             // holds (0,0) against a bottom-only anchor, and committing that
             // is a protocol error (F16 live crash, framed-mode brightness).
-            if self.configure.hide_commit().is_some() {
+            if let Some(size) = self.configure.hide_commit() {
                 layer.wl_surface().attach(None, 0, 0);
-                layer.commit();
+                commit_checked(layer, Anchor::BOTTOM, size);
             }
         }
         self.pending = None;
@@ -353,7 +351,9 @@ impl OsdOverlay {
             eprintln!("oh-shell osd: cannot attach buffer: {err}");
             return;
         }
-        layer.commit();
+        // The surface's logical size is the device canvas divided by the
+        // buffer scale (a draw only runs on a matching configure).
+        commit_checked(layer, Anchor::BOTTOM, (width / scale, height / scale));
     }
 }
 
@@ -374,10 +374,36 @@ fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
 /// surface that was never sized (the compositor default 0×0) is never
 /// committed against a partial anchor set. Returns the request a commit may
 /// carry, or `None` when the commit must be skipped entirely.
+///
+/// Standalone copy: the `osd` module compiles alone (the `osd_view`
+/// harness includes it without the rest of the binary), so the rule is
+/// duplicated here verbatim from `crate::desktop::window` — the tripwire
+/// test pins the copies identical. The funnel below is the only commit
+/// path this module may use.
 fn layer_request(anchor: Anchor, size: (u32, u32)) -> Option<(Anchor, (u32, u32))> {
     let width_ok = size.0 > 0 || anchor.contains(Anchor::LEFT | Anchor::RIGHT);
     let height_ok = size.1 > 0 || anchor.contains(Anchor::TOP | Anchor::BOTTOM);
     (width_ok && height_ok).then_some((anchor, size))
+}
+
+/// The commit funnel (F17 L32): every layer-surface commit in this
+/// module passes through here — the rule is checked against the size
+/// the commit's pending state carries, and a violating commit is
+/// refused (logged) instead of killing the event loop. The rule text
+/// is inline and verbatim (the tripwire test pins it across every
+/// funnel); [`layer_request`] stays the request-time validator.
+fn commit_checked(layer: &LayerSurface, anchor: Anchor, size: (u32, u32)) -> bool {
+    let width_ok = size.0 > 0 || anchor.contains(Anchor::LEFT | Anchor::RIGHT);
+    let height_ok = size.1 > 0 || anchor.contains(Anchor::TOP | Anchor::BOTTOM);
+    if !(width_ok && height_ok) {
+        eprintln!(
+            "oh-shell osd: refusing a layer-surface commit at {}x{} without both opposite anchors",
+            size.0, size.1
+        );
+        return false;
+    }
+    layer.commit();
+    true
 }
 
 /// The passive-HUD surface state, re-asserted on creation and on every
@@ -545,6 +571,8 @@ mod lifecycle_tests {
     #[test]
     fn a_zero_dimension_commits_only_with_both_matching_anchors() {
         use smithay_client_toolkit::shell::wlr_layer::Anchor;
+        // The rule's single home is crate::desktop::window; these pins
+        // keep the OSD's own expectations honest against it.
         assert_eq!(super::layer_request(Anchor::BOTTOM, (0, 0)), None);
         assert_eq!(super::layer_request(Anchor::BOTTOM, (168, 44)), Some((Anchor::BOTTOM, (168, 44))));
         assert_eq!(super::layer_request(Anchor::TOP | Anchor::RIGHT, (0, 44)), None);

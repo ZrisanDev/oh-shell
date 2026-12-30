@@ -63,7 +63,14 @@ spacing and typography included, plus the **Estilo** shell-style switch
 between the classic bar and the Caelestia framed desktop) that edits
 this same file in place — your comments survive. The panel opens from
 both styles: the popout's gear on the bar, the rail's settings gear on
-the framed desktop.
+the framed desktop — every time, not just once: closing the framed
+sheet parks its layer surface at 1×1, and the next open re-arms the
+compositor's configure handshake with a re-asserted anchor and size
+(an unmap makes the compositor forget a layer surface's pending
+geometry; committing the bare defaults there would be the
+"width 0 requested without setting left and right anchors" protocol
+error). Every layer-surface commit in the shell goes through one gate
+(`commit_checked`) that refuses exactly that class instead of dying.
 
 ```toml
 [tokens]                # theme values every module can reference
