@@ -111,7 +111,7 @@ width = 60  # the vertical rail (the reference bar's width)
 # keyboard-layout state yet, so there is nothing honest to show.
 logo = "distributor-logo-symbolic"  # the reference logo's own fallback name
 dashboard = false
-status = true  # one pill: speaker over mic (the reference statusIcons)
+status = true  # one pill: speaker over mic, plus battery/power-profile state when present (F18)
 power = true
 settings = true  # the settings gear: opens the panel from the desktop (F17)
 min_workspaces = 5  # the reference clamps the pill to at least 5 slots

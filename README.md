@@ -511,6 +511,100 @@ current truth. If the panel's event feed thread cannot spawn, the
 indicators degrade to explicit unavailable states instead of taking the
 bar down.
 
+### Battery and power profile (laptop indicators)
+
+The framed desktop's status pill grows two more live indicators when the
+machine has them (F18): a **battery** icon and a **power profile** icon,
+drawn under the speaker and microphone. Both ride the same pill as the
+audio chips and follow the same honesty rules:
+
+- **Battery** reads UPower's aggregate DisplayDevice over the system
+  bus (D-Bus signals, never polling): the icon's fill tracks the
+  percentage and a bolt marks charging. Hovering or clicking either
+  power slot opens the shared power panel — the battery line
+  (`Battery · 76% · charging`) over the profile rows. No battery (a
+  desktop, or UPower absent) simply draws no icon.
+- **Power profile** talks to `power-profiles-daemon` — the newer
+  `org.freedesktop.UPower.PowerProfiles` name when the daemon offers
+  it, the classic `net.hadess.PowerProfiles` otherwise. The icon shows
+  the active profile's mark (bolt / level bars / leaf); a click on a
+  profile row in the panel switches it through the daemon, and changes
+  made outside the shell (or by the daemon itself) repaint the pill
+  and the panel through the same signals — the shell never paints
+  optimistic state. Service absent → no icon.
+
+Both watchers follow the tray's design: one blocking D-Bus thread each,
+typed events into the shell's existing event loop, bounded reconnect
+backoff, zero idle CPU. Profile switches run on a separate worker
+thread with its own lazily-opened system-bus connection; all D-Bus work
+stays off the UI thread.
+
+The packages are optional (`packaging/arch/PKGBUILD` optdepends):
+install `upower` for the battery indicator and `power-profiles-daemon`
+for the profile icon and switching. Without them the pill just keeps
+its speaker and microphone.
+
+### Wi-Fi (NetworkManager)
+
+A third live indicator rides the same pill when the machine has Wi-Fi
+(F18): a **Wi-Fi** icon drawn from NetworkManager over the system bus
+(D-Bus signals, never polling — no NM or no Wi-Fi adapter means no
+icon at all). Hovering or clicking the slot opens the Wi-Fi panel:
+
+- **On/off**: the switch row toggles NM's `WirelessEnabled`; the pill
+  and the rows follow the daemon's own echo, never optimistic state.
+- **Networks**: every visible network deduplicated by SSID (a
+  repeater's many APs collapse into the strongest one) with signal
+  bars, a security mark and the connected check. Enterprise 802.1X
+  (and WEP) networks are shown dimmed as *not connectable* — the shell
+  does not handle those credentials.- **Connect**: a connected row disconnects; a saved network activates
+  its existing profile; an open network connects directly; a secured
+  NEW network opens a password field — dots only, the password never
+  renders or logs and travels solely inside the D-Bus message body to
+  NetworkManager (which stores it). While the field is open the panel
+  pins itself, the keyboard stays on it even if the pointer leaves,
+  and Escape closes it and hands the keyboard back.
+- **Feedback**: a wrong password shows *Wrong password* in the panel,
+  and the half-created profile is deleted again — a broken saved
+  network is never left behind.
+
+Like the battery and power profile, Wi-Fi runs on its own blocking
+D-Bus watcher thread with the tray's reconnect backoff, plus a write
+worker for toggles and connections. The optional package is
+`networkmanager` (already present on most systems); without it the
+pill simply draws no Wi-Fi icon.
+
+### Bluetooth (BlueZ)
+
+A fourth live indicator rides the same pill when the machine has
+Bluetooth (F18): a **Bluetooth** rune drawn from BlueZ over the system
+bus (D-Bus signals, never polling — no bluetoothd or no adapter means
+no icon at all). Hovering or clicking the slot opens the Bluetooth
+panel:
+
+- **On/off**: the switch row toggles the adapter's `Powered`; the pill
+  and the rows follow BlueZ's own echo, never optimistic state.
+- **Devices**: paired and visible devices, each row naming its own
+  action — *connected* disconnects, *paired* connects, *tap to pair*
+  pairs. Rows are identified by object path and MAC address, never by
+  the (collidable) display name.
+- **Pairing**: the shell registers a `NoInputNoOutput` agent (and
+  requests the default slot, so incoming pairings route to it).
+  "Just Works" devices pair directly; a device that needs a PIN or a
+  passkey reports the pairing as *not supported from the shell* — the
+  agent rejects every request-shaped call, so nothing is ever
+  auto-accepted, and the shell never removes a pairing on a timeout
+  or an unconfirmed failure.
+- **Scanning**: discovery runs ONLY while the panel is open — it
+  starts when the box opens and stops the moment it closes; new
+  devices arrive through BlueZ's own signals.
+
+Like Wi-Fi, Bluetooth runs on its own blocking D-Bus watcher thread
+with the tray's reconnect backoff, plus a write worker for toggles,
+scans, connections and pairing. The optional package is `bluez`
+(already present on most systems); without it — or without an adapter
+— the pill simply draws no Bluetooth icon.
+
 ### Media island
 
 The `media` module adds an island with the song and artist of whatever is

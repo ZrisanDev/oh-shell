@@ -54,6 +54,11 @@ mod trace;
 mod themes;
 mod weather;
 mod tray;
+/// F18 T1: battery (UPower) and power-profile (power-profiles-daemon)
+/// state, signal-driven off the UI thread.
+mod power;
+mod wifi;
+mod bluetooth;
 mod watch;
 
 use std::io::{BufRead, BufReader, Write};
@@ -473,6 +478,19 @@ fn main() -> Result<()> {
         audio_commands: None,
         audio_state: audio::AudioState::default(),
         audio_generation: 0,
+        power_battery: None,
+        power_profiles: None,
+        power_commands: None,
+        wifi: None,
+        wifi_attempt: None,
+        wifi_entry: None,
+        wifi_commands: None,
+        wifi_focus: None,
+        wifi_held_key: None,
+        bluetooth: None,
+        bluetooth_attempt: None,
+        bluetooth_commands: None,
+        bluetooth_scan_open: false,
         audio_panel_open: false,
         audio_panel_bar: 0,
         audio_drag: AudioDrag::new(),
@@ -722,6 +740,110 @@ fn main() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("failed to register tray feed: {e}"))?;
 
+    // Push feed: F18 power-state events from the blocking D-Bus watcher
+    // on the SYSTEM bus (battery + power profiles), mirrored into the
+    // shared feed like the tray's. Absent services are states, not
+    // failures — the pill simply draws fewer icons.
+    let (power_tx, power_rx) = channel::<power::PowerEvent>();
+    std::thread::spawn(move || {
+        if let Err(err) = power::watch(power_tx) {
+            eprintln!("oh-shell power: {err:#}");
+        }
+    });
+    let power_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(power_rx, move |event, (), _state| {
+            if let Event::Msg(power_event) = event {
+                let _ = power_feed.send(FeedMsg::PowerEvent(power_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register power feed: {e}"))?;
+
+    // F18 T1 (S3): the profile-switch worker (its own thread, its own
+    // lazily-opened system-bus connection; the UI only ever sends).
+    let (power_command_tx, power_command_rx) = std::sync::mpsc::channel::<power::PowerCommand>();
+    std::thread::spawn(move || power::serve_commands(power_command_rx));
+    state.power_commands = Some(power_command_tx);
+
+    // Push feed: F18 T2 (S4) Wi-Fi events from the NetworkManager
+    // watcher on the SYSTEM bus (same push-feed shape as the power
+    // watcher; absent NM / no adapter are states, not failures — the
+    // pill simply draws no icon). Attempt feedback rides the same
+    // channel from the write worker below.
+    let (wifi_tx, wifi_rx) = channel::<wifi::WifiEvent>();
+    std::thread::spawn(move || {
+        if let Err(err) = wifi::watch(wifi_tx) {
+            eprintln!("oh-shell wifi: {err:#}");
+        }
+    });
+    let wifi_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(wifi_rx, move |event, (), _state| {
+            if let Event::Msg(wifi_event) = event {
+                let _ = wifi_feed.send(FeedMsg::WifiEvent(wifi_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register wifi feed: {e}"))?;
+
+    // F18 T2 (S4): the Wi-Fi write worker (the power command pattern).
+    // Its connect attempts report outcomes through its own feed
+    // channel (mirrored into the shared feed like the watcher's), so
+    // the panel's feedback line is NM's own truth, never an optimistic
+    // write.
+    let (wifi_command_tx, wifi_command_rx) = std::sync::mpsc::channel::<wifi::WifiCommand>();
+    let (wifi_attempt_tx, wifi_attempt_rx) = channel::<wifi::WifiEvent>();
+    let wifi_attempt_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(wifi_attempt_rx, move |event, (), _state| {
+            if let Event::Msg(wifi_event) = event {
+                let _ = wifi_attempt_feed.send(FeedMsg::WifiEvent(wifi_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register wifi attempt feed: {e}"))?;
+    std::thread::spawn(move || {
+        wifi::serve_commands(wifi_command_rx, wifi_attempt_tx);
+    });
+    state.wifi_commands = Some(wifi_command_tx);
+
+    // F18 T3 (S5): the Bluetooth watcher (BlueZ, system bus) and the
+    // write worker — the Wi-Fi wiring's exact shape. The scan lives in
+    // the worker's commands: the wiring sends Start/StopScan on the
+    // panel's open/close transitions only.
+    let (bluetooth_tx, bluetooth_rx) = channel::<bluetooth::BtEvent>();
+    std::thread::spawn(move || {
+        if let Err(err) = bluetooth::watch(bluetooth_tx) {
+            eprintln!("oh-shell bluetooth: {err:#}");
+        }
+    });
+    let bluetooth_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(bluetooth_rx, move |event, (), _state| {
+            if let Event::Msg(bluetooth_event) = event {
+                let _ = bluetooth_feed.send(FeedMsg::BluetoothEvent(bluetooth_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register bluetooth feed: {e}"))?;
+    let (bluetooth_command_tx, bluetooth_command_rx) =
+        std::sync::mpsc::channel::<bluetooth::BtCommand>();
+    let (bluetooth_attempt_tx, bluetooth_attempt_rx) = channel::<bluetooth::BtEvent>();
+    let bluetooth_attempt_feed = feed_tx.clone();
+    event_loop
+        .handle()
+        .insert_source(bluetooth_attempt_rx, move |event, (), _state| {
+            if let Event::Msg(bluetooth_event) = event {
+                let _ = bluetooth_attempt_feed.send(FeedMsg::BluetoothEvent(bluetooth_event));
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("failed to register bluetooth attempt feed: {e}"))?;
+    std::thread::spawn(move || {
+        bluetooth::serve_commands(bluetooth_command_rx, bluetooth_attempt_tx);
+    });
+    state.bluetooth_commands = Some(bluetooth_command_tx);
+
     // Notification daemon: the D-Bus service only starts when the gate is on.
     if state.bar_config.theme.notifications.enabled {
         state.enable_notification_daemon();
@@ -812,6 +934,11 @@ fn main() -> Result<()> {
             Event::Msg(FeedMsg::NiriEvent(event)) => apply_niri_event(state, event),
             Event::Msg(FeedMsg::TrayEvent(tray_event)) => state.handle_tray_event(tray_event),
             Event::Msg(FeedMsg::AudioEvent(audio_event)) => state.handle_audio_event(audio_event),
+            Event::Msg(FeedMsg::PowerEvent(power_event)) => state.handle_power_event(power_event),
+            Event::Msg(FeedMsg::WifiEvent(wifi_event)) => state.handle_wifi_event(wifi_event),
+            Event::Msg(FeedMsg::BluetoothEvent(bluetooth_event)) => {
+                state.handle_bluetooth_event(bluetooth_event)
+            }
             Event::Msg(FeedMsg::MediaEvent(media_event)) => state.handle_media_event(media_event),
             Event::Msg(FeedMsg::ArtworkEvent(artwork_event)) => {
                 state.handle_artwork_event(artwork_event)
@@ -1077,6 +1204,18 @@ enum FeedMsg {
     /// feed so a disabled or superseded backend's in-flight events are
     /// dropped unapplied, whatever order the shared channel delivered them.
     MediaEvent((u64, media::MediaEvent)),
+    /// F18 T1 (S2/S3): power-state updates from the system-bus watcher
+    /// (battery and power profiles), mirrored into the shared feed
+    /// exactly like the tray's.
+    PowerEvent(power::PowerEvent),
+    /// F18 T2 (S4): Wi-Fi updates from the system-bus watcher and the
+    /// write worker's attempt feedback, mirrored into the shared feed
+    /// exactly like the power events.
+    WifiEvent(wifi::WifiEvent),
+    /// F18 T3 (S5): Bluetooth updates from the system-bus watcher and
+    /// the write worker's attempt feedback, mirrored into the shared
+    /// feed exactly like the Wi-Fi events.
+    BluetoothEvent(bluetooth::BtEvent),
     /// F11 T4: the audio panel's artwork loader events, generation-tagged
     /// the same way; the loader exists only while the panel is open, so
     /// anything arriving after a close is dropped at the gate.
@@ -2798,6 +2937,18 @@ fn rail_popout_focus(
         render::rail::RailTarget::Audio { device } => {
             Some(desktop::popout::Popout::Audio { device: *device })
         }
+        // F18 T1 (S2/S3): the battery and power-profile slots open the
+        // shared power panel (the slots only exist while their state
+        // does, so the box always has something to draw).
+        render::rail::RailTarget::Battery | render::rail::RailTarget::PowerProfile => {
+            Some(desktop::popout::Popout::Power)
+        }
+        // F18 T2 (S4): the Wi-Fi slot opens its own panel (the radio
+        // switch, network rows, password entry).
+        render::rail::RailTarget::Wifi => Some(desktop::popout::Popout::Wifi),
+        // F18 T3 (S5): the Bluetooth slot opens its own panel (the
+        // radio switch, the device rows; the scan rides its openness).
+        render::rail::RailTarget::Bluetooth => Some(desktop::popout::Popout::Bluetooth),
         render::rail::RailTarget::ActiveWindow if !focused_app.is_empty() => {
             Some(desktop::popout::Popout::ActiveWindow)
         }
@@ -2824,11 +2975,110 @@ fn rail_popout_focus(
 #[derive(Clone, Debug, PartialEq)]
 enum PopoutPress {
     Device { device: audio::Device, name: String },
+    /// F18 T1 (S3): a profile radio row press; the state gate decides
+    /// whether it reaches the bus.
+    Profile { name: String },
     Volume { fraction: f64 },
     MenuClick { id: u32 },
     MenuSubmenu { id: u32 },
     MenuBack,
+    /// F18 T2 (S4): the Wi-Fi radio switch row.
+    WifiToggle,
+    /// F18 T2 (S4): a network row's press (the row decision runs in
+    /// [`Self::wifi_row_press`]). The row identity is the network's
+    /// RAW SSID bytes — the lossy display string can collide across
+    /// distinct SSIDs, the raw bytes never do.
+    WifiRow { ssid_bytes: Vec<u8> },
+    /// F18 T3 (S5): the Bluetooth radio switch row.
+    BluetoothToggle,
+    /// F18 T3 (S5): a device row's press. The row identity is the
+    /// device's OBJECT PATH (the display label can collide; the path
+    /// never does).
+    BluetoothRow { path: String },
+    /// The password entry's submit/cancel rows.
+    WifiEntrySubmit,
+    WifiEntryCancel,
     Inert,
+}
+
+/// F18 T2 (S4): one network row press's decision, pure so tests pin it
+/// — connected disconnects, a saved profile activates, an open network
+/// adds+activates minimal settings, a secured UNSAVED network opens
+/// the password entry, and unsupported security (802.1X/WEP) does
+/// nothing (the row renders without a slot at all).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WifiRowAction {
+    Disconnect { device: String },
+    Connect { ssid: Vec<u8>, ap: String, device: String, saved_path: Option<String> },
+    OpenEntry { ssid: String, ssid_bytes: Vec<u8>, ap: String, device: String, sae: bool },
+    Nothing,
+}
+
+fn wifi_row_decision(state: &Option<wifi::WifiState>, ssid_bytes: &[u8]) -> WifiRowAction {
+    let Some(state) = state else {
+        return WifiRowAction::Nothing;
+    };
+    // Resolve by RAW SSID bytes: distinct SSIDs can render the same
+    // lossy display string; only the raw bytes identify a row.
+    let Some(network) = state.networks.iter().find(|entry| entry.ssid_bytes == ssid_bytes) else {
+        return WifiRowAction::Nothing;
+    };
+    if !wifi::connectable(network.security) {
+        return WifiRowAction::Nothing;
+    }
+    if network.connected {
+        return WifiRowAction::Disconnect { device: network.device.clone() };
+    }
+    if let Some(saved_path) = network.saved_path.clone() {
+        return WifiRowAction::Connect {
+            ssid: network.ssid_bytes.clone(),
+            ap: network.ap.clone(),
+            device: network.device.clone(),
+            saved_path: Some(saved_path),
+        };
+    }
+    match network.security {
+        wifi::Security::Open => WifiRowAction::Connect {
+            ssid: network.ssid_bytes.clone(),
+            ap: network.ap.clone(),
+            device: network.device.clone(),
+            saved_path: None,
+        },
+        wifi::Security::Psk => WifiRowAction::OpenEntry {
+            ssid: network.ssid.clone(),
+            ssid_bytes: network.ssid_bytes.clone(),
+            ap: network.ap.clone(),
+            device: network.device.clone(),
+            sae: false,
+        },
+        wifi::Security::Sae => WifiRowAction::OpenEntry {
+            ssid: network.ssid.clone(),
+            ssid_bytes: network.ssid_bytes.clone(),
+            ap: network.ap.clone(),
+            device: network.device.clone(),
+            sae: true,
+        },
+        wifi::Security::Unsupported => WifiRowAction::Nothing,
+    }
+}
+
+/// F18 T1 (S3): one profile row press's gate, pure so tests pin it —
+/// the state must exist, the name must be one the daemon offers, and
+/// an already-active profile is a no-op (the radio row's own rule).
+/// The write itself goes through the command worker; the UI state
+/// converges through the daemon's own echo, never optimistically.
+fn power_profile_switch(
+    state: &Option<power::ProfilesState>,
+    name: &str,
+) -> Option<power::PowerCommand> {
+    let state = state.as_ref()?;
+    if !state.available.iter().any(|offered| offered == name) {
+        return None;
+    }
+    if state.active == name {
+        return None;
+    }
+    Some(power::PowerCommand::SetProfile(name.to_string()))
 }
 
 fn popout_press_decision(
@@ -2847,6 +3097,29 @@ fn popout_press_decision(
                 // (fail-closed, the drawn rows' rule).
                 None => PopoutPress::Inert,
             }
+        }
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::Profile { name })) => {
+            PopoutPress::Profile { name }
+        }
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::WifiToggle)) => {
+            PopoutPress::WifiToggle
+        }
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::BluetoothToggle)) => {
+            PopoutPress::BluetoothToggle
+        }
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::BluetoothRow { path })) => {
+            PopoutPress::BluetoothRow { path }
+        }
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::NetworkPress {
+            ssid_bytes,
+        })) => {
+            PopoutPress::WifiRow { ssid_bytes }
+        }
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::EntrySubmit)) => {
+            PopoutPress::WifiEntrySubmit
+        }
+        Some(desktop::window::PopoutSlot::Row(render::popout::Slot::EntryCancel)) => {
+            PopoutPress::WifiEntryCancel
         }
         Some(desktop::window::PopoutSlot::Row(render::popout::Slot::Back)) => PopoutPress::MenuBack,
         Some(desktop::window::PopoutSlot::Volume(fraction)) => PopoutPress::Volume { fraction },
@@ -2960,6 +3233,15 @@ fn keyboard_capability_plan(
 /// timer tick must act on nothing.
 fn repeat_belongs_to_held_key(held: Option<u32>, event: u32) -> bool {
     held == Some(event)
+}
+
+/// F18 T2 (S4): the grab invariant's decision — the password entry's
+/// page is visible exactly while the owning frame's popout box still
+/// shows the Wi-Fi page AND occupies pixels. Anything else (another
+/// popout, a closed or emptied box, no frame at all) is a hidden entry,
+/// and the keyboard grab must come down with it.
+fn wifi_entry_page_visible(current: Option<&desktop::popout::Popout>, showing: bool) -> bool {
+    matches!(current, Some(desktop::popout::Popout::Wifi)) && showing
 }
 
 /// F16 T4 (S5): the one output whose launcher owns the shell's single
@@ -4360,6 +4642,50 @@ struct Shell {
     /// spawn and stop; snapshots from any other generation are stragglers
     /// of a stopped backend and are dropped unapplied.
     audio_generation: u64,
+    /// F18 T1 (S2/S3): the live power state the status pill and the
+    /// power panel draw. `None` always means "nothing to show" (no
+    /// battery, no profile service) — the pill simply has fewer slots.
+    power_battery: Option<power::BatteryState>,
+    power_profiles: Option<power::ProfilesState>,
+    /// F18 T2 (S4): the live Wi-Fi state the status pill and the Wi-Fi
+    /// panel draw. `None` = no NetworkManager or no Wi-Fi adapter — the
+    /// pill simply has no Wi-Fi slot (the honest gates).
+    wifi: Option<wifi::WifiState>,
+    /// The connect attempt's feedback for the open panel (the worker
+    /// reports IN_PROGRESS once NM accepted the activation, then the
+    /// device's own outcome).
+    wifi_attempt: Option<wifi::AttemptState>,
+    /// The password entry while it is open: the owning frame index
+    /// (the keyboard rides ITS strip surface) plus the typed state.
+    /// `None` when the panel shows the list. The password lives only
+    /// inside the entry until it moves into the D-Bus command.
+    wifi_entry: Option<(usize, desktop::wifi::WifiEntry)>,
+    /// F18 T2 (S4): the Wi-Fi write worker's command channel.
+    wifi_commands: Option<std::sync::mpsc::Sender<wifi::WifiCommand>>,
+    /// The strip surface that currently holds the keyboard for the
+    /// Wi-Fi password entry (tracked in KeyboardHandler::enter like
+    /// the launcher's focus; keys route only through it).
+    wifi_focus: Option<wl_surface::WlSurface>,
+    /// The held key whose synthesised repeats feed the Wi-Fi entry
+    /// (the launcher's own held-key rule).
+    wifi_held_key: Option<KeyEvent>,
+    /// F18 T3 (S5): the Bluetooth snapshot (None = no icon — no BlueZ
+    /// or no adapter; the honest gates).
+    bluetooth: Option<bluetooth::BtState>,
+    /// The connect/pair attempt's feedback for the open panel (the
+    /// worker reports IN_PROGRESS first, then BlueZ's own verdict).
+    bluetooth_attempt: Option<bluetooth::AttemptState>,
+    /// F18 T3 (S5): the Bluetooth write worker's command channel.
+    bluetooth_commands: Option<std::sync::mpsc::Sender<bluetooth::BtCommand>>,
+    /// Whether the scan is currently wanted (the panel is open). The
+    /// reconcile sends Start/StopScan exactly on transitions, so the
+    /// discovery runs only while the panel is open.
+    bluetooth_scan_open: bool,
+    /// F18 T1 (S3): the profile-switch worker's command channel. The
+    /// worker owns the receiving end and connects to the system bus
+    /// lazily on the first switch; all D-Bus work stays off the UI
+    /// thread.
+    power_commands: Option<std::sync::mpsc::Sender<power::PowerCommand>>,
     /// F10: the shared audio panel — open + hosting bar, the UI-local
     /// slider value while a drag is live, the transient write-failure
     /// line, and the mic-stale mark (R1-1).
@@ -4714,6 +5040,16 @@ impl Shell {
                 })
                 .collect(),
             audio: self.audio_state.clone(),
+            battery: self.power_battery,
+            wifi: self.wifi.clone(),
+            bluetooth: self.bluetooth.clone(),
+            wifi_attempt: self.wifi_attempt.clone(),
+            bluetooth_attempt: self.bluetooth_attempt.clone(),
+            wifi_entry: self.wifi_entry.as_ref().map(|(_, entry)| render::popout::WifiEntryView {
+                ssid: entry.ssid.clone(),
+                mask: entry.mask(),
+            }),
+            power_profiles: self.power_profiles.clone(),
             media: self.media.players.clone(),
             media_art: self.artwork.art(),
             audio_mic_stale: self.audio_mic_stale,
@@ -4775,6 +5111,219 @@ impl Shell {
         if changed {
             self.apply_desktop_drawers();
         } else if !self.any_frame_pending() {
+            self.draw();
+        }
+    }
+
+    /// F18 T1 (S2/S3): applies one power-state event and redraws (the
+    /// tray's push rule). An identical snapshot — a PropertiesChanged
+    /// that moved nothing the shell draws — repaints nothing (the
+    /// audio backend's unchanged gate), so daemon property churn that
+    /// does not reach a pixel costs no frame.
+    fn handle_power_event(&mut self, event: power::PowerEvent) {
+        let unchanged = match &event {
+            power::PowerEvent::Battery(battery) => self.power_battery == *battery,
+            power::PowerEvent::Profiles(profiles) => self.power_profiles.as_ref() == profiles.as_ref(),
+        };
+        match event {
+            power::PowerEvent::Battery(battery) => self.power_battery = battery,
+            power::PowerEvent::Profiles(profiles) => self.power_profiles = profiles,
+        }
+        if !unchanged {
+            self.dirty_all();
+            if !self.any_frame_pending() {
+                self.draw();
+            }
+        }
+    }
+
+    /// F18 T2 (S4): one Wi-Fi watcher/worker event. `State(None)` —
+    /// no NetworkManager or no adapter — removes the icon (an absent
+    /// service is a state, not a failure); the entry and its password
+    /// drop with it, so a vanished NM can never leave a half-open
+    /// panel holding a secret. Attempt feedback rides the panel only.
+    fn handle_wifi_event(&mut self, event: wifi::WifiEvent) {
+        match event {
+            wifi::WifiEvent::State(state) => {
+                let unchanged = self.wifi.as_ref() == state.as_ref();
+                self.wifi = state;
+                if self.wifi.is_none() && self.wifi_entry.is_some() {
+                    // NM is gone (or no adapter): the panel cannot stay
+                    // honest — close the entry, unpin, release the
+                    // keyboard, drop the password buffer.
+                    self.wifi_entry_end();
+                }
+                if !unchanged {
+                    self.dirty_all();
+                    // The Wi-Fi panel has the Bluetooth panel's height
+                    // rule: a new network row re-measures the popout's
+                    // extent through the drawer drive, so the box
+                    // morphs instead of clipping the new rows.
+                    if self.wifi_popout_showing() {
+                        self.apply_desktop_drawers();
+                    } else if !self.any_frame_pending() {
+                        self.draw();
+                    }
+                }
+            }
+            wifi::WifiEvent::Attempt(attempt) => {
+                let unchanged = self.wifi_attempt.as_ref() == Some(&attempt);
+                self.wifi_attempt = Some(attempt);
+                if !unchanged {
+                    self.dirty_all();
+                    // An attempt banner changes the page's height too
+                    // (the Wi-Fi state arm's extent rule).
+                    if self.wifi_popout_showing() {
+                        self.apply_desktop_drawers();
+                    } else if !self.any_frame_pending() {
+                        self.draw();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether any frame's Wi-Fi panel is visibly shown (the drawer
+    /// drive's gate: only a shown panel owes a re-measure).
+    fn wifi_popout_showing(&self) -> bool {
+        self.desktop_frames.iter().any(|frame| {
+            frame.current_popout() == Some(&desktop::popout::Popout::Wifi)
+                && frame.popout_showing()
+        })
+    }
+
+    /// F18 T3 (S5): the Bluetooth events' handler (the Wi-Fi handler's
+    /// shape). No text entry rides this panel, so a vanished BlueZ only
+    /// clears the state (the pill loses its slot; the box closes on
+    /// the frame's own routing reset) and the scan reconcile stops the
+    /// discovery on the next drive.
+    fn handle_bluetooth_event(&mut self, event: bluetooth::BtEvent) {
+        match event {
+            bluetooth::BtEvent::State(state) => {
+                let unchanged = self.bluetooth.as_ref() == state.as_ref();
+                self.bluetooth = state;
+                if self.bluetooth.is_none() {
+                    self.bluetooth_attempt = None;
+                }
+                if !unchanged {
+                    self.dirty_all();
+                    // A new device row changes the panel page's height:
+                    // the drawer drive re-measures the popout's extent
+                    // and re-arms the pace timer, so the box morphs to
+                    // the new height — without it the box keeps its
+                    // old span and clips the new rows (and the scan
+                    // reconcile rides the same choke point, so a
+                    // power-on echo with the panel open starts the
+                    // scan here too).
+                    if self.bluetooth_popout_showing() {
+                        self.apply_desktop_drawers();
+                    } else if !self.any_frame_pending() {
+                        self.draw();
+                    }
+                }
+            }
+            bluetooth::BtEvent::Attempt(attempt) => {
+                let unchanged = self.bluetooth_attempt.as_ref() == Some(&attempt);
+                self.bluetooth_attempt = Some(attempt);
+                if !unchanged {
+                    self.dirty_all();
+                    // An attempt banner changes the page's height too
+                    // (the state arm's extent rule).
+                    if self.bluetooth_popout_showing() {
+                        self.apply_desktop_drawers();
+                    } else if !self.any_frame_pending() {
+                        self.draw();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether any frame's Bluetooth panel is visibly shown (the
+    /// drawer drive's gate: only a shown panel owes a re-measure and
+    /// only a shown panel wants the discovery).
+    fn bluetooth_popout_showing(&self) -> bool {
+        self.desktop_frames.iter().any(|frame| {
+            frame.current_popout() == Some(&desktop::popout::Popout::Bluetooth)
+                && frame.popout_showing()
+        })
+    }
+
+    /// F18 T3 (S5): the scan's open-panel gate, driven from the same
+    /// choke point as the Wi-Fi grab invariant: the discovery is
+    /// wanted EXACTLY while a Bluetooth panel is visibly shown, and
+    /// each transition sends one Start/StopScan command. The adapter's
+    /// `Discovering` echo (not a local flag) is the pill's truth.
+    fn reconcile_bluetooth_scan(&mut self) {
+        // The gate is the WHOLE contract: the discovery is wanted
+        // EXACTLY while a Bluetooth panel is visibly shown AND the
+        // radio is on — a powered-off adapter refuses StartDiscovery,
+        // so the shell must not even send it (the power-on echo
+        // re-drives this reconcile through the event handler and the
+        // scan starts then). The adapter's `Discovering` echo (not a
+        // local flag) is the pill's truth.
+        let open =
+            self.bluetooth.as_ref().is_some_and(|state| state.powered) && self.bluetooth_popout_showing();
+        if open == self.bluetooth_scan_open {
+            return;
+        }
+        self.bluetooth_scan_open = open;
+        if let Some(commands) = &self.bluetooth_commands {
+            let _ = commands.send(if open {
+                bluetooth::BtCommand::StartScan
+            } else {
+                bluetooth::BtCommand::StopScan
+            });
+        }
+    }
+
+    /// F18 T2 (S4): the central grab invariant — the password entry's
+    /// keyboard grab is held EXACTLY while its page is visible. Every
+    /// drawer drive (OSD announcements, drawer opens, popout takeovers
+    /// and closes all funnel here) reconciles the tracked entry against
+    /// the live popout: a hidden page ends the entry through the one
+    /// shared release path (grab, pin and password buffer together).
+    fn reconcile_wifi_entry_grab(&mut self) {
+        let Some((index, _entry)) = self.wifi_entry.as_ref() else {
+            return; // no entry, nothing to reconcile
+        };
+        let index = *index;
+        let visible = self.desktop_frames.get(index).is_some_and(|frame| {
+            let popout = frame.drawers().popout();
+            wifi_entry_page_visible(popout.current(), popout.showing())
+        });
+        if !visible {
+            self.wifi_entry_end();
+        }
+    }
+
+    /// F18 T2 (S4): closes the password entry (dropping the password
+    /// buffer) and releases the entry's grab through the one shared
+    /// release path — the grab comes down on EVERY close path, not
+    /// only when an entry is still tracked.
+    fn wifi_entry_end(&mut self) {
+        let Some((index, _entry)) = self.wifi_entry.take() else {
+            return;
+        };
+        self.wifi_entry_release(index);
+    }
+
+    /// The entry's one grab release: unpin the owning panel and hand
+    /// the keyboard back to the compositor (the launcher's
+    /// Exclusive → None hand-back). Callers that already took the
+    /// entry (the submit) pass the captured index — the release can
+    /// never be skipped because the tracked entry is gone.
+    fn wifi_entry_release(&mut self, index: usize) {
+        self.wifi_focus = None;
+        if let Some(frame) = self.desktop_frames.get_mut(index) {
+            frame.drawers_mut().set_popout_pinned(false);
+            frame.set_strip_keyboard_interactivity(
+                desktop::frame::Edge::Left,
+                KeyboardInteractivity::None,
+            );
+        }
+        self.dirty_all();
+        if !self.any_frame_pending() {
             self.draw();
         }
     }
@@ -6414,6 +6963,55 @@ impl Shell {
                 // surface — the entry that keeps the style switch two-way.
                 self.open_desktop_settings(index);
             }
+            render::rail::RailTarget::Battery | render::rail::RailTarget::PowerProfile => {
+                // F18 T1: a press on the battery or power-profile slot
+                // opens the power panel at that item — hover already
+                // opens it; the press is the same box (the popout
+                // routing's Open event, applied at the item's center).
+                let Some(item) = self.desktop_frames[index]
+                    .rail_layout()
+                    .and_then(|rail| rail.items.iter().find(|candidate| candidate.target == target))
+                else {
+                    return;
+                };
+                let center = item.rect.1 + item.rect.3 / 2.0;
+                let events = self.desktop_frames[index].route_popout_hit(Some(
+                    desktop::popout::PopoutPointerHit::Rail(desktop::popout::Popout::Power),
+                ));
+                self.apply_popout_events(index, events, Some(center));
+            }
+            render::rail::RailTarget::Wifi => {
+                // F18 T2 (S4): the Wi-Fi slot's press opens its panel
+                // exactly like the power slots do (the same box rule).
+                let Some(item) = self.desktop_frames[index]
+                    .rail_layout()
+                    .and_then(|rail| rail.items.iter().find(|candidate| candidate.target == target))
+                else {
+                    return;
+                };
+                let center = item.rect.1 + item.rect.3 / 2.0;
+                let events = self.desktop_frames[index].route_popout_hit(Some(
+                    desktop::popout::PopoutPointerHit::Rail(desktop::popout::Popout::Wifi),
+                ));
+                self.apply_popout_events(index, events, Some(center));
+            }
+            render::rail::RailTarget::Bluetooth => {
+                // F18 T3 (S5): the Bluetooth slot's press opens its
+                // panel exactly like the Wi-Fi slot does (the same box
+                // rule); the scan reconcile follows the box's openness.
+                let Some(item) = self.desktop_frames[index]
+                    .rail_layout()
+                    .and_then(|rail| rail.items.iter().find(|candidate| candidate.target == target))
+                else {
+                    return;
+                };
+                let center = item.rect.1 + item.rect.3 / 2.0;
+                let events = self.desktop_frames[index].route_popout_hit(Some(
+                    desktop::popout::PopoutPointerHit::Rail(desktop::popout::Popout::Bluetooth),
+                ));
+                self.apply_popout_events(index, events, Some(center));
+                self.reconcile_bluetooth_scan();
+            }
             render::rail::RailTarget::Clock
             | render::rail::RailTarget::Dashboard
             | render::rail::RailTarget::Layout
@@ -7136,6 +7734,18 @@ impl Shell {
                 self.dirty_all();
                 self.draw_desktop();
             }
+            PopoutPress::Profile { name } => {
+                // F18 T1 (S3): the row press switches the profile
+                // through the command worker; the daemon's own
+                // PropertiesChanged echo (the same path external
+                // changes ride) repaints the pill and the rows. The
+                // popout stays open, the radio rows' rule.
+                if let Some(command) = power_profile_switch(&self.power_profiles, &name) {
+                    if let Some(commands) = &self.power_commands {
+                        let _ = commands.send(command);
+                    }
+                }
+            }
             PopoutPress::Volume { fraction } => {
                 // A press inside the box is hover evidence: the popout's
                 // leave grace cannot fire mid-drag while routing is frozen.
@@ -7190,7 +7800,200 @@ impl Shell {
                 }
                 self.draw_desktop();
             }
+            PopoutPress::WifiToggle => {
+                // F18 T2 (S4): the radio switch through the command
+                // worker; NM's PropertiesChanged echo repaints the pill
+                // and the row (never optimistic UI).
+                if let Some(state) = &self.wifi {
+                    if let Some(commands) = &self.wifi_commands {
+                        let _ = commands.send(wifi::WifiCommand::SetEnabled(!state.enabled));
+                    }
+                }
+            }
+            PopoutPress::WifiRow { ssid_bytes } => {
+                self.wifi_row_press(index, &ssid_bytes);
+            }
+            PopoutPress::BluetoothToggle => {
+                // F18 T3 (S5): the radio switch through the command
+                // worker; BlueZ's PropertiesChanged echo repaints the
+                // pill and the row (never optimistic UI).
+                if let Some(state) = &self.bluetooth {
+                    if let Some(commands) = &self.bluetooth_commands {
+                        let _ = commands.send(bluetooth::BtCommand::SetPowered(!state.powered));
+                    }
+                }
+            }
+            PopoutPress::BluetoothRow { path } => {
+                self.bluetooth_row_press(&path);
+            }
+            PopoutPress::WifiEntrySubmit => {
+                self.wifi_entry_submit();
+            }
+            PopoutPress::WifiEntryCancel => {
+                // Cancel keeps the panel open (the list returns) but
+                // releases the keyboard and drops the typed buffer.
+                self.wifi_entry_end();
+                self.dirty_all();
+                if !self.any_frame_pending() {
+                    self.draw();
+                }
+            }
             PopoutPress::Inert => {}
+        }
+    }
+
+    /// F18 T3 (S5): one device row's press — the pure decision applies
+    /// here: connected disconnects, paired connects, unpaired pairs
+    /// (through the shell's NoInputNoOutput agent; PIN/passkey devices
+    /// fail with the panel's "not supported" wording). The row is
+    /// resolved by OBJECT PATH, never the display label.
+    fn bluetooth_row_press(&mut self, path: &str) {
+        let Some(state) = &self.bluetooth else {
+            return;
+        };
+        let Some(device) = state.devices.iter().find(|device| device.path == path) else {
+            return;
+        };
+        let command = match bluetooth::row_action(device) {
+            bluetooth::RowAction::Disconnect { path, address } => {
+                bluetooth::BtCommand::Disconnect { path, address }
+            }
+            bluetooth::RowAction::Connect { path, address } => {
+                self.bluetooth_attempt = None;
+                bluetooth::BtCommand::Connect { path, address }
+            }
+            bluetooth::RowAction::Pair { path, address } => {
+                self.bluetooth_attempt = None;
+                bluetooth::BtCommand::Pair { path, address }
+            }
+            bluetooth::RowAction::Nothing => return,
+        };
+        if let Some(commands) = &self.bluetooth_commands {
+            let _ = commands.send(command);
+        }
+        self.dirty_all();
+        if !self.any_frame_pending() {
+            self.draw();
+        }
+    }
+
+    /// F18 T2 (S4): one network row's press — the pure decision applies
+    /// here: disconnect/saved/open write through the command worker;
+    /// a secured NEW network opens the password entry instead: the
+    /// owning frame's popout pins (the keyboard rule), its left strip
+    /// takes the keyboard EXCLUSIVE (the launcher's grab rule — the
+    /// compositor hands focus at once, no second click), and the page
+    /// switches to the masked entry view.
+    fn wifi_row_press(&mut self, index: usize, ssid_bytes: &[u8]) {
+        match wifi_row_decision(&self.wifi, ssid_bytes) {
+            WifiRowAction::Disconnect { device } => {
+                if let Some(commands) = &self.wifi_commands {
+                    let _ = commands.send(wifi::WifiCommand::Disconnect { device });
+                }
+            }
+            WifiRowAction::Connect { ssid, ap, device, saved_path } => {
+                self.wifi_attempt = None;
+                if let Some(commands) = &self.wifi_commands {
+                    let _ = commands.send(wifi::WifiCommand::Connect { ssid, ap, device, saved_path });
+                }
+                self.dirty_all();
+                if !self.any_frame_pending() {
+                    self.draw();
+                }
+            }
+            WifiRowAction::OpenEntry { ssid, ssid_bytes, ap, device, sae } => {
+                // One entry at a time: an older one ends first (its
+                // keyboard and pin with it; its buffer drops).
+                if self.wifi_entry.is_some() {
+                    self.wifi_entry_end();
+                }
+                self.wifi_attempt = None;
+                self.wifi_entry = Some((index, desktop::wifi::WifiEntry::new(ssid, ssid_bytes, ap, device, sae)));
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.drawers_mut().set_popout_pinned(true);
+                    frame.set_strip_keyboard_interactivity(
+                        desktop::frame::Edge::Left,
+                        KeyboardInteractivity::Exclusive,
+                    );
+                }
+                self.dirty_all();
+                if !self.any_frame_pending() {
+                    self.draw();
+                }
+            }
+            WifiRowAction::Nothing => {}
+        }
+    }
+
+    /// F18 T2 (S4): the entry's submit (the row press or Enter). The
+    /// password's ONLY copy moves into the D-Bus command body here —
+    /// the entry state (and the buffer) drop right after the send.
+    fn wifi_entry_submit(&mut self) {
+        // Capture the frame index BEFORE the take: the release below
+        // must run even though the entry is no longer tracked (the
+        // old guarded cleanup never ran after a submit, leaving the
+        // keyboard grabbed forever).
+        let Some((index, mut entry)) = self.wifi_entry.take() else {
+            return;
+        };
+        let password = entry.take_password();
+        self.wifi_entry_release(index);
+        self.wifi_attempt = None;
+        if let Some(commands) = &self.wifi_commands {
+            let _ = commands.send(wifi::WifiCommand::ConnectWithPassword {
+                ssid: entry.ssid_bytes.clone(),
+                ap: entry.ap.clone(),
+                device: entry.device.clone(),
+                sae: entry.sae,
+                password,
+            });
+        }
+        self.dirty_all();
+        if !self.any_frame_pending() {
+            self.draw();
+        }
+    }
+
+    /// F18 T2 (S4): one key event for the open password entry — the
+    /// launcher's routing shape: only while the entry owns the
+    /// keyboard (the tracked focus surface) and the entry is open.
+    /// Escape cancels AND closes the whole panel (the S4 ask: close
+    /// with Escape and give focus back).
+    fn wifi_key(
+        &mut self,
+        keysym: smithay_client_toolkit::seat::keyboard::Keysym,
+        utf8: Option<&str>,
+        mods: desktop::wifi::WifiMods,
+    ) {
+        let Some((_index, entry)) = self.wifi_entry.as_mut() else {
+            return;
+        };
+        match entry.key(keysym, utf8, mods) {
+            desktop::wifi::EntryKeyOutcome::Ignored => {}
+            desktop::wifi::EntryKeyOutcome::Changed => {
+                // The mask changed: the model rebuilds (the entry's
+                // dot count rides it) and the strip repaints.
+                self.dirty_all();
+                if !self.any_frame_pending() {
+                    self.draw();
+                }
+            }
+            desktop::wifi::EntryKeyOutcome::Submit => {
+                self.wifi_entry_submit();
+            }
+            desktop::wifi::EntryKeyOutcome::Cancel => {
+                // Escape closes the panel entirely and hands the
+                // keyboard back (wifi_entry_end unpins + releases).
+                let index = self.wifi_entry.as_ref().map(|(index, _)| *index);
+                self.wifi_entry_end();
+                let now = self.desktop_now();
+                if let Some(index) = index {
+                    if let Some(frame) = self.desktop_frames.get_mut(index) {
+                        frame.drawers_mut().close_popout(now);
+                    }
+                }
+                self.apply_desktop_drawers();
+            }
         }
     }
 
@@ -8574,6 +9377,10 @@ impl Shell {
             frame.hide();
         }
         self.desktop_frames.remove(pos);
+        // The frame's panels died with it: the drawer-drive reconcile
+        // never sees a frame that is already gone — stop the
+        // discovery here (the classic-bar switch's rule).
+        self.reconcile_bluetooth_scan();
         self.launcher_owner = rebase_launcher_owner(self.launcher_owner, pos);
         if let Some(dir) = pending_scan {
             for frame in &mut self.desktop_frames {
@@ -8608,6 +9415,15 @@ impl Shell {
     /// while any frame still owes a wakeup. An idle bridge re-plans
     /// nothing and the timer stays dropped — no idle wakes.
     fn apply_desktop_drawers(&mut self) {
+        // F18 T2 (S4): the grab invariant rides the one choke point —
+        // an entry whose page stopped being visible (an OSD announce, a
+        // drawer opening, another popout taking the box, the box
+        // closing) releases the keyboard right here, before the strips
+        // re-plan with the fresh state.
+        self.reconcile_wifi_entry_grab();
+        // F18 T3 (S5): the scan follows the panel's visibility through
+        // the same choke point (open → StartDiscovery, closed → stop).
+        self.reconcile_bluetooth_scan();
         // F17 T6 S8: the sampler follows the Performance tab's visibility
         // through the one choke point every drawer drive runs through.
         // F17 T12: the Dashboard tab's own lazy assets (weather, avatar,
@@ -9339,6 +10155,12 @@ impl Shell {
                         frame.hide();
                     }
                     self.desktop_frames.clear();
+                    // The classic bar owns the screen now: the panels are
+                    // gone WITH their frames, so the drawer-drive
+                    // reconcile can no longer observe the removal — the
+                    // discovery must be stopped HERE (the same rule the
+                    // frame-removal path follows below).
+                    self.reconcile_bluetooth_scan();
                 }
                 self.launcher_owner = None;
                 self.destroy_launcher_surface();
@@ -10683,7 +11505,9 @@ impl KeyboardHandler for Shell {
         // Keys route only to the launcher's own surface (it holds the
         // keyboard while the drawer is open); any other focus means nothing
         // here. A held key from a previous focus never repeats across the
-        // boundary.
+        // boundary. F18 T2 (S4): the Wi-Fi password entry's frame strip
+        // is the other keyboard surface — while the entry is open and
+        // this frame owns it, the keys route to the entry.
         let on_launcher_surface = self
             .launcher_surface
             .as_ref()
@@ -10691,6 +11515,16 @@ impl KeyboardHandler for Shell {
         self.launcher_focus = (self.desktop_enabled() && on_launcher_surface)
             .then(|| surface.clone());
         self.launcher_held_key = None;
+        // The Wi-Fi entry's focus: the surface must belong to the
+        // frame whose entry is open (fail-closed like the launcher's).
+        self.wifi_focus = match (&self.wifi_entry, self.desktop_enabled()) {
+            (Some((index, _)), true) => self
+                .desktop_frames
+                .get(*index)
+                .filter(|frame| frame.owns_surface(surface))
+                .map(|_| surface.clone()),
+            _ => None,
+        };
     }
 
     fn leave(
@@ -10707,6 +11541,7 @@ impl KeyboardHandler for Shell {
         // focus heuristic.
         self.launcher_held_key = None;
         self.launcher_focus = None;
+        self.wifi_focus = None;
     }
 
     fn press_key(
@@ -10717,6 +11552,20 @@ impl KeyboardHandler for Shell {
         _serial: u32,
         event: KeyEvent,
     ) {
+        // F18 T2 (S4): the Wi-Fi password entry routes first — its
+        // surface can never be the launcher's, so the two are disjoint.
+        if self.wifi_focus.is_some() && self.wifi_entry.is_some() {
+            let mods = desktop::wifi::WifiMods {
+                ctrl: self.launcher_mods.ctrl,
+                alt: self.launcher_mods.alt,
+                shift: self.launcher_mods.shift,
+            };
+            if desktop::wifi::WifiEntry::repeatable(event.keysym, event.utf8.as_deref(), mods) {
+                self.wifi_held_key = Some(event.clone());
+            }
+            self.wifi_key(event.keysym, event.utf8.as_deref(), mods);
+            return;
+        }
         self.launcher_held_key = Some(event.clone());
         self.desktop_launcher_key(event.keysym, event.utf8.as_deref(), self.launcher_mods);
     }
@@ -10731,7 +11580,22 @@ impl KeyboardHandler for Shell {
     ) {
         // The compositor synthesizes this repeat itself (KWin ≥ 6.8 does
         // for wl_keyboard ≥ 7 clients); apply it through the shared
-        // policy.
+        // policy. The Wi-Fi entry repeats text and BackSpace only.
+        if self.wifi_focus.is_some() && self.wifi_entry.is_some() {
+            let held = self
+                .wifi_held_key
+                .as_ref()
+                .is_some_and(|held| held.raw_code == event.raw_code);
+            if held {
+                let mods = desktop::wifi::WifiMods {
+                    ctrl: self.launcher_mods.ctrl,
+                    alt: self.launcher_mods.alt,
+                    shift: self.launcher_mods.shift,
+                };
+                self.wifi_key(event.keysym, event.utf8.as_deref(), mods);
+            }
+            return;
+        }
         self.launcher_repeat_key(&event);
     }
 
@@ -10749,6 +11613,13 @@ impl KeyboardHandler for Shell {
             .is_some_and(|held| held.raw_code == event.raw_code)
         {
             self.launcher_held_key = None;
+        }
+        if self
+            .wifi_held_key
+            .as_ref()
+            .is_some_and(|held| held.raw_code == event.raw_code)
+        {
+            self.wifi_held_key = None;
         }
     }
 
@@ -11733,6 +12604,236 @@ mod tests {
             PopoutPress::Volume { fraction: 0.4 }
         );
         assert_eq!(popout_press_decision(None, None), PopoutPress::Inert);
+    }
+
+    #[test]
+    fn the_power_slots_open_the_power_panel() {
+        // F18 T1 (S2/S3): the battery and power-profile slots answer a
+        // hover with the shared power panel (the audio slots' rule);
+        // the pill's own reservation stays the controls drawer.
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::Battery, "", false, true),
+            Some(desktop::popout::Popout::Power)
+        );
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::PowerProfile, "", false, true),
+            Some(desktop::popout::Popout::Power)
+        );
+        assert_eq!(
+            rail_popout_focus(&render::rail::RailTarget::Status, "", false, true),
+            None,
+            "the pill itself keeps its click-only controls reservation"
+        );
+    }
+
+    #[test]
+    fn popout_press_decision_routes_profile_rows() {
+        use desktop::window::PopoutSlot;
+        use render::popout::Slot;
+        // A profile row routes to the profile switch, which the state
+        // gate validates at the shell (the daemon's own list).
+        assert_eq!(
+            popout_press_decision(
+                Some(PopoutSlot::Row(Slot::Profile { name: "performance".into() })),
+                None,
+            ),
+            PopoutPress::Profile { name: "performance".into() }
+        );
+    }
+
+    #[test]
+    fn power_profile_switch_gates_the_daemons_own_list() {
+        // F18 T1 (S3): the switch goes through EXISTING state only — no
+        // service, no switch; a name the daemon does not offer, no
+        // switch (fail-closed); the active profile is a no-op.
+        let state = Some(power::ProfilesState {
+            available: vec!["power-saver".into(), "balanced".into(), "performance".into()],
+            active: "balanced".into(),
+        });
+        assert_eq!(
+            power_profile_switch(&state, "performance"),
+            Some(power::PowerCommand::SetProfile("performance".into()))
+        );
+        assert_eq!(
+            power_profile_switch(&state, "balanced"),
+            None,
+            "switching to the active profile is a no-op"
+        );
+        assert_eq!(
+            power_profile_switch(&state, "turbo"),
+            None,
+            "a name the daemon does not offer never reaches the bus"
+        );
+        assert_eq!(
+            power_profile_switch(&None, "balanced"),
+            None,
+            "no service → no switch"
+        );
+    }
+
+    #[test]
+    fn wifi_row_decision_reads_the_rows_own_state() {
+        // F18 T2 (S4): connected → disconnect; saved → activate its
+        // profile; open-new → add+activate minimal settings; secured
+        // NEW → open the password entry; unsupported → nothing (the
+        // row never even carries a slot).
+        let state = Some(wifi::WifiState {
+            enabled: true,
+            networks: vec![
+                wifi::NetworkEntry {
+                    ssid: "casa".into(),
+                    ssid_bytes: b"casa".to_vec(),
+                    strength: 80,
+                    security: wifi::Security::Psk,
+                    connected: true,
+                    saved: true,
+                    ap: "/ap/1".into(),
+                    device: "/dev/3".into(),
+                    saved_path: Some("/saved/1".into()),
+                },
+                wifi::NetworkEntry {
+                    ssid: "office".into(),
+                    ssid_bytes: b"office".to_vec(),
+                    strength: 70,
+                    security: wifi::Security::Psk,
+                    connected: false,
+                    saved: true,
+                    ap: "/ap/2".into(),
+                    device: "/dev/3".into(),
+                    saved_path: Some("/saved/2".into()),
+                },
+                wifi::NetworkEntry {
+                    ssid: "uni".into(),
+                    ssid_bytes: b"uni".to_vec(),
+                    strength: 60,
+                    security: wifi::Security::Unsupported,
+                    connected: false,
+                    saved: false,
+                    ap: "/ap/3".into(),
+                    device: "/dev/3".into(),
+                    saved_path: None,
+                },
+                wifi::NetworkEntry {
+                    ssid: "free".into(),
+                    ssid_bytes: b"free".to_vec(),
+                    strength: 30,
+                    security: wifi::Security::Open,
+                    connected: false,
+                    saved: false,
+                    ap: "/ap/4".into(),
+                    device: "/dev/3".into(),
+                    saved_path: None,
+                },
+                wifi::NetworkEntry {
+                    ssid: "wpa3".into(),
+                    ssid_bytes: b"wpa3".to_vec(),
+                    strength: 20,
+                    security: wifi::Security::Sae,
+                    connected: false,
+                    saved: false,
+                    ap: "/ap/5".into(),
+                    device: "/dev/3".into(),
+                    saved_path: None,
+                },
+            ],
+        });
+        assert_eq!(
+            wifi_row_decision(&state, b"casa"),
+            WifiRowAction::Disconnect { device: "/dev/3".into() },
+            "the connected row disconnects"
+        );
+        assert_eq!(
+            wifi_row_decision(&state, b"office"),
+            WifiRowAction::Connect {
+                ssid: b"office".to_vec(),
+                ap: "/ap/2".into(),
+                device: "/dev/3".into(),
+                saved_path: Some("/saved/2".into()),
+            },
+            "a saved profile activates, no password prompt"
+        );
+        assert_eq!(
+            wifi_row_decision(&state, b"free"),
+            WifiRowAction::Connect {
+                ssid: b"free".to_vec(),
+                ap: "/ap/4".into(),
+                device: "/dev/3".into(),
+                saved_path: None,
+            },
+            "an open network connects without a prompt"
+        );
+        assert_eq!(
+            wifi_row_decision(&state, b"wpa3"),
+            WifiRowAction::OpenEntry {
+                ssid: "wpa3".into(),
+                ssid_bytes: b"wpa3".to_vec(),
+                ap: "/ap/5".into(),
+                device: "/dev/3".into(),
+                sae: true,
+            },
+            "a secured NEW network opens the password entry (SAE marked)"
+        );
+        assert_eq!(
+            wifi_row_decision(&state, b"uni"),
+            WifiRowAction::Nothing,
+            "802.1X is not connectable from the shell"
+        );
+        assert_eq!(wifi_row_decision(&None, b"casa"), WifiRowAction::Nothing);
+    }
+
+    #[test]
+    fn wifi_row_presses_resolve_by_raw_ssid_bytes_not_the_lossy_display() {
+        // F18 T2: two SSIDs whose LOSSY display strings collide (both
+        // carry one invalid byte, both render as U+FFFD). A press must
+        // land on the network whose RAW bytes match, never on the
+        // first display-string match.
+        let state = Some(wifi::WifiState {
+            enabled: true,
+            networks: vec![
+                wifi::NetworkEntry {
+                    ssid: "\u{FFFD}".into(),
+                    ssid_bytes: b"\xff".to_vec(),
+                    strength: 50,
+                    security: wifi::Security::Psk,
+                    connected: true,
+                    saved: false,
+                    ap: "/ap/1".into(),
+                    device: "/dev/3".into(),
+                    saved_path: None,
+                },
+                wifi::NetworkEntry {
+                    ssid: "\u{FFFD}".into(),
+                    ssid_bytes: b"\xfe".to_vec(),
+                    strength: 40,
+                    security: wifi::Security::Open,
+                    connected: false,
+                    saved: false,
+                    ap: "/ap/2".into(),
+                    device: "/dev/3".into(),
+                    saved_path: None,
+                },
+            ],
+        });
+        assert_eq!(
+            wifi_row_decision(&state, b"\xff"),
+            WifiRowAction::Disconnect { device: "/dev/3".into() },
+            "the bytes pick the connected row"
+        );
+        assert_eq!(
+            wifi_row_decision(&state, b"\xfe"),
+            WifiRowAction::Connect {
+                ssid: b"\xfe".to_vec(),
+                ap: "/ap/2".into(),
+                device: "/dev/3".into(),
+                saved_path: None,
+            },
+            "the other bytes pick the OTHER row — display strings collide, bytes do not"
+        );
+        assert_eq!(
+            wifi_row_decision(&state, b"zz"),
+            WifiRowAction::Nothing,
+            "unknown bytes resolve to nothing, never a guess"
+        );
     }
 
     #[test]
@@ -16501,6 +17602,25 @@ mod osd_pipeline {
         assert_eq!(arbitrate_launcher_owner(Some(3), &[0, 1]), Some(0), "stale record");
         assert_eq!(arbitrate_launcher_owner(None, &[2]), Some(2));
         assert_eq!(arbitrate_launcher_owner(Some(0), &[]), None);
+    }
+
+    #[test]
+    fn the_wifi_entry_grab_follows_its_page_visibility() {
+        // F18 T2 (S4), L7: the central grab invariant's decision. An OSD
+        // announcement, a drawer opening or another popout taking the
+        // box all hide the entry's page WITHOUT any of the entry's own
+        // close paths running — the page stops being visible, so the
+        // Exclusive grab must stop being held.
+        use desktop::popout::Popout;
+        // Visible: the Wi-Fi popout showing pixels.
+        assert!(wifi_entry_page_visible(Some(&Popout::Wifi), true));
+        // Hidden: another popout took the box (the old takeover rule).
+        assert!(!wifi_entry_page_visible(Some(&Popout::ActiveWindow), true));
+        assert!(!wifi_entry_page_visible(Some(&Popout::Power), true));
+        // Hidden: the box closed or drained (OSD/drawer close_all).
+        assert!(!wifi_entry_page_visible(Some(&Popout::Wifi), false));
+        assert!(!wifi_entry_page_visible(None, true));
+        assert!(!wifi_entry_page_visible(None, false));
     }
 
     #[test]

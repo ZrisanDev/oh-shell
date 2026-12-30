@@ -286,6 +286,12 @@ impl DrawerState {
         self.popout.set_hover(hovering, now);
     }
 
+    /// F18 T2 (S4): the popout pin (the Wi-Fi password entry's
+    /// keyboard rule — the panel stays while the user types).
+    pub fn set_popout_pinned(&mut self, pinned: bool) {
+        self.popout.set_pinned(pinned);
+    }
+
     /// F16 T3: a direct close (a triggered menu item's own rule — the
     /// reference TrayMenu closes after `triggered()`).
     pub fn close_popout(&mut self, now: Duration) {

@@ -77,6 +77,10 @@ optdepends=(
   "niri: run the shell under the niri compositor (under sway it is not required)"
   "papirus-icon-theme: fuller tray and rail icon coverage (unthemed fallbacks otherwise)"
   "noto-fonts-cjk: CJK glyph coverage (costs a little resident memory when installed)"
+  "upower: battery percentage and charge state in the rail's status pill (F18; absent = no icon)"
+  "power-profiles-daemon: power-profile icon, panel and switching in the rail's status pill (F18; absent = no icon)"
+  "networkmanager: Wi-Fi indicator, panel and connections in the rail's status pill (F18; absent or adapterless = no icon)"
+  "bluez: Bluetooth indicator, panel, pairing and connections in the rail's status pill (F18; absent or adapterless = no icon)"
 )
 source=()
 # makepkg's default strip is fine; release profile already strips.

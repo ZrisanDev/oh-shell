@@ -185,6 +185,24 @@ pub struct BarModel {
     pub tray: Vec<TrayChip>,
     /// F10 S4: live audio snapshot for the speaker + mic indicators.
     pub audio: audio::AudioState,
+    /// F18 T1 (S2): the aggregate battery's live snapshot. `None` =
+    /// no battery (or no UPower) - the pill draws no battery icon.
+    pub battery: Option<crate::power::BatteryState>,
+    /// F18 T1 (S3): power-profiles-daemon's snapshot. `None` = no
+    /// service - the pill draws no power-profile icon.
+    pub power_profiles: Option<crate::power::ProfilesState>,
+    /// F18 T2 (S4): NetworkManager's Wi-Fi snapshot. `None` = no NM or
+    /// no Wi-Fi adapter - the pill draws no Wi-Fi icon.
+    pub wifi: Option<crate::wifi::WifiState>,
+    /// F18 T3 (S5): the Bluetooth snapshot (None = no icon).
+    pub bluetooth: Option<crate::bluetooth::BtState>,
+    /// F18 T2 (S4): the connect attempt's feedback for the open panel.
+    pub wifi_attempt: Option<crate::wifi::AttemptState>,
+    /// F18 T3 (S5): a connect/pair attempt's feedback line.
+    pub bluetooth_attempt: Option<crate::bluetooth::AttemptState>,
+    /// F18 T2 (S4): the password entry view while it is open (the
+    /// dots-only mask precomputed; the password never reaches here).
+    pub wifi_entry: Option<crate::render::popout::WifiEntryView>,
     /// F11 S2: tracked MPRIS players; the island shows the active one and
     /// hides while none is playing (paused players retained for T4).
     pub media: Vec<media::PlayerState>,
@@ -252,6 +270,13 @@ impl Default for BarModel {
             hover_button: None,
             tray: Vec::new(),
             audio: audio::AudioState::default(),
+            battery: None,
+            power_profiles: None,
+            wifi: None,
+            bluetooth: None,
+            wifi_attempt: None,
+            bluetooth_attempt: None,
+            wifi_entry: None,
             media: Vec::new(),
             media_art: None,
             spectrum: None,

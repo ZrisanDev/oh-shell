@@ -80,8 +80,52 @@ pub enum Content {
     /// A menu-less tray item's hover tip (F17 T6 S6): the item's SNI
     /// Title in a single tooltip row. No interactive slots.
     TrayTip { title: String },
+    /// The power panel (F18 T1, S2/S3): the battery line (percentage
+    /// and state, S2's hover ask) over the profile radio rows (S3's
+    /// switcher). No battery drops the battery line; the panel never
+    /// opens without either source.
+    Power {
+        battery: Option<crate::power::BatteryState>,
+        /// The profile names in daemon order.
+        profiles: Vec<String>,
+        /// The active profile's name; the radio mark follows the
+        /// daemon's truth, never a local guess.
+        active: Option<String>,
+    },
     /// One tray item's DBusMenu, navigated to `path`'s level.
     Menu { tree: MenuTree, path: Vec<u32> },
+    /// The Wi-Fi panel (F18 T2, S4): the radio switch over the
+    /// deduplicated network rows, or the password entry view while it
+    /// is open. Unsupported (802.1X) rows draw without press slots —
+    /// shown as not connectable from the shell.
+    Wifi {
+        /// NM's `WirelessEnabled` (the toggle row's state).
+        enabled: bool,
+        /// Deduplicated networks, strongest first.
+        networks: Vec<crate::wifi::NetworkEntry>,
+        /// The connect attempt's feedback line, while one runs.
+        attempt: Option<crate::wifi::AttemptState>,
+        /// The password entry view while it is open (replaces the
+        /// list; the mask is precomputed — the password itself never
+        /// reaches the render layer).
+        entry: Option<WifiEntryView>,
+    },
+    /// The Bluetooth panel (F18 T3, S5): the radio switch over the
+    /// device rows (BlueZ).
+    Bluetooth {
+        /// The snapshot (powered, discovering, the device rows).
+        state: crate::bluetooth::BtState,
+        /// The connect/pair attempt's feedback line, while one runs.
+        attempt: Option<crate::bluetooth::AttemptState>,
+    },
+}
+
+/// The password entry view as drawn: the network's name and the
+/// DOTS-ONLY mask (the password itself never renders, never logs).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WifiEntryView {
+    pub ssid: String,
+    pub mask: String,
 }
 
 /// One menu row's data as drawn (flattened one level).
@@ -130,10 +174,33 @@ pub fn menu_rows(tree: &MenuTree, path: &[u32]) -> Vec<MenuRowData> {
 pub enum Slot {
     /// A device radio row: make this device the default for its kind.
     Device { device: Device, name: String },
+    /// A profile radio row (F18 T1, S3): switch the active profile.
+    Profile { name: String },
     /// A menu leaf: send the DBusMenu click.
     Menu { id: u32 },
     /// The menu's Back row: pop one path level.
     Back,
+    /// F18 T2 (S4): the Wi-Fi radio switch row.
+    WifiToggle,
+    /// F18 T3 (S5): the Bluetooth radio switch row.
+    BluetoothToggle,
+    /// A Bluetooth device row's press. The row is identified by its
+    /// OBJECT PATH (the display label can collide; the path never
+    /// does). The wiring decides per row state: connected →
+    /// disconnect, paired → connect, unpaired → pair.
+    BluetoothRow { path: String },
+    /// A network row's press. The row is identified by its RAW SSID
+    /// bytes (the lossy display string can collide across distinct
+    /// SSIDs; the raw bytes never do). The wiring decides per row
+    /// state: connected → disconnect, saved → activate, open →
+    /// add+activate, secured-unsaved → open the password entry.
+    /// Unsupported rows never produce this slot (not connectable from
+    /// the shell).
+    NetworkPress { ssid_bytes: Vec<u8> },
+    /// The entry view's submit row (Enter does the same).
+    EntrySubmit,
+    /// The entry view's cancel row (Escape does the same).
+    EntryCancel,
 }
 
 /// One hit-testable row, page-local.
@@ -188,11 +255,51 @@ pub fn page_size(content: &Content) -> (f32, f32) {
         ),
         Content::ActiveWindow { .. } => (WIDTH, WINDOW_ROW_H + 2.0 * PAD),
         Content::TrayTip { .. } => (WIDTH, PAD * 2.0 + ROW_H),
+        Content::Power { battery, profiles, .. } => (
+            WIDTH,
+            PAD
+                + usize::from(battery.is_some()) as f32 * (TITLE_H + GAP)
+                + usize::from(!profiles.is_empty()) as f32 * TITLE_H
+                + profiles.len() as f32 * ROW_H
+                + PAD,
+        ),
         Content::Menu { tree, path } => {
             let rows = menu_rows(tree, path).len();
             let back = (!path.is_empty()) as usize;
             (MENU_WIDTH, PAD * 2.0 + (rows + back) as f32 * ROW_H)
         }
+        Content::Bluetooth { state, attempt } => (
+            WIDTH,
+            PAD
+                + ROW_H // the power switch
+                + GAP
+                + usize::from(attempt.is_some()) as f32 * (TITLE_H + GAP)
+                + TITLE_H // "Devices"
+                + state.devices.len() as f32 * ROW_H
+                + PAD,
+        ),
+        Content::Wifi { networks, attempt, entry, .. } => match entry {
+            Some(_) => (
+                WIDTH,
+                PAD
+                    + TITLE_H // the SSID title
+                    + GAP
+                    + ROW_H // the masked field
+                    + GAP
+                    + 2.0 * ROW_H // submit + cancel
+                    + PAD,
+            ),
+            None => (
+                WIDTH,
+                PAD
+                    + ROW_H // the toggle row
+                    + GAP
+                    + usize::from(attempt.is_some()) as f32 * (TITLE_H + GAP)
+                    + TITLE_H // "Networks"
+                    + networks.len() as f32 * ROW_H
+                    + PAD,
+            ),
+        },
     }
 }
 
@@ -234,6 +341,23 @@ pub fn layout_popout(content: &Content) -> PopoutLayout {
         }
         Content::ActiveWindow { .. } => {}
         Content::TrayTip { .. } => {}
+        Content::Power { battery, profiles, .. } => {
+            if battery.is_some() {
+                y += TITLE_H + GAP; // the battery line
+            }
+            // S3's gate: a battery without a profile service shows the
+            // battery line only — never a bare heading over zero rows.
+            if !profiles.is_empty() {
+                y += TITLE_H; // "Power profile"
+                for name in profiles {
+                    rows.push(PopoutRow {
+                        rect: (0.0, y, WIDTH, ROW_H),
+                        slot: Slot::Profile { name: name.clone() },
+                    });
+                    y += ROW_H;
+                }
+            }
+        }
         Content::Menu { tree, path } => {
             if !path.is_empty() {
                 rows.push(PopoutRow { rect: (0.0, y, MENU_WIDTH, ROW_H), slot: Slot::Back });
@@ -247,6 +371,51 @@ pub fn layout_popout(content: &Content) -> PopoutLayout {
                 y += ROW_H;
             }
         }
+        Content::Bluetooth { state, attempt } => {
+            rows.push(PopoutRow { rect: (0.0, y, WIDTH, ROW_H), slot: Slot::BluetoothToggle });
+            y += ROW_H + GAP;
+            if attempt.is_some() {
+                y += TITLE_H + GAP; // the attempt line
+            }
+            y += TITLE_H; // "Devices"
+            for device in &state.devices {
+                // Every device row is pressable (the row decision
+                // decides the meaning from BlueZ's own flags).
+                rows.push(PopoutRow {
+                    rect: (0.0, y, WIDTH, ROW_H),
+                    slot: Slot::BluetoothRow { path: device.path.clone() },
+                });
+                y += ROW_H;
+            }
+        }
+        Content::Wifi { networks, attempt, entry, .. } => match entry {
+            Some(_) => {
+                y += TITLE_H + GAP; // the SSID title
+                y += ROW_H + GAP; // the masked field (no slot: display only)
+                rows.push(PopoutRow { rect: (0.0, y, WIDTH, ROW_H), slot: Slot::EntrySubmit });
+                y += ROW_H;
+                rows.push(PopoutRow { rect: (0.0, y, WIDTH, ROW_H), slot: Slot::EntryCancel });
+            }
+            None => {
+                rows.push(PopoutRow { rect: (0.0, y, WIDTH, ROW_H), slot: Slot::WifiToggle });
+                y += ROW_H + GAP;
+                if attempt.is_some() {
+                    y += TITLE_H + GAP; // the attempt line
+                }
+                y += TITLE_H; // "Networks"
+                for network in networks {
+                    // Unsupported (802.1X/WEP) security: shown as not
+                    // connectable from the shell — no press slot at all.
+                    if crate::wifi::connectable(network.security) {
+                        rows.push(PopoutRow {
+                            rect: (0.0, y, WIDTH, ROW_H),
+                            slot: Slot::NetworkPress { ssid_bytes: network.ssid_bytes.clone() },
+                        });
+                    }
+                    y += ROW_H;
+                }
+            }
+        },
     }
     PopoutLayout { rows, slider }
 }
@@ -408,6 +577,357 @@ pub fn paint_popout(
                 rgba(theme.fg),
             );
         }
+        Content::Power { battery, profiles, active } => {
+            // The battery line (S2: percentage and state) over the
+            // "Power profile" title and the profile radio rows (S3).
+            // The active profile's row carries the radio mark, the
+            // device rows' convention.
+            let mut y = PAD;
+            if let Some(battery) = battery {
+                let line = crate::power::battery_line(battery);
+                draw_text(pixmap, engine, &line, PAD * scale, y * scale, &sans, scale, rgba(theme.fg));
+                y += TITLE_H + GAP;
+            }
+            if !profiles.is_empty() {
+                draw_text(pixmap, engine, "Power profile", PAD * scale, y * scale, &sans, scale, rgba(theme.fg));
+                y += TITLE_H;
+                for (index, name) in profiles.iter().enumerate() {
+                    let selected = active.as_deref() == Some(name.as_str());
+                    draw_profile_row(
+                        pixmap,
+                        engine,
+                        &sans,
+                        scale,
+                        theme,
+                        pill,
+                        accent_deep,
+                        &profile_label(name),
+                        selected,
+                        layout.rows[index].rect,
+                    );
+                }
+            }
+        }
+        Content::Bluetooth { state, attempt } => {
+            // S5: the power switch row over the device rows; every row
+            // words its own action from BlueZ's flags (connected,
+            // paired, tap to pair). The attempt line is never
+            // optimistic: only BlueZ's own answer or signal draws it.
+            let mut y = PAD;
+            let switch = (WIDTH - PAD - 34.0, y, 34.0, 16.0);
+            draw_text(
+                pixmap,
+                engine,
+                "Bluetooth",
+                PAD * scale,
+                (y + (ROW_H - sans.line_height) / 2.0) * scale,
+                &sans,
+                scale,
+                rgba(theme.fg),
+            );
+            draw_switch(pixmap, scale, switch, state.powered, rgba(pill), rgba(theme.accent));
+            y += ROW_H + GAP;
+            if let Some(attempt) = attempt {
+                let line = match attempt.phase {
+                    crate::bluetooth::AttemptPhase::InProgress => {
+                        format!("Working on “{}”…", attempt.label)
+                    }
+                    // A deadline without a verdict is not a failure:
+                    // BlueZ may still converge, so the row's own
+                    // snapshot closes the story.
+                    crate::bluetooth::AttemptPhase::TimedOut => format!(
+                        "Still working on “{}” — the row updates when it settles",
+                        attempt.label
+                    ),
+                    crate::bluetooth::AttemptPhase::Succeeded => {
+                        format!("Done with “{}”", attempt.label)
+                    }
+                    crate::bluetooth::AttemptPhase::Failed(
+                        crate::bluetooth::AttemptFailure::PairingUnsupported,
+                    ) => format!(
+                        "“{}” needs a PIN or passkey — not supported from the shell",
+                        attempt.label
+                    ),
+                    crate::bluetooth::AttemptPhase::Failed(crate::bluetooth::AttemptFailure::Other) => {
+                        format!("Could not connect to “{}”", attempt.label)
+                    }
+                };
+                let failed = matches!(attempt.phase, crate::bluetooth::AttemptPhase::Failed(_));
+                draw_text(
+                    pixmap,
+                    engine,
+                    &line,
+                    PAD * scale,
+                    y * scale,
+                    &sans,
+                    scale,
+                    rgba(if failed { theme.accent } else { umber }),
+                );
+                y += TITLE_H + GAP;
+            }
+            draw_text(
+                pixmap,
+                engine,
+                "Devices",
+                PAD * scale,
+                y * scale,
+                &sans,
+                scale,
+                rgba(umber),
+            );
+            y += TITLE_H;
+            for device in &state.devices {
+                let status = if device.connected {
+                    "connected"
+                } else if device.paired {
+                    "paired"
+                } else {
+                    "tap to pair"
+                };
+                let label = elide(engine, &device.label, &sans, scale, WIDTH - 2.0 * PAD - 70.0);
+                draw_text(
+                    pixmap,
+                    engine,
+                    &label,
+                    PAD * scale,
+                    (y + (ROW_H - sans.line_height) / 2.0) * scale,
+                    &sans,
+                    scale,
+                    rgba(theme.fg),
+                );
+                draw_text(
+                    pixmap,
+                    engine,
+                    status,
+                    (WIDTH - PAD - 66.0) * scale,
+                    (y + (ROW_H - sans.line_height) / 2.0) * scale,
+                    &sans,
+                    scale,
+                    rgba(if device.connected { theme.accent } else { umber }),
+                );
+                y += ROW_H;
+            }
+        }
+        Content::Wifi { enabled, networks, attempt, entry } => {
+            // S4: the radio switch row (or the password entry view)
+            // over the "Networks" rows: signal bars, a security mark,
+            // the connected check. Unsupported (802.1X/WEP) rows draw
+            // dimmed with their tag and NO press slot — not connectable
+            // from the shell.
+            let mut y = PAD;
+            match entry {
+                Some(entry) => {
+                    draw_text(
+                        pixmap,
+                        engine,
+                        &format!("Password for “{}”", entry.ssid),
+                        PAD * scale,
+                        y * scale,
+                        &sans,
+                        scale,
+                        rgba(theme.fg),
+                    );
+                    y += TITLE_H + GAP;
+                    // The masked field: dots only — the password never
+                    // renders, not even partially.
+                    let field = (PAD, y, WIDTH - 2.0 * PAD, ROW_H);
+                    fill_rounded(
+                        pixmap,
+                        field.0 * scale,
+                        field.1 * scale,
+                        field.2 * scale,
+                        field.3 * scale,
+                        (field.3 / 2.0) * scale,
+                        rgba(pill),
+                    );
+                    draw_text(
+                        pixmap,
+                        engine,
+                        if entry.mask.is_empty() { "" } else { &entry.mask },
+                        (PAD + 12.0) * scale,
+                        (y + (ROW_H - sans.line_height) / 2.0) * scale,
+                        &sans,
+                        scale,
+                        rgba(theme.fg),
+                    );
+                    if entry.mask.is_empty() {
+                        draw_text(
+                            pixmap,
+                            engine,
+                            "type the password…",
+                            (PAD + 12.0) * scale,
+                            (y + (ROW_H - sans.line_height) / 2.0) * scale,
+                            &sans,
+                            scale,
+                            rgba(umber),
+                        );
+                    }
+                    y += ROW_H + GAP;
+                    draw_text(
+                        pixmap,
+                        engine,
+                        "Connect",
+                        PAD * scale,
+                        (y + (ROW_H - sans.line_height) / 2.0) * scale,
+                        &sans,
+                        scale,
+                        rgba(theme.accent),
+                    );
+                    y += ROW_H;
+                    draw_text(
+                        pixmap,
+                        engine,
+                        "Cancel",
+                        PAD * scale,
+                        (y + (ROW_H - sans.line_height) / 2.0) * scale,
+                        &sans,
+                        scale,
+                        rgba(umber),
+                    );
+                }
+                None => {
+                    // The toggle row: label + the switch glyph.
+                    let switch = (WIDTH - PAD - 34.0, y, 34.0, 16.0);
+                    draw_text(
+                        pixmap,
+                        engine,
+                        "Wi-Fi",
+                        PAD * scale,
+                        (y + (ROW_H - sans.line_height) / 2.0) * scale,
+                        &sans,
+                        scale,
+                        rgba(theme.fg),
+                    );
+                    draw_switch(pixmap, scale, switch, *enabled, rgba(pill), rgba(theme.accent));
+                    y += ROW_H + GAP;
+                    if let Some(attempt) = attempt {
+                        let line = match attempt.phase {
+                            crate::wifi::AttemptPhase::InProgress => {
+                                format!("Connecting to “{}”…", attempt.ssid)
+                            }
+                            // A deadline without a verdict is not a
+                            // failure: NM may still converge, so the
+                            // row's own snapshot closes the story.
+                            crate::wifi::AttemptPhase::TimedOut => format!(
+                                "Still connecting to “{}” — the row updates when it settles",
+                                attempt.ssid
+                            ),
+                            crate::wifi::AttemptPhase::Succeeded => {
+                                format!("Connected to “{}”", attempt.ssid)
+                            }
+                            crate::wifi::AttemptPhase::Failed(
+                                crate::wifi::AttemptFailure::SecretsRejected,
+                            ) => format!(
+                                "Could not connect to “{}” — check the password",
+                                attempt.ssid
+                            ),
+                            crate::wifi::AttemptPhase::Failed(crate::wifi::AttemptFailure::Other) => {
+                                format!("Could not connect to “{}”", attempt.ssid)
+                            }
+                        };
+                        let color = matches!(
+                            attempt.phase,
+                            crate::wifi::AttemptPhase::Failed(_)
+                        );
+                        draw_text(
+                            pixmap,
+                            engine,
+                            &line,
+                            PAD * scale,
+                            y * scale,
+                            &sans,
+                            scale,
+                            rgba(if color { theme.accent } else { umber }),
+                        );
+                        y += TITLE_H + GAP;
+                    }
+                    draw_text(pixmap, engine, "Networks", PAD * scale, y * scale, &sans, scale, rgba(theme.fg));
+                    y += TITLE_H;
+                    if networks.is_empty() {
+                        let empty = if *enabled {
+                            "No networks found"
+                        } else {
+                            "Wi-Fi is off"
+                        };
+                        draw_text(
+                            pixmap,
+                            engine,
+                            empty,
+                            PAD * scale,
+                            (y + (ROW_H - sans.line_height) / 2.0) * scale,
+                            &sans,
+                            scale,
+                            rgba(umber),
+                        );
+                    }
+                    let mut slots = layout.rows.iter();
+                    for network in networks {
+                        let rect = (PAD, y, WIDTH - 2.0 * PAD, ROW_H);
+                        let connectable = crate::wifi::connectable(network.security);
+                        let ink = if connectable { theme.fg } else { theme.muted };
+                        let label = if connectable {
+                            network.ssid.clone()
+                        } else {
+                            format!("{} · not connectable", network.ssid)
+                        };
+                        draw_text(
+                            pixmap,
+                            engine,
+                            &label,
+                            rect.0 * scale,
+                            (rect.1 + (ROW_H - sans.line_height) / 2.0) * scale,
+                            &sans,
+                            scale,
+                            rgba(ink),
+                        );
+                        // Signal bars at the right edge, the lock mark
+                        // for secured rows, the check for the connected one.
+                        let bars_x = WIDTH - PAD - 8.0;
+                        draw_signal_bars(
+                            pixmap,
+                            scale,
+                            (bars_x, rect.1 + ROW_H / 2.0),
+                            crate::wifi::signal_bars(network.strength),
+                            rgba(ink),
+                        );
+                        let mark_x = bars_x - 34.0;
+                        if network.connected {
+                            stroke_polyline(
+                                pixmap,
+                                &[
+                                    (mark_x * scale, (rect.1 + ROW_H / 2.0) * scale),
+                                    ((mark_x + 3.0) * scale, (rect.1 + ROW_H / 2.0 + 3.0) * scale),
+                                    ((mark_x + 8.0) * scale, (rect.1 + ROW_H / 2.0 - 4.0) * scale),
+                                ],
+                                1.8 * scale,
+                                rgba(theme.accent),
+                            );
+                        } else if network.security != crate::wifi::Security::Open {
+                            fill_rounded(
+                                pixmap,
+                                (mark_x - 1.0) * scale,
+                                (rect.1 + ROW_H / 2.0) * scale,
+                                8.0 * scale,
+                                6.0 * scale,
+                                1.5 * scale,
+                                rgba(ink),
+                            );
+                            fill_rounded(
+                                pixmap,
+                                (mark_x + 2.0) * scale,
+                                (rect.1 + ROW_H / 2.0 - 4.0) * scale,
+                                2.0 * scale,
+                                4.0 * scale,
+                                1.0 * scale,
+                                rgba(ink),
+                            );
+                        }
+                        let _ = slots.next();
+                        y += ROW_H;
+                    }
+                }
+            }
+        }
         Content::Menu { tree, path } => {
             let rows = menu_rows(tree, path);
             let mut y = PAD;
@@ -513,12 +1033,105 @@ fn draw_device_row(
     draw_text(pixmap, engine, &label, text_x, text_y, sans, scale, rgba(theme.fg));
 }
 
+/// One profile radio row (F18 T1, S3): the dot (ring when active, the
+/// reference's radio button) and the profile's display name.
+#[allow(clippy::too_many_arguments)]
+fn draw_profile_row(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    sans: &TextSpec,
+    scale: f32,
+    theme: &crate::theme::Theme,
+    pill: crate::theme::Rgba,
+    accent_deep: crate::theme::Rgba,
+    label: &str,
+    selected: bool,
+    rect: Rect,
+) {
+    let (_, ry, _, rh) = rect;
+    let cy = (ry + rh / 2.0) * scale;
+    let dot_cx = (PAD + RADIO / 2.0) * scale;
+    let ring = if selected { accent_deep } else { pill };
+    fill_circle(pixmap, dot_cx, cy, RADIO / 2.0 * scale, rgba(ring));
+    if selected {
+        fill_circle(pixmap, dot_cx, cy, RADIO / 4.0 * scale, rgba(theme.bg));
+    }
+    let text_x = (PAD + RADIO + 10.0) * scale;
+    let text_y = (ry + (rh - sans.line_height) / 2.0) * scale;
+    draw_text(pixmap, engine, label, text_x, text_y, sans, scale, rgba(theme.fg));
+}
+
+/// A profile row's display name: the daemon's machine names get the
+/// reference's human wording; any future name stays honest — first
+/// letter capitalized, nothing invented.
+pub fn profile_label(name: &str) -> String {
+    match name {
+        "power-saver" => "Power saver".to_string(),
+        "balanced" => "Balanced".to_string(),
+        "performance" => "Performance".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 /// The text style every popout row shares.
 fn row_spec<'a>(config: &'a BarConfig) -> TextSpec<'a> {
     TextSpec {
         family: &config.document.desktop.fonts.sans,
         size: 13.0,
         line_height: 13.0 * 1.45,
+    }
+}
+
+/// The Wi-Fi radio switch glyph (F18 T2, S4): a rounded track with a
+/// knob seated right when on, left when off.
+fn draw_switch(
+    pixmap: &mut tiny_skia::Pixmap,
+    scale: f32,
+    rect: (f32, f32, f32, f32),
+    on: bool,
+    pill: [u8; 4],
+    accent: [u8; 4],
+) {
+    let (x, y, w, h) = rect;
+    let ink = if on { accent } else { pill };
+    fill_rounded(pixmap, x * scale, y * scale, w * scale, h * scale, (h / 2.0) * scale, ink);
+    let knob = h - 4.0;
+    let cx = if on { x + w - knob / 2.0 - 2.0 } else { x + knob / 2.0 + 2.0 };
+    fill_circle(pixmap, cx * scale, (y + h / 2.0) * scale, (knob / 2.0) * scale, pill);
+}
+
+/// The signal-bars glyph: `bars` (1..=4) ascending bars from the
+/// baseline dot; shorter stacks read as weaker signal.
+fn draw_signal_bars(
+    pixmap: &mut tiny_skia::Pixmap,
+    scale: f32,
+    base: (f32, f32),
+    bars: usize,
+    ink: [u8; 4],
+) {
+    let (x, cy) = base;
+    fill_circle(pixmap, x * scale, cy * scale, 1.5 * scale, ink);
+    for index in 0..3 {
+        if index + 1 >= bars {
+            break;
+        }
+        let height = 4.0 + index as f32 * 3.0;
+        let bx = x - 10.0 + index as f32 * 5.0;
+        fill_rounded(
+            pixmap,
+            bx * scale,
+            (cy + 1.5 - height) * scale,
+            3.0 * scale,
+            height * scale,
+            1.0 * scale,
+            ink,
+        );
     }
 }
 
@@ -574,6 +1187,226 @@ mod tests {
             muted: false,
             available: true,
         }
+    }
+
+    fn power_content(battery: bool, active: &str) -> Content {
+        Content::Power {
+            battery: battery.then_some(crate::power::BatteryState {
+                percentage: 76.4,
+                charging: crate::power::ChargeState::Charging,
+            }),
+            profiles: vec![
+                "power-saver".to_string(),
+                "balanced".to_string(),
+                "performance".to_string(),
+            ],
+            active: Some(active.to_string()),
+        }
+    }
+
+    fn wifi_page_list() -> Content {
+        Content::Wifi {
+            enabled: true,
+            networks: vec![
+                crate::wifi::NetworkEntry {
+                    ssid: "casa".to_string(),
+                    ssid_bytes: b"casa".to_vec(),
+                    strength: 80,
+                    security: crate::wifi::Security::Psk,
+                    connected: true,
+                    saved: true,
+                    ap: "/ap/1".to_string(),
+                    device: "/dev/3".to_string(),
+                    saved_path: Some("/saved/1".to_string()),
+                },
+                crate::wifi::NetworkEntry {
+                    ssid: "uni".to_string(),
+                    ssid_bytes: b"uni".to_vec(),
+                    strength: 60,
+                    security: crate::wifi::Security::Unsupported,
+                    connected: false,
+                    saved: false,
+                    ap: "/ap/2".to_string(),
+                    device: "/dev/3".to_string(),
+                    saved_path: None,
+                },
+                crate::wifi::NetworkEntry {
+                    ssid: "free".to_string(),
+                    ssid_bytes: b"free".to_vec(),
+                    strength: 30,
+                    security: crate::wifi::Security::Open,
+                    connected: false,
+                    saved: false,
+                    ap: "/ap/3".to_string(),
+                    device: "/dev/3".to_string(),
+                    saved_path: None,
+                },
+            ],
+            attempt: None,
+            entry: None,
+        }
+    }
+
+    #[test]
+    fn the_wifi_page_lists_pressable_rows_and_skips_unsupported_ones() {
+        // F18 T2 (S4): one press slot per connectable network; the
+        // 802.1X row draws WITHOUT a slot — shown as not connectable
+        // from the shell. page_size and layout agree exactly.
+        let content = wifi_page_list();
+        let layout = layout_popout(&content);
+        assert_eq!(
+            layout.rows.iter().map(|row| row.slot.clone()).collect::<Vec<_>>(),
+            vec![
+                Slot::WifiToggle,
+                Slot::NetworkPress { ssid_bytes: b"casa".to_vec() },
+                // uni (802.1X) intentionally absent.
+                Slot::NetworkPress { ssid_bytes: b"free".to_vec() },
+            ],
+            "toggle + connectable rows only"
+        );
+        let (width, height) = page_size(&content);
+        assert_eq!(width, WIDTH);
+        assert_eq!(height, PAD + ROW_H + GAP + TITLE_H + 3.0 * ROW_H + PAD);
+    }
+
+    #[test]
+    fn the_wifi_entry_view_replaces_the_list_with_submit_and_cancel() {
+        // F18 T2 (S4): the password entry page: the SSID title over the
+        // dots-only field (NO slot — display only) and the two rows.
+        let mut content = wifi_page_list();
+        if let Content::Wifi { entry, .. } = &mut content {
+            *entry = Some(WifiEntryView {
+                ssid: "casa".to_string(),
+                mask: "•••".to_string(),
+            });
+        }
+        let layout = layout_popout(&content);
+        assert_eq!(
+            layout.rows.iter().map(|row| row.slot.clone()).collect::<Vec<_>>(),
+            vec![Slot::EntrySubmit, Slot::EntryCancel],
+        );
+        let (width, height) = page_size(&content);
+        assert_eq!(width, WIDTH);
+        assert_eq!(height, PAD + TITLE_H + GAP + ROW_H + GAP + 2.0 * ROW_H + PAD);
+    }
+
+    #[test]
+    fn the_wifi_attempt_line_adds_its_height_and_the_empty_list_words() {
+        // The attempt feedback rides between the toggle and the rows.
+        let mut content = wifi_page_list();
+        if let Content::Wifi { attempt, .. } = &mut content {
+            *attempt = Some(crate::wifi::AttemptState {
+                ssid: "casa".to_string(),
+                phase: crate::wifi::AttemptPhase::Failed(crate::wifi::AttemptFailure::SecretsRejected),
+            });
+        }
+        let (_, height) = page_size(&content);
+        assert_eq!(height, PAD + ROW_H + GAP + TITLE_H + GAP + TITLE_H + 3.0 * ROW_H + PAD);
+    }
+
+    fn the_power_page_lists_the_battery_line_and_profile_radio_rows() {
+        // F18 T1 (S2/S3): the battery line (percentage and state) over
+        // the profile radio rows — one hit per profile, page-local like
+        // every page's rows.
+        let layout = layout_popout(&power_content(true, "balanced"));
+        assert_eq!(layout.rows.len(), 3, "one row per profile");
+        assert_eq!(
+            layout.rows.iter().map(|row| row.slot.clone()).collect::<Vec<_>>(),
+            vec![
+                Slot::Profile { name: "power-saver".to_string() },
+                Slot::Profile { name: "balanced".to_string() },
+                Slot::Profile { name: "performance".to_string() },
+            ],
+            "daemon order, page-local slots"
+        );
+        assert!(layout.slider.is_none(), "no slider on the power page");
+        let (width, height) = page_size(&power_content(true, "balanced"));
+        assert_eq!(width, WIDTH);
+        assert_eq!(
+            height,
+            PAD + TITLE_H + GAP + TITLE_H + 3.0 * ROW_H + PAD,
+            "battery line + profiles title + three rows"
+        );
+        // No battery (the desktop machine's panel): the profiles title
+        // starts the page, the battery line is gone.
+        let (width, height) = page_size(&power_content(false, "balanced"));
+        assert_eq!(width, WIDTH);
+        assert_eq!(height, PAD + TITLE_H + 3.0 * ROW_H + PAD);
+        let layout = layout_popout(&power_content(false, "balanced"));
+        assert_eq!(layout.rows[0].rect.1, PAD + TITLE_H, "rows start at the title");
+
+        // Battery present, profile service gone (S3's gate): the panel
+        // shows the battery line ONLY — no "Power profile" heading over
+        // zero rows.
+        let content = Content::Power {
+            battery: Some(crate::power::BatteryState {
+                percentage: 76.4,
+                charging: crate::power::ChargeState::Charging,
+            }),
+            profiles: Vec::new(),
+            active: None,
+        };
+        let (width, height) = page_size(&content);
+        assert_eq!(width, WIDTH);
+        assert_eq!(height, PAD + TITLE_H + GAP + PAD, "battery line only, no heading");
+        let layout = layout_popout(&content);
+        assert!(
+            layout.rows.is_empty(),
+            "no profile rows without a service, got {:?}",
+            layout.rows
+        );
+
+        // Neither source: an empty pad (the opener gate keeps this box
+        // closed — the geometry just stays honest about it).
+        let (width, height) = page_size(&Content::Power {
+            battery: None,
+            profiles: Vec::new(),
+            active: None,
+        });
+        assert_eq!(height, 2.0 * PAD, "nothing measurable without either source");
+    }
+
+    #[test]
+    fn profile_labels_prettify_daemon_names() {
+        assert_eq!(profile_label("power-saver"), "Power saver");
+        assert_eq!(profile_label("balanced"), "Balanced");
+        assert_eq!(profile_label("performance"), "Performance");
+        // An unknown future profile name stays honest: capitalized, no
+        // invented wording.
+        assert_eq!(profile_label("turbo-boost"), "Turbo-boost");
+    }
+
+    #[test]
+    fn the_power_page_paints_its_rows_and_battery_line() {
+        let doc = crate::desktop::profile::document().expect("the Ink preset parses");
+        let config = BarConfig::new(doc).expect("the preset resolves");
+        let mut engine = TextEngine::new();
+        let (width, height) = page_size(&power_content(true, "balanced"));
+        let mut pixmap = tiny_skia::Pixmap::new(width as u32, height as u32).expect("page");
+        let layout = paint_popout(&mut pixmap, &mut engine, &power_content(true, "balanced"), &config, 1.0);
+        // The battery line and the profiles title draw dark ink.
+        let ink_in = |y0: f32, y1: f32| {
+            let mut count = 0u32;
+            for y in y0 as u32..y1 as u32 {
+                for x in 0..width as u32 {
+                    if let Some(p) = pixmap.pixel(x, y) {
+                        if p.demultiply().alpha() > 100 {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            count
+        };
+        assert!(ink_in(PAD, PAD + TITLE_H) > 10, "the battery line paints");
+        assert!(ink_in(PAD + TITLE_H + GAP, PAD + TITLE_H + GAP + TITLE_H) > 10, "the title paints");
+        // The active profile's row paints the radio mark; rows paint text.
+        let row_ink = layout
+            .rows
+            .iter()
+            .map(|row| ink_in(row.rect.1, row.rect.1 + row.rect.3))
+            .collect::<Vec<_>>();
+        assert!(row_ink.iter().all(|ink| *ink > 5), "every profile row paints, got {row_ink:?}");
     }
 
     #[test]

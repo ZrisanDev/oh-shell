@@ -89,7 +89,7 @@ use crate::render::rail::{self, RailLayout};
 use crate::render::{BarConfig, BarModel, Rect, TextEngine};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region, SurfaceData};
 use smithay_client_toolkit::shell::wlr_layer::{
-    Anchor, Layer, LayerShell, LayerSurface, LayerSurfaceData,
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerSurface, LayerSurfaceData,
 };
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
@@ -2345,6 +2345,27 @@ impl DesktopFrame {
         })
     }
 
+    /// F18 T2 (S4): one strip's layer-surface keyboard interactivity —
+    /// `Exclusive` while the Wi-Fi password entry owns the keyboard
+    /// (the launcher's own grab rule), `None` on entry end so the
+    /// compositor hands focus back. Takes effect on the strip's next
+    /// commit (the keystroke's repaint commits it).
+    pub fn set_strip_keyboard_interactivity(
+        &self,
+        edge: Edge,
+        mode: KeyboardInteractivity,
+    ) -> bool {
+        self.strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.edge == edge)
+            .map(|strip| {
+                strip.layer.set_keyboard_interactivity(mode);
+                true
+            })
+            .unwrap_or(false)
+    }
+
     /// Whether one of this frame's LIVE strip surfaces is `surface` — the
     /// routing unit's identity check, made fresh per event: frames are
     /// removed (closed, output death) and re-created between events, so
@@ -2379,6 +2400,17 @@ impl DesktopFrame {
     /// The rail's hit-test layout of the last drawn frame (rail-local
     /// logical px, the surface origin being the screen's top-left) — the
     /// routing unit hit-tests [`RailLayout::hit_at`] against it.
+    /// F18 T3 (S5): the frame's currently open popout, if any (the
+    /// scan's open-panel gate reads it).
+    pub fn current_popout(&self) -> Option<&crate::desktop::popout::Popout> {
+        self.drawers.popout().current()
+    }
+
+    /// F18 T3 (S5): whether the popout box is visibly shown right now.
+    pub fn popout_showing(&self) -> bool {
+        self.drawers.popout().showing()
+    }
+
     pub fn rail_layout(&self) -> Option<&RailLayout> {
         self.rail_layout.as_ref()
     }
@@ -2666,6 +2698,54 @@ impl DesktopFrame {
                     .then(|| render_popout::Content::TrayTip {
                         title: self.tray_tip_title.clone(),
                     })
+            }
+            crate::desktop::popout::Popout::Wifi => {
+                // F18 T2 (S4): the panel draws whatever Wi-Fi state
+                // exists (the slot only exists while it does, so the
+                // gate mirrors the Power arm). The password entry view
+                // replaces the list while it is open; its mask is
+                // dots-only by construction.
+                model.wifi.is_some().then(|| render_popout::Content::Wifi {
+                    enabled: model.wifi.as_ref().is_some_and(|wifi| wifi.enabled),
+                    networks: model
+                        .wifi
+                        .as_ref()
+                        .map(|wifi| wifi.networks.clone())
+                        .unwrap_or_default(),
+                    attempt: model.wifi_attempt.clone(),
+                    entry: model.wifi_entry.clone(),
+                })
+            }
+            crate::desktop::popout::Popout::Bluetooth => {
+                // F18 T3 (S5): the panel draws whatever Bluetooth state
+                // exists (the slot only exists while it does, so the
+                // gate mirrors the Wi-Fi arm).
+                model.bluetooth.as_ref().map(|state| render_popout::Content::Bluetooth {
+                    state: state.clone(),
+                    attempt: model.bluetooth_attempt.clone(),
+                })
+            }
+            crate::desktop::popout::Popout::Power => {
+                // F18 T1 (S2/S3): the panel draws whatever power state
+                // exists - the battery line when a battery is present,
+                // the profile rows when the daemon answers. If both
+                // vanished while the box was open (a daemon died), the
+                // box is suppressed, never an empty rectangle (the
+                // tray-tip's rule).
+                (model.battery.is_some() || model.power_profiles.is_some()).then(
+                    || render_popout::Content::Power {
+                        battery: model.battery,
+                        profiles: model
+                            .power_profiles
+                            .as_ref()
+                            .map(|profiles| profiles.available.clone())
+                            .unwrap_or_default(),
+                        active: model
+                            .power_profiles
+                            .as_ref()
+                            .map(|profiles| profiles.active.clone()),
+                    },
+                )
             }
         }
     }

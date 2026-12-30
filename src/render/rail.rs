@@ -27,10 +27,11 @@
 //! (the reference's bottom cluster). They are `[desktop.rail]` knobs, not
 //! module kinds — the module model stays untouched. The status pill is
 //! the reference's statusIcons: one pill-colored surface carrying the
-//! speaker and mic (the only indicators backed by real shell state);
-//! network, bluetooth, battery and power-profile icons wait for that
-//! state to exist, and the layout chip is a configured label until real
-//! keyboard-layout state lands.
+//! speaker and mic always, plus the battery (UPower's DisplayDevice)
+//! and the power profile (power-profiles-daemon) while their state
+//! exists — F18 T1; the power panel opens from either new slot.
+//! Network and Bluetooth wait for T2/T3 the same way, and the layout
+//! chip is a configured label until real keyboard-layout state lands.
 //!
 //! Overflows compact deterministically (the reference clamps its own
 //! bar to 5..=10 workspaces): the active-window title shrinks toward a
@@ -209,6 +210,18 @@ pub enum RailTarget {
     Audio { device: Device },
     /// Activate the SNI item with this key.
     Tray { key: String },
+    /// The status pill's battery slot (F18 T1, S2): hover or press
+    /// opens the power panel (percentage, state, profile rows).
+    Battery,
+    /// The status pill's Wi-Fi slot (F18 T2, S4): hover or press opens
+    /// the Wi-Fi panel (radio switch, network rows, password entry).
+    Wifi,
+    /// The status pill's Bluetooth slot (F18 T3, S5): hover or press
+    /// opens the Bluetooth panel (radio switch, device rows).
+    Bluetooth,
+    /// The status pill's power-profile slot (F18 T1, S3): hover or
+    /// press opens the power panel; a profile row press switches.
+    PowerProfile,
     /// The active-window column (T3 opens the reference's activewindow
     /// popout from it; one target for the whole column).
     ActiveWindow,
@@ -228,6 +241,24 @@ pub enum RailTarget {
     /// the shell style switches live in both directions. Click-only (no
     /// hover popout, no drawer).
     Settings,
+}
+
+/// One status-pill indicator slot, in drawn order (top to bottom).
+/// Speaker and mic are the pill's original live indicators; battery
+/// and power profile ride their own state and exist only while that
+/// state exists (F18 T1). Wi-Fi and Bluetooth (T2/T3) will slot in
+/// here the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusSlot {
+    Speaker,
+    Mic,
+    /// F18 T2 (S4): the Wi-Fi indicator (only while NM + adapter exist).
+    Wifi,
+    /// F18 T3 (S5): the Bluetooth indicator (only while BlueZ + an
+    /// adapter exist).
+    Bluetooth,
+    Battery,
+    PowerProfile,
 }
 
 /// One hit-testable rail region, in rail-local logical pixels
@@ -299,11 +330,11 @@ enum Block {
     /// The dashboard button's calendar glyph.
     Dashboard(Rect),
     /// The status pill (S4): one pill-colored surface carrying the
-    /// speaker and mic icons, each with its own hit target.
+    /// indicator slots, each with its own hit target (F18 T1: the
+    /// battery and power-profile slots join while their state exists).
     Status {
         rect: Rect,
-        speaker: Rect,
-        mic: Rect,
+        icons: Vec<(StatusSlot, Rect)>,
     },
     /// The bottom power button — the compact ladder never yields it.
     PowerButton(Rect),
@@ -356,9 +387,10 @@ impl Block {
             Block::LayoutChip(rect, code) => Block::LayoutChip(map(rect), code),
             Block::Dashboard(rect) => Block::Dashboard(map(rect)),
             Block::SettingsGear(rect) => Block::SettingsGear(map(rect)),
-            Block::Status { rect, speaker, mic } => {
-                Block::Status { rect: map(rect), speaker: map(speaker), mic: map(mic) }
-            }
+            Block::Status { rect, icons } => Block::Status {
+                rect: map(rect),
+                icons: icons.into_iter().map(|(slot, icon)| (slot, map(icon))).collect(),
+            },
             Block::PowerButton(rect) => Block::PowerButton(map(rect)),
             Block::Bell(rect) => Block::Bell(map(rect)),
             Block::Speaker(rect) => Block::Speaker(map(rect)),
@@ -584,7 +616,7 @@ fn build(
             chip(cluster, rail_w, cluster_group, "dashboard", RailTarget::Dashboard, Block::Dashboard);
         }
         if state.status_on {
-            status(cluster, rail_w, cluster_group, "status");
+            status(cluster, rail_w, cluster_group, "status", model);
         }
         if state.settings_on {
             settings_gear(cluster, rail_w, cluster_group);
@@ -1031,37 +1063,72 @@ fn layout_chip(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, co
 }
 
 /// The status pill (S4): the reference's rounded surface carrying the
-/// indicators backed by real shell state — speaker over mic. One hit
-/// per icon, tiling the pill so T3 can open popouts from either.
-fn status(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str) {
-    let height = 2.0 * STATUS_PAD + 2.0 * ICON + STATUS_GAP;
+/// indicators backed by real shell state. Speaker and mic always render
+/// (their unavailability draws dimmed, the audio rule); the battery and
+/// power-profile slots join the stack only while their own state exists
+/// (F18 T1, the S2/S3 gates), so a desktop machine keeps the exact
+/// two-icon pill. One hit per icon, tiling the pill, so the popout and
+/// press routing can open the power panel from either new slot. The
+/// order — speaker, mic, battery, power profile — is where T2/T3's
+/// Wi-Fi and Bluetooth icons slot in.
+fn status(plan: &mut GroupPlan, rail_w: f32, group: usize, module: &str, model: &BarModel) {
+    let mut slots = vec![(StatusSlot::Speaker, RailTarget::Audio { device: Device::Output })];
+    slots.push((StatusSlot::Mic, RailTarget::Audio { device: Device::Mic }));
+    if model.wifi.is_some() {
+        slots.push((StatusSlot::Wifi, RailTarget::Wifi));
+    }
+    if model.bluetooth.is_some() {
+        slots.push((StatusSlot::Bluetooth, RailTarget::Bluetooth));
+    }
+    if model.battery.is_some() {
+        slots.push((StatusSlot::Battery, RailTarget::Battery));
+    }
+    if model.power_profiles.is_some() {
+        slots.push((StatusSlot::PowerProfile, RailTarget::PowerProfile));
+    }
+    let count = slots.len() as f32;
+    let height = 2.0 * STATUS_PAD + count * ICON + (count - 1.0) * STATUS_GAP;
+    let pitch = ICON + STATUS_GAP;
     let x = cx_in(rail_w, PILL_W);
-    let split = STATUS_PAD + ICON + STATUS_GAP / 2.0;
-    let items = vec![
-        RailItem {
-            rect: (x, 0.0, PILL_W, split),
-            group,
-            module: module.to_string(),
-            target: RailTarget::Audio { device: Device::Output },
-        },
-        RailItem {
-            rect: (x, split, PILL_W, height - split),
-            group,
-            module: module.to_string(),
-            target: RailTarget::Audio { device: Device::Mic },
-        },
-    ];
     let icon_x = (PILL_W - ICON) / 2.0;
-    let speaker = (icon_x, STATUS_PAD, ICON, ICON);
-    let mic = (icon_x, STATUS_PAD + ICON + STATUS_GAP, ICON, ICON);
+    // One hit per icon, tiling the pill: each tile spans from the pill
+    // edge (or the midpoint between neighbouring icon centers) to the
+    // next midpoint. For the two-icon pill this reproduces the pinned
+    // 33/33 split exactly.
+    let boundary = |j: usize| -> f32 {
+        match j {
+            0 => 0.0,
+            j if j as f32 == count => height,
+            _ => STATUS_PAD - STATUS_GAP / 2.0 + j as f32 * pitch,
+        }
+    };
+    let items = slots
+        .iter()
+        .enumerate()
+        .map(|(index, (_, target))| RailItem {
+            rect: (x, boundary(index), PILL_W, boundary(index + 1) - boundary(index)),
+            group,
+            module: module.to_string(),
+            target: target.clone(),
+        })
+        .collect::<Vec<_>>();
+    let icons = slots
+        .iter()
+        .enumerate()
+        .map(|(index, (slot, _))| {
+            (
+                *slot,
+                (icon_x, STATUS_PAD + index as f32 * (ICON + STATUS_GAP), ICON, ICON),
+            )
+        })
+        .collect::<Vec<_>>();
     plan.push_module(
         rail_w,
         group,
         module,
         vec![Block::Status {
             rect: (0.0, 0.0, PILL_W, height),
-            speaker,
-            mic,
+            icons,
         }],
         items,
     );
@@ -1369,10 +1436,11 @@ fn draw_block(
             let (cx, cy) = chip_center(*rect, s);
             draw_calendar_glyph(pixmap, cx, cy, s, color);
         }
-        Block::Status { rect, speaker, mic } => {
+        Block::Status { rect, icons } => {
             // The reference's status pill: one pill-colored surface
-            // carrying the speaker and mic, the only indicators backed
-            // by real shell state.
+            // carrying the indicators backed by real shell state —
+            // speaker and mic always, battery and power profile while
+            // their state exists (F18 T1).
             let (x, y, w, h) = *rect;
             fill_rounded(
                 pixmap,
@@ -1383,17 +1451,100 @@ fn draw_block(
                 (PILL_RADIUS * s).min(h * s / 2.0),
                 rgba(palette.pill),
             );
-            let output = &model.audio.output;
-            let color = if output.available { rgba(theme.fg) } else { dimmed(theme.fg) };
-            let (cx, cy) = chip_center(*speaker, s);
-            draw_speaker_icon(pixmap, cx, cy, s, color, output.volume, output.muted);
-            // F10 R1-1: a stale mic snapshot cannot back the mute slash.
-            let device = &model.audio.mic;
-            let stale = model.audio_mic_stale;
-            let color = if device.available && !stale { rgba(theme.fg) } else { dimmed(theme.fg) };
-            let muted = if stale { false } else { device.muted };
-            let (cx, cy) = chip_center(*mic, s);
-            draw_mic_icon(pixmap, cx, cy, s, color, muted);
+            for (slot, icon) in icons.iter() {
+                let (cx, cy) = chip_center(*icon, s);
+                match slot {
+                    StatusSlot::Speaker => {
+                        let output = &model.audio.output;
+                        let color =
+                            if output.available { rgba(theme.fg) } else { dimmed(theme.fg) };
+                        draw_speaker_icon(pixmap, cx, cy, s, color, output.volume, output.muted);
+                    }
+                    StatusSlot::Mic => {
+                        // F10 R1-1: a stale mic snapshot cannot back the mute slash.
+                        let device = &model.audio.mic;
+                        let stale = model.audio_mic_stale;
+                        let color = if device.available && !stale {
+                            rgba(theme.fg)
+                        } else {
+                            dimmed(theme.fg)
+                        };
+                        let muted = if stale { false } else { device.muted };
+                        draw_mic_icon(pixmap, cx, cy, s, color, muted);
+                    }
+                    StatusSlot::Bluetooth => {
+                        // S5: the icon only exists while BlueZ and an
+                        // adapter exist, so the glyph always draws real
+                        // state: powered draws full ink, unpowered dim.
+                        let Some(bluetooth) = model.bluetooth.as_ref() else {
+                            continue;
+                        };
+                        let color = if bluetooth.powered {
+                            rgba(theme.fg)
+                        } else {
+                            dimmed(theme.fg)
+                        };
+                        draw_bluetooth_icon(pixmap, cx, cy, s, color);
+                    }
+                    StatusSlot::Wifi => {
+                        // S4: the icon only exists while NM and an
+                        // adapter exist, so the glyph always draws real
+                        // state: signal bars while connected, a full
+                        // fan otherwise; disabled draws dimmed.
+                        let Some(wifi) = model.wifi.as_ref() else {
+                            continue;
+                        };
+                        let connected = wifi
+                            .networks
+                            .iter()
+                            .find(|network| network.connected)
+                            .map(|network| crate::wifi::signal_bars(network.strength))
+                            .unwrap_or(0);
+                        let bars = if wifi.enabled {
+                            connected.max(1).min(4)
+                        } else {
+                            0
+                        };
+                        let color = if wifi.enabled { rgba(theme.fg) } else { dimmed(theme.fg) };
+                        draw_wifi_icon(pixmap, cx, cy, s, color, rgba(palette.pill), bars);
+                    }
+                    StatusSlot::Battery => {
+                        // S2: the icon only exists while a battery is
+                        // present, so the glyph always draws real state.
+                        let Some(battery) = model.battery else {
+                            continue;
+                        };
+                        let fraction = (battery.percentage / 100.0).clamp(0.0, 1.0) as f32;
+                        draw_battery_icon(
+                            pixmap,
+                            cx,
+                            cy,
+                            s,
+                            rgba(theme.fg),
+                            rgba(palette.pill),
+                            rgba(theme.accent),
+                            fraction,
+                            battery.charging == crate::power::ChargeState::Charging,
+                        );
+                    }
+                    StatusSlot::PowerProfile => {
+                        // S3: the icon only exists while the daemon
+                        // answers, so the glyph always draws the active
+                        // profile's mark.
+                        let Some(profiles) = model.power_profiles.as_ref() else {
+                            continue;
+                        };
+                        draw_power_profile_icon(
+                            pixmap,
+                            cx,
+                            cy,
+                            s,
+                            rgba(theme.fg),
+                            &profiles.active,
+                        );
+                    }
+                }
+            }
         }
         Block::PowerButton(rect) => {
             // The session anchor: a pill with the shutdown glyph in accent
@@ -1433,13 +1584,156 @@ fn draw_block(
     }
 }
 
+/// The battery glyph (F18 T1, S2): an outlined body with its cap, a
+/// level fill from the left at `fraction`, and a charging bolt in
+/// accent ink. `pill` is the surface behind the glyph (the pill's own
+/// fill), used to hollow the outline.
+#[allow(clippy::too_many_arguments)]
+fn draw_battery_icon(
+    pixmap: &mut tiny_skia::Pixmap,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    color: [u8; 4],
+    pill: [u8; 4],
+    accent: [u8; 4],
+    fraction: f32,
+    charging: bool,
+) {
+    // Body 14x9 rounded, cap 2x4 — the reference's symbolic battery.
+    fill_rounded(pixmap, cx - 8.0 * s, cy - 4.5 * s, 16.0 * s, 9.0 * s, 2.5 * s, color);
+    fill_rounded(pixmap, cx + 8.0 * s, cy - 2.0 * s, 2.5 * s, 4.0 * s, 1.0 * s, color);
+    // Hollow the body so the outline reads; then fill the level from
+    // the left edge of the interior.
+    fill_rounded(pixmap, cx - 6.5 * s, cy - 3.0 * s, 13.0 * s, 6.0 * s, 1.5 * s, pill);
+    let fill_w = 11.0 * fraction;
+    if fill_w > 0.6 {
+        fill_rounded(pixmap, cx - 5.5 * s, cy - 2.0 * s, fill_w * s, 4.0 * s, 1.0 * s, color);
+    }
+    if charging {
+        // The bolt: a zigzag over the interior, accent ink (the power
+        // button's stroke width, the shell's charging convention).
+        stroke_polyline(
+            pixmap,
+            &[
+                (cx - 0.5 * s, cy - 2.5 * s),
+                (cx + 1.5 * s, cy - 0.2 * s),
+                (cx + 0.3 * s, cy - 0.2 * s),
+                (cx + 2.0 * s, cy + 2.5 * s),
+            ],
+            1.6 * s,
+            accent,
+        );
+    }
+}
+
+/// The power-profile glyph (F18 T1, S3): one hand-drawn mark per
+/// profile — the bolt for performance, level bars for balanced, a leaf
+/// for power-saver — and a plain ring for any name the daemon invents
+/// beyond the three.
+fn draw_power_profile_icon(
+    pixmap: &mut tiny_skia::Pixmap,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    color: [u8; 4],
+    active: &str,
+) {
+    match active {
+        "performance" => {
+            stroke_polyline(
+                pixmap,
+                &[
+                    (cx + 1.5 * s, cy - 7.0 * s),
+                    (cx - 2.5 * s, cy + 0.5 * s),
+                    (cx + 0.2 * s, cy + 0.5 * s),
+                    (cx - 1.5 * s, cy + 7.0 * s),
+                ],
+                2.2 * s,
+                color,
+            );
+        }
+        "balanced" => {
+            // Three level bars: short over full over short — the shell's
+            // "middle of the road" mark.
+            fill_rounded(pixmap, cx - 4.0 * s, cy - 6.0 * s, 8.0 * s, 2.2 * s, 1.1 * s, color);
+            fill_rounded(pixmap, cx - 7.0 * s, cy - 1.1 * s, 14.0 * s, 2.2 * s, 1.1 * s, color);
+            fill_rounded(pixmap, cx - 4.0 * s, cy + 3.8 * s, 8.0 * s, 2.2 * s, 1.1 * s, color);
+        }
+        "power-saver" => {
+            // A leaf: two complementary arcs forming a lens along the
+            // vertical diagonal, with a short stem at the bottom.
+            stroke_arc(pixmap, cx + 3.0 * s, cy + 1.5 * s, 6.0 * s, -135.0, 45.0, 2.0 * s, color);
+            stroke_arc(pixmap, cx - 3.0 * s, cy - 1.5 * s, 6.0 * s, 45.0, 225.0, 2.0 * s, color);
+            stroke_polyline(
+                pixmap,
+                &[(cx - 3.5 * s, cy + 5.0 * s), (cx - 6.5 * s, cy + 7.0 * s)],
+                1.8 * s,
+                color,
+            );
+        }
+        _ => {
+            // An unknown profile name: an honest plain ring.
+            stroke_arc(pixmap, cx, cy, 6.0 * s, 0.0, 360.0, 2.2 * s, color);
+        }
+    }
+}
+
 fn chip_center(rect: Rect, s: f32) -> (f32, f32) {
     ((rect.0 + rect.2 / 2.0) * s, (rect.1 + rect.3 / 2.0) * s)
+}
+
+/// The Wi-Fi glyph (F18 T2, S4): the reference's symbolic Wi-Fi fan —
+/// a dot with up to three arcs. `bars` (0..=4, the panel's own signal
+/// count) draws that many arc levels; 0 draws the dot alone (the
+/// radio-off mark, dimmed by the caller).
+fn draw_wifi_icon(
+    pixmap: &mut tiny_skia::Pixmap,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    color: [u8; 4],
+    _pill: [u8; 4],
+    bars: usize,
+) {
+    // The dot: the base every level rides (screen y grows down, so the
+    // fan opens upward around 270°).
+    let base_y = cy + 5.0 * s;
+    fill_circle(pixmap, cx, base_y, 1.6 * s, color);
+    let levels = bars.saturating_sub(1).min(3);
+    for level in 0..levels {
+        let radius = (4.0 + level as f32 * 3.5) * s;
+        let half = (40.0 + level as f32 * 5.0).min(70.0);
+        stroke_arc(pixmap, cx, base_y, radius, 270.0 - half, 270.0 + half, 2.0 * s, color);
+    }
 }
 
 /// The hand-drawn calendar (the reference's calendar_month): body,
 /// binding rings and a date divider — the clock icon's and the
 /// dashboard button's shared glyph.
+/// The Bluetooth rune (F18 T3, S5): the berkanan ᛒ the logo is —
+/// vertical stem with two right-pointing half-bows.
+fn draw_bluetooth_icon(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+    stroke_polyline(
+        pixmap,
+        &[(cx, cy - 8.0 * s), (cx, cy + 8.0 * s)],
+        1.8 * s,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[(cx, cy - 8.0 * s), (cx + 6.0 * s, cy - 3.5 * s), (cx - 4.5 * s, cy + 8.0 * s)],
+        1.8 * s,
+        color,
+    );
+    stroke_polyline(
+        pixmap,
+        &[(cx + 6.0 * s, cy + 3.5 * s), (cx - 4.5 * s, cy - 8.0 * s)],
+        1.8 * s,
+        color,
+    );
+}
+
 fn draw_calendar_glyph(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
     stroke_polyline(
         pixmap,
@@ -1746,7 +2040,7 @@ mod tests {
     use super::{
         blit_rotated_cw, fit_title, layout_rail, logo_candidates, paint_rail,
         parse_os_release_id, parse_os_release_logo, plan, rgba, sans_spec, tint_if_symbolic,
-        Block, RailItem, RailLayout, RailTarget, TITLE_SIZE,
+        Block, RailItem, RailLayout, RailTarget, StatusSlot, TITLE_SIZE,
     };
     use crate::audio::{AudioState, Device, DeviceState};
     use crate::desktop::profile;
@@ -1914,6 +2208,26 @@ system: None,
         plan(config, model, height).1
     }
 
+    /// The status pill from one plan's blocks — the pill rect plus its
+    /// icon slots (slot kind + glyph rect, top to bottom), or `None`
+    /// when the pill is compacted away.
+    fn status_block(blocks: &[Block]) -> Option<(Rect, Vec<(StatusSlot, Rect)>)> {
+        blocks.iter().find_map(|block| match block {
+            Block::Status { rect, icons } => Some((*rect, icons.clone())),
+            _ => None,
+        })
+    }
+
+    /// The status pill's hit targets, in pill order.
+    fn status_targets(layout: &RailLayout) -> Vec<RailTarget> {
+        layout
+            .items
+            .iter()
+            .filter(|item| item.module == "status")
+            .map(|item| item.target.clone())
+            .collect()
+    }
+
     fn ws_model(count: usize) -> BarModel {
         let mut model = quiet_model();
         model.workspaces = (0..count)
@@ -2035,11 +2349,13 @@ system: None,
         // The status pill: one surface, one hit per icon (speaker over
         // mic), the two halves tiling the pill's interior.
         let status_block = blocks.iter().find_map(|block| match block {
-            Block::Status { rect, speaker, mic } => Some((*rect, *speaker, *mic)),
+            Block::Status { rect, icons } => Some((*rect, icons.clone())),
             _ => None,
         });
-        let (status, speaker, mic) = status_block.expect("the status pill renders");
+        let (status, icons) = status_block.expect("the status pill renders");
         assert_eq!(status, (10.0, clock.1 + 62.0 + 12.0, 40.0, 66.0));
+        let speaker = icons[0].1;
+        let mic = icons[1].1;
         assert_eq!(speaker, (21.0, status.1 + 12.0, 18.0, 18.0));
         assert_eq!(mic, (21.0, status.1 + 36.0, 18.0, 18.0));
         assert_eq!(rect_of(&layout, "status", 0), (10.0, status.1, 40.0, 33.0));
@@ -2762,6 +3078,226 @@ system: None,
             let hit = layout.hit_at(30.0, status.1 + dy).expect("pill interior hits");
             assert_eq!(hit.module, "status", "point {} inside the pill", dy);
         }
+    }
+
+    #[test]
+    fn the_status_pill_grows_slots_for_live_power_state() {
+        // F18 T1 (S2/S3): the battery and power-profile icons ride the
+        // pill's slot list only while their state exists — a desktop
+        // machine without them keeps the exact two-audio-icon pill, and
+        // each live icon gains its own hit target tiling the pill.
+        let config = config();
+        let quiet = layout_rail(&config, &full_model(), 1080.0);
+        let (quiet_pill, quiet_icons) = status_block(&blocks_of(&config, &full_model(), 1080.0))
+            .expect("the status pill renders");
+        assert_eq!(quiet_pill.3, 66.0, "no power state: the pill stays two icons tall");
+        assert_eq!(
+            quiet_icons.len(),
+            2,
+            "no power state: the pill keeps exactly its two audio icons"
+        );
+        assert_eq!(status_targets(&quiet), vec![
+            RailTarget::Audio { device: Device::Output },
+            RailTarget::Audio { device: Device::Mic },
+        ]);
+
+        let mut model = full_model();
+        model.battery = Some(crate::power::BatteryState {
+            percentage: 76.4,
+            charging: crate::power::ChargeState::Charging,
+        });
+        model.power_profiles = Some(crate::power::ProfilesState {
+            available: vec![
+                "power-saver".to_string(),
+                "balanced".to_string(),
+                "performance".to_string(),
+            ],
+            active: "balanced".to_string(),
+        });
+        let layout = layout_rail(&config, &model, 1080.0);
+        let blocks = blocks_of(&config, &model, 1080.0);
+        let (status_pill, icons) = status_block(&blocks).expect("the status pill renders");
+        assert_eq!(
+            icons.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+            vec![
+                StatusSlot::Speaker,
+                StatusSlot::Mic,
+                StatusSlot::Battery,
+                StatusSlot::PowerProfile,
+            ],
+            "speaker, mic, battery, power profile — in pill order"
+        );
+        assert_eq!(status_pill.3, 114.0, "four icons: 2 pads + 4 glyphs + 3 gaps");
+        // The painted icon boxes sit inside their hit tiles. The block
+        // rects are screen-absolute (placed), so the pitch is measured
+        // from the pill's own top.
+        for (index, (_, rect)) in icons.iter().enumerate() {
+            assert_eq!(rect.2, 18.0, "icon {} keeps the shared glyph size", index);
+            let expected_y = status_pill.1 + 12.0 + index as f32 * 24.0;
+            assert_eq!(rect.1, expected_y, "icon {} stacks at the pill's pitch", index);
+            let tile = rect_of(&layout, "status", index);
+            assert!(
+                rect.1 >= tile.1 && rect.1 + rect.3 <= tile.1 + tile.3,
+                "icon {} paints inside its hit tile",
+                index
+            );
+        }
+        assert_eq!(status_targets(&layout), vec![
+            RailTarget::Audio { device: Device::Output },
+            RailTarget::Audio { device: Device::Mic },
+            RailTarget::Battery,
+            RailTarget::PowerProfile,
+        ]);
+
+        // Each source gates alone: battery present, no profile service →
+        // three icons; service present, no battery → three icons too.
+        let mut model = full_model();
+        model.battery = Some(crate::power::BatteryState {
+            percentage: 10.0,
+            charging: crate::power::ChargeState::Discharging,
+        });
+        let only_battery = layout_rail(&config, &model, 1080.0);
+        assert_eq!(status_targets(&only_battery).len(), 3);
+        assert_eq!(status_targets(&only_battery)[2], RailTarget::Battery);
+        let mut model = full_model();
+        model.power_profiles = Some(crate::power::ProfilesState {
+            available: vec!["balanced".to_string()],
+            active: "balanced".to_string(),
+        });
+        let only_profiles = layout_rail(&config, &model, 1080.0);
+        assert_eq!(status_targets(&only_profiles).len(), 3);
+        assert_eq!(status_targets(&only_profiles)[2], RailTarget::PowerProfile);
+
+        // F18 T2 (S4): the Wi-Fi slot rides its own state (no NM or no
+        // adapter → no slot), slots between the mic and the battery,
+        // and its hit opens the panel (the target routes via
+        // rail_popout_focus in main.rs).
+        let mut model = full_model();
+        model.battery = Some(crate::power::BatteryState {
+            percentage: 10.0,
+            charging: crate::power::ChargeState::Discharging,
+        });
+        model.power_profiles = Some(crate::power::ProfilesState {
+            available: vec!["balanced".to_string()],
+            active: "balanced".to_string(),
+        });
+        model.wifi = Some(crate::wifi::WifiState {
+            enabled: true,
+            networks: vec![crate::wifi::NetworkEntry {
+                ssid: "casa".to_string(),
+                ssid_bytes: b"casa".to_vec(),
+                strength: 80,
+                security: crate::wifi::Security::Psk,
+                connected: true,
+                saved: true,
+                ap: "/ap/1".to_string(),
+                device: "/dev/3".to_string(),
+                saved_path: None,
+            }],
+        });
+        let with_wifi = layout_rail(&config, &model, 1080.0);
+        assert_eq!(status_targets(&with_wifi), vec![
+            RailTarget::Audio { device: Device::Output },
+            RailTarget::Audio { device: Device::Mic },
+            RailTarget::Wifi,
+            RailTarget::Battery,
+            RailTarget::PowerProfile,
+        ]);
+    }
+
+    #[test]
+    fn the_power_glyphs_follow_the_drawn_state() {
+        // The battery glyph's fill tracks the percentage and the charge
+        // state, and each profile draws its own mark — state changes the
+        // pixels, never invented.
+        let config = config();
+        let painted_with = |battery: Option<crate::power::BatteryState>,
+                            profiles: Option<crate::power::ProfilesState>| {
+            let mut model = full_model();
+            model.battery = battery;
+            model.power_profiles = profiles;
+            let (pixmap, _layout) = painted_with(&config, &model, 1080);
+            let (_, icons) = status_block(&blocks_of(&config, &model, 1080.0))
+                .expect("the status pill renders");
+            let battery_rect = icons
+                .iter()
+                .find_map(|(slot, rect)| (*slot == StatusSlot::Battery).then_some(*rect));
+            let power_rect = icons
+                .iter()
+                .find_map(|(slot, rect)| (*slot == StatusSlot::PowerProfile).then_some(*rect));
+            (pixmap, battery_rect, power_rect)
+        };
+        let battery = |percentage: f64, charging: crate::power::ChargeState| {
+            Some(crate::power::BatteryState { percentage, charging })
+        };
+        let profiles = |active: &str| {
+            Some(crate::power::ProfilesState {
+                available: vec![
+                    "power-saver".to_string(),
+                    "balanced".to_string(),
+                    "performance".to_string(),
+                ],
+                active: active.to_string(),
+            })
+        };
+        let (low, low_rect, _) = painted_with(battery(10.0, crate::power::ChargeState::Discharging), None);
+        let (high, high_rect, _) = painted_with(battery(90.0, crate::power::ChargeState::Discharging), None);
+        let (low_x, low_y, low_w, low_h) = low_rect.expect("battery icon paints");
+        let (high_x, high_y, high_w, high_h) = high_rect.expect("battery icon paints");
+        // Count the glyph's own ink color (the fg token), not raw alpha:
+        // the pill surface behind the glyph carries alpha on every
+        // pixel, so only the drawn color tracks the fill.
+        let ctx = config.document.eval_context().ok();
+        let fg = ctx
+            .as_ref()
+            .and_then(|c| c.token("fg"))
+            .and_then(crate::config::Value::as_color)
+            .map(rgba)
+            .expect("the fg token");
+        let ink = |pixmap: &tiny_skia::Pixmap, rect: (f32, f32, f32, f32)| {
+            count_where(pixmap, rect, |p| p == fg)
+        };
+        assert!(
+            ink(&low, (low_x, low_y, low_w, low_h)) > 5,
+            "the battery glyph paints"
+        );
+        assert_ne!(
+            ink(&low, (low_x, low_y, low_w, low_h)),
+            ink(&high, (high_x, high_y, high_w, high_h)),
+            "the fill tracks the percentage"
+        );
+
+        // Charging paints a different glyph (the bolt overlay).
+        let (charging, charging_rect, _) =
+            painted_with(battery(76.4, crate::power::ChargeState::Charging), None);
+        let (discharging, discharging_rect, _) =
+            painted_with(battery(76.4, crate::power::ChargeState::Discharging), None);
+        let (cx, cy, cw, ch) = charging_rect.expect("battery icon paints");
+        let (dx, dy, dw, dh) = discharging_rect.expect("battery icon paints");
+        assert_ne!(
+            ink(&charging, (cx, cy, cw, ch)),
+            ink(&discharging, (dx, dy, dw, dh)),
+            "charging redraws the glyph (the accent bolt replaces fg ink)"
+        );
+
+        // Each profile name paints its own mark.
+        let mut pixels = Vec::new();
+        for name in ["power-saver", "balanced", "performance"] {
+            let (pixmap, _, power_rect) = painted_with(None, profiles(name));
+            let (px, py, pw, ph) = power_rect.expect("power icon paints");
+            // The glyph's fg ink, on a per-glyph basis (each profile
+            // spends its ink differently).
+            let fg_ink = count_where(&pixmap, (px, py, pw, ph), |p| p == fg);
+            pixels.push((fg_ink, count_where(&pixmap, (px, py, pw, ph), |p| p[3] > 0)));
+        }
+        assert!(
+            pixels.iter().all(|(fg_ink, _)| *fg_ink > 5),
+            "every profile paints, got {pixels:?}"
+        );
+        assert!(
+            pixels[0] != pixels[1] && pixels[1] != pixels[2],
+            "different profiles draw different glyphs, got {pixels:?}"
+        );
     }
 
     #[test]

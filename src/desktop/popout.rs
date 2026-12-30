@@ -41,6 +41,19 @@ pub enum Popout {
     /// the item's SNI Title, so every tray icon answers a hover the way
     /// its menu-carrying siblings do.
     TrayTip { key: String },
+    /// The power panel (F18 T1, S2/S3): the battery line over the
+    /// profile radio rows. The battery and power-profile slots share
+    /// one box (the audio popout's device-switch rule: either slot
+    /// opens the same panel; it draws whatever state exists).
+    Power,
+    /// The Wi-Fi panel (F18 T2, S4): the radio switch over the
+    /// deduplicated network rows; a secured unsaved row opens the
+    /// password entry (the panel pins while typing).
+    Wifi,
+    /// The Bluetooth panel (F18 T3, S5): the radio switch over the
+    /// device rows; a row pairs, connects or disconnects (the row
+    /// decision's own rule).
+    Bluetooth,
 }
 
 /// One in-flight depth animation (drawer.rs `Leg`, mirrored: the box
@@ -95,6 +108,12 @@ pub struct PopoutState {
     ready: bool,
     /// The open target (a close retargets the height toward zero too).
     target_open: bool,
+    /// F18 T2 (S4): the keyboard-entry pin. While the Wi-Fi panel's
+    /// password entry is open the box must NOT close on a pointer
+    /// leave — the user is typing; the pointer may wander anywhere.
+    /// Set by the wiring when the entry opens, cleared on close,
+    /// dismiss and entry end.
+    pinned: bool,
 }
 
 impl PopoutState {
@@ -122,6 +141,7 @@ impl PopoutState {
             fade_leg: None,
             ready: true,
             target_open: false,
+            pinned: false,
         }
     }
 
@@ -252,6 +272,25 @@ impl PopoutState {
 
     // -- Events ----------------------------------------------------------
 
+    /// Whether the box is pinned against pointer-leave closes (the
+    /// Wi-Fi password entry's keyboard rule).
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// F18 T2 (S4): pins the box against every pointer-leave close
+    /// (the password entry's keyboard rule: the user is typing and the
+    /// pointer may leave — the panel stays). `false` releases the pin;
+    /// the ordinary leave grace arms again from the next leave.
+    pub fn set_pinned(&mut self, pinned: bool) {
+        self.pinned = pinned;
+        if pinned {
+            // Typing started: an armed grace would close the box under
+            // the keyboard.
+            self.leave = None;
+        }
+    }
+
     /// The pointer moved onto a rail item whose popout is `popout` (the
     /// reference's `checkPopout` setting `currentName`): a different
     /// popout switches the box in place (the animation continues from
@@ -360,6 +399,7 @@ impl PopoutState {
         self.leave = None;
         self.ready = true;
         self.target_open = false;
+        self.pinned = false;
     }
 
     /// Fires the grace deadline when it has come due. A not-yet-ready page
@@ -466,8 +506,13 @@ impl PopoutState {
     // -- Internals ---------------------------------------------------------
 
     /// Arms the `leave_ms` grace — but only while something can close (or
-    /// a not-yet-ready page is still waiting for its answer).
+    /// a not-yet-ready page is still waiting for its answer). A pinned
+    /// box (the Wi-Fi password entry) never arms: the keyboard owns the
+    /// panel until the entry ends.
     fn arm_leave(&mut self, now: Duration) {
+        if self.pinned {
+            return;
+        }
         if self.active() || (!self.ready && self.current.is_some()) {
             self.leave = Some(now + Duration::from_millis(self.motion.leave_ms as u64));
         }
@@ -926,6 +971,37 @@ mod tests {
     // -- Router -----------------------------------------------------------
 
     use PopoutPointerHit::{Box, Rail, RailBlank};
+
+    #[test]
+    fn the_pin_keeps_the_panel_open_while_the_keyboard_owns_it() {
+        // F18 T2 (S4): the Wi-Fi password entry pins the box — the
+        // user is typing; the pointer may leave and the panel stays.
+        let mut s = state();
+        s.focus(Popout::Wifi, 300.0, ms(0));
+        s.tick(ms(420));
+        s.set_pinned(true);
+        // Leaving the box (hover off, blank rail) arms nothing.
+        s.set_hover(false, ms(500));
+        s.blank_rail(ms(500));
+        assert_eq!(s.next_wakeup(), None, "a pinned box never arms the leave grace");
+        s.expire_due_leave(ms(2_000));
+        assert!(s.showing(), "the panel stays while the user types");
+        // Releasing the pin restores the ordinary leave behavior.
+        s.set_pinned(false);
+        s.set_hover(false, ms(2_100));
+        assert_eq!(s.next_wakeup(), Some(ms(2_320)), "released, the grace arms again");
+        // Pinning cancels an already-armed grace (typing began mid-grace).
+        let mut s = state();
+        s.focus(Popout::Wifi, 300.0, ms(0));
+        s.tick(ms(420));
+        s.blank_rail(ms(420));
+        assert!(s.next_wakeup().is_some(), "the grace armed");
+        s.set_pinned(true);
+        assert_eq!(s.next_wakeup(), None, "pinning cancels the armed grace");
+        // A dismiss (a drawer opened over it) drops the pin with the rest.
+        s.dismiss();
+        assert!(!s.pinned());
+    }
 
     #[test]
     fn repeated_hits_decide_nothing() {
