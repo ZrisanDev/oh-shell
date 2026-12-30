@@ -16,10 +16,27 @@
 # checking is the maintainer's job; the build still fails when build
 # tools are missing). The temp build dir is removed on exit;
 # <output-dir> is kept.
+#
+# PORTABILITY GATE (v0.1.1): the release FAILS unless the build is
+# portable baseline x86-64. The gate asserts the EFFECTIVE flags, not
+# opcodes — aws-lc-sys and ring legitimately contain AVX/AVX2 behind
+# runtime CPUID dispatch, so a disassembly scan would false-positive:
+#   1. the PKGBUILD's PORTABILITY records (the exact RUSTFLAGS and
+#      CFLAGS-family values it exported to rustc / the cc crate) must
+#      carry -C target-cpu=x86-64 / -march=x86-64 and no native flag;
+#   2. every rustc invocation in the verbose cargo build log must have
+#      used target-cpu=x86-64 and no other value;
+#   3. -march=native / -mtune=native / target-cpu=native must not appear
+#      anywhere in the log.
 set -eu
 
 oh_shell_err() {
   printf 'make-release-assets: error: %s\n' "$*" >&2
+}
+
+oh_shell_gate_fail() {
+  oh_shell_err "portability gate FAILED: $*"
+  exit 1
 }
 
 oh_shell_release() {
@@ -57,15 +74,70 @@ oh_shell_release() {
   mkdir -p -- "$oh_shell_builddir" "$oh_shell_pkgdest"
 
   printf 'make-release-assets: building in %s (outside /tmp)\n' "$oh_shell_builddir"
-  (
+  # The build log is the portability gate's evidence: the PKGBUILD builds
+  # with cargo -v, so every rustc invocation (with its flags) is on record.
+  oh_shell_build_log="$oh_shell_tmpdir/makepkg-build.log"
+  if (
     cd -- "$oh_shell_pkgbuild_dir"
     BUILDDIR="$oh_shell_builddir" PKGDEST="$oh_shell_pkgdest" makepkg -f --nodeps
-  )
+  ) >"$oh_shell_build_log" 2>&1; then
+    :
+  else
+    oh_shell_err "makepkg failed; tail of the build log follows"
+    tail -n 40 -- "$oh_shell_build_log" >&2
+    exit 1
+  fi
 
   if [ ! -f "$oh_shell_pkgdest/$oh_shell_pkgfile" ]; then
     oh_shell_err "makepkg did not produce $oh_shell_pkgfile in $oh_shell_pkgdest"
     exit 1
   fi
+
+  # ---- portability gate: fail the release if the build is not baseline ----
+  # (1) effective cc-side flags, as exported by the PKGBUILD:
+  for oh_channel in RUSTFLAGS CFLAGS CXXFLAGS TARGET_CFLAGS TARGET_CXXFLAGS; do
+    oh_value="$(sed -n "s/^PORTABILITY: ${oh_channel}=//p" "$oh_shell_build_log" | head -n 1)"
+    [ -n "$oh_value" ] \
+      || oh_shell_gate_fail "no PORTABILITY: ${oh_channel} record in the build log"
+    case "$oh_value" in
+      *native*) oh_shell_gate_fail "${oh_channel} carries a native flag: ${oh_value}" ;;
+    esac
+    case "$oh_channel" in
+      RUSTFLAGS)
+        case "$oh_value" in
+          *"target-cpu=x86-64"*) ;;
+          *) oh_shell_gate_fail "RUSTFLAGS lacks -C target-cpu=x86-64: ${oh_value}" ;;
+        esac ;;
+      *)
+        case "$oh_value" in
+          *"-march=x86-64"*) ;;
+          *) oh_shell_gate_fail "${oh_channel} lacks -march=x86-64: ${oh_value}" ;;
+        esac ;;
+    esac
+  done
+  # (2) effective rustc flags: every cargo -v invocation must have used
+  #     exactly the baseline target-cpu.
+  oh_shell_rustc_runs="$(grep -c 'Running.*rustc' "$oh_shell_build_log")" || true
+  [ "$oh_shell_rustc_runs" -ge 1 ] \
+    || oh_shell_gate_fail "no rustc invocations in the verbose build log"
+  oh_shell_target_cpus="$(grep -o 'target-cpu=[^ "]*' "$oh_shell_build_log" \
+    | cut -d= -f2 | sort -u)"
+  [ "$oh_shell_target_cpus" = "x86-64" ] \
+    || oh_shell_gate_fail \
+      "rustc used target-cpu values other than x86-64: ${oh_shell_target_cpus:-<none>}" 
+  # (3) sweep: no native flag anywhere in the log.
+  if grep -qE '(-march=native|-mtune=native|target-cpu=native)' "$oh_shell_build_log"; then
+    grep -nE '(-march=native|-mtune=native|target-cpu=native)' "$oh_shell_build_log" \
+      | head -n 5 >&2
+    oh_shell_gate_fail "native build flags appear in the build log"
+  fi
+  # Proof of the effective flags, on stdout for the release record.
+  printf 'make-release-assets: portability gate passed — baseline x86-64 asserted\n'
+  printf '  rustc invocations: %s; target-cpu values in log: %s\n' \
+    "$oh_shell_rustc_runs" "$oh_shell_target_cpus"
+  grep '^PORTABILITY: ' "$oh_shell_build_log" | sed 's/^/  /'
+  grep -m 1 'Running.*rustc.*target-cpu=x86-64' "$oh_shell_build_log" \
+    | cut -c1-240 | sed 's/^/  /'
 
   mkdir -p -- "$oh_shell_outdir"
   cp -- "$oh_shell_pkgdest/$oh_shell_pkgfile" "$oh_shell_outdir/oh-shell-x86_64.pkg.tar.zst"

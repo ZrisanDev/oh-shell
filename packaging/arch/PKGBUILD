@@ -24,7 +24,7 @@
 # package.
 
 pkgname=oh-shell
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Wayland desktop shell (classic bar + framed Caelestia desktop) and F12 app launcher, measured per feature"
 arch=("x86_64")
@@ -115,15 +115,87 @@ prepare() {
 build() {
   export CARGO_TARGET_DIR="$srcdir/oh-shell/target"
   cd "$srcdir/oh-shell"
-  # makepkg appends LTOFLAGS (-flto=auto) to CFLAGS. aws-lc-sys compiles its
-  # C/asm archive with those flags into GCC LTO bytecode, which rust-lld
-  # cannot read -> "undefined symbol: aws_lc_0_48_0_*" at the final link.
-  # Strip -flto* for the C side; the release profile's own fat LTO stays.
-  export CFLAGS="$(printf '%s' "${CFLAGS:-}" | tr ' ' '\n' | grep -v -- '-flto' | tr '\n' ' ')"
-  export CXXFLAGS="$(printf '%s' "${CXXFLAGS:-}" | tr ' ' '\n' | grep -v -- '-flto' | tr '\n' ' ')"
+
+  # PORTABLE BASELINE x86-64 (v0.1.1 SIGILL fix). The build host's
+  # /etc/makepkg.conf (CachyOS) sets CFLAGS "-march=native" and RUSTFLAGS
+  # "-C target-cpu=native"; a package built with those SIGILLs on any other
+  # x86-64 CPU. REPLACE (never append to) every channel the toolchain
+  # actually reads, so nothing host-native survives:
+  #   RUSTFLAGS                  rustc flags for all crates. Cargo would also
+  #                              honour CARGO_ENCODED_RUSTFLAGS, which is
+  #                              unset; and no .cargo/config* in the tree or
+  #                              CARGO_HOME sets rustflags.
+  #   CFLAGS / CXXFLAGS          makepkg's exports, which the cc crate uses
+  #                              for the C/C++/asm (perlasm -> .S) compiled
+  #                              inside crates (aws-lc-sys, ring, ...). The
+  #                              inherited -flto* is still stripped (see
+  #                              oh_strip_flags): aws-lc-sys's GCC LTO
+  #                              bytecode makes rust-lld fail at final link;
+  #                              the release profile's own fat LTO stays.
+  #   TARGET_CFLAGS/...CXXFLAGS  override CFLAGS in cc-adjacent build
+  #                              systems; set them to the same baseline so
+  #                              no channel can win with native flags.
+  #   CC_*/CXX_*/ASM_*/AR_*/     the cc crate's highest-priority per-target
+  #   CFLAGS_*/CXXFLAGS_*/...    channels; host-provided values are CLEARED,
+  #                              not trusted (a CC_ or CFLAGS_ variable for
+  #                              x86_64-unknown-linux-gnu would bypass our
+  #                              CFLAGS override entirely).
+  # aws-lc-sys and ring do their own CPU feature detection at runtime
+  # (CPUID-guarded dispatch), so "-march=x86-64 -mtune=generic" is the
+  # correct baseline: the generic entry paths run on every x86-64 CPU and
+  # the wide (AVX/AVX2) paths stay behind runtime checks.
+  oh_strip_flags() {
+    # Drop -march/-mtune/-flto from inherited flags; keep O-levels,
+    # hardening, warnings.
+    printf '%s\n' "$@" | tr ' ' '\n' | sed '/^-march=/d;/^-mtune=/d;/^-flto/d' | tr '\n' ' '
+  }
+  export CFLAGS="-march=x86-64 -mtune=generic $(oh_strip_flags ${CFLAGS:-})"
+  export CXXFLAGS="-march=x86-64 -mtune=generic $(oh_strip_flags ${CXXFLAGS:-})"
+  export RUSTFLAGS="-C target-cpu=x86-64"
+  unset CARGO_ENCODED_RUSTFLAGS
+  export TARGET_CFLAGS="$CFLAGS"
+  export TARGET_CXXFLAGS="$CXXFLAGS"
+  local oh_var
+  for oh_var in "${!CC_@}" "${!CXX_@}" "${!ASM_@}" "${!AR_@}" \
+                "${!CFLAGS_@}" "${!CXXFLAGS_@}" "${!ASMFLAGS_@}" "${!ARFLAGS_@}"; do
+    unset "$oh_var"
+  done
+
+  # Fail the build (not the user's machine) if anything host-native still
+  # leaks into the effective environment.
+  case " $RUSTFLAGS $CFLAGS $CXXFLAGS $TARGET_CFLAGS $TARGET_CXXFLAGS " in
+    *native*)
+      error "non-portable build flag leaked into the environment: %s" \
+        "RUSTFLAGS=$RUSTFLAGS CFLAGS=$CFLAGS CXXFLAGS=$CXXFLAGS"
+      exit 1 ;;
+  esac
+  case " $RUSTFLAGS " in
+    *"-C target-cpu=x86-64"*) ;;
+    *)
+      error "RUSTFLAGS is missing the baseline override: %s" "$RUSTFLAGS"
+      exit 1 ;;
+  esac
+  case " $CFLAGS $CXXFLAGS $TARGET_CFLAGS $TARGET_CXXFLAGS " in
+    *"-march=x86-64"*) ;;
+    *)
+      error "CFLAGS-family flags are missing -march=x86-64"
+      exit 1 ;;
+  esac
+
+  # Evidence for make-release-assets's portability gate: the effective
+  # flags, on the record.
+  printf 'PORTABILITY: RUSTFLAGS=%s\n' "$RUSTFLAGS"
+  printf 'PORTABILITY: CFLAGS=%s\n' "$CFLAGS"
+  printf 'PORTABILITY: CXXFLAGS=%s\n' "$CXXFLAGS"
+  printf 'PORTABILITY: TARGET_CFLAGS=%s\n' "$TARGET_CFLAGS"
+  printf 'PORTABILITY: TARGET_CXXFLAGS=%s\n' "$TARGET_CXXFLAGS"
+
+  # -v: every rustc invocation (with its flags) lands in the build log;
+  # make-release-assets fails the release unless all of them used the
+  # baseline target-cpu.
   # First build may fetch crates from crates.io per Cargo.lock; the tree
   # itself comes only from this checkout.
-  cargo build --release --locked --bins
+  cargo build --release --locked --bins -v
 }
 
 package() {
