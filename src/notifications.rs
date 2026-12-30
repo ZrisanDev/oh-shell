@@ -1,32 +1,39 @@
-//! Minimal `org.freedesktop.Notifications` daemon (F2 T5, spec S4).
+//! Minimal `org.freedesktop.Notifications` daemon (F2 T5, spec S4; F17 T14
+//! adds the bounded toast stack, urgency expiry, image hints and takeover).
 //!
 //! [`spawn`] starts a blocking D-Bus worker in its own thread, mirroring the
 //! tray client: notification events are pushed as typed
 //! [`NotificationEvent`]s into the calloop channel, never polled. The daemon
 //! name is claimed with `DoNotQueue` only when it is free; when dunst, mako or
-//! any other daemon already owns it, the worker logs and exits so a running
-//! setup is never stolen.
+//! any other daemon already owns it, the worker subscribes to the bus driver's
+//! `NameOwnerChanged` signal for the name — event-driven, no idle timers —
+//! and claims it the moment that daemon exits, without a shell restart.
 //!
-//! v1 shows one banner at a time (a newer notification replaces the visible
-//! one and `replaces_id` is honoured). Expiry is owned by the worker: the
-//! serve loop sleeps until the current notification's deadline, emits
-//! `NotificationClosed` and pushes [`NotificationEvent::Hide`]. A click sends
-//! [`Command::Dismiss`], which emits the same signal with reason 2.
+//! The visible set is a bounded stack ([`MAX_VISIBLE`], oldest evicted): the
+//! worker owns expiry (the serve loop sleeps until the nearest deadline,
+//! emits `NotificationClosed` and pushes [`NotificationEvent::Hide`]).
+//! Critical urgency never expires on its own; low urgency defaults shorter
+//! than normal. A click sends [`Command::Dismiss`], which emits the same
+//! signal with reason 2.
+//!
+//! Image hints (`image-data` / `image_data` / `icon_data`) decode into a
+//! bounded [`NotifImage`] (at most [`IMAGE_MAX`] px per side, straight RGBA),
+//! so one notification can carry its own icon without any theme lookup.
 //!
 //! Deferred (documented, not advertised in `GetCapabilities`): action buttons
-//! and `ActionInvoked`, image hints, persistence across daemon restarts, and
-//! queueing more than one notification.
+//! and `ActionInvoked`, and persistence across daemon restarts.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender as CommandSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use calloop::channel::Sender;
-use zbus::blocking::Connection;
-use zbus::fdo::{RequestNameFlags, RequestNameReply};
-use zbus::zvariant::OwnedValue;
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::fdo::{NameOwnerChanged, RequestNameFlags, RequestNameReply};
+use zbus::{MatchRule, zvariant::{OwnedValue, Value}};
 
 /// Well-known name of the notification daemon.
 pub const SERVICE: &str = "org.freedesktop.Notifications";
@@ -44,6 +51,34 @@ pub const REASON_CLOSED: u32 = 3;
 
 /// Timeout used when the client passes 0 or -1 (server decides).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Low urgency's shorter default: routine notices leave the stack sooner
+/// than normal ones (F17 T14, expiry by urgency).
+pub const LOW_TIMEOUT: Duration = Duration::from_millis(3500);
+
+/// The visible stack's bound: the newest notification wins, the oldest
+/// visible one is evicted (and closed with the expiry reason) past it.
+pub const MAX_VISIBLE: usize = 4;
+
+/// The decoded image hint's bound: at most this many pixels per side,
+/// so one notification can never hold more than 48×48×4 bytes of image.
+pub const IMAGE_MAX: u32 = 48;
+
+/// Urgency's effect on expiry (F17 T14): critical never expires on its
+/// own (the caller or the user closes it — the mako/dunst convention),
+/// low defaults shorter than normal; a positive client timeout wins
+/// for low and normal either way.
+pub fn timeout_for_urgency(expire_timeout: i32, urgency: Urgency) -> Option<Duration> {
+    match urgency {
+        Urgency::Critical => None,
+        Urgency::Low => Some(if expire_timeout > 0 {
+            Duration::from_millis(expire_timeout as u64)
+        } else {
+            LOW_TIMEOUT
+        }),
+        Urgency::Normal => Some(timeout_for(expire_timeout)),
+    }
+}
 
 /// v1 urgency hint; only affects the banner border for now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,7 +99,7 @@ impl Urgency {
     }
 }
 
-/// One notification shown by the banner.
+/// One notification shown by the stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     pub id: u32,
@@ -73,8 +108,12 @@ pub struct Notification {
     pub summary: String,
     pub body: String,
     pub urgency: Urgency,
-    /// How long the banner stays visible.
-    pub timeout: Duration,
+    /// The decoded image hint, when the sender provided one (bounded:
+    /// [`IMAGE_MAX`] px per side). Shared, never copied per draw.
+    pub image: Option<Arc<NotifImage>>,
+    /// How long the banner stays visible; `None` never expires (the
+    /// critical's own rule).
+    pub timeout: Option<Duration>,
 }
 
 impl Notification {
@@ -169,17 +208,137 @@ pub fn urgency_from_hints(hints: &HashMap<String, OwnedValue>) -> Urgency {
     Urgency::Normal
 }
 
+/// A notification's decoded image hint: straight-alpha RGBA, bounded to
+/// [`IMAGE_MAX`] px per side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifImage {
+    pub width: u32,
+    pub height: u32,
+    /// `width * height * 4` straight-alpha RGBA bytes.
+    pub rgba: Vec<u8>,
+}
+
+/// Reads the notification's image hint: `image-data` (the spec's spelling),
+/// `image_data` (older glib senders) and `icon_data` (last fallback), in that
+/// order. Anything absent or malformed yields `None` — never a guess.
+pub fn image_from_hints(hints: &HashMap<String, OwnedValue>) -> Option<Arc<NotifImage>> {
+    for key in ["image-data", "image_data", "icon_data"] {
+        if let Some(value) = hints.get(key) {
+            if let Some(image) = bounded_image_from_value(value) {
+                return Some(Arc::new(image));
+            }
+        }
+    }
+    None
+}
+
+/// Decodes one `(iiibiiay)` image-hint value: width, height, rowstride,
+/// has-alpha, sample bits, channels, then the raw ARGB32 bytes (spec byte
+/// order: B, G, R, A per little-endian pixel). The decode never allocates
+/// more than [`IMAGE_MAX`]² × 4 bytes: larger sources are nearest-sampled
+/// down, so hostile dimensions cost time, not memory.
+fn bounded_image_from_value(value: &OwnedValue) -> Option<NotifImage> {
+    let Value::Structure(structure) = &**value else {
+        return None;
+    };
+    let fields = structure.fields();
+    if fields.len() != 7 {
+        return None;
+    }
+    let number = |field: &Value| -> Option<i32> {
+        match field {
+            Value::I32(raw) => Some(*raw),
+            Value::U8(raw) => Some(i32::from(*raw)),
+            Value::U32(raw) => i32::try_from(*raw).ok(),
+            _ => None,
+        }
+    };
+    let width = number(&fields[0])?;
+    let height = number(&fields[1])?;
+    let rowstride = number(&fields[2])?;
+    let has_alpha = match &fields[3] {
+        Value::Bool(raw) => *raw,
+        _ => return None,
+    };
+    let bits = number(&fields[4])?;
+    let channels = number(&fields[5])?;
+    let Value::Array(data) = &fields[6] else {
+        return None;
+    };
+    // Only 8-bit ARGB32 with 3 or 4 channels is defined by the spec; a
+    // preview (bits != 8) or a stranger layout is not decodable here.
+    if bits != 8 || !(channels == 3 || channels == 4) {
+        return None;
+    }
+    let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let channels = channels as usize;
+    let rowstride = usize::try_from(rowstride).ok()?;
+    let row = width as usize * channels;
+    if rowstride < row || data.len() < rowstride * (height as usize - 1) + row {
+        return None;
+    }
+    // The raw bytes, flattened once; any non-byte element rejects.
+    let bytes: Option<Vec<u8>> = data
+        .iter()
+        .map(|value| match value {
+            Value::U8(raw) => Some(*raw),
+            _ => None,
+        })
+        .collect();
+    let Some(bytes) = bytes else {
+        return None;
+    };
+    let source = |x: u32, y: u32| -> [u8; 4] {
+        let base = y as usize * rowstride + x as usize * channels;
+        let byte = |index: usize| -> u8 { bytes.get(index).copied().unwrap_or(0) };
+        let (b, g, r) = (byte(base), byte(base + 1), byte(base + 2));
+        // A fully opaque source (channels 3) carries no alpha byte; the
+        // `has_alpha` flag only matters when the 4th channel exists.
+        let a = if has_alpha && channels == 4 { byte(base + 3) } else { 255 };
+        [r, g, b, a]
+    };
+    // The bounded target: the longest side never exceeds IMAGE_MAX; a
+    // fitting source copies 1:1.
+    let shrink = (IMAGE_MAX as f32 / width.max(height) as f32).min(1.0);
+    let out_w = ((width as f32 * shrink).round() as u32).clamp(1, IMAGE_MAX);
+    let out_h = ((height as f32 * shrink).round() as u32).clamp(1, IMAGE_MAX);
+    let mut rgba = Vec::with_capacity(out_w as usize * out_h as usize * 4);
+    for y in 0..out_h {
+        let sy = (y as u64 * u64::from(height) / u64::from(out_h)) as u32;
+        for x in 0..out_w {
+            let sx = (x as u64 * u64::from(width) / u64::from(out_w)) as u32;
+            rgba.extend_from_slice(&source(sx, sy));
+        }
+    }
+    Some(NotifImage { width: out_w, height: out_h, rgba })
+}
+
 #[derive(Clone, Debug)]
 struct LiveNotification {
     notification: Notification,
-    deadline: Instant,
+    /// The expiry instant; `None` never expires (critical urgency).
+    deadline: Option<Instant>,
+}
+
+/// What one `Notify` call did to the visible stack: the notification to
+/// display (when shown), and the older entries the bounded stack evicted
+/// (the caller emits their `NotificationClosed` and hides them).
+#[derive(Debug)]
+pub struct NotifyOutcome {
+    pub notification: Notification,
+    pub shown: bool,
+    pub evicted: Vec<Notification>,
 }
 
 /// Bookkeeping behind the daemon interface, free of D-Bus types so the state
 /// transitions can be unit tested without a bus.
 #[derive(Debug)]
 pub struct DaemonState {
-    current: Option<LiveNotification>,
+    /// The visible stack, oldest first, bounded at [`MAX_VISIBLE`].
+    visible: Vec<LiveNotification>,
     next_id: u32,
     /// Do-not-disturb: new banners are suppressed EXCEPT critical urgency
     /// (mako/dunst standard); history is unaffected (F9 S2).
@@ -188,12 +347,14 @@ pub struct DaemonState {
 
 impl Default for DaemonState {
     fn default() -> Self {
-        Self { current: None, next_id: 1, dnd: false }
+        Self { visible: Vec::new(), next_id: 1, dnd: false }
     }
 }
 
 impl DaemonState {
-    /// Apply a `Notify` call at `now`; returns the notification to display.
+    /// Apply a `Notify` call at `now`; returns what to display and what the
+    /// bounded stack evicted. `replaces_id` updates an existing entry in
+    /// place (its position moves to the newest slot).
     #[allow(clippy::too_many_arguments)]
     pub fn notify(
         &mut self,
@@ -205,7 +366,7 @@ impl DaemonState {
         hints: &HashMap<String, OwnedValue>,
         expire_timeout: i32,
         now: Instant,
-    ) -> (Notification, bool) {
+    ) -> NotifyOutcome {
         let id = if replaces_id != 0 {
             replaces_id
         } else {
@@ -216,27 +377,40 @@ impl DaemonState {
         // Keep future generated ids from colliding with a reused client id.
         self.next_id = self.next_id.max(id.saturating_add(1).max(1));
 
-        let timeout = timeout_for(expire_timeout);
+        let urgency = urgency_from_hints(hints);
+        let timeout = timeout_for_urgency(expire_timeout, urgency);
         let notification = Notification {
             id,
             app_name: app_name.to_string(),
             app_icon: app_icon.to_string(),
             summary: summary.to_string(),
             body: body.to_string(),
-            urgency: urgency_from_hints(hints),
+            urgency,
+            image: image_from_hints(hints),
             timeout,
         };
         // F9 S2: under DND only critical urgency shows a banner — but the
         // caller still gets the notification (the Received event carries
         // it to the center's history either way).
-        let show = !self.dnd || notification.urgency == Urgency::Critical;
-        if show {
-            self.current = Some(LiveNotification {
+        let shown = !self.dnd || notification.urgency == Urgency::Critical;
+        let mut evicted = Vec::new();
+        if shown {
+            // A replaced id leaves its old entry (the caller's Show carries
+            // the same id; no close is emitted — the spec's replaces rule).
+            self.visible.retain(|live| live.notification.id != id);
+            self.visible.push(LiveNotification {
                 notification: notification.clone(),
-                deadline: now + timeout,
+                // A critical's `None` deadline never arms a timer.
+                deadline: timeout.map(|timeout| now + timeout),
             });
+            while self.visible.len() > MAX_VISIBLE {
+                if let Some(oldest) = self.visible.first().map(|live| live.notification.clone()) {
+                    evicted.push(oldest);
+                }
+                self.visible.remove(0);
+            }
         }
-        (notification, show)
+        NotifyOutcome { notification, shown, evicted }
     }
 
     /// Toggle do-not-disturb (F9 S2).
@@ -250,41 +424,37 @@ impl DaemonState {
         self.dnd
     }
 
-    /// Deadline of the visible notification, if any.
+    /// The nearest expiry deadline over the visible stack, if any — a
+    /// critical-only stack never arms a timer (it dismisses by hand).
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.current.as_ref().map(|live| live.deadline)
+        self.visible.iter().filter_map(|live| live.deadline).min()
     }
 
-    /// The visible notification, if any.
+    /// The visible stack, oldest first (tests only).
     #[cfg(test)]
-    pub fn current(&self) -> Option<&Notification> {
-        self.current.as_ref().map(|live| &live.notification)
+    pub fn visible(&self) -> Vec<Notification> {
+        self.visible.iter().map(|live| live.notification.clone()).collect()
     }
 
-    /// Remove the current notification when its deadline has passed.
-    pub fn expire(&mut self, now: Instant) -> Option<Notification> {
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|live| live.deadline <= now)
-        {
-            self.current.take().map(|live| live.notification)
-        } else {
-            None
-        }
+    /// Removes every visible notification whose deadline has passed.
+    pub fn expire(&mut self, now: Instant) -> Vec<Notification> {
+        let mut expired = Vec::new();
+        self.visible.retain(|live| {
+            if live.deadline.is_some_and(|deadline| deadline <= now) {
+                expired.push(live.notification.clone());
+                false
+            } else {
+                true
+            }
+        });
+        expired
     }
 
-    /// Remove the current notification when it matches `id`.
+    /// Removes the visible notification matching `id`, wherever it sits in
+    /// the stack.
     pub fn close(&mut self, id: u32) -> Option<Notification> {
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|live| live.notification.id == id)
-        {
-            self.current.take().map(|live| live.notification)
-        } else {
-            None
-        }
+        let index = self.visible.iter().position(|live| live.notification.id == id)?;
+        Some(self.visible.remove(index).notification)
     }
 }
 
@@ -304,6 +474,7 @@ impl NotificationServer {
     #[allow(clippy::too_many_arguments)]
     fn notify(
         &mut self,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
         app_name: &str,
         replaces_id: u32,
         app_icon: &str,
@@ -313,7 +484,7 @@ impl NotificationServer {
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> u32 {
-        let (notification, show) = lock_state(&self.state).notify(
+        let outcome = lock_state(&self.state).notify(
             app_name,
             replaces_id,
             app_icon,
@@ -327,12 +498,22 @@ impl NotificationServer {
         // only the banner is gated by do-not-disturb.
         let _ = self
             .events
-            .send(NotificationEvent::Received(notification.clone()));
-        if show {
-            let _ = self.events.send(NotificationEvent::Show(notification.clone()));
+            .send(NotificationEvent::Received(outcome.notification.clone()));
+        // A stack full past MAX_VISIBLE evicts its oldest entry: the daemon
+        // closes it with the expiry reason and drops its banner.
+        for evicted in &outcome.evicted {
+            let _ = zbus::block_on(Self::notification_closed(
+                &emitter,
+                evicted.id,
+                REASON_EXPIRED,
+            ));
+            let _ = self.events.send(NotificationEvent::Hide(evicted.id));
+        }
+        if outcome.shown {
+            let _ = self.events.send(NotificationEvent::Show(outcome.notification.clone()));
             let _ = self.commands.send(Command::Wake);
         }
-        notification.id
+        outcome.notification.id
     }
 
     fn close_notification(&mut self, id: u32) {
@@ -364,8 +545,8 @@ impl NotificationServer {
 }
 
 /// Spawns the notification worker and returns the command sender used by the
-/// UI (dismiss clicks). The thread exits quietly when another daemon owns the
-/// name.
+/// UI (dismiss clicks). While another daemon owns the name, the thread watches
+/// for its exit and takes the name over without a shell restart.
 pub fn spawn(events: Sender<NotificationEvent>) -> CommandSender<Command> {
     let (commands, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -378,14 +559,47 @@ pub fn spawn(events: Sender<NotificationEvent>) -> CommandSender<Command> {
 
 fn serve(events: Sender<NotificationEvent>, commands: Receiver<Command>) -> Result<()> {
     let connection = Connection::session().context("connect to the session bus")?;
-    let reply = connection
-        .request_name_with_flags(SERVICE, RequestNameFlags::DoNotQueue.into())
-        .context("request org.freedesktop.Notifications name")?;
-    if role_from_reply(reply) == Role::Skip {
+    let mut claimed = claim(&connection);
+    if !claimed {
+        // Another daemon (mako, dunst, …) owns the name: watch the bus
+        // driver for its exit and claim the name the moment it frees.
+        // Event-driven — one signal subscription, no idle timers (T14).
+        let rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")?
+            .interface("org.freedesktop.DBus")?
+            .member("NameOwnerChanged")?
+            .add_arg(SERVICE)?
+            .build();
+        let mut watch = MessageIterator::for_match_rule(rule, &connection, Some(1))
+            .context("watch org.freedesktop.Notifications ownership")?;
         eprintln!(
-            "oh-shell notifications: {SERVICE} is already owned; leaving the running daemon alone"
+            "oh-shell notifications: {SERVICE} is already owned; taking over when it frees"
         );
-        return Ok(());
+        // One immediate retry closes the claim→subscribe race: the owner
+        // may have exited between the failed claim and the subscription.
+        claimed = claim(&connection);
+        while !claimed {
+            let message = match watch.next() {
+                Some(Ok(message)) => message,
+                Some(Err(err)) => {
+                    return Err(err).context("watch the notification name's owner");
+                }
+                None => return Ok(()), // the connection is gone; nothing to watch
+            };
+            let Some(changed) = NameOwnerChanged::from_message(message) else {
+                continue;
+            };
+            let Ok(args) = changed.args() else { continue };
+            let new_owner = args
+        .new_owner
+        .as_ref()
+        .map(|name| name.to_string())
+        .unwrap_or_default();
+            if name_freed(&args.name, &new_owner) {
+                claimed = claim(&connection);
+            }
+        }
     }
 
     let state = Arc::new(Mutex::new(DaemonState::default()));
@@ -438,12 +652,9 @@ fn serve(events: Sender<NotificationEvent>, commands: Receiver<Command>) -> Resu
                 }
             }
             Err(Some(RecvTimeoutError::Timeout)) => {
-                if let Some(notification) = lock_state(&state).expire(Instant::now()) {
-                    emit_closed(&connection, notification.id, REASON_EXPIRED);
-                    if events
-                        .send(NotificationEvent::Hide(notification.id))
-                        .is_err()
-                    {
+                for expired in lock_state(&state).expire(Instant::now()) {
+                    emit_closed(&connection, expired.id, REASON_EXPIRED);
+                    if events.send(NotificationEvent::Hide(expired.id)).is_err() {
                         break;
                     }
                 }
@@ -466,10 +677,29 @@ fn emit_closed(connection: &Connection, id: u32, reason: u32) {
     }
 }
 
+/// One claim attempt of the daemon name: `DoNotQueue`, never a replace —
+/// `true` when this connection now serves the name.
+fn claim(connection: &Connection) -> bool {
+    match connection.request_name_with_flags(SERVICE, RequestNameFlags::DoNotQueue.into()) {
+        Ok(reply) => role_from_reply(reply) == Role::Daemon,
+        Err(err) => {
+            eprintln!("oh-shell notifications: claim failed: {err:#}");
+            false
+        }
+    }
+}
+
+/// Whether a `NameOwnerChanged` signal means the notification name just
+/// freed and the takeover must retry: only the watched name with an EMPTY
+/// new owner counts (a name appearing or changing hands never does).
+pub fn name_freed(name: &str, new_owner: &str) -> bool {
+    name == SERVICE && new_owner.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::Value;
+    use zbus::zvariant::{Structure, Value};
 
     fn hint(level: u8) -> HashMap<String, OwnedValue> {
         let mut hints = HashMap::new();
@@ -520,22 +750,22 @@ mod tests {
         assert!(!state.dnd(), "DND starts off");
 
         state.set_dnd(true);
-        let (normal, shown) = state.notify("app", 0, "", "quiet", "", &HashMap::new(), 0, now);
-        assert!(!shown, "DND suppresses normal banners");
-        assert!(state.current().is_none(), "no banner deadline under DND");
-        assert_eq!(normal.summary, "quiet", "the notification still exists");
+        let normal_outcome = state.notify("app", 0, "", "quiet", "", &HashMap::new(), 0, now);
+        assert!(!normal_outcome.shown, "DND suppresses normal banners");
+        assert!(state.visible().is_empty(), "no banner deadline under DND");
+        assert_eq!(normal_outcome.notification.summary, "quiet", "the notification still exists");
 
         let critical_hints = hint(2);
-        let (critical, shown) =
+        let critical_outcome =
             state.notify("app", 0, "", "wake up", "", &critical_hints, 0, now);
-        assert!(shown, "critical urgency bypasses DND");
-        assert!(state.current().is_some());
-        assert_eq!(critical.summary, "wake up");
+        assert!(critical_outcome.shown, "critical urgency bypasses DND");
+        assert_eq!(state.visible().len(), 1);
+        assert_eq!(critical_outcome.notification.summary, "wake up");
 
         state.set_dnd(false);
         assert!(!state.dnd());
-        let (_, shown) = state.notify("app", 0, "", "back", "", &HashMap::new(), 0, now);
-        assert!(shown, "turning DND off restores banners");
+        let back_outcome = state.notify("app", 0, "", "back", "", &HashMap::new(), 0, now);
+        assert!(back_outcome.shown, "turning DND off restores banners");
     }
 
     #[test]
@@ -543,37 +773,203 @@ mod tests {
         let now = Instant::now();
         let mut state = DaemonState::default();
 
-        let (first, shown) = state.notify("app", 0, "", "one", "body", &HashMap::new(), 1000, now);
+        let first_outcome = state.notify("app", 0, "", "one", "body", &HashMap::new(), 1000, now);
+        let first = &first_outcome.notification;
         assert_eq!(first.id, 1);
-        assert_eq!(first.timeout, Duration::from_millis(1000));
-        assert!(shown, "no DND: the banner shows");
+        assert_eq!(first.timeout, Some(Duration::from_millis(1000)));
+        assert!(first_outcome.shown, "no DND: the banner shows");
         assert_eq!(state.next_deadline(), Some(now + Duration::from_millis(1000)));
-        assert_eq!(state.expire(now + Duration::from_millis(999)), None);
+        assert!(state.expire(now + Duration::from_millis(999)).is_empty());
 
-        let (replaced, shown) =
+        let replaced_outcome =
             state.notify("app", first.id, "", "two", "", &HashMap::new(), 2000, now);
-        assert_eq!(replaced.id, first.id, "replaces_id is reused");
-        assert!(shown);
-        assert_eq!(state.current().map(|n| n.summary.as_str()), Some("two"));
+        assert_eq!(replaced_outcome.notification.id, first.id, "replaces_id is reused");
+        assert!(replaced_outcome.shown);
+        assert_eq!(state.visible().len(), 1, "the replace stays one entry");
+        assert_eq!(state.visible()[0].summary, "two");
 
-        let (next, shown) = state.notify("app", 0, "", "three", "", &HashMap::new(), 0, now);
-        assert_ne!(next.id, first.id);
-        assert_eq!(next.timeout, DEFAULT_TIMEOUT);
+        let next_outcome = state.notify("app", 0, "", "three", "", &HashMap::new(), 0, now);
+        assert_ne!(next_outcome.notification.id, first.id);
+        assert!(next_outcome.shown);
+        assert_eq!(next_outcome.notification.timeout, Some(DEFAULT_TIMEOUT));
 
-        let expired = state.expire(now + DEFAULT_TIMEOUT).expect("expired");
-        assert_eq!(expired.id, next.id);
-        assert_eq!(state.current(), None);
+        let expired = state.expire(now + DEFAULT_TIMEOUT);
+        assert_eq!(expired.len(), 2, "both timed entries leave together");
+        assert!(state.visible().is_empty());
     }
 
     #[test]
-    fn close_only_matches_the_current_id() {
+    fn the_visible_stack_is_bounded_and_evicts_the_oldest() {
         let now = Instant::now();
         let mut state = DaemonState::default();
-        let notification =
-            state.notify("app", 0, "", "one", "", &HashMap::new(), 0, now).0;
-        assert_eq!(state.close(notification.id + 1), None);
-        assert_eq!(state.close(notification.id), Some(notification));
-        assert_eq!(state.current(), None);
+        let mut ids = Vec::new();
+        for index in 0..MAX_VISIBLE {
+            let outcome =
+                state.notify("app", 0, "", &format!("n{index}"), "", &HashMap::new(), 0, now);
+            assert!(outcome.shown);
+            ids.push(outcome.notification.id);
+        }
+        assert_eq!(state.visible().len(), MAX_VISIBLE);
+
+        // One past the bound: the oldest visible entry leaves with the
+        // eviction the caller closes.
+        let newest = state.notify("app", 0, "", "newest", "", &HashMap::new(), 0, now);
+        assert!(newest.shown);
+        assert_eq!(newest.evicted.len(), 1, "the oldest left as an eviction");
+        assert_eq!(newest.evicted[0].summary, "n0");
+        let visible = state.visible();
+        assert_eq!(visible.len(), MAX_VISIBLE);
+        assert_eq!(visible[0].summary, "n1", "the oldest left");
+        assert_eq!(visible.last().expect("newest").summary, "newest");
+
+        // Every id stays closeable wherever it sits; the evicted id is gone.
+        assert!(state.close(ids[0]).is_none(), "the evicted id is gone");
+        assert_eq!(state.visible().len(), MAX_VISIBLE, "a failed close evicts nothing");
+        assert_eq!(state.close(ids[1]).map(|n| n.summary), Some("n1".to_string()));
+        assert_eq!(state.visible().len(), MAX_VISIBLE - 1);
+    }
+
+    #[test]
+    fn urgency_expiry_critical_is_sticky_low_is_shorter() {
+        let now = Instant::now();
+        let mut state = DaemonState::default();
+
+        let critical = state.notify("app", 0, "", "critical", "", &hint(2), 0, now);
+        assert_eq!(critical.notification.timeout, None, "critical never expires");
+        let low = state.notify("app", 0, "", "low", "", &hint(0), 0, now);
+        assert_eq!(low.notification.timeout, Some(LOW_TIMEOUT));
+        let normal = state.notify("app", 0, "", "normal", "", &HashMap::new(), 0, now);
+        assert_eq!(normal.notification.timeout, Some(DEFAULT_TIMEOUT));
+
+        // A positive client timeout still wins for low and normal.
+        let low_custom = state.notify("app", 0, "", "low2", "", &hint(0), 1200, now);
+        assert_eq!(low_custom.notification.timeout, Some(Duration::from_millis(1200)));
+
+        // The deadline bookkeeping: only the timed entries arm wakeups; a
+        // critical-only stack never expires on its own.
+        assert_eq!(state.next_deadline().is_some(), true);
+        let after_all_timed = now + DEFAULT_TIMEOUT + Duration::from_millis(1);
+        let expired = state.expire(after_all_timed);
+        assert_eq!(expired.len(), 3, "low, low-custom and normal leave");
+        assert_eq!(state.visible().len(), 1, "the critical stays");
+        assert_eq!(state.visible()[0].summary, "critical");
+        assert_eq!(state.next_deadline(), None, "no timer for the sticky one");
+
+        // Dismiss still clears it.
+        let id = state.visible()[0].id;
+        assert_eq!(state.close(id).map(|n| n.summary), Some("critical".to_string()));
+        assert!(state.visible().is_empty());
+    }
+
+    #[test]
+    fn close_removes_any_visible_id() {
+        let now = Instant::now();
+        let mut state = DaemonState::default();
+        let first = state.notify("app", 0, "", "one", "", &HashMap::new(), 0, now).notification;
+        let second = state.notify("app", 0, "", "two", "", &HashMap::new(), 0, now).notification;
+        assert_eq!(state.close(first.id + 999), None);
+        assert_eq!(state.close(first.id).map(|n| n.summary), Some("one".to_string()));
+        assert_eq!(state.visible().len(), 1);
+        assert_eq!(state.close(second.id).map(|n| n.summary), Some("two".to_string()));
+        assert!(state.visible().is_empty());
+    }
+
+    #[test]
+    fn a_freed_name_retries_the_takeover_and_a_new_owner_never_does() {
+        assert!(name_freed(SERVICE, ""), "the daemon exited: retry");
+        assert!(!name_freed(SERVICE, "mako"), "the name changed hands");
+        assert!(!name_freed("org.other.Name", ""), "a different name freed");
+    }
+
+    /// One `(iiibiiay)` image hint, ARGB32 little-endian (B, G, R, A).
+    fn image_hint(width: u32, height: u32, pixel: [u8; 4]) -> OwnedValue {
+        let mut data: Vec<u8> = Vec::new();
+        for _ in 0..height {
+            for _ in 0..width {
+                data.extend_from_slice(&pixel);
+            }
+        }
+        let structure = Structure::from((
+            width as i32,
+            height as i32,
+            (width as usize * 4) as i32,
+            true,
+            8 as i32,
+            4 as i32,
+            data,
+        ));
+        OwnedValue::try_from(Value::from(structure)).expect("owned value")
+    }
+
+    #[test]
+    fn image_hints_decode_bounded_and_rgba() {
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_string(), image_hint(2, 1, [10, 20, 30, 255]));
+        let image = image_from_hints(&hints).expect("decoded");
+        assert_eq!((image.width, image.height), (2, 1));
+        assert_eq!(image.rgba, vec![30, 20, 10, 255, 30, 20, 10, 255], "BGRA → RGBA");
+
+        // An oversized source downsamples to the bound; nothing decodes
+        // past IMAGE_MAX per side.
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_string(), image_hint(96, 160, [1, 2, 3, 255]));
+        let image = image_from_hints(&hints).expect("decoded");
+        assert_eq!(image.width.max(image.height), IMAGE_MAX);
+        assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
+
+        // A fitting source stays 1:1 and the alternate key spellings work.
+        let mut hints = HashMap::new();
+        hints.insert("icon_data".to_string(), image_hint(48, 32, [9, 8, 7, 128]));
+        let image = image_from_hints(&hints).expect("decoded");
+        assert_eq!((image.width, image.height), (48, 32));
+    }
+
+    #[test]
+    fn malformed_image_hints_yield_nothing() {
+        assert_eq!(image_from_hints(&HashMap::new()), None, "no hint, no image");
+
+        // A non-structure value, a wrong field count, zero dimensions,
+        // unsupported bit depth and a truncated buffer all reject.
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_string(), OwnedValue::from(7));
+        assert_eq!(image_from_hints(&hints), None);
+
+        let mut hints = HashMap::new();
+        hints.insert(
+            "image-data".to_string(),
+            OwnedValue::try_from(Value::from(vec![Value::from(1 as i32)])).expect("owned"),
+        );
+        assert_eq!(image_from_hints(&hints), None);
+
+        let mut hints = HashMap::new();
+        hints.insert("image-data".to_string(), image_hint(0, 10, [1, 2, 3, 255]));
+        assert_eq!(image_from_hints(&hints), None, "zero width");
+
+        let mut hints = HashMap::new();
+        // bits != 8 is a preview: not decodable here.
+        let preview = Structure::from((
+            8 as i32,
+            8 as i32,
+            32 as i32,
+            true,
+            16 as i32,
+            4 as i32,
+            vec![1u8; 8 * 8 * 4],
+        ));
+        hints.insert(
+            "image-data".to_string(),
+            OwnedValue::try_from(Value::from(preview)).expect("owned"),
+        );
+        assert_eq!(image_from_hints(&hints), None, "a preview is not decoded");
+
+        // A wrong field count (the plain `Value::from(Vec<Value>)` form
+        // arrives as a generic array, not the 7-field structure).
+        let mut hints = HashMap::new();
+        hints.insert(
+            "image-data".to_string(),
+            OwnedValue::try_from(Value::from(vec![Value::from(1 as i32)])).expect("owned"),
+        );
+        assert_eq!(image_from_hints(&hints), None);
     }
 
     #[test]

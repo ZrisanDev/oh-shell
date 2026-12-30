@@ -165,6 +165,11 @@ pub struct BarModel {
     pub notif_unseen: u32,
     /// The notification center model while it is open (F9 T4).
     pub notif_center: Option<NotifCenterModel>,
+    /// F17 T14 (S19): the toast stack the framed desktop's corner shows
+    /// — the daemon's visible set, newest first. Empty unless the
+    /// `[notifications]` gate is on AND a desktop frame set exists, so
+    /// the model is the toast gate, everywhere the geometry reads it.
+    pub toasts: Vec<controls::ToastRow>,
     /// "HH:mm"
     pub time_text: String,
     /// "lun 25 dic"
@@ -238,6 +243,7 @@ impl Default for BarModel {
             today: None,
             notif_unseen: 0,
             notif_center: None,
+            toasts: Vec::new(),
             time_text: String::new(),
             date_text: String::new(),
             popup_open: false,
@@ -1369,7 +1375,7 @@ pub struct BannerLayout {
 
 /// Wraps `text` to `max_width`, honouring explicit newlines and hard-splitting
 /// a single word that cannot fit.
-fn wrap_text(
+pub(crate) fn wrap_text(
     engine: &mut TextEngine,
     text: &str,
     max_width: f32,
@@ -3851,6 +3857,7 @@ system: None,
             today: None,
             notif_unseen: 0,
             notif_center: None,
+            toasts: Vec::new(),
             time_text: "10:30".into(),
             date_text: "lun 25 dic".into(),
             popup_open: false,
@@ -5568,7 +5575,8 @@ system: None,
             summary: "Build finished".into(),
             body: body.into(),
             urgency: Urgency::Normal,
-            timeout: std::time::Duration::from_secs(5),
+            image: None,
+            timeout: Some(std::time::Duration::from_secs(5)),
         }
     }
 

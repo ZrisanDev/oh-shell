@@ -147,6 +147,16 @@ pub fn measured_sizes(model: &BarModel) -> DrawerSizes {
             model.notif_center.is_some(),
         ),
         controls_height: controls::controls_panel_height(model),
+        // F17 T14: the toast stack's boot depth — one note card — until
+        // the draw re-measures the wrapped rows into the presence's own
+        // morph. An empty stack measures ZERO: the corner never shows an
+        // empty toast box, and the `[notifications] enabled` gate rides
+        // the same rule (no rows → no box).
+        toasts_depth: if model.toasts.is_empty() {
+            0.0
+        } else {
+            controls::toasts_boot_depth()
+        },
         popout: drawer::DrawerSizes::reference().popout,
     }
 }
@@ -1689,6 +1699,12 @@ pub struct DesktopFrame {
     controls_layout: Option<ControlsLayout>,
     notes_layout: Option<ControlsLayout>,
     session_layout: Option<ControlsLayout>,
+    /// F17 T14 (S19): the toast stack's PUBLISHED press layout of the
+    /// last committed top-strip draw — `(notification id, card rect)`
+    /// pairs, strip-local, the pages' own fail-closed rule. The corner's
+    /// other tenant: when the toasts paint, the center page's layout
+    /// publishes NOTHING (one corner owner at every instant).
+    toast_hits: Option<Vec<(u32, (f32, f32, f32, f32))>>,
     /// F16 S7: the OSD page's PUBLISHED hit layout of the last committed
     /// right-strip draw — the session layout's own fail-closed rule; the
     /// two never publish together (the panel yields to the session).
@@ -1812,6 +1828,7 @@ impl DesktopFrame {
                     dash_layout: None,
                     controls_layout: None,
                     notes_layout: None,
+                    toast_hits: None,
                     session_layout: None,
                     osd_layout: None,
                     popout_layout: None,
@@ -1863,6 +1880,7 @@ impl DesktopFrame {
             dash_layout: None,
             controls_layout: None,
             notes_layout: None,
+            toast_hits: None,
             session_layout: None,
             osd_layout: None,
             popout_layout: None,
@@ -2134,6 +2152,27 @@ impl DesktopFrame {
             Edge::Bottom => return None,
         };
         panel_slot_in(layout, x as f32, y as f32)
+    }
+
+    /// F17 T14: the toast card under a pointer press on this frame's top
+    /// strip — its notification id, off the PUBLISHED press layout,
+    /// fail-closed like every page: only a committed toast draw routes
+    /// (the corner painting the center page publishes no toasts).
+    pub fn toast_at(
+        &self,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+    ) -> Option<u32> {
+        let strip = self
+            .strips
+            .iter()
+            .flatten()
+            .find(|strip| strip.layer.wl_surface().id() == surface.id())?;
+        if strip.edge != Edge::Top {
+            return None;
+        }
+        toast_hit_at(self.toast_hits.as_ref()?, x as f32, y as f32)
     }
 
     /// F16 S7: the OSD panel's slider under a pointer press on this
@@ -3266,6 +3305,7 @@ impl DesktopFrame {
                     Edge::Top => {
                         self.dash_layout = None;
                         self.notes_layout = None;
+                        self.toast_hits = None;
                     }
                     Edge::Right => {
                         self.session_layout = None;
@@ -3404,6 +3444,7 @@ impl DesktopFrame {
         self.dash_layout = None;
         self.controls_layout = None;
         self.notes_layout = None;
+        self.toast_hits = None;
         self.session_layout = None;
         self.launcher_layout = None;
         // No routable pointer either: the strips it rode are gone.
@@ -3478,6 +3519,21 @@ impl DesktopFrame {
             self.drawers.set_popout_extent(page_height, now);
             sizes.popout.1 = self.drawers.popout().height_or(page_height);
         }
+        // F17 T14: the toast stack's presence and extent follow the model
+        // rows the corner will paint — rows present → shown (an opening
+        // box keeps its leg), rows gone → closed; the measured depth
+        // morphs between draws (the popout's extent rule). The spans use
+        // the MORPHED value, so the strip grows at the corner's own pace.
+        if model.toasts.is_empty() {
+            if self.drawers.toasts().showing() {
+                self.drawers.toasts_mut().hide(now);
+            }
+        } else {
+            let depth = controls::measure_toasts(engine, config, &model.toasts);
+            self.drawers.toasts_mut().show(now);
+            self.drawers.toasts_mut().set_extent(depth, now);
+        }
+        sizes.toasts_depth = self.drawers.toasts().extent_or(sizes.toasts_depth);
         if sizes != self.drawer_sizes {
             self.drawer_sizes = sizes;
         }
@@ -3507,12 +3563,21 @@ impl DesktopFrame {
         );
         let dash_hole = spans.as_ref().and_then(dashboard::dashboard_hole);
         let dash_scale = self.scale as f32;
+        // F17 T14: the corner's ownership — the toast stack owns it when
+        // rows exist and the notifications drawer is settled shut; any
+        // drawer ease (open, peek, mid-close) keeps the center page's
+        // own rule. One owner at every instant, the session/osd rule.
+        let toasts_own_corner = toasts_own_corner(
+            model.toasts.is_empty(),
+            self.drawers.eased_depth(drawer::Drawer::Notifications),
+        );
         let mut drew = false;
         for index in 0..EDGES.len() {
             let edge = EDGES[index];
             let mut painted_dash = None;
             let mut painted_controls = None;
             let mut painted_notes = None;
+            let mut painted_toasts = None;
             let mut painted_session = None;
             let mut painted_osd = None;
             let mut painted_popout = None;
@@ -3565,24 +3630,53 @@ impl DesktopFrame {
                     // hole in this strip's coordinates painted directly
                     // (the strip's y origin is the screen's top row, so
                     // the page's top row IS the corner's). A corner that
-                    // does not show paints nothing.
-                    painted_notes = spans.as_ref().and_then(|spans| {
-                        let (corner_w, corner_d) = spans.corner;
-                        if corner_w <= 0.0 || corner_d <= 0.0 {
-                            return None;
-                        }
-                        let strip_x = plan_edge(&self.plan, edge).buffer.x as f32;
-                        let width = self.screen.0 as f32;
-                        Some(controls::paint_controls(
-                            &mut pixmap,
-                            engine,
-                            model,
-                            config,
-                            Panel::Notifications,
-                            notes_hole_strip_local((corner_w, corner_d), strip_x, width),
-                            dash_scale,
-                        ))
-                    });
+                    // does not show paints nothing — and neither does the
+                    // F17 toast stack, whose ownership blanks the page
+                    // (one corner owner at every instant).
+                    painted_notes = if toasts_own_corner {
+                        None
+                    } else {
+                        spans.as_ref().and_then(|spans| {
+                            let (corner_w, corner_d) = spans.corner;
+                            if corner_w <= 0.0 || corner_d <= 0.0 {
+                                return None;
+                            }
+                            let strip_x = plan_edge(&self.plan, edge).buffer.x as f32;
+                            let width = self.screen.0 as f32;
+                            Some(controls::paint_controls(
+                                &mut pixmap,
+                                engine,
+                                model,
+                                config,
+                                Panel::Notifications,
+                                notes_hole_strip_local((corner_w, corner_d), strip_x, width),
+                                dash_scale,
+                            ))
+                        })
+                    };
+                    // F17 T14: the toast stack in its owned corner — the
+                    // center page's exact hole convention, the published
+                    // `(id, rect)` presses ride.
+                    painted_toasts = if toasts_own_corner {
+                        spans.as_ref().and_then(|spans| {
+                            let (corner_w, corner_d) = spans.corner;
+                            if corner_w <= 0.0 || corner_d <= 0.0 {
+                                return None;
+                            }
+                            let strip_x = plan_edge(&self.plan, edge).buffer.x as f32;
+                            let width = self.screen.0 as f32;
+                            Some(controls::paint_toasts(
+                                &mut pixmap,
+                                engine,
+                                &model.toasts,
+                                config,
+                                notes_hole_strip_local((corner_w, corner_d), strip_x, width),
+                                dash_scale,
+                            ))
+                        })
+                    } else {
+                        None
+                    };
                 }
                 // F15 T7: the controls page beside the bar and the
                 // session page on the right edge. Their boxes ride
@@ -3771,6 +3865,8 @@ impl DesktopFrame {
                         page_hits_after(strip_draw, painted_dash, self.dash_layout.take());
                     self.notes_layout =
                         page_hits_after(strip_draw, painted_notes, self.notes_layout.take());
+                    self.toast_hits =
+                        page_hits_after(strip_draw, painted_toasts, self.toast_hits.take());
                 }
                 Edge::Right => {
                     self.session_layout =
@@ -3990,6 +4086,24 @@ fn drawer_hit_at(
 ///   conditional on the hover memory), then the hover clears — a stale
 ///   hover from an earlier route never survives, so a later edge leave
 ///   is never blocked by it and never re-arms over an armed deadline.
+/// F17 T14: the published toast hit under a strip-local point — pure so
+/// the offline tests pin the containment rule without a live frame.
+fn toast_hit_at(hits: &[(u32, (f32, f32, f32, f32))], x: f32, y: f32) -> Option<u32> {
+    hits.iter()
+        .find(|(_, rect)| {
+            let (rx, ry, rw, rh) = *rect;
+            x >= rx && x <= rx + rw && y >= ry && y <= ry + rh
+        })
+        .map(|(id, _)| *id)
+}
+
+/// F17 T14: the corner's ownership decision — the toast stack owns it
+/// when rows exist and the notifications drawer is settled shut; any
+/// drawer ease keeps the center page's own rule. Pure so tests pin it.
+fn toasts_own_corner(rows_empty: bool, notes_eased: f32) -> bool {
+    !rows_empty && notes_eased <= 0.0
+}
+
 fn drawer_pointer_events(
     state: &DrawerState,
     prev: Option<DrawerHit>,
@@ -6791,5 +6905,30 @@ system: None,
         assert!(!popout_box_contains(frame::Span::CLOSED, 60.0, (60.0, 540.0)));
     }
 
+
+    #[test]
+    fn toast_hits_answer_strip_local_presses_fail_closed() {
+        let hits = vec![
+            (7u32, (100.0, 18.0, 338.0, 58.0)),
+            (9u32, (100.0, 84.0, 338.0, 58.0)),
+        ];
+        assert_eq!(toast_hit_at(&hits, 100.0, 18.0), Some(7), "the top-left corner answers");
+        assert_eq!(toast_hit_at(&hits, 438.0, 76.0), Some(7), "the bottom-right corner answers");
+        assert_eq!(toast_hit_at(&hits, 200.0, 90.0), Some(9), "the second card answers");
+        assert_eq!(toast_hit_at(&hits, 99.0, 40.0), None, "outside the cards: nothing routes");
+        assert_eq!(toast_hit_at(&hits, 200.0, 80.0), None, "the list gap routes nothing");
+        assert_eq!(
+            toast_hit_at(&[], 200.0, 40.0),
+            None,
+            "no published layout: nothing routes (the fail-closed rule)"
+        );
+    }
+
+    #[test]
+    fn the_corner_has_one_owner_toasts_yield_to_the_drawer() {
+        assert!(toasts_own_corner(false, 0.0), "rows + settled-shut drawer: toasts own");
+        assert!(!toasts_own_corner(false, 0.5), "an easing drawer owns the corner");
+        assert!(!toasts_own_corner(true, 0.0), "no rows: the drawer's rule stands");
+    }
 
 }

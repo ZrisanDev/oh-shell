@@ -38,6 +38,7 @@ pub mod window;
 /// Pure per-output drawer state, transitions and peek interactions
 /// (F15 T5).
 pub mod drawer;
+pub mod toasts;
 
 /// F16 T4 (S5): the bottom launcher's typed state — query, ranked results
 /// and keyboard decisions (one ranker: the oh-launcher catalog's own

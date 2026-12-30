@@ -48,6 +48,7 @@ use std::time::Duration;
 
 use crate::desktop::frame;
 use crate::desktop::popout::{Popout, PopoutState};
+use crate::desktop::toasts::ToastState;
 use crate::desktop::{DesktopConfig, MotionConfig};
 /// The controls drawer's width beside the bar — the render page's own
 /// pinned `control::BODY`, imported verbatim so the geometry and the
@@ -160,6 +161,12 @@ pub struct DrawerState {
     /// `close_all` closes it with the rest, so the popout and the other
     /// drawers never fight over an edge.
     popout: PopoutState,
+    /// F17 T14 (S19): the corner's toast presence — the popup stack's
+    /// eased box. Not a drawer: no hot edge, no peek, never closed by
+    /// `close_all` (toasts are transient; the notifications drawer
+    /// simply covers the corner while it shows). The model rows drive
+    /// presence at the draw, never an event path.
+    toasts: ToastState,
     /// F16 T4 (S5): the launcher's engagement bit — the user typed or
     /// key-selected since the drawer opened. While it holds, the peeked
     /// launcher NEVER arms its leave grace: moving the pointer away does
@@ -185,7 +192,8 @@ impl DrawerState {
             peek: None,
             leave: None,
             legs: [None; Drawer::ALL.len()],
-            popout: PopoutState::new(motion),
+            popout: PopoutState::new(motion.clone()),
+            toasts: ToastState::new(motion.clone()),
             engaged: false,
         }
     }
@@ -211,6 +219,18 @@ impl DrawerState {
     /// hover, eased depth, center).
     pub fn popout(&self) -> &PopoutState {
         &self.popout
+    }
+
+    /// F17 T14: the corner's toast presence (queries: eased fraction,
+    /// showing, extent).
+    pub fn toasts(&self) -> &ToastState {
+        &self.toasts
+    }
+
+    /// F17 T14: the toast presence's mutable half — the frame's draw
+    /// drives presence and extent from the model rows.
+    pub fn toasts_mut(&mut self) -> &mut ToastState {
+        &mut self.toasts
     }
 
     /// F16 T3: the pointer moved onto a rail item whose popout is
@@ -364,6 +384,10 @@ impl DrawerState {
         if let Some(at) = self.popout.next_wakeup() {
             consider(at);
         }
+        // F17 T14: the toast presence and its extent morph ride it too.
+        if let Some(at) = self.toasts.next_wakeup() {
+            consider(at);
+        }
         earliest
     }
 
@@ -372,7 +396,9 @@ impl DrawerState {
     /// renders at its bounded cadence only while this is true; a settled
     /// state — an armed grace included — waits for its exact deadline.
     pub fn is_animating(&self) -> bool {
-        self.legs.iter().any(|leg| leg.is_some()) || self.popout_leg_in_flight()
+        self.legs.iter().any(|leg| leg.is_some())
+            || self.popout_leg_in_flight()
+            || self.toasts.is_animating()
     }
 
     /// The popout's own leg-in-flight check (the private leg stays
@@ -518,6 +544,7 @@ impl DrawerState {
     /// same rule.
     pub fn reload_motion(&mut self, motion: MotionConfig) {
         self.popout.reload_motion(motion.clone());
+        self.toasts.reload_motion(motion.clone());
         self.motion = motion;
     }
 
@@ -539,6 +566,7 @@ impl DrawerState {
             }
         }
         self.popout.tick(now);
+        self.toasts.drive(now);
     }
 
     // -- Internals (the reference's private helpers) ----------------------
@@ -656,6 +684,9 @@ impl DrawerSizes {
             launcher_height: 325.0,
             notes_height: 200.0,
             controls_height: 160.0,
+            // F17 T14: the toast stack boots at one note card (the
+            // corner's top padding + NOTE_CARD_H + the 16px margin).
+            toasts_depth: 92.0,
             // F16 T3: the popout boots at the audio page's reference box;
             // every draw re-measures from the live content.
             popout: (crate::render::popout::WIDTH, 160.0),
@@ -715,6 +746,10 @@ pub struct DrawerSizes {
     pub launcher_height: f32,
     pub notes_height: f32,
     pub controls_height: f32,
+    /// F17 T14: the toast stack's measured depth (logical px) — pinned
+    /// at boot (one note card), re-measured by the frame's draw into the
+    /// toast presence's own morph, the popout's extent rule.
+    pub toasts_depth: f32,
     /// F16 T3: the popout box's measured `(width, height)` — the page's
     /// own [`crate::render::popout::page_size`], re-measured every draw
     /// like the launcher's rows.
@@ -788,6 +823,28 @@ pub fn frame_spans(
     let mut corner_d = (n * sizes.notes_height).min(h - border).max(0.0);
     // The reference hole only cuts a corner past half a pixel over the
     // band; below that it does not exist, clamps included.
+    let corner_shows = corner_w > border + 0.5 && corner_d > border + 0.5;
+    if !corner_shows {
+        corner_w = 0.0;
+        corner_d = 0.0;
+    }
+    // F17 T14: the toast stack — the corner's other tenant. The box
+    // rides the toast presence through the SAME growth language (width
+    // with the square root of the ease, depth with the ease), and the
+    // two tenants share the corner: the deeper box owns it at every
+    // instant, so an open notifications drawer simply covers the toasts
+    // and they reappear when it closes.
+    let t = state.toasts().eased();
+    let toast_w = (NOTES_WIDTH * t.min(1.0).sqrt())
+        .min(w - rail)
+        .min(top_run.1 - top_run.0)
+        .max(0.0);
+    let toast_d = (t * sizes.toasts_depth.max(0.0)).min(h - border).max(0.0);
+    let toast_shows = toast_w > border + 0.5 && toast_d > border + 0.5;
+    if toast_shows {
+        corner_w = corner_w.max(toast_w);
+        corner_d = corner_d.max(toast_d);
+    }
     let corner_shows = corner_w > border + 0.5 && corner_d > border + 0.5;
     if !corner_shows {
         corner_w = 0.0;
@@ -1622,6 +1679,7 @@ mod tests {
             launcher_height: 325.0,
             notes_height: 200.0,
             controls_height: 160.0,
+            toasts_depth: 92.0,
             popout: (crate::render::popout::WIDTH, crate::render::popout::WIDTH - 120.0),
         }
     }
@@ -1821,6 +1879,79 @@ mod tests {
         assert_eq!(spans.bottom, frame::Span::CLOSED);
         assert_eq!(spans.left, frame::Span::CLOSED);
         assert_eq!(spans.corner, (0.0, 0.0));
+    }
+
+    #[test]
+    fn toast_toasts_own_the_corner_when_the_drawer_is_shut() {
+        // A settled toast presence over a closed notifications drawer:
+        // the SAME growth language as the drawer's corner (width with
+        // the square root of the ease, depth with the ease).
+        let mut s = state();
+        s.toasts_mut().show(ms(0));
+        s.toasts_mut().set_extent(sizes().toasts_depth, ms(0));
+        s.toasts_mut().drive(ms(1_000));
+        let spans = spans_on(&s);
+        assert_eq!(spans.corner, (NOTES_WIDTH, sizes().toasts_depth));
+        // The frame's half-pixel rule: below one card's depth the box
+        // does not exist at all (the draw feeds measured depths through
+        // DrawerSizes — the same seam this test drives by hand).
+        let mut shallow_state = state();
+        shallow_state.toasts_mut().show(ms(0));
+        shallow_state.toasts_mut().set_extent(1.0, ms(0));
+        shallow_state.toasts_mut().drive(ms(1_000));
+        let mut shallow_sizes = sizes();
+        shallow_sizes.toasts_depth = 1.0;
+        assert_eq!(
+            frame_spans(&ink_profile(), screen(), &shallow_sizes, &shallow_state)
+                .expect("spans")
+                .corner,
+            (0.0, 0.0)
+        );
+        // Closed presence: no box, even with a measured extent.
+        let mut closed = state();
+        closed.toasts_mut().set_extent(120.0, ms(0));
+        closed.toasts_mut().drive(ms(1_000));
+        assert_eq!(spans_on(&closed).corner, (0.0, 0.0));
+        // The ease drives both axes mid-flight, like the drawer's own.
+        let mut s = state();
+        s.toasts_mut().show(ms(0));
+        s.toasts_mut().set_extent(sizes().toasts_depth, ms(0));
+        s.toasts_mut().drive(ms(150));
+        let t = s.toasts().eased();
+        let opening = spans_on(&s).corner;
+        assert!((opening.0 - NOTES_WIDTH * t.sqrt()).abs() < 1e-4);
+        assert!((opening.1 - t * sizes().toasts_depth).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_open_notifications_drawer_covers_the_toasts_in_the_corner() {
+        let mut s = open_settled(Drawer::Notifications);
+        s.toasts_mut().show(ms(0));
+        s.toasts_mut().set_extent(sizes().toasts_depth, ms(0));
+        s.toasts_mut().drive(ms(1_000));
+        // The deeper tenant owns the corner: the drawer (200) over the
+        // toasts (92).
+        assert_eq!(spans_on(&s).corner, (NOTES_WIDTH, 200.0));
+        // A DEEPER toast stack grows the corner past the drawer's box —
+        // the draw feeds the morphed extent through DrawerSizes, the
+        // same seam this test drives by hand.
+        let mut deeper = sizes();
+        deeper.toasts_depth = 300.0;
+        assert_eq!(
+            frame_spans(&ink_profile(), screen(), &deeper, &s).expect("spans").corner,
+            (NOTES_WIDTH, 300.0)
+        );
+    }
+
+    #[test]
+    fn toast_wakeups_ride_the_state_schedule() {
+        let mut s = state();
+        assert_eq!(s.next_wakeup(), None);
+        s.toasts_mut().show(ms(0));
+        assert!(s.next_wakeup().is_some(), "the presence leg arms the drive");
+        s.tick(ms(1_000));
+        assert_eq!(s.next_wakeup(), None, "settled: no wakeups");
+        assert!(s.is_animating() == false);
     }
 
     #[test]

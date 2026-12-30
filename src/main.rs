@@ -494,6 +494,7 @@ fn main() -> Result<()> {
         notif_history: std::collections::VecDeque::new(),
         notif_unseen: 0,
         notif_dnd: false,
+        notifs_toasts: Vec::new(),
         center_open: false,
         center_bar: 0,
         osd: osd::Osd::new(),
@@ -716,16 +717,7 @@ fn main() -> Result<()> {
 
     // Notification daemon: the D-Bus service only starts when the gate is on.
     if state.bar_config.theme.notifications.enabled {
-        let (notification_tx, notification_rx) = channel::<notifications::NotificationEvent>();
-        state.notification_commands = Some(notifications::spawn(notification_tx));
-        event_loop
-            .handle()
-            .insert_source(notification_rx, |event, (), state| {
-                if let Event::Msg(notification) = event {
-                    state.handle_notification_event(notification);
-                }
-            })
-            .map_err(|e| anyhow::anyhow!("failed to register notification feed: {e}"))?;
+        state.enable_notification_daemon();
     }
 
     // F10: audio backend events, mirrored into the shared feed like tray's.
@@ -2954,6 +2946,22 @@ enum DrawerModelEvent {
     Focus,
 }
 
+/// F17 T14 (S19): the model's toast rows — the daemon's visible set in
+/// the panel's card terms, but only under a desktop frame set with the
+/// `[notifications]` gate on. The pure toast gate, decided here so
+/// tests pin it: the classic bar path sees an empty stack (its banner
+/// stays), and a disabled gate hides toasts live (the settings toggle).
+fn toast_model_rows(
+    desktop_frames: usize,
+    notifications_enabled: bool,
+    toasts: &[notifications::Notification],
+) -> Vec<render::controls::ToastRow> {
+    if desktop_frames == 0 || !notifications_enabled {
+        return Vec::new();
+    }
+    toasts.iter().map(render::controls::ToastRow::of).collect()
+}
+
 /// F15 T5: whether a model event owes the drawer bridge — the routing
 /// rule, decided here so tests pin it: a live desktop frame set is
 /// required (the horizontal bar path routes nothing and stays
@@ -4263,6 +4271,12 @@ struct Shell {
     notif_unseen: u32,
     /// Do-not-disturb, mirrored to the daemon via Command::SetDnd (F9 S2).
     notif_dnd: bool,
+    /// F17 T14 (S19): the toast mirror — the daemon's visible set,
+    /// newest first, which the framed desktop's corner shows as toasts.
+    /// The daemon owns the truth (its bounded stack, its expiry); this
+    /// is the UI mirror its Show/Hide events drive, bounded at the
+    /// daemon's own MAX_VISIBLE.
+    notifs_toasts: Vec<notifications::Notification>,
     /// F9: the notification center (open + hosting bar).
     center_open: bool,
     center_bar: usize,
@@ -4475,6 +4489,15 @@ impl Shell {
                 Some((now.year(), now.month(), now.day()))
             },
             notif_unseen: self.notif_unseen,
+            // F17 T14 (S19): the toast stack — the daemon's visible set
+            // only under the desktop with the gate on, so the model is
+            // the toast gate everywhere the geometry reads it. The
+            // classic bar path sees an empty stack (its banner stays).
+            toasts: toast_model_rows(
+                self.desktop_frames.len(),
+                self.bar_config.theme.notifications.enabled,
+                &self.notifs_toasts,
+            ),
             // F15 T7: the center model rides the horizontal center's
             // openness, or — under the desktop — this output's showing
             // notifications drawer (the corner is the center; the
@@ -4799,12 +4822,21 @@ impl Shell {
     fn handle_notification_event(&mut self, event: notifications::NotificationEvent) {
         match event {
             notifications::NotificationEvent::Show(notification) => {
-                self.show_banner(notification)
+                // F17 T14 (S19): the framed desktop shows its own toasts,
+                // attached to the frame and styled like its notification
+                // panel; the classic banner stays the horizontal bar's
+                // popup. Exactly one of the two can own a shell.
+                if self.desktop_frames.is_empty() {
+                    self.show_banner(notification)
+                } else {
+                    self.show_toast(notification);
+                }
             }
             notifications::NotificationEvent::Hide(id) => {
                 if self.banner.as_ref().is_some_and(|b| b.notification.id == id) {
                     self.hide_banner();
                 }
+                self.hide_toast(id);
             }
             notifications::NotificationEvent::Received(notification) => {
                 // F9 S1: every notification lands in the history — DND or
@@ -5361,6 +5393,15 @@ impl Shell {
     /// Shows (or replaces) the banner. The surface is committed only when its
     /// size changes; a same-size replacement just draws a new buffer.
     fn show_banner(&mut self, notification: notifications::Notification) {
+        if !self.desktop_frames.is_empty() {
+            // F17 T14 (S19): the desktop's toasts own the popup; a
+            // lingering classic banner (a style switch mid-banner)
+            // retires instead of doubling the corner.
+            if self.banner.is_some() {
+                self.hide_banner();
+            }
+            return;
+        }
         if self.banner_layer.is_none() {
             return;
         }
@@ -5409,6 +5450,30 @@ impl Shell {
         self.banner_configure.hide();
     }
 
+    /// F17 T14: spawns the notification daemon and registers its feed —
+    /// startup's path and a live `[notifications] enabled` toggle's
+    /// alike. Idempotent: a running daemon keeps running (its name
+    /// claim, its takeover watch and its stack are the worker's own).
+    fn enable_notification_daemon(&mut self) {
+        if self.notification_commands.is_some() {
+            return;
+        }
+        let Some(handle) = self.loop_handle.clone() else {
+            return;
+        };
+        let (notification_tx, notification_rx) = channel::<notifications::NotificationEvent>();
+        self.notification_commands = Some(notifications::spawn(notification_tx));
+        if let Err(err) =
+            handle.insert_source(notification_rx, |event, (), state: &mut Shell| {
+                if let Event::Msg(notification) = event {
+                    state.handle_notification_event(notification);
+                }
+            })
+        {
+            eprintln!("oh-shell notifications: cannot register the feed: {err}");
+        }
+    }
+
     /// A click anywhere on the banner dismisses it (reason 2 in the worker).
     fn dismiss_banner(&mut self) {
         if let Some(banner) = &self.banner {
@@ -5417,6 +5482,40 @@ impl Shell {
             }
         }
         self.hide_banner();
+    }
+
+    /// F17 T14: pushes one toast into the corner's mirror (newest first,
+    /// bounded at the daemon's own stack bound; `replaces_id` updates in
+    /// place) and lets the draw drive the corner's presence. A click
+    /// dismisses (the press route); expiry is the daemon's own push.
+    fn show_toast(&mut self, notification: notifications::Notification) {
+        let id = notification.id;
+        self.notifs_toasts.retain(|live| live.id != id);
+        self.notifs_toasts.insert(0, notification);
+        self.notifs_toasts.truncate(notifications::MAX_VISIBLE);
+        self.mark_toast_strip_dirty();
+    }
+
+    /// F17 T14: removes one toast — expiry, dismissal, CloseNotification
+    /// or a bounded-stack eviction past the daemon's bound — and lets
+    /// the draw drive the corner's retraction. An id that already left
+    /// consumes silently (a stale echo).
+    fn hide_toast(&mut self, id: u32) {
+        if self.notifs_toasts.iter().any(|live| live.id == id) {
+            self.notifs_toasts.retain(|live| live.id != id);
+            self.mark_toast_strip_dirty();
+        }
+    }
+
+    /// F17 T14: the toast stack repaints the PRIMARY frame's top strip
+    /// (the corner rides it, exactly one shell output owns toasts) and
+    /// the drawer bridge re-plans over the morphing box. Push-driven
+    /// like every notification path: no idle timers.
+    fn mark_toast_strip_dirty(&mut self) {
+        if let Some(frame) = self.desktop_frames.first_mut() {
+            frame.mark_edge_dirty(desktop::frame::Edge::Top);
+        }
+        self.drive_desktop_drawers();
     }
 
     /// F15 T10 S5: the per-frame scratch canvas for one surface owner.
@@ -6241,6 +6340,33 @@ impl Shell {
             .find(|(_, frame)| frame.owns_surface(surface))?;
         let slot = frame.panel_slot_at(surface, position.0, position.1)?;
         Some((index, slot))
+    }
+
+    /// F17 T14: the toast card a press on this frame's top strip landed
+    /// on — its notification id, off the PUBLISHED press layout.
+    fn desktop_toast_hit(
+        &self,
+        surface: &wl_surface::WlSurface,
+        position: (f64, f64),
+    ) -> Option<(usize, u32)> {
+        let (index, frame) = self
+            .desktop_frames
+            .iter()
+            .enumerate()
+            .find(|(_, frame)| frame.owns_surface(surface))?;
+        let id = frame.toast_at(surface, position.0, position.1)?;
+        Some((index, id))
+    }
+
+    /// F17 T14: one toast press — a click anywhere on the card dismisses
+    /// it (reason 2 through the daemon's path, the banner's exact rule).
+    /// The mirror retracts at once so the corner answers without waiting
+    /// for the bus; the echo's Hide consumes silently.
+    fn desktop_toast_press(&mut self, _index: usize, id: u32) {
+        if let Some(commands) = &self.notification_commands {
+            let _ = commands.send(notifications::Command::Dismiss(id));
+        }
+        self.hide_toast(id);
     }
 
     /// F15 T7: one controls-page press. Every routed action goes through
@@ -8708,6 +8834,20 @@ impl Shell {
         let desktop_before = self.desktop_enabled();
         self.bar_config = config;
         self.bar_height = self.bar_config.theme.bar_height;
+        // F17 T14: the notification daemon follows the gate live — a
+        // settings toggle from off to on spawns it without a restart
+        // (the takeover rule handles an already-running daemon; the
+        // on→off direction keeps serving, like the banner's own gate).
+        if self.bar_config.theme.notifications.enabled {
+            self.enable_notification_daemon();
+        }
+        // F17 T14: a classic-bar shell holds no toasts — a style switch
+        // through the settings panel clears the mirror so re-entering
+        // the desktop never resurrects stale popups (the daemon's own
+        // stack stays the truth; its expiry Hides consume silently).
+        if self.desktop_frames.is_empty() {
+            self.notifs_toasts.clear();
+        }
         // F10: a reload may add or remove the audio module; the backend
         // follows the slots (spawn/stop live, no restart).
         self.sync_audio_backend();
@@ -10386,6 +10526,13 @@ impl PointerHandler for Shell {
                             // dashboard page (tabs, transport, slider);
                             // the rail route above stays untouched.
                             self.desktop_dashboard_press(index, slot);
+                        } else if let Some((index, id)) =
+                            self.desktop_toast_hit(&event.surface, event.position)
+                        {
+                            // F17 T14: the toast stack routes before the
+                            // panel — the corner's owner at this instant
+                            // (the page below publishes nothing then).
+                            self.desktop_toast_press(index, id);
                         } else if let Some((index, slot)) =
                             self.desktop_panel_hit(&event.surface, event.position)
                         {
@@ -11255,6 +11402,34 @@ mod tests {
     }
 
     // -- F15 T5 close: model events route the drawer bridge ---------------
+
+    #[test]
+    fn toast_rows_gate_on_the_desktop_and_the_notifications_key() {
+        let mut notification = notifications::Notification {
+            id: 7,
+            app_name: "App".into(),
+            app_icon: "".into(),
+            summary: "Build".into(),
+            body: "done".into(),
+            urgency: notifications::Urgency::Normal,
+            image: None,
+            timeout: Some(Duration::from_secs(5)),
+        };
+        // Desktop + gate on: the daemon's rows, newest first.
+        let rows = toast_model_rows(2, true, &[notification.clone()]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 7);
+        assert_eq!(rows[0].summary, "Build");
+        assert_eq!(rows[0].app_name, "App", "the header line carries the app");
+        // The empty app name falls back to the summary (the header rule).
+        notification.app_name.clear();
+        let rows = toast_model_rows(1, true, &[notification.clone()]);
+        assert_eq!(rows[0].app_name, "Build");
+        // The classic bar (no frames): an empty stack, the banner's turf.
+        assert!(toast_model_rows(0, true, &[notification.clone()]).is_empty());
+        // The gate off (the settings toggle): toasts hide live.
+        assert!(toast_model_rows(1, false, &[notification]).is_empty());
+    }
 
     #[test]
     fn notification_count_routes_the_drawer_bridge() {

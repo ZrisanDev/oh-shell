@@ -1031,6 +1031,31 @@ impl<'a> Page<'a> {
     fn elide(&mut self, text: &str, spec: TextSpec, max: f32) -> String {
         fit_text(self.engine, text, spec, self.s, max)
     }
+
+    /// One decoded bitmap fitted into the page-local box, centered,
+    /// through the hole mask (the dashboard's `blit_fitted`): the toast
+    /// avatar's and the resolved icon's draw path.
+    fn blit_fitted(&mut self, art: &tiny_skia::Pixmap, x: f32, y: f32, w: f32, h: f32) {
+        if art.width() == 0 || art.height() == 0 {
+            return;
+        }
+        let box_w = w * self.s;
+        let box_h = h * self.s;
+        let scale = (box_w / art.width() as f32).min(box_h / art.height() as f32);
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let draw_w = art.width() as f32 * scale;
+        let draw_h = art.height() as f32 * scale;
+        let dx = (self.dx(x) + (box_w - draw_w) / 2.0).round();
+        let dy = (self.dy(y) + (box_h - draw_h) / 2.0).round();
+        let paint = tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..tiny_skia::PixmapPaint::default()
+        };
+        let transform = tiny_skia::Transform::from_translate(dx, dy).pre_scale(scale, scale);
+        self.pixmap.draw_pixmap(0, 0, art.as_ref(), &paint, transform, Some(self.mask));
+    }
 }
 
 /// Elides `text` with a trailing ellipsis until it measures within `max`
@@ -1347,6 +1372,233 @@ fn draw_bell(p: &mut Page, cx: f32, cy: f32, size: f32, color: [u8; 4]) {
     p.stroke_polyline(&[(cx, cy - r - 1.0), (cx, cy - r - 2.5)], 1.6, color);
 }
 
+// ------------------------------------------------- toasts (F17 T14, S19)
+
+/// One toast row the model carries for the frame's popup stack — the
+/// daemon's visible notification in the panel's own card terms. The
+/// stack paints the SAME card style as the notification center's rows
+/// (the S19 rule: the popups look like the panel), with the body
+/// wrapped where the center elides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastRow {
+    pub id: u32,
+    /// The header line: the app name, falling back to the summary.
+    pub app_name: String,
+    pub summary: String,
+    /// The body, wrapped with bounds at the draw.
+    pub body: String,
+    pub urgency: notifications::Urgency,
+    /// The decoded image hint, when the sender provided one (bounded:
+    /// at most 48px per side, the daemon's own rule).
+    pub image: Option<std::sync::Arc<notifications::NotifImage>>,
+    /// The icon name to resolve (the app icon, else the app name).
+    pub icon_name: String,
+}
+
+impl ToastRow {
+    /// The model row for one notification: the daemon's terms, verbatim.
+    pub fn of(notification: &notifications::Notification) -> Self {
+        Self {
+            id: notification.id,
+            app_name: if notification.app_name.is_empty() {
+                notification.summary.clone()
+            } else {
+                notification.app_name.clone()
+            },
+            summary: notification.summary.clone(),
+            body: notification.body.clone(),
+            urgency: notification.urgency,
+            image: notification.image.clone(),
+            icon_name: notification.icon_name().to_string(),
+        }
+    }
+}
+
+/// The toast stack's boot depth: the corner's top padding + one note
+/// card + the reference's 16px margin — the pinned value the boot
+/// replans use until the draw re-measures the wrapped rows.
+pub fn toasts_boot_depth() -> f32 {
+    NOTES_TOP + NOTE_CARD_H + NOTES_MARGIN
+}
+
+/// The content column's width inside a toast card: the card less the
+/// 12px paddings, the 34px icon disc and the 10px gap (the panel row's
+/// own text column, widened by the second wrap line's rule).
+const TOAST_TEXT_W: f32 = CARD_W - 12.0 - 34.0 - 10.0 - 12.0;
+
+/// The body's bound: at most two wrapped lines in the card.
+const TOAST_BODY_LINES: usize = 2;
+
+/// The body wrapped into the content column, bounded: paragraphs split
+/// on newlines, words wrapped to `TOAST_TEXT_W`, and everything past
+/// two lines folded into the second line's ellipsis.
+fn toast_body_lines(
+    engine: &mut TextEngine,
+    config: &BarConfig,
+    row: &ToastRow,
+    scale: f32,
+) -> Vec<String> {
+    if row.body.trim().is_empty() {
+        return Vec::new();
+    }
+    let sans125 = sans_spec(config, 12.5);
+    let mut lines =
+        super::wrap_text(engine, row.body.trim(), TOAST_TEXT_W, sans125, scale);
+    lines.retain(|line| !line.is_empty());
+    if lines.len() <= TOAST_BODY_LINES {
+        return lines;
+    }
+    let mut bounded: Vec<String> = lines[..TOAST_BODY_LINES].to_vec();
+    if let Some(last) = bounded.last_mut() {
+        *last = fit_text(engine, last, sans125, scale, TOAST_TEXT_W);
+    }
+    bounded
+}
+
+/// One card's wrapped height: the panel card's 12px paddings over
+/// max(icon disc, summary line + the wrapped body) — a body-less card
+/// is exactly the center's 58px note card.
+fn toast_card_height(engine: &mut TextEngine, config: &BarConfig, row: &ToastRow, scale: f32) -> f32 {
+    let lines = toast_body_lines(engine, config, row, scale);
+    let text = line_height(13.5)
+        + if lines.is_empty() {
+            0.0
+        } else {
+            2.0 + lines.len() as f32 * line_height(12.5)
+        };
+    12.0 + text.max(34.0) + 12.0
+}
+
+/// The toast stack's measured depth: the corner's own padding, the rows
+/// at their wrapped heights, the list gap and the reference margin.
+pub fn measure_toasts(engine: &mut TextEngine, config: &BarConfig, rows: &[ToastRow]) -> f32 {
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let mut height = NOTES_TOP;
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            height += LIST_GAP;
+        }
+        height += toast_card_height(engine, config, row, 1.0);
+    }
+    height + NOTES_MARGIN
+}
+
+/// Paints the toast stack into `pixmap` (device px) clipped to the shown
+/// `hole`, and returns the strip-local card rects keyed by notification
+/// id — the published press layout, fail-closed like every page.
+pub fn paint_toasts(
+    pixmap: &mut tiny_skia::Pixmap,
+    engine: &mut TextEngine,
+    rows: &[ToastRow],
+    config: &BarConfig,
+    hole: PanelHole,
+    scale: f32,
+) -> Vec<(u32, Rect)> {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let palette = ControlsPalette::of(config);
+    let (width, height) = (pixmap.width(), pixmap.height());
+    // The clip: the shown toast box, square at the screen edge and
+    // rounded into the body along the far side (paint_controls' rule).
+    let radius = config.document.desktop.frame.drawer_radius as f32;
+    let Some(mut mask) = tiny_skia::Mask::new(width, height) else {
+        return Vec::new();
+    };
+    let Some(path) = box_path(
+        hole.from * scale,
+        0.0,
+        (hole.to - hole.from).max(0.0) * scale,
+        hole.depth.max(0.0) * scale,
+        radius * scale,
+    ) else {
+        return Vec::new();
+    };
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+
+    let sans135 = sans_spec(config, 13.5);
+    let sans125 = sans_spec(config, 12.5);
+    let sans115 = sans_spec(config, 11.5);
+    let mut page = Page {
+        pixmap,
+        engine,
+        mask: &mask,
+        palette: &palette,
+        ox: hole.from,
+        wall: hole.to,
+        s: scale,
+        clip: hole.depth.max(0.0) * scale,
+    };
+    let mut cards = Vec::with_capacity(rows.len());
+    let mut y = NOTES_TOP;
+    for row in rows {
+        let card_h = toast_card_height(page.engine, config, row, scale);
+        let body_lines = toast_body_lines(page.engine, config, row, scale);
+        // The card: the center note card's exact style, the critical's
+        // accent-disc tint the only urgency mark (the expiry's twin).
+        let critical = row.urgency == notifications::Urgency::Critical;
+        page.fill_rounded(NOTES_LEFT, y, CARD_W, card_h, CARD_RADIUS, rgba(palette.card));
+        let disc_cx = NOTES_LEFT + 12.0 + 17.0;
+        let disc_cy = y + 12.0 + 17.0;
+        page.fill_circle(disc_cx, disc_cy, 17.0, rgba(if critical { palette.accent } else { palette.pill }));
+        let glyph = rgba(if critical { palette.on_accent } else { palette.ink });
+        // The avatar: the decoded image, else the theme icon, else the
+        // bell (the center rows' own fallback chain, images added).
+        let mut drew_avatar = false;
+        if let Some(image) = &row.image {
+            if let Some(avatar) = toast_avatar_pixmap(image) {
+                page.blit_fitted(&avatar, NOTES_LEFT + 12.0, y + 12.0, 34.0, 34.0);
+                drew_avatar = true;
+            }
+        }
+        if !drew_avatar {
+            if let Some(icon) = crate::icons::resolve(&[], &row.icon_name, 34) {
+                page.blit_fitted(&icon, NOTES_LEFT + 12.0, y + 12.0, 34.0, 34.0);
+                drew_avatar = true;
+            }
+        }
+        if !drew_avatar {
+            draw_bell(&mut page, disc_cx, disc_cy, 18.0, glyph);
+        }
+        // The header line: summary ink, the app name muted on its right
+        // (the center's summary · time line, the app name in time's
+        // place — the toast says who spoke, not when).
+        let text_x = NOTES_LEFT + 12.0 + 34.0 + 10.0;
+        let summary = page.elide(&row.summary, sans135, TOAST_TEXT_W);
+        let summary_w = page.engine.measure(&summary, sans135, scale) / scale;
+        page.text(&summary, text_x, y + 12.5, sans135, rgba(palette.ink));
+        let app = page.elide(&row.app_name, sans115, (TOAST_TEXT_W - summary_w - 5.0).max(20.0));
+        page.text(&app, text_x + summary_w + 5.0, y + 14.0, sans115, rgba(palette.muted));
+        // The body: wrapped with bounds (the center elides; the toast
+        // wraps — S19's readable popup).
+        let mut line_y = y + 12.5 + line_height(13.5) + 2.0;
+        for line in &body_lines {
+            page.text(line, text_x, line_y, sans125, rgba(palette.muted));
+            line_y += line_height(12.5);
+        }
+        cards.push((row.id, offset_rect((NOTES_LEFT, y, CARD_W, card_h), hole.from)));
+        y += card_h + LIST_GAP;
+    }
+    cards
+}
+
+/// The decoded image hint as a paintable pixmap: straight RGBA into
+/// tiny-skia's premultiplied buffer, scaled up to the 34px disc box at
+/// integer-ish quality (the tray's draw convention).
+fn toast_avatar_pixmap(image: &notifications::NotifImage) -> Option<tiny_skia::Pixmap> {
+    let mut pixmap = tiny_skia::Pixmap::new(image.width, image.height)?;
+    let data = pixmap.data_mut();
+    for (target, source) in data.chunks_exact_mut(4).zip(image.rgba.chunks_exact(4)) {
+        let [r, g, b, a] = [source[0], source[1], source[2], source[3]];
+        let alpha = u32::from(a);
+        target[0] = ((u32::from(r) * alpha + 127) / 255) as u8;
+        target[1] = ((u32::from(g) * alpha + 127) / 255) as u8;
+        target[2] = ((u32::from(b) * alpha + 127) / 255) as u8;
+        target[3] = a;
+    }
+    Some(pixmap)
+}
+
 // -------------------------------------------------------------- session
 
 /// The session menu: six card buttons around the name seal (three above,
@@ -1489,6 +1741,95 @@ mod tests {
 
     fn row(summary: &str, detail: &str, when: &str) -> CenterRow {
         CenterRow { summary: summary.into(), detail: detail.into(), when: when.into() }
+    }
+
+    fn toast_row(id: u32, summary: &str, body: &str) -> ToastRow {
+        ToastRow {
+            id,
+            app_name: "Test App".into(),
+            summary: summary.into(),
+            body: body.into(),
+            urgency: notifications::Urgency::Normal,
+            image: None,
+            icon_name: "dialog-information".into(),
+        }
+    }
+
+    #[test]
+    fn toasts_measure_the_panel_card_and_wrap_the_body_with_bounds() {
+        let config = config();
+        let mut engine = TextEngine::new();
+        // A body-less toast is exactly the center's 58px note card, and
+        // the stack is the corner's own paddings over the rows.
+        let bare = toast_row(1, "Build finished", "");
+        assert_eq!(toast_card_height(&mut engine, &config, &bare, 1.0), NOTE_CARD_H);
+        assert_eq!(
+            measure_toasts(&mut engine, &config, &[bare.clone()]),
+            NOTES_TOP + NOTE_CARD_H + NOTES_MARGIN
+        );
+        // A long body wraps with bounds: at most two lines, each within
+        // the content column, and the card deepens over the wrap.
+        let long = "a fairly long notification body that should wrap inside the card bounds "
+            .repeat(4);
+        let wrapped = toast_row(2, "Build", &long);
+        let lines = toast_body_lines(&mut engine, &config, &wrapped, 1.0);
+        assert!(lines.len() <= TOAST_BODY_LINES, "bounded lines, got {}", lines.len());
+        let sans125 = sans_spec(&config, 12.5);
+        for line in &lines {
+            assert!(
+                engine.measure(line, sans125, 1.0) <= TOAST_TEXT_W + 4.0,
+                "each wrapped line fits the column: {line:?}"
+            );
+        }
+        let taller = toast_card_height(&mut engine, &config, &wrapped, 1.0);
+        assert!(taller > NOTE_CARD_H, "the wrapped body deepens the card: {taller}");
+        // An empty stack measures zero: no corner box, ever.
+        assert_eq!(measure_toasts(&mut engine, &config, &[]), 0.0);
+    }
+
+    #[test]
+    fn toast_paint_publishes_strip_local_card_presses() {
+        let config = config();
+        let mut engine = TextEngine::new();
+        let rows = vec![toast_row(1, "one", ""), toast_row(2, "two", "a wrapped body line")];
+        let depth = measure_toasts(&mut engine, &config, &rows);
+        let mut pixmap = tiny_skia::Pixmap::new(500, 400).expect("pixmap");
+        // The corner hole pinned to the pixmap's right side (the strip's
+        // own convention: square at the screen edge).
+        let hole = PanelHole { from: 500.0 - NOTES_WIDTH, to: 500.0, depth };
+        let hits = paint_toasts(&mut pixmap, &mut engine, &rows, &config, hole, 1.0);
+        assert_eq!(hits.len(), rows.len(), "one press rect per card");
+        // Strip-local, the center card's own geometry.
+        let (id0, rect0) = hits[0];
+        assert_eq!(id0, 1);
+        assert_eq!((rect0.0 - hole.from).round() as i32, NOTES_LEFT as i32);
+        assert_eq!(rect0.1, NOTES_TOP);
+        assert_eq!(rect0.2.round() as i32, CARD_W as i32);
+        // The second card sits below the first at the list gap.
+        let (_, rect1) = hits[1];
+        assert!((rect1.1 - (NOTES_TOP + rect0.3 + LIST_GAP)).abs() < 1.0);
+        // The painted pixels: a probe inside the first card's body drew
+        // (the opaque card fill), a probe outside the cards (but inside
+        // the hole) stays transparent — the page paints no paper.
+        let inside = pixmap.pixel(((rect0.0 as usize) + 20).try_into().expect("u32"), ((rect0.1 as usize) + 20).try_into().expect("u32"));
+        assert_eq!(inside.map(|p| p.alpha()), Some(255), "the card painted");
+        let outside = pixmap.pixel(((hole.from as usize) + 2).try_into().expect("u32"), ((NOTES_TOP as usize) + 2).try_into().expect("u32"));
+        assert_eq!(outside.map(|p| p.alpha()), Some(0), "outside the cards, no paint");
+    }
+
+    #[test]
+    fn toast_avatar_pixmap_premultiplies_straight_rgba() {
+        let image = notifications::NotifImage {
+            width: 1,
+            height: 1,
+            rgba: vec![200, 100, 50, 128],
+        };
+        let pixmap = toast_avatar_pixmap(&image).expect("decoded");
+        let pixel = pixmap.pixel(0, 0).expect("pixel");
+        assert_eq!(pixel.alpha(), 128);
+        assert_eq!(pixel.red(), ((200 * 128 + 127) / 255) as u8, "R premultiplied");
+        assert_eq!(pixel.green(), ((100 * 128 + 127) / 255) as u8, "G premultiplied");
+        assert_eq!(pixel.blue(), ((50 * 128 + 127) / 255) as u8, "B premultiplied");
     }
 
     /// Speaker at 75%, a muted mic at 50%, two center rows, 60% brightness

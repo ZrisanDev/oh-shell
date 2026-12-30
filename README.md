@@ -336,11 +336,33 @@ The center lists the newest six entries; the history keeps the last 50,
 newest first, each with app name, summary, a body snippet and a relative
 time (`ahora`, `hace 2 min`, `hace 1 h`, `hace 1 d`).
 
+### Toast popups (framed desktop)
+
+With the framed desktop selected, incoming notifications no longer need an
+external popup daemon: the shell shows them itself as toast cards attached
+to the frame's top-right corner — the same card style as the notification
+panel (icon disc or the sender's image, summary and app name, the body
+wrapped to two lines). Newer cards stack on top, bounded at four; the
+oldest visible card leaves when the bound is reached. Expiry follows the
+urgency: critical notifications stay until dismissed, normal ones expire
+after 5s (or the sender's own timeout), low ones after 3.5s. A click
+anywhere on a card dismisses it, as does the sender's `CloseNotification`.
+While the notifications drawer is open it owns the corner and simply covers
+the toasts; they reappear when it closes.
+
+The daemon claim is cooperative: if mako, dunst or any other daemon already
+owns `org.freedesktop.Notifications`, oh-shell watches the bus and claims
+the name the moment that daemon exits — no restart needed. Enablement goes
+through the existing `[notifications] enabled` key (config file or settings
+toggle) and applies live: the daemon spawns without a restart, and turning
+it off hides the toasts at once. Decoded images are bounded to 48×48 px and
+the visible stack is capped, so memory stays bounded; expiry is
+push-driven, with no idle timers.
+
 v1 limitations: history and the DND switch are in-memory only, so a restart
 empties both; the center shows six rows at a time (older entries stay in the
-history until dismissed); the daemon starts at launch, so after toggling
-`[notifications] enabled` restart oh-shell to spawn it; one banner is visible
-at a time and D-Bus action buttons remain out of scope.
+history until dismissed); the horizontal classic bar still shows its own
+banner surface and D-Bus action buttons remain out of scope.
 
 ### Behavior switches (`[behavior]`)
 
