@@ -4,8 +4,9 @@
 //! Visual target: the user's running quickshell config — transparent top bar,
 //! centered islands (workspaces | focused app | hora·fecha) in Tokyo Night.
 //! Data is pushed the same way quickshell does it: a compositor event stream
-//! (niri's JSON lines via `niri msg`, or the sway binary i3 protocol over
-//! `$SWAYSOCK` — selected by the environment, F17 T1) triggers re-queries;
+//! (niri's JSON lines straight over `$NIRI_SOCKET`, F17 T20 — no `niri msg`
+//! child, or the sway binary i3 protocol over `$SWAYSOCK` — selected by the
+//! environment, F17 T1) triggers re-queries;
 //! the clock refreshes on a 10s cadence. No polling loops, no app-name text
 //! on the bar.
 
@@ -59,7 +60,7 @@ use std::net::Shutdown;
 use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -665,7 +666,9 @@ fn main() -> Result<()> {
     // F17 verifier #1: under sway NOTHING compositor-bound runs on the
     // UI thread at startup — the event stream thread snapshots right
     // after subscribe and delivers through the feed below. Niri keeps
-    // its synchronous startup snapshot.
+    // its synchronous startup snapshot, now bounded: the socket queries
+    // run on a worker with an overall deadline (F17 T20), so a wedged
+    // compositor costs startup at most the deadline, then one log line.
     if std::env::var("OH_SHELL_TEST_POPUP").is_ok() {
         state.popup_open = true;
     }
@@ -1021,9 +1024,10 @@ fn main() -> Result<()> {
 
 /// Long-running compositor event stream (F17 T1): `SWAYSOCK` set means the
 /// sway backend (binary i3 protocol, its own thread), otherwise the niri
-/// `event-stream` child exactly as before. Neither backend is allowed to
-/// kill the shell: a missing binary, an unset or unreachable socket degrades
-/// to one log line and a bar without workspace updates — never an exit.
+/// socket stream (F17 T20: subscribe over `$NIRI_SOCKET`, no `niri msg`
+/// child). Neither backend is allowed to kill the shell: an unset or
+/// unreachable socket degrades to one log line and a bar without workspace
+/// updates — never an exit.
 fn spawn_event_stream(tx: Sender<FeedMsg>) {
     if let Some(path) = sway::socket_path() {
         std::thread::spawn(move || {
@@ -1037,41 +1041,25 @@ fn spawn_event_stream(tx: Sender<FeedMsg>) {
         });
         return;
     }
-    if std::env::var("NIRI_SOCKET").is_err() {
+    // F17 T20 (S25): niri rides its socket directly — same push loop the
+    // `niri msg --json event-stream` child used to provide, with bounded
+    // reconnects. An unset socket (one log here) or a dead one (one log
+    // past the budget, inside `niri::run_stream`) leaves the bar running
+    // with its last frame; nothing exits.
+    let Some(path) = niri_socket_path() else {
         eprintln!(
             "oh-shell: no compositor IPC (SWAYSOCK/NIRI_SOCKET unset); the bar keeps running without workspace updates"
         );
         return;
-    }
-    let spawn = Command::new("niri")
-        .args(["msg", "--json", "event-stream"])
-        .stdout(Stdio::piped())
-        .spawn();
-    let mut child = match spawn {
-        Ok(child) => child,
-        Err(e) => {
-            eprintln!(
-                "oh-shell: niri event-stream failed to spawn ({e}); the bar keeps running without workspace updates"
-            );
-            return;
-        }
     };
     std::thread::spawn(move || {
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                let Some(event) = niri::parse_event(&line) else {
-                    continue;
-                };
-                if tx.send(FeedMsg::NiriEvent(event)).is_err() {
-                    break; // bar closed; niri will see EOF and exit
-                }
-            }
-        }
-        let _ = tx.send(FeedMsg::EventStreamEnded);
+        niri::run_stream(&path, &mut |item| {
+            let msg = match item {
+                niri::StreamOut::Event(event) => FeedMsg::NiriEvent(event),
+                niri::StreamOut::Ended => FeedMsg::EventStreamEnded,
+            };
+            let _ = tx.send(msg);
+        });
     });
 }
 
@@ -3213,35 +3201,11 @@ fn niri_send(path: &str, request: &serde_json::Value) -> bool {
 /// an off-loop thread — a wedged compositor can never stall the UI.
 const NIRI_IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// R3-2: bounded nonblocking connect inside the single worker's dispatch — no helper threads.
+/// R3-2: bounded nonblocking connect — the one implementation lives in
+/// `niri` next to the rest of the socket IPC (F17 T20); same bounds, same
+/// posture.
 fn niri_connect_bounded(path: &str) -> Option<UnixStream> {
-    let addr = rustix::net::SocketAddrUnix::new(path).ok()?;
-    let fd = rustix::net::socket_with(
-        rustix::net::AddressFamily::UNIX,
-        rustix::net::SocketType::STREAM,
-        rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
-        None,
-    ).ok()?;
-    if let Err(error) = rustix::net::connect(&fd, &addr) {
-        if error != rustix::io::Errno::INPROGRESS {
-            return None;
-        }
-        let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::OUT)];
-        let wait = rustix::event::Timespec { tv_sec: NIRI_IPC_TIMEOUT.as_secs() as _, tv_nsec: 0 };
-        if rustix::event::poll(&mut fds, Some(&wait)) != Ok(1)
-            || rustix::net::sockopt::socket_error(&fd) != Ok(Ok(()))
-        {
-            return None;
-        }
-    }
-    let stream = UnixStream::from(fd);
-    if stream.set_nonblocking(false).is_err()
-        || stream.set_read_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
-        || stream.set_write_timeout(Some(NIRI_IPC_TIMEOUT)).is_err()
-    {
-        return None;
-    }
-    Some(stream)
+    niri::connect_bounded(path)
 }
 
 /// The placeholder pairing over one socket path: focus the output
@@ -3256,9 +3220,10 @@ fn niri_placeholder_pairing(path: &str, output: &str, number: u32) -> bool {
 }
 
 /// The niri socket path this shell talks to (`NIRI_SOCKET`, exactly the
-/// variable the `niri` tools themselves honor). `None` when unset.
+/// variable the `niri` tools themselves honor). `None` when unset — the
+/// one definition lives in `niri` (F17 T20).
 fn niri_socket_path() -> Option<String> {
-    std::env::var("NIRI_SOCKET").ok().filter(|path| !path.is_empty())
+    niri::socket_path()
 }
 
 /// One click's focus command through the ACTIVE backend: `SWAYSOCK` set
@@ -3779,12 +3744,14 @@ fn focused_app_for_output(
 /// (the stream normally delivers WindowOpenedOrUpdated first). Backend
 /// selected: sway runs GET_WORKSPACES + GET_TREE on a WORKER with an
 /// overall deadline (F17 verifier #1 — a wedged compositor must never
-/// stall focus recovery), niri keeps its subprocess queries; a failure
-/// degrades to one log line and the current model stands.
+/// stall focus recovery); niri mirrors that posture over its socket
+/// (F17 T20: worker + deadline, synthesized typed events through the ONE
+/// event path — no `niri msg` subprocess queries); a failure degrades to
+/// one log line and the current model stands.
 fn snapshot_for_focus_recovery(state: &mut Shell) {
+    const RECOVERY_DEADLINE: Duration = Duration::from_secs(2);
     if let Some(path) = sway::socket_path() {
-        const SWAY_RECOVERY_DEADLINE: Duration = Duration::from_secs(2);
-        match sway::snapshot_events_bounded(&path, SWAY_RECOVERY_DEADLINE) {
+        match sway::snapshot_events_bounded(&path, RECOVERY_DEADLINE) {
             Ok(events) => {
                 for event in events {
                     apply_niri_event(state, event);
@@ -3802,19 +3769,40 @@ fn snapshot_for_focus_recovery(state: &mut Shell) {
         }
         return;
     }
-    snapshot_niri_state(state);
-}
-
-/// One-time startup snapshot: workspaces + windows are queried once, then
-/// the typed event stream keeps state current with no subprocess (F5 S1).
-fn snapshot_niri_state(state: &mut Shell) {
-    if let Ok(output) = Command::new("niri").args(["msg", "--json", "workspaces"]).output() {
-        if let Ok(list) = serde_json::from_slice::<Vec<niri::Workspace>>(&output.stdout) {
-            state.workspaces = workspace_chips_model(list);
+    if let Some(path) = niri_socket_path() {
+        match niri::snapshot_events_bounded(&path, RECOVERY_DEADLINE) {
+            Ok(events) => {
+                for event in events {
+                    apply_niri_event(state, event);
+                }
+                state.dirty_all();
+                if !state.any_frame_pending() {
+                    state.draw();
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "oh-shell: niri snapshot for focus recovery failed ({e}); keeping the current model"
+                );
+            }
         }
     }
-    if let Ok(output) = Command::new("niri").args(["msg", "--json", "windows"]).output() {
-        if let Ok(windows) = serde_json::from_slice::<Vec<niri::Window>>(&output.stdout) {
+}
+
+/// One-time startup snapshot: workspaces + windows are queried over the
+/// niri socket once (F17 T20: no `niri msg` child, the queries run on a
+/// bounded off-loop worker with an overall deadline), then the typed
+/// event stream keeps state current with no query. The success path
+/// keeps the exact mutations the subprocess version had; a failure —
+/// unset socket (already logged at stream spawn), dead socket, deadline
+/// — degrades to one log line and an empty model, never an exit.
+fn snapshot_niri_state(state: &mut Shell) {
+    let Some(path) = niri_socket_path() else {
+        return; // spawn_event_stream already logged the unset socket
+    };
+    match niri::snapshot_state_bounded(&path, NIRI_IPC_TIMEOUT) {
+        Ok((workspaces, windows)) => {
+            state.workspaces = workspace_chips_model(workspaces);
             state.windows = windows.into_iter().map(|win| (win.id, win)).collect();
             // Startup authority: the window niri marks focused.
             state.last_focus = state
@@ -3826,6 +3814,11 @@ fn snapshot_niri_state(state: &mut Shell) {
             let app = focused.and_then(|win| win.app_id.clone());
             let title = focused.and_then(|win| win.title.clone());
             set_focused_app(state, app, title);
+        }
+        Err(e) => {
+            eprintln!(
+                "oh-shell: niri startup snapshot failed ({e}); the bar keeps running without workspace updates"
+            );
         }
     }
     state.dirty_all();
@@ -4032,22 +4025,32 @@ fn human_app_name(
 }
 
 /// Power actions, button order: logout, moon, reboot, power (shell.qml).
-/// The logout arm is backend-selected (F17 T1): sway gets the i3 `exit`
-/// command on its own thread (bounded, off the UI loop), niri keeps the
-/// `niri msg action quit` child.
+/// The logout arm is backend-selected (F17 T1/T20): sway gets the i3
+/// `exit` command on its own thread (bounded, off the UI loop), niri the
+/// socket `Quit` action on its own thread (bounded round trip, no `niri
+/// msg` child); with neither socket, one log line and nothing else.
 fn run_power_action(i: usize) {
-    let spawned = match i {
-        0 => {
-            if let Some(path) = sway::socket_path() {
-                std::thread::spawn(move || {
-                    if !sway::sway_send(&path, "exit") {
-                        eprintln!("oh-shell: sway logout failed");
-                    }
-                });
-                return;
-            }
-            Command::new("niri").args(["msg", "action", "quit"]).spawn()
+    if i == 0 {
+        if let Some(path) = sway::socket_path() {
+            std::thread::spawn(move || {
+                if !sway::sway_send(&path, "exit") {
+                    eprintln!("oh-shell: sway logout failed");
+                }
+            });
+            return;
         }
+        if let Some(path) = niri_socket_path() {
+            std::thread::spawn(move || {
+                if !niri_send(&path, &niri::quit_request()) {
+                    eprintln!("oh-shell: niri logout failed");
+                }
+            });
+            return;
+        }
+        eprintln!("oh-shell: no compositor IPC (SWAYSOCK/NIRI_SOCKET unset); logout dropped");
+        return;
+    }
+    let spawned = match i {
         1 => Command::new("systemctl").arg("suspend").spawn(),
         2 => Command::new("systemctl").arg("reboot").spawn(),
         _ => Command::new("systemctl").arg("poweroff").spawn(),

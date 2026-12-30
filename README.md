@@ -14,7 +14,10 @@ reload planned). Push over poll; no animations by default; single process.
 nobody else measures per feature. niri and sway (F17: the backend is
 selected by the environment — `SWAYSOCK` set means sway's i3 IPC, else
 `NIRI_SOCKET` means niri; with neither the bar still runs, one log line,
-no workspace data).
+no workspace data). F17 T20: under niri everything compositor-bound —
+event stream, the startup snapshot, the logout action — rides the
+socket directly as JSON lines: no `niri msg` child process at all,
+and no `niri` binary is required under sway either.
 
 **Status**: F6 complete — **auto-hide**: a bar collapses to a 4px reveal
 strip while the focused window spans the full width of its monitor and
@@ -23,7 +26,8 @@ output can enable/disable its own bar from the settings panel's
 "Monitores" section (live, no restart). Plus everything from F5:
 **one bar per connected output** with hotplug, per-output focused-app
 islands, and the compositor event stream consumed as **typed events**
-(one startup snapshot, zero subprocess re-querying — niri's JSON lines,
+(one startup snapshot, zero subprocess re-querying — niri's JSON lines
+straight off `$NIRI_SOCKET` with no `niri msg` child at all, F17 T20,
 or sway's binary i3 protocol mapped onto the same types: sway `visible`
 is the per-output active flag, the tree's focus-stack head supplies each
 workspace's active window, XWayland `window_properties.class` is the

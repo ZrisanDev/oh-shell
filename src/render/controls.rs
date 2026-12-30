@@ -279,7 +279,7 @@ impl SessionAction {
 /// [`session_command`] never returns a command for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionCommand {
-    /// `niri msg action quit` (`run_power_action` arm 0).
+    /// The niri socket `Quit` action (`run_power_action` arm 0).
     Logout,
     /// `systemctl suspend` (arm 1).
     Suspend,
