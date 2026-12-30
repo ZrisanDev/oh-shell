@@ -8,14 +8,15 @@ Copied verbatim into oh-shell for the F17 T12 dashboard media card.
 
 The upstream caelestia-dots/shell repository is licensed under the
 GNU General Public License v3.0 (GPL-3.0); this asset is distributed
-under those terms. The full license text ships with the upstream
-repository:
+under those terms as part of oh-shell, which as a whole is licensed
+under GPL-3.0-or-later — the full text ships as the LICENSE file at
+the repository root and, inside the package, at
+/usr/share/licenses/oh-shell/LICENSE. Upstream license text:
 
     https://github.com/caelestia-dots/shell/blob/e6457dec207fddd11c43681f66d0d8d982a67e10/LICENSE
     https://www.gnu.org/licenses/gpl-3.0.html
 
-Note on this repository: oh-shell itself carries no project license
-file (as of this writing). The bongo cat asset remains GPL-3 material
-regardless; any distribution of oh-shell binaries that embed it must
-satisfy GPL-3 for this work (source availability for the asset,
-license notice, and attribution above).
+Any distribution of oh-shell binaries that embed this asset must
+satisfy the GPL-3 terms (source availability for the asset, license
+notice, and the attribution above; see also the NOTICE file at the
+repository root).

@@ -1,0 +1,20 @@
+oh-shell — third-party notices and attribution
+==============================================
+
+oh-shell is GPL-3.0-or-later: see the LICENSE file at the repository
+root (installed by the package at
+/usr/share/licenses/oh-shell/LICENSE). The project ports design and
+layout metrics from, and embeds one asset of, the following upstream
+work — all under the same GPL-3 license family:
+
+  Project:  caelestia-dots/shell
+            https://github.com/caelestia-dots/shell
+  License:  GNU General Public License v3.0 (GPL-3)
+            https://www.gnu.org/licenses/gpl-3.0.html
+  Commit:   e6457dec207fddd11c43681f66d0d8d982a67e10
+  Taken:    - the overall design and the layout metrics, ported to this
+              codebase
+            - assets/bongocat.gif, embedded verbatim; its provenance
+              and terms are documented in assets/bongocat.LICENSE
+              (shipped by the package at
+              /usr/share/licenses/oh-shell/bongocat.LICENSE)

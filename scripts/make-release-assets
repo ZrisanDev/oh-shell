@@ -1,0 +1,82 @@
+#!/bin/sh
+# make-release-assets — build the GitHub release assets for oh-shell.
+#
+#   scripts/make-release-assets <output-dir>
+#
+# Runs makepkg from packaging/arch with every mutable artifact (src/,
+# pkg/, the package file) redirected into a temporary build directory
+# OUTSIDE /tmp (a release build needs several GB; tmpfs is typically too
+# small), then writes the two release assets with their exact names into
+# <output-dir>:
+#
+#   oh-shell-x86_64.pkg.tar.zst
+#   oh-shell-x86_64.pkg.tar.zst.sha256
+#
+# `--nodeps` is passed so the script never invokes pacman (dependency
+# checking is the maintainer's job; the build still fails when build
+# tools are missing). The temp build dir is removed on exit;
+# <output-dir> is kept.
+set -eu
+
+oh_shell_err() {
+  printf 'make-release-assets: error: %s\n' "$*" >&2
+}
+
+oh_shell_release() {
+  if [ "$#" -ne 1 ]; then
+    oh_shell_err "usage: scripts/make-release-assets <output-dir>"
+    exit 1
+  fi
+  oh_shell_outdir="$1"
+
+  oh_shell_root="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
+  oh_shell_pkgbuild_dir="$oh_shell_root/packaging/arch"
+  if [ ! -f "$oh_shell_pkgbuild_dir/PKGBUILD" ]; then
+    oh_shell_err "no PKGBUILD at $oh_shell_pkgbuild_dir"
+    exit 1
+  fi
+
+  oh_shell_pkgver="$(sed -n 's/^pkgver=//p' "$oh_shell_pkgbuild_dir/PKGBUILD" | head -n 1)"
+  oh_shell_pkgrel="$(sed -n 's/^pkgrel=//p' "$oh_shell_pkgbuild_dir/PKGBUILD" | head -n 1)"
+  if [ -z "$oh_shell_pkgver" ] || [ -z "$oh_shell_pkgrel" ]; then
+    oh_shell_err "could not read pkgver/pkgrel from the PKGBUILD"
+    exit 1
+  fi
+  oh_shell_pkgfile="oh-shell-$oh_shell_pkgver-$oh_shell_pkgrel-x86_64.pkg.tar.zst"
+
+  # Temp build dir outside /tmp: prefer $TMPDIR unless it is /tmp or
+  # under it, then fall back to $HOME.
+  oh_shell_tmp_base="${TMPDIR:-}"
+  case "$oh_shell_tmp_base" in
+    "" | /tmp | /tmp/*) oh_shell_tmp_base="$HOME" ;;
+  esac
+  oh_shell_tmpdir="$(mktemp -d "$oh_shell_tmp_base/oh-shell-release.XXXXXX")"
+  trap 'rm -rf "$oh_shell_tmpdir"' EXIT INT TERM HUP
+  oh_shell_builddir="$oh_shell_tmpdir/build"
+  oh_shell_pkgdest="$oh_shell_tmpdir/out"
+  mkdir -p -- "$oh_shell_builddir" "$oh_shell_pkgdest"
+
+  printf 'make-release-assets: building in %s (outside /tmp)\n' "$oh_shell_builddir"
+  (
+    cd -- "$oh_shell_pkgbuild_dir"
+    BUILDDIR="$oh_shell_builddir" PKGDEST="$oh_shell_pkgdest" makepkg -f --nodeps
+  )
+
+  if [ ! -f "$oh_shell_pkgdest/$oh_shell_pkgfile" ]; then
+    oh_shell_err "makepkg did not produce $oh_shell_pkgfile in $oh_shell_pkgdest"
+    exit 1
+  fi
+
+  mkdir -p -- "$oh_shell_outdir"
+  cp -- "$oh_shell_pkgdest/$oh_shell_pkgfile" "$oh_shell_outdir/oh-shell-x86_64.pkg.tar.zst"
+  oh_shell_sum="$(sha256sum -- "$oh_shell_outdir/oh-shell-x86_64.pkg.tar.zst")"
+  oh_shell_sum="${oh_shell_sum%% *}"
+  printf '%s  %s\n' "$oh_shell_sum" "oh-shell-x86_64.pkg.tar.zst" \
+    > "$oh_shell_outdir/oh-shell-x86_64.pkg.tar.zst.sha256"
+
+  printf 'make-release-assets: release assets in %s\n' "$oh_shell_outdir"
+  printf '  %s\n' "$oh_shell_outdir/oh-shell-x86_64.pkg.tar.zst"
+  printf '  %s (%s)\n' "$oh_shell_outdir/oh-shell-x86_64.pkg.tar.zst.sha256" "$oh_shell_sum"
+}
+
+oh_shell_release "$@"

@@ -15,17 +15,20 @@
 # default config and the sway include (see README.md, "Install on
 # CachyOS with sway").
 #
-# Licensing, marked honestly: this repository carries no project license
-# file, hence LicenseRef-Unlicensed. The embedded bongo cat asset is
-# GPL-3 material from caelestia-dots/shell; assets/bongocat.LICENSE ships
-# with the package and documents that provenance and its terms.
+# Licensing: oh-shell is GPL-3.0-or-later (the LICENSE file at the
+# repository root, installed to /usr/share/licenses/oh-shell/LICENSE).
+# The ported design/metrics and the embedded bongo cat asset come from
+# caelestia-dots/shell (GPL-3, commit
+# e6457dec207fddd11c43681f66d0d8d982a67e10); NOTICE and
+# assets/bongocat.LICENSE document that provenance and ship with the
+# package.
 
 pkgname=oh-shell
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Wayland desktop shell (classic bar + framed Caelestia desktop) and F12 app launcher, measured per feature"
 arch=("x86_64")
-license=("LicenseRef-Unlicensed")
+license=("GPL-3.0-or-later")
 # Real runtime dependencies, each verified with `pacman -Si` (extra /
 # cachyos-extra-znver4):
 #   sway                      target compositor (S2; the backend is picked
@@ -132,6 +135,8 @@ package() {
   # The Caelestia preset, verbatim single source of the default user
   # config (oh-shell-setup composes from it).
   install -Dm644 src/caelestia_ink.toml      "$pkgdir/usr/share/oh-shell/preset-caelestia-ink.toml"
+  install -Dm644 LICENSE                     "$pkgdir/usr/share/licenses/oh-shell/LICENSE"
+  install -Dm644 NOTICE                      "$pkgdir/usr/share/licenses/oh-shell/NOTICE"
   install -Dm644 assets/bongocat.LICENSE     "$pkgdir/usr/share/licenses/oh-shell/bongocat.LICENSE"
   install -Dm644 README.md                   "$pkgdir/usr/share/doc/oh-shell/README.md"
 }

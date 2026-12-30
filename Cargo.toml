@@ -2,6 +2,7 @@
 name = "oh-shell"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
 # Two binaries (oh-shell bar and the F12 oh-launcher); bare `cargo run`
 # keeps launching the bar.
 default-run = "oh-shell"

@@ -50,13 +50,51 @@ open — idle footprint **14.5MB RSS / 7.3MB PSS, 0.00% CPU**, closed by
 Escape, a launch, focus loss or the compositor (see `docs/f12-benchmark.md`
 and the App launcher section below).
 
-## Install on CachyOS with sway (F17 T4)
+## Install
 
-The stable installer is an Arch package built from this checkout (the F17
-branch is unpushed, so nothing is downloaded from a remote), copied to the
-laptop and installed with `pacman -U`.
+On any Arch-based system with pacman on x86_64 (developed on CachyOS
+with sway), one command:
 
-### Build
+```sh
+curl -fsSL https://raw.githubusercontent.com/ZrisanDev/oh-shell/main/install.sh | sh
+```
+
+Piping runs whatever `main` serves, so prefer looking at
+[install.sh](install.sh) first — the manual install below is the fully
+inspectable alternative.
+
+The installer refuses to run as root and on systems without pacman or
+that are not x86_64, downloads `oh-shell-x86_64.pkg.tar.zst` plus its
+`.sha256` from the latest GitHub release into a temp dir (removed on
+exit), verifies the checksum and aborts on a mismatch, installs the
+package with `sudo pacman -U` — pacman's confirmation prompt reads the
+terminal, never the pipe — and finally runs `oh-shell-setup` as your
+user (see "Set up" below). Two environment overrides:
+
+- `OH_SHELL_VERSION=0.1.0` — install tag `v0.1.0` instead of the latest
+  release;
+- `OH_SHELL_NO_SETUP=1` — skip the `oh-shell-setup` step.
+
+### Manual install
+
+Download both assets from the
+[latest release](https://github.com/ZrisanDev/oh-shell/releases/latest)
+and install by hand:
+
+```sh
+sha256sum -c oh-shell-x86_64.pkg.tar.zst.sha256   # must print ... OK
+sudo pacman -U oh-shell-x86_64.pkg.tar.zst
+oh-shell-setup
+```
+
+### Uninstall
+
+```sh
+oh-shell-setup --revert     # restores the pre-setup sway config (see below)
+sudo pacman -R oh-shell
+```
+
+### Build from this checkout
 
 On the machine with the checkout (no root needed):
 
@@ -71,20 +109,21 @@ makepkg -f
 `cargo build --release --locked` (makedepend: `rust`, which provides
 cargo; the first build may fetch crates from crates.io per `Cargo.lock`).
 
-### Copy and install
+Release assets — the exact files a GitHub release carries and
+`install.sh` downloads — are produced from this checkout with:
 
 ```sh
-scp packaging/arch/oh-shell-0.1.0-1-x86_64.pkg.tar.zst laptop:
-# on the laptop:
-sudo pacman -U oh-shell-0.1.0-1-x86_64.pkg.tar.zst
+scripts/make-release-assets out/
+# -> out/oh-shell-x86_64.pkg.tar.zst
+#    out/oh-shell-x86_64.pkg.tar.zst.sha256
 ```
 
 The package ships: `/usr/bin/oh-shell`, `/usr/bin/oh-launcher`,
 `/usr/bin/oh-shell-setup`, `/usr/bin/oh-shell-usage`, the Caelestia preset
 at `/usr/share/oh-shell/preset-caelestia-ink.toml` (the same file as
-`src/caelestia_ink.toml`), `assets/bongocat.LICENSE` under
-`/usr/share/licenses/oh-shell/`, and this README under
-`/usr/share/doc/oh-shell/`.
+`src/caelestia_ink.toml`), `LICENSE`, `NOTICE` and
+`assets/bongocat.LICENSE` under `/usr/share/licenses/oh-shell/`, and this
+README under `/usr/share/doc/oh-shell/`.
 
 Runtime dependencies, all declared under their real package names and
 verified with `pacman -Si` (extra / cachyos-extra-znver4): `sway`,
@@ -103,10 +142,11 @@ and `noto-fonts-cjk` (CJK coverage, at a little resident-memory cost).
 One preset face, `Rubik`, is not packaged in the configured repos (AUR
 only); `[desktop.fonts] fallback = "Noto Sans"` covers its absence.
 
-Licensing is marked honestly: the repository carries no project license,
-so the package is `LicenseRef-Unlicensed`; the embedded bongo cat is
-GPL-3 material from caelestia-dots/shell and its provenance/terms ship in
-the package (`assets/bongocat.LICENSE`).
+Licensing: oh-shell is GPL-3.0-or-later (the `LICENSE` file at the
+repository root, shipped in the package); the embedded bongo cat and
+the ported design/metrics come from caelestia-dots/shell (GPL-3, commit
+`e6457dec207fddd11c43681f66d0d8d982a67e10`) — the attribution and
+provenance ship in the package (`NOTICE`, `assets/bongocat.LICENSE`).
 
 ### Set up (per user, no root)
 
