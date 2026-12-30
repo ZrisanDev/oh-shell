@@ -194,6 +194,10 @@ fn the_settings_sheet_reopen_handshake_survives_a_close() {
     );
 
     // --- open #1: the ensure_settings_surface sequence ---
+    // (SheetStep::CreationState: the layer rides every open — the
+    // unmap reset drops it, and a sheet remapping without it opens at
+    // Background, under the windows. S22.)
+    layer.set_layer(Layer::Top);
     layer.set_anchor(Anchor::TOP);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.set_exclusive_zone(-1);
@@ -262,17 +266,24 @@ fn the_settings_sheet_reopen_handshake_survives_a_close() {
     let configures_at_close = state.configures.clone();
     println!("configures so far: {:?}", configures_at_close);
 
-    // --- reopen: the FIXED ensure_settings_surface sequence (F17 L32) ---
+    // --- reopen: the FIXED ensure_settings_surface sequence (F17 L32,
+    // S22) ---
     //
     // The close's unmap made the compositor RESET the sheet's pending
-    // layer state to the defaults (smithay's got_unmapped handler), so
+    // layer state to the defaults (smithay's got_unmapped handler:
+    // `*guard_layer.pending() = Default::default()` at ff5fa7d — the
+    // pending layer falls back to Background with everything else), so
     // the old probe paths both die here on niri 26.04 with "width 0
     // requested without setting left and right anchors": a bare resize
-    // commit and the old bare null commit both rode those defaults.
-    // The fixed re-arm re-asserts a VALID state first — anchor + 1x1 —
-    // then the null commit re-arms the configure handshake, then the
-    // real size request lands the panel configure again.
+    // commit and the old bare null commit both rode those defaults. And
+    // a re-arm that re-asserted only the geometry opened the panel at
+    // Background — under the windows (S22). The fixed re-arm rides the
+    // sheet's COMPLETE creation state — layer, anchor, interactivity,
+    // zone, margins — then a 1x1 null commit re-arms the configure
+    // handshake, then the real size request lands the panel configure
+    // again.
     println!("=== reopen (fixed re-arm): waiting for configure {:?}", PANEL);
+    layer.set_layer(Layer::Top);
     layer.set_anchor(Anchor::TOP);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.set_exclusive_zone(-1);
@@ -294,7 +305,7 @@ fn the_settings_sheet_reopen_handshake_survives_a_close() {
         reopened
     );
     println!(
-        "VERDICT: the fixed re-arm (anchor + 1x1 before the null commit) re-armed the handshake; configures {:?}",
+        "VERDICT: the fixed re-arm (complete creation state — layer, anchor, 1x1 — before the null commit) re-armed the handshake; configures {:?}",
         reopened
     );
 }

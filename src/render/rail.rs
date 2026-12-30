@@ -55,6 +55,7 @@ use super::{
     fill_rounded, rgba, rect_contains, stroke_arc, stroke_polyline, BarConfig, BarModel, Rect,
     TextEngine, TextSpec, SPIKE_TEXT,
 };
+use tiny_skia::PremultipliedColorU8;
 
 // --- reference measurements (pinned `bar.rs` @ 5bed682) -----------------
 
@@ -1309,21 +1310,31 @@ fn draw_block(
             );
         }
         Block::Logo(rect) => {
-            // F16 T3 (S1): the reference OsIcon — the configured logo, the
-            // distro logo from os-release `LOGO`, and when no themed icon
-            // resolves a built-in glyph: never a blank slot (the pinned
-            // preset's `distributor-logo-symbolic` is missing from the
-            // user's icon theme and used to draw nothing).
+            // F16 T3 (S1) + S23: the reference OsIcon — the configured
+            // logo first (kept only while it resolves), then the distro
+            // logo from os-release LOGO and ID resolved through the icon
+            // theme AND the unthemed XDG fallbacks (/usr/share/icons/
+            // <name>.svg, pixmaps — where CachyOS ships cachyos.svg), and
+            // only when nothing resolves the built-in glyph: never a
+            // blank slot. A resolved `-symbolic` icon is a monochrome
+            // template: it tints with the accent, original colours stay
+            // for everything else.
             let size = (LOGO * s).round().max(1.0) as u32;
-            let drawn = logo_candidates(&config.document.desktop.rail.logo, os_release_logo().as_deref())
-                .iter()
-                .find_map(|name| icons::resolve(&[], name, size));
+            let accent = rgba(theme.accent);
+            let drawn = logo_candidates(
+                &config.document.desktop.rail.logo,
+                os_release_logo().as_deref(),
+                os_release_id().as_deref(),
+            )
+            .iter()
+            .find_map(|name| {
+                icons::resolve(&[], name, size).map(|icon| tint_if_symbolic(icon, name, accent))
+            });
             match drawn {
                 Some(icon) => draw_icon(pixmap, &icon, LayoutRect::new(rect.0, rect.1, LOGO, LOGO), s),
                 None => {
-                    let color = rgba(theme.accent);
                     let (cx, cy) = chip_center(*rect, s);
-                    draw_logo_glyph(pixmap, cx, cy, s, color);
+                    draw_logo_glyph(pixmap, cx, cy, s, accent);
                 }
             }
         }
@@ -1524,45 +1535,96 @@ fn draw_logo_glyph(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, s: f32, col
 }
 
 /// The logo's icon-name candidates, in the reference OsIcon order: the
-/// configured `[desktop.rail] logo` first, then the distro logo from
-/// os-release `LOGO` — empties and duplicates dropped (a name that fails
-/// to resolve simply falls through to the next; paint draws the glyph
-/// when every candidate misses).
-fn logo_candidates(configured: &str, os_logo: Option<&str>) -> Vec<String> {
+/// configured `[desktop.rail] logo` first (kept only while something
+/// resolves it — a miss simply falls through), then the distro logo from
+/// os-release `LOGO` and `ID` (S23) — empties and duplicates dropped
+/// (paint draws the built-in glyph when every candidate misses).
+fn logo_candidates(configured: &str, os_logo: Option<&str>, os_id: Option<&str>) -> Vec<String> {
     let mut candidates = Vec::new();
     if !configured.is_empty() {
         candidates.push(configured.to_string());
     }
-    if let Some(logo) = os_logo {
-        if !candidates.iter().any(|candidate| candidate == logo) {
-            candidates.push(logo.to_string());
+    for candidate in [os_logo, os_id].into_iter().flatten() {
+        if !candidates.iter().any(|existing| existing == candidate) {
+            candidates.push(candidate.to_string());
         }
     }
     candidates
 }
 
-/// The `LOGO=` value of `/etc/os-release`, read once per process (the
-/// reference SysInfo's FileView rule). A missing file or key answers
-/// `None` — the candidate list just gets shorter.
+/// S23: a `-symbolic` icon is a monochrome template — its original ink
+/// (near-black) vanishes on the dark paper — so it tints with the rail's
+/// accent, alpha preserved for the antialiased edges. Anything else keeps
+/// its original colours: the distro logo draws as its designers made it,
+/// legible on both papers.
+fn tint_if_symbolic(icon: tiny_skia::Pixmap, name: &str, tint: [u8; 4]) -> tiny_skia::Pixmap {
+    if !name.ends_with("-symbolic") {
+        return icon;
+    }
+    let mut tinted = icon;
+    for pixel in tinted.pixels_mut() {
+        let straight = pixel.demultiply();
+        let alpha = straight.alpha();
+        if alpha == 0 {
+            continue;
+        }
+        let premultiply = |channel: u8| ((channel as u16 * alpha as u16 + 127) / 255) as u8;
+        if let Some(tinted_pixel) = PremultipliedColorU8::from_rgba(
+            premultiply(tint[0]),
+            premultiply(tint[1]),
+            premultiply(tint[2]),
+            alpha,
+        ) {
+            *pixel = tinted_pixel;
+        }
+    }
+    tinted
+}
+
+/// Reads `/etc/os-release` (the reference SysInfo's FileView rule: once
+/// per process). A missing file answers nothing — the candidate list
+/// just gets shorter.
+fn read_os_release() -> Option<String> {
+    std::fs::read_to_string("/etc/os-release")
+        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+        .ok()
+}
+
+/// The `LOGO=` value of `/etc/os-release`, read once per process.
 fn os_release_logo() -> Option<String> {
     static LOGO: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     LOGO
-        .get_or_init(|| {
-            let text = std::fs::read_to_string("/etc/os-release")
-                .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
-                .ok()?;
-            parse_os_release_logo(&text)
-        })
+        .get_or_init(|| read_os_release().and_then(|text| parse_os_release_logo(&text)))
         .clone()
 }
 
-/// Parses `LOGO=` out of os-release text: `KEY=value` lines, double
-/// quotes stripped, first match wins. Pure so tests pin it.
-fn parse_os_release_logo(text: &str) -> Option<String> {
+/// The `ID=` value of `/etc/os-release`, read once per process (S23: the
+/// second distro-logo candidate for installs whose `LOGO=` is missing or
+/// does not resolve).
+fn os_release_id() -> Option<String> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| read_os_release().and_then(|text| parse_os_release_id(&text)))
+        .clone()
+}
+
+/// Parses one `KEY=value` line out of os-release text: double quotes
+/// stripped, first match wins. Pure so tests pin it.
+fn parse_os_release_key(text: &str, key: &str) -> Option<String> {
     text.lines()
-        .find_map(|line| line.strip_prefix("LOGO="))
+        .find_map(|line| line.strip_prefix(key))
         .map(|value| value.trim().trim_matches(['\'', '"']).to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// Parses `LOGO=` out of os-release text. Pure so tests pin it.
+fn parse_os_release_logo(text: &str) -> Option<String> {
+    parse_os_release_key(text, "LOGO=")
+}
+
+/// Parses `ID=` out of os-release text (`ID_LIKE` never matches: the key
+/// prefix must be exact). Pure so tests pin it.
+fn parse_os_release_id(text: &str) -> Option<String> {
+    parse_os_release_key(text, "ID=")
 }
 
 /// Draws `text` centered in a box of `box_w` logical px with its line box
@@ -1681,7 +1743,11 @@ fn blit_rotated_cw(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, dx: i32
 
 #[cfg(test)]
 mod tests {
-    use super::{blit_rotated_cw, fit_title, layout_rail, logo_candidates, paint_rail, parse_os_release_logo, plan, rgba, sans_spec, Block, RailItem, RailLayout, RailTarget, TITLE_SIZE};
+    use super::{
+        blit_rotated_cw, fit_title, layout_rail, logo_candidates, paint_rail,
+        parse_os_release_id, parse_os_release_logo, plan, rgba, sans_spec, tint_if_symbolic,
+        Block, RailItem, RailLayout, RailTarget, TITLE_SIZE,
+    };
     use crate::audio::{AudioState, Device, DeviceState};
     use crate::desktop::profile;
     use crate::icons::IconPixmap;
@@ -2437,9 +2503,11 @@ system: None,
         let label = count_where(&pixmap, chip, is_dark);
         assert!(label > 8, "layout code drawn, got {label}");
 
-        // F16 T3: the unresolved logo draws the built-in glyph — never a
-        // blank slot (the preset's distributor-logo-symbolic is missing
-        // from the user's icon theme; it used to draw nothing).
+        // F16 T3 + S23: the slot never blanks — with the OS logo
+        // resolving (the unthemed fallback) it draws the distro mark,
+        // otherwise the built-in glyph fills in (the preset's
+        // distributor-logo-symbolic is missing from the user's icon
+        // theme; it used to draw nothing).
         let blocks = blocks_of(&config, &model, 1080.0);
         let logo = blocks.iter().find_map(|block| match block {
             Block::Logo(rect) => Some(*rect),
@@ -2458,35 +2526,88 @@ system: None,
 
     #[test]
     fn the_logo_falls_back_from_the_configured_name_to_os_release_to_the_glyph() {
-        // The candidate chain, pinned pure: the configured name first,
-        // then os-release LOGO, duplicates and empties dropped.
-        assert_eq!(logo_candidates("distributor-logo", Some("cachyos")), vec![
-            "distributor-logo".to_string(),
-            "cachyos".to_string()
-        ]);
+        // The candidate chain, pinned pure (S23): the configured name
+        // first, then os-release LOGO, then os-release ID; duplicates
+        // and empties dropped. A name that fails to resolve simply falls
+        // through to the next; the glyph draws when everything misses.
         assert_eq!(
-            logo_candidates("", Some("cachyos")),
-            vec!["cachyos".to_string()],
-            "an empty configured logo skips"
+            logo_candidates("distributor-logo", Some("cachyos"), Some("cachyos")),
+            vec!["distributor-logo".to_string(), "cachyos".to_string()]
         );
         assert_eq!(
-            logo_candidates("cachyos", Some("cachyos")),
+            logo_candidates("", Some("cachyos"), Some("cachyos")),
+            vec!["cachyos".to_string()],
+            "an empty configured logo skips; LOGO and ID dedup to one"
+        );
+        assert_eq!(
+            logo_candidates("", Some("cachyos"), Some("arch")),
+            vec!["cachyos".to_string(), "arch".to_string()],
+            "LOGO first, ID second"
+        );
+        assert_eq!(
+            logo_candidates("cachyos", Some("cachyos"), None),
             vec!["cachyos".to_string()],
             "a duplicate os logo drops"
         );
         assert_eq!(
-            logo_candidates("", None),
+            logo_candidates("", None, None),
             Vec::<String>::new(),
             "no candidates: paint draws the glyph"
         );
 
-        // os-release parsing: quotes stripped, first LOGO wins, missing
-        // keys answer nothing.
-        let text = "NAME=\"CachyOS\"\nID=cachyos\nLOGO=\"cachyos\"\nLOGO=other\n";
+        // os-release parsing: quotes stripped, first LOGO/ID wins, missing
+        // keys answer nothing. ID_LIKE never counts as ID.
+        let text = "NAME=\"CachyOS\"\nID=cachyos\nID_LIKE=arch\nLOGO=\"cachyos\"\nLOGO=other\n";
         assert_eq!(parse_os_release_logo(text), Some("cachyos".to_string()));
+        assert_eq!(parse_os_release_id(text), Some("cachyos".to_string()));
+        assert_eq!(
+            parse_os_release_id("ID_LIKE=arch\n"),
+            None,
+            "ID_LIKE is not ID"
+        );
         assert_eq!(parse_os_release_logo("NAME=x\n"), None);
         assert_eq!(parse_os_release_logo("LOGO=\n"), None);
         assert_eq!(parse_os_release_logo("LOGO=plain"), Some("plain".to_string()));
+    }
+
+    #[test]
+    fn the_symbolic_logo_tints_and_the_real_logo_keeps_its_colours() {
+        // S23: a `-symbolic` icon is a monochrome template — tinted with
+        // the accent, alpha preserved; anything else keeps its original
+        // colours (the distro logo draws as designed, legible on both
+        // papers).
+        let accent = [10u8, 20, 30, 255];
+        let solid = |r: u8, g: u8, b: u8, a: u8| {
+            let mut pixmap = tiny_skia::Pixmap::new(4, 4).expect("pixmap");
+            for p in pixmap.pixels_mut() {
+                *p = tiny_skia::PremultipliedColorU8::from_rgba(
+                    ((r as u16 * a as u16 + 127) / 255) as u8,
+                    ((g as u16 * a as u16 + 127) / 255) as u8,
+                    ((b as u16 * a as u16 + 127) / 255) as u8,
+                    a,
+                )
+                .expect("opaque enough");
+            }
+            pixmap
+        };
+
+        // The real distro logo keeps its colours, whatever its name.
+        let cachyos = solid(200, 30, 40, 255);
+        let kept = tint_if_symbolic(cachyos, "cachyos", accent);
+        let c = kept.pixel(0, 0).expect("pixel").demultiply();
+        assert_eq!((c.red(), c.green(), c.blue(), c.alpha()), (200, 30, 40, 255));
+
+        // A symbolic template tints, and antialiased alpha survives.
+        let symbolic = solid(0, 0, 0, 255);
+        let tinted = tint_if_symbolic(symbolic, "distributor-logo-symbolic", accent);
+        let t = tinted.pixel(0, 0).expect("pixel").demultiply();
+        assert_eq!((t.red(), t.green(), t.blue(), t.alpha()), (10, 20, 30, 255));
+
+        let soft = solid(0, 0, 0, 128);
+        let tinted_soft = tint_if_symbolic(soft, "distributor-logo-symbolic", accent);
+        let s = tinted_soft.pixel(0, 0).expect("pixel").demultiply();
+        assert_eq!(s.alpha(), 128, "antialiased alpha preserved");
+        assert_eq!((s.red(), s.green(), s.blue()), (10, 20, 30), "the accent ink shows");
     }
 
     #[test]

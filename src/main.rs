@@ -612,10 +612,7 @@ fn main() -> Result<()> {
             Some("oh-shell-notification"),
             banner_output.as_ref(),
         );
-        banner_layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
-        banner_layer.set_margin(8, 8, 8, 8);
-        banner_layer.set_exclusive_zone(-1);
-        banner_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        assert_banner_surface_state(&banner_layer);
         state.banner_layer = Some(banner_layer);
 
         let pool_size = render::BANNER_WIDTH as usize
@@ -2269,13 +2266,16 @@ fn settings_reuse_plan(
 /// [`settings_sheet_requests`] pins the exact request sequence the
 /// interpreter in [`Shell::ensure_settings_surface`] puts on the wire,
 /// and the L32 test can replay it against a smithay-faithful server
-/// model (the sheet is always top-anchored; margins/zone/interactivity
-/// ride the [`SheetStep::AnchorTop`] step).
+/// model (the sheet is always top-anchored; the layer, margins, zone
+/// and interactivity ride the [`SheetStep::CreationState`] step).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SheetStep {
-    /// Re-assert the sheet's live state: anchor TOP, no keyboard
-    /// interactivity, exclusive zone -1, the open's margins.
-    AnchorTop,
+    /// Re-assert the sheet's COMPLETE creation state (S22): layer TOP,
+    /// anchor TOP, no keyboard interactivity, exclusive zone -1, the
+    /// open's margins. The unmap reset drops every one of them — the
+    /// pending layer included — so a remap without this step opens at
+    /// the Background default, under the windows.
+    CreationState,
     /// Request a size (the re-arm's 1x1 or the open's real size).
     Size(u32, u32),
     /// wl_surface.attach(None): the explicit no-buffer marker the
@@ -2303,17 +2303,20 @@ fn settings_sheet_requests(
     let mut steps = Vec::new();
     if fresh_map {
         // RE-ARM (parked sheet): the unmap reset the compositor's
-        // pending layer state to the defaults, so the re-arm commit
-        // must ride a re-asserted VALID state — anchor and 1x1 — never
+        // pending layer state to the defaults — anchor, size, margins,
+        // zone, keyboard AND the layer itself — so the re-arm commit
+        // must ride a re-asserted VALID state — the sheet's complete
+        // creation state and a 1x1 size before the null commit — never
         // the bare defaults (L32: "width 0 requested without setting
-        // left and right anchors"). The null commit then re-arms the
+        // left and right anchors"; S22: a sheet remapping at Background
+        // opens under the windows). The null commit then re-arms the
         // initial configure handshake exactly as F17 T6 S5 intended.
-        steps.push(SheetStep::AnchorTop);
+        steps.push(SheetStep::CreationState);
         steps.push(SheetStep::Size(1, 1));
         steps.push(SheetStep::AttachNone);
         steps.push(SheetStep::Commit);
     }
-    steps.push(SheetStep::AnchorTop);
+    steps.push(SheetStep::CreationState);
     if resize {
         steps.push(SheetStep::Size(wanted.0, wanted.1));
         steps.push(SheetStep::Commit);
@@ -4519,6 +4522,20 @@ impl BannerConfigure {
     }
 }
 
+/// The banner surface's COMPLETE creation state, asserted at creation
+/// and on every show (S22): smithay's unmap reset drops the pending
+/// layer, anchor, margins, zone and keyboard — a banner remapping
+/// without them opens at the Background default (under the windows),
+/// centered instead of top-right. One function, so creation and remap
+/// can never drift apart.
+fn assert_banner_surface_state(layer: &LayerSurface) {
+    layer.set_layer(Layer::Top);
+    layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+    layer.set_margin(8, 8, 8, 8);
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+}
+
 impl Shell {
     /// F15 T7: whether this output's desktop notifications drawer is
     /// showing — any progress means the corner is (still) on screen, so
@@ -5501,7 +5518,8 @@ impl Shell {
     }
 
     /// Shows (or replaces) the banner. The surface is committed only when its
-    /// size changes; a same-size replacement just draws a new buffer.
+    /// size changes; a same-size replacement just draws a new buffer. Every
+    /// show re-asserts the surface's complete creation state (S22).
     fn show_banner(&mut self, notification: notifications::Notification) {
         if !self.desktop_frames.is_empty() {
             // F17 T14 (S19): the desktop's toasts own the popup; a
@@ -5535,6 +5553,12 @@ impl Shell {
 
         let action = self.banner_configure.show(size);
         if let Some(layer) = &self.banner_layer {
+            // The complete creation state rides every show (S22): an unmap
+            // reset drops the pending layer, anchor and margins — a banner
+            // remapping without them opens centered at Background, under
+            // the windows. Same function as creation; identical state is
+            // harmless on a still-mapped banner.
+            assert_banner_surface_state(layer);
             layer.set_size(size.0, size.1);
             if action == BannerConfigureAction::Reconfigure {
                 desktop::window::commit_checked(layer, Anchor::TOP | Anchor::RIGHT, size);
@@ -9329,9 +9353,12 @@ impl Shell {
             self.menu_layer = Some(layer);
         }
         // Re-assert the geometry state on every open: an unmap makes the
-        // compositor forget anchor and margins, and a remap without an
-        // anchor gets centered on the output.
+        // compositor forget anchor and margins — and the pending layer too
+        // (S22), so a menu remapping without set_layer opens at the
+        // Background default, under the windows. Creation and re-open run
+        // through this same block, so both carry the complete state.
         if let Some(layer) = self.menu_layer.as_ref() {
+            layer.set_layer(Layer::Top);
             layer.set_anchor(Anchor::TOP | Anchor::LEFT);
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.set_exclusive_zone(-1);
@@ -9658,11 +9685,13 @@ impl Shell {
     }
 
     /// Creates the desktop panel's layer surface and its shm pool on first
-    /// use; re-asserts anchor/margins and re-negotiates the size on every
-    /// open (close_menu's rule — an unmap makes the compositor forget).
-    /// The sheet is output-bound: a different frame's gear REBINDS it
-    /// (L8 S3 #9) — the parked proxy of the old output is dropped, never
-    /// reused across monitors.
+    /// use; re-asserts the COMPLETE creation state (layer, anchor, margins,
+    /// zone, keyboard — the one function both creation and re-arm run) and
+    /// re-negotiates the size on every open (close_menu's rule — an unmap
+    /// makes the compositor forget, the layer included: S22). The sheet is
+    /// output-bound: a different frame's gear REBINDS it (L8 S3 #9) — the
+    /// parked proxy of the old output is dropped, never reused across
+    /// monitors.
     fn ensure_settings_surface(
         &mut self,
         output: Option<&wl_output::WlOutput>,
@@ -9720,7 +9749,13 @@ impl Shell {
             let mut pending = (Anchor::TOP, (0u32, 0u32));
             for step in steps {
                 match step {
-                    SheetStep::AnchorTop => {
+                    SheetStep::CreationState => {
+                        // The COMPLETE creation state, fresh surface or
+                        // re-arm alike (S22): smithay's unmap reset drops
+                        // the pending layer too, so a sheet remapping
+                        // without set_layer opens at the Background
+                        // default — under the windows.
+                        layer.set_layer(Layer::Top);
                         layer.set_anchor(Anchor::TOP);
                         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
                         layer.set_exclusive_zone(-1);
@@ -13419,11 +13454,17 @@ mod tests {
     ///   `got_unmapped` branch's `role.reset()` plus
     ///   `*guard_layer.pending() = Default::default()`. A first commit
     ///   without a buffer does NOT count as an unmap (smithay keeps the
-    ///   waybar reproducer working).
+    ///   waybar reproducer working). The reset drops the PENDING LAYER
+    ///   too: smithay @ ff5fa7d writes the whole `Default::default()`,
+    ///   so a remapped surface's pending layer is `Layer::Background`
+    ///   (the enum's default) until a `set_layer` request rides a
+    ///   commit — a remap that skips `set_layer` opens UNDER the
+    ///   windows (S22). Current smithay master preserves `pending.layer`
+    ///   across the unmap; niri 26.04 links ff5fa7d, which does not.
     ///
     /// The ack_configure gate is outside this model: the L32 crash fires
     /// in the size validation, before any configure bookkeeping.
-    #[derive(Default)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct LayerServerModel {
         anchor_top: bool,
         anchor_bottom: bool,
@@ -13431,8 +13472,27 @@ mod tests {
         anchor_right: bool,
         width: u32,
         height: u32,
+        /// The compositor's pending layer: Background until a set_layer
+        /// request lands, and Background again after every unmap.
+        pending_layer: Layer,
         mapped: bool,
         protocol_error: Option<&'static str>,
+    }
+
+    impl Default for LayerServerModel {
+        fn default() -> Self {
+            Self {
+                anchor_top: false,
+                anchor_bottom: false,
+                anchor_left: false,
+                anchor_right: false,
+                width: 0,
+                height: 0,
+                pending_layer: Layer::Background,
+                mapped: false,
+                protocol_error: None,
+            }
+        }
     }
 
     impl LayerServerModel {
@@ -13441,6 +13501,11 @@ mod tests {
             self.anchor_bottom = false;
             self.anchor_left = false;
             self.anchor_right = false;
+        }
+
+        /// The `set_layer` request: double-buffered, applied on commit.
+        fn set_layer(&mut self, layer: Layer) {
+            self.pending_layer = layer;
         }
 
         fn set_size(&mut self, width: u32, height: u32) {
@@ -13465,22 +13530,34 @@ mod tests {
             let got_unmapped = self.mapped && !with_buffer;
             self.mapped = with_buffer;
             if got_unmapped {
-                // role.reset() + `*guard_layer.pending() = Default::default()`
+                // role.reset() + `*guard_layer.pending() =
+                // Default::default()` — the pending layer falls back to
+                // Background with everything else (smithay @ ff5fa7d).
                 self.anchor_top = false;
                 self.anchor_bottom = false;
                 self.anchor_left = false;
                 self.anchor_right = false;
                 self.width = 0;
                 self.height = 0;
+                self.pending_layer = Layer::Background;
             }
         }
     }
 
     /// Replays one sheet open's wire order against the server model.
+    /// Mirrors the production interpreter in
+    /// [`Shell::ensure_settings_surface`]: what it puts on the wire,
+    /// this puts in the model — they change together or the replay lies.
     fn replay_sheet_open(server: &mut LayerServerModel, steps: &[SheetStep]) {
         for step in steps {
             match *step {
-                SheetStep::AnchorTop => server.set_anchor_top(),
+                SheetStep::CreationState => {
+                    // Mirrors the production interpreter's CreationState
+                    // arm request for request: anchor AND the layer
+                    // (S22 — the unmap reset drops the layer too).
+                    server.set_anchor_top();
+                    server.set_layer(Layer::Top);
+                }
                 SheetStep::Size(w, h) => server.set_size(w, h),
                 SheetStep::AttachNone => {}
                 SheetStep::Commit => server.commit(false),
@@ -13539,6 +13616,45 @@ mod tests {
             (server.width, server.height),
             wanted,
             "the reopen still lands the real size"
+        );
+    }
+
+    #[test]
+    fn the_rearmed_sheet_never_loses_its_layer() {
+        // S22: «ahora el panel se abre detas de cada ventana». The
+        // unmap reset drops the sheet's PENDING LAYER too (smithay @
+        // ff5fa7d writes `Default::default()`, and Layer's default is
+        // Background), so a reopen that re-asserts only the geometry
+        // remaps the sheet at Background — UNDER the windows. The
+        // re-arm must ride a set_layer back to the sheet's creation
+        // layer, exactly like its anchor and margins.
+        let wanted = (360u32, 644u32);
+        let mut server = LayerServerModel::default();
+
+        // Open #1 (fresh surface), then the draw maps it.
+        replay_sheet_open(&mut server, &settings_sheet_requests(false, None, wanted));
+        server.commit(true);
+        assert_eq!(server.protocol_error, None);
+        assert_eq!(
+            server.pending_layer,
+            Layer::Top,
+            "a fresh sheet maps at its creation layer"
+        );
+
+        // Close: the park's null commit unmaps, and the compositor
+        // resets the pending state — the layer included.
+        server.set_size(1, 1);
+        server.commit(false);
+        assert_eq!(server.pending_layer, Layer::Background, "the unmap reset drops the layer");
+
+        // Reopen: with no set_layer in the re-assert, the sheet remaps
+        // at Background. The assertion below is the tripwire: a lost
+        // layer fails here, not on the user's screen.
+        replay_sheet_open(&mut server, &settings_sheet_requests(true, None, wanted));
+        assert_eq!(
+            server.pending_layer,
+            Layer::Top,
+            "the reopen must re-assert the creation layer — a sheet remapping at Background opens under the windows (S22)"
         );
     }
 

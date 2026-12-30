@@ -5,9 +5,12 @@
 //! 1. `IconPixmap` pixels win when present (nearest size to the hint).
 //! 2. Otherwise `IconName` is searched in the XDG icon theme hierarchy
 //!    (`$XDG_DATA_HOME/icons`, `~/.icons`, `$XDG_DATA_DIRS/icons`, the current
-//!    GTK theme with `hicolor` fallback) and finally in the legacy
-//!    `.../pixmaps` directories. Both PNG and SVG are supported, including the
-//!    `scalable/` directories used by vector icon themes.
+//!    GTK theme with `hicolor` fallback), then in the unthemed XDG
+//!    fallbacks — files installed DIRECTLY in an icons root (distro logos
+//!    ship that way: /usr/share/icons/cachyos.svg on CachyOS, S23) — and
+//!    finally in the legacy `.../pixmaps` directories. Both PNG and SVG are
+//!    supported, including the `scalable/` directories used by vector icon
+//!    themes.
 //!
 //! Resolutions are cached in memory by `(icon identity, size hint)`, including
 //! negative results so a missing icon is not re-scanned on every frame. SVGs
@@ -219,6 +222,19 @@ impl Resolver {
             }
         }
 
+        // The XDG unthemed fallbacks sit between the themes and the
+        // legacy pixmaps directories (S23): distro logos ship as flat
+        // files directly in an icons root — /usr/share/icons/cachyos.svg
+        // on CachyOS — outside every theme directory. FLAT files only:
+        // a recursive walk here would re-enter the theme directories
+        // just searched and let an arbitrary installed theme outrank
+        // hicolor.
+        for root in &self.icon_roots {
+            if let Some(path) = best_flat_icon_file(root, base, size_hint) {
+                return Some(path);
+            }
+        }
+
         for dir in &self.pixmap_dirs {
             if let Some(path) = best_icon_file(dir, base, size_hint) {
                 return Some(path);
@@ -226,6 +242,32 @@ impl Resolver {
         }
         None
     }
+}
+
+/// Best FLAT icon file directly inside `dir` named `<name>.png` or
+/// `<name>.svg` — the unthemed XDG fallback (`/usr/share/icons/<name>.svg`,
+/// S23). Unlike [`best_icon_file`] this never descends into subdirectories:
+/// a theme directory's contents belong to the theme lookups that already
+/// ran, and a walk here would let them answer twice.
+fn best_flat_icon_file(dir: &Path, name: &str, hint: u32) -> Option<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut candidates: Vec<Candidate> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_stem().and_then(|stem| stem.to_str()) == Some(name)
+                && matches!(
+                    path.extension().and_then(|extension| extension.to_str()),
+                    Some("png" | "svg")
+                )
+        })
+        .filter_map(|path| candidate(path, hint))
+        .collect();
+    candidates.sort_by(|a, b| a.rank().cmp(&b.rank()));
+    candidates.into_iter().next().map(|best| best.path)
 }
 
 /// Pick the icon whose largest dimension is nearest to `hint`; ties go to the
@@ -581,6 +623,73 @@ mod tests {
         let mut resolver = resolver(&tree.0, "MissingTheme");
         let icon = resolver.resolve(&[], "bar", 18).expect("hicolor fallback");
         assert_eq!((icon.width(), icon.height()), (32, 32));
+    }
+
+    #[test]
+    fn an_unthemed_icon_root_file_is_the_xdg_fallback() {
+        // S23: distro logos ship as files DIRECTLY in an icons root —
+        // /usr/share/icons/cachyos.svg on CachyOS — outside every theme
+        // directory. After the theme and hicolor lookups miss, the
+        // unthemed flat fallbacks must resolve them, before the legacy
+        // pixmaps directories.
+        let tree = temp_tree("unthemed");
+        write_svg(&tree.0.join("distro-logo.svg"), 24, 24, "#123456");
+
+        let mut resolver = resolver(&tree.0, "TestTheme");
+        let icon = resolver
+            .resolve(&[], "distro-logo", 22)
+            .expect("the unthemed root file resolves");
+        assert_eq!((icon.width(), icon.height()), (22, 22), "the svg renders at the hint");
+    }
+
+    #[test]
+    fn the_theme_outranks_the_unthemed_root_which_outranks_pixmaps() {
+        // The fallback order stays the XDG one: current theme, hicolor,
+        // unthemed flat icons-root files, legacy pixmaps — so an
+        // installed theme icon never loses to a root-level file, and a
+        // pixmaps raster never beats the vector original.
+        let tree = temp_tree("priority");
+        let icons = tree.0.join("icons");
+        let pixmaps = tree.0.join("pixmaps");
+        write_png(&pixmaps.join("logo.png"), 20, 20);
+        write_svg(&icons.join("logo.svg"), 24, 24, "#111111");
+        write_svg(&icons.join("TestTheme/16x16/apps/logo.svg"), 16, 16, "#222222");
+
+        let mut resolver = Resolver::new(vec![icons], "TestTheme", vec![pixmaps]);
+        let icon = resolver.resolve(&[], "logo", 16).expect("themed icon");
+        assert_eq!((icon.width(), icon.height()), (16, 16), "the theme wins first");
+        assert_eq!(center_pixel(&icon).demultiply().red(), 0x22);
+
+        let tree2 = temp_tree("priority2");
+        let icons2 = tree2.0.join("icons");
+        let pixmaps2 = tree2.0.join("pixmaps");
+        write_png(&pixmaps2.join("solo.png"), 20, 20);
+        write_svg(&icons2.join("solo.svg"), 24, 24, "#333333");
+        let mut resolver2 = Resolver::new(vec![icons2], "TestTheme", vec![pixmaps2]);
+        let icon2 = resolver2.resolve(&[], "solo", 22).expect("unthemed icon");
+        assert_eq!((icon2.width(), icon2.height()), (22, 22), "the flat root wins before pixmaps");
+        assert_eq!(center_pixel(&icon2).demultiply().red(), 0x33);
+    }
+
+    #[test]
+    fn the_real_distro_logo_resolves_on_this_installation() {
+        // S23 live evidence, read-only: this machine is CachyOS —
+        // /etc/os-release LOGO=cachyos, ID=cachyos — and ships the logo
+        // flat in the icons root, /usr/share/icons/cachyos.svg. Skipped
+        // elsewhere: the assertions need exactly these files.
+        if !Path::new("/usr/share/icons/cachyos.svg").is_file()
+            || !Path::new("/etc/os-release").is_file()
+        {
+            return;
+        }
+        let os_release = fs::read_to_string("/etc/os-release").unwrap();
+        assert!(os_release.lines().any(|line| line.starts_with("LOGO=")), "LOGO= present");
+
+        let mut resolver = Resolver::from_env();
+        let icon = resolver
+            .resolve(&[], "cachyos", 64)
+            .expect("the real distro logo resolves through the unthemed fallback");
+        assert_eq!((icon.width(), icon.height()), (64, 64), "rendered at the rail hint");
     }
 
     #[test]

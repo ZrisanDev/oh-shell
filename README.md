@@ -65,11 +65,15 @@ this same file in place — your comments survive. The panel opens from
 both styles: the popout's gear on the bar, the rail's settings gear on
 the framed desktop — every time, not just once: closing the framed
 sheet parks its layer surface at 1×1, and the next open re-arms the
-compositor's configure handshake with a re-asserted anchor and size
-(an unmap makes the compositor forget a layer surface's pending
-geometry; committing the bare defaults there would be the
-"width 0 requested without setting left and right anchors" protocol
-error). Every layer-surface commit in the shell goes through one gate
+compositor's configure handshake with the sheet's complete creation
+state (an unmap makes the compositor forget a layer surface's entire
+pending state — geometry AND the layer itself — so the re-arm
+re-asserts layer, anchor, margins, exclusive zone and keyboard
+interactivity before committing; committing the bare defaults there
+would be the "width 0 requested without setting left and right
+anchors" protocol error, and skipping the layer would reopen the
+panel at the Background default, under the windows). Every
+layer-surface commit in the shell goes through one gate
 (`commit_checked`) that refuses exactly that class instead of dying.
 
 ```toml
@@ -168,10 +172,12 @@ power button (on by default, `[desktop.rail] settings`; it yields
 before the status pill on short screens). Switching while the panel is
 open closes it cleanly — the desktop side's sheet unmaps and the bar
 side's canvas shrinks — and the gear reopens it from the other style.
-The desktop sheet reopens every time: a closed sheet re-arms the
-compositor's configure handshake with a fresh unmap commit before the
-resize, so the first live-test failure (the gear opening only once)
-cannot recur on either niri or sway.
+The desktop sheet reopens every time, and above the windows: a closed
+sheet re-arms the compositor's configure handshake with a fresh unmap
+commit that carries the sheet's complete creation state — the layer
+included — before the resize, so neither the first live-test failure
+(the gear opening only once) nor the panel sliding under application
+windows after a close→reopen can recur on either niri or sway.
 
 Beyond the four core colors, a theme may declare a contrast trio; each
 absent member derives from that theme's own resolved colors, so even a
@@ -726,11 +732,20 @@ overlap (a modal drawer suppresses them — opening the session or the
 OSD announcement closes the popout), and idle stays at zero wakeups:
 the box's animation and grace ride the drawers' own pace timer.
 
-The logo got its slot back: when the configured icon name does not
-resolve in the icon theme (the preset's `distributor-logo-symbolic` is
-missing from many themes), the rail falls back to the distro logo from
-os-release `LOGO`, and when nothing resolves it draws the built-in
-prompt glyph — never a blank slot. The logo toggles the bottom launcher
+The logo shows the distro: the configured icon name goes first (kept
+only while it resolves — the preset's `distributor-logo-symbolic` is
+missing from many themes), then the distro logo from os-release `LOGO`
+and `ID`, resolved through the icon theme AND the XDG unthemed
+fallbacks (files installed directly in the icons root — CachyOS ships
+`/usr/share/icons/cachyos.svg` — and the legacy pixmaps directories).
+A resolved `-symbolic` icon is a monochrome template, so it tints with
+the accent ink; anything else keeps its original colours, legible on
+both papers. When nothing resolves it draws the built-in prompt glyph
+— never a blank slot. The same unmap rule that parks and re-arms the
+settings sheet applies to every other surface: banner, tray menu,
+OSD pill, strips and the launcher all re-assert their complete
+creation state on remap, so nothing slides under the windows after a
+hide→show cycle. The logo toggles the bottom launcher
 drawer on click; hover does nothing. The power button keeps opening the
 session on click only, and the speaker/mic presses keep toggling mute.
 

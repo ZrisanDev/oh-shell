@@ -28,7 +28,7 @@
 use super::view::{OsdStyle, OsdView};
 use super::OsdKind;
 use smithay_client_toolkit::compositor::{CompositorState, Region};
-use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, LayerSurface};
+use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerSurface};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::Shm;
@@ -409,8 +409,12 @@ fn commit_checked(layer: &LayerSurface, anchor: Anchor, size: (u32, u32)) -> boo
 /// The passive-HUD surface state, re-asserted on creation and on every
 /// show (an unmap makes the compositor forget it). Bottom edge only: the
 /// unanchored horizontal edges center the pill; it never reserves space,
-/// never takes keyboard focus, and overlaps nothing exclusively.
+/// never takes keyboard focus, and overlaps nothing exclusively. The
+/// layer rides along (S22): smithay's unmap reset drops the pending
+/// layer too, so a pill remapping without set_layer opens at the
+/// Background default — under the windows instead of over them.
 fn apply_passive_geometry(layer: &LayerSurface) {
+    layer.set_layer(Layer::Overlay);
     layer.set_anchor(Anchor::BOTTOM);
     layer.set_margin(0, 0, OSD_BOTTOM_MARGIN, 0);
     layer.set_exclusive_zone(-1);
