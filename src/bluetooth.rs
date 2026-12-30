@@ -54,7 +54,7 @@ use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::blocking::fdo::DBusProxy;
 use zbus::message::Type;
-use zbus::names::BusName;
+use zbus::names::{BusName, WellKnownName};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
@@ -107,6 +107,24 @@ fn connect_system(deadline: Duration) -> Result<Connection> {
         .build()
         .map_err(Into::into)
 }
+
+/// The watched services that are D-Bus-activatable (L13): bluez ships
+/// a standard activation entry (`/usr/share/dbus-1/system-services/
+/// org.bluez.service`), so bluetoothd can be installed yet INACTIVE —
+/// and a session that only ever asked `NameHasOwner` never started it,
+/// so the Bluetooth icon never appeared on such a machine. Asking the
+/// bus to start it once per session is safe on adapterless machines
+/// too: bluetoothd runs fine without a radio (it just owns `org.bluez`
+/// with no adapters), and S5's adapter gate already draws no icon then.
+/// NetworkManager is deliberately NOT activated: its watcher leaves NM
+/// alone by design.
+const ACTIVATABLE_SERVICES: &[&str] = &[BLUEZ_SERVICE];
+
+/// The activation calls' deadline (same ceiling as the watcher's reads:
+/// a wedged activation delays the session once, by at most this, and a
+/// daemon that comes up later still lands through `NameOwnerChanged` —
+/// no retry loop is needed for that).
+const ACTIVATION_DEADLINE: Duration = WATCHER_METHOD_DEADLINE;
 
 // --- state ----------------------------------------------------------------
 
@@ -370,6 +388,33 @@ fn has_owner(dbus: &DBusProxy<'_>, name: &str) -> bool {
     dbus.name_has_owner(bus_name).unwrap_or(false)
 }
 
+/// Asks the bus (`org.freedesktop.DBus.StartServiceByName`) to start
+/// BlueZ, ONCE per watcher session, before the first snapshot — on the
+/// watcher thread, never the UI thread. Every failure is silent by
+/// design: not installed (`ServiceUnknown`), masked or wedged past the
+/// deadline, already running — all stay a plain absence (`None` → no
+/// icon). No retry loop: the next session (the bounded-backoff
+/// reconnect) asks again, once.
+fn activate_services<F>(connect: F)
+where
+    F: Fn() -> Result<Connection>,
+{
+    let Ok(connection) = connect() else {
+        return; // no bus at all: the session's snapshot answers absence
+    };
+    let Ok(dbus) = DBusProxy::new(&connection) else {
+        return;
+    };
+    for name in ACTIVATABLE_SERVICES {
+        let Ok(bus_name) = WellKnownName::try_from(*name) else {
+            continue;
+        };
+        // The reply (started vs already running) does not matter: the
+        // snapshot below reads the live ownership state either way.
+        let _ = dbus.start_service_by_name(bus_name, 0);
+    }
+}
+
 /// The watcher entry point (the Wi-Fi watcher's shape): blocking loop
 /// with the bounded backoff, meant for its own thread. Every session
 /// end that is not a dropped receiver first CLEARS the stale state —
@@ -419,6 +464,28 @@ pub fn observe_connection(
     events: &Sender<BtEvent>,
     stop: &AtomicBool,
 ) -> Result<bool> {
+    observe_connection_with_activation(signals, reads, events, stop, || {
+        connect_system(ACTIVATION_DEADLINE)
+    })
+}
+
+/// [`observe_connection`] with the activation phase caller-supplied —
+/// the seam that keeps tests off the machine's real system bus.
+pub(crate) fn observe_connection_with_activation<F>(
+    signals: &Connection,
+    reads: &Connection,
+    events: &Sender<BtEvent>,
+    stop: &AtomicBool,
+    activate: F,
+) -> Result<bool>
+where
+    F: Fn() -> Result<Connection>,
+{
+    // L13: installed-but-inactive bluetoothd never appeared — the
+    // session answered `has_owner` without ever asking the bus to
+    // start it. Ask once, before the first snapshot; every failure
+    // stays an honest absence (`activate_services` is silent).
+    activate_services(activate);
     // Subscribe first, snapshot second: nothing is missed between the
     // initial read and the signal stream (the tray's rule). One
     // iterator per rule, each forwarding into one shared queue — a

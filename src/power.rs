@@ -35,6 +35,13 @@
 //!   daemon restarts, including a hand-off between the two profile
 //!   service names; a bus error reconnects with bounded exponential
 //!   backoff (the tray's rule).
+//! - **Installed-but-inactive daemons are activated once per session**
+//!   (L13): before the first snapshot the watcher asks the bus
+//!   (`org.freedesktop.DBus.StartServiceByName`) to start upower and
+//!   power-profiles-daemon, with an explicit method deadline and always
+//!   off the UI thread (it runs on the watcher thread). Every failure
+//!   (not installed, masked, wedged, already running) stays a silent
+//!   absence — `None` → no icon — and there is no retry loop.
 //! - **Writes are separate**: [`serve_commands`] is a worker thread
 //!   owning the [`PowerCommand`] receiver. It connects to the system bus
 //!   lazily on the first switch and sets `ActiveProfile` through
@@ -55,7 +62,7 @@ use std::time::{Duration, Instant};
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::blocking::fdo::DBusProxy;
 use zbus::message::Type;
-use zbus::names::BusName;
+use zbus::names::{BusName, WellKnownName};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
@@ -176,6 +183,24 @@ pub fn profile_service(
         None
     }
 }
+
+/// The watched services that are D-Bus-activatable (L13): upower and
+/// power-profiles-daemon ship standard activation entries
+/// (`/usr/share/dbus-1/system-services/*.service`), so a daemon can be
+/// installed yet INACTIVE — and a session that only ever asked
+/// `NameHasOwner` never started it, so the battery/profile icons never
+/// appeared on such a laptop. One activation request per session brings
+/// them up. NetworkManager is deliberately absent: its watcher leaves
+/// NM alone by design.
+const ACTIVATABLE_SERVICES: &[&str] =
+    &[UPOWER_SERVICE, PROFILES_SERVICE_NEW, PROFILES_SERVICE_OLD];
+
+/// The activation calls' deadline. A wedged or masked activator delays
+/// the session once, by at most this much, and never blocks the
+/// snapshot reads (they run on their own connection with their own
+/// rules). A daemon that comes up after the deadline still lands
+/// through `NameOwnerChanged` — no retry loop is needed for that.
+const ACTIVATION_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The battery line the panel (and a future tip) shows (S2: percentage
 /// and state). Rounding is display-only: half-up to a whole percent.
@@ -420,6 +445,36 @@ pub fn observe_connection(
     events: &Sender<PowerEvent>,
     stop: &AtomicBool,
 ) -> Result<End> {
+    observe_connection_with_activation(signals, reads, events, stop, connect_activation)
+}
+
+/// The system bus with the activation deadline baked in: a dedicated,
+/// short-lived connection that the activation phase uses and drops, so
+/// a slow-to-answer bus can never inherit the session's own rules.
+fn connect_activation() -> Result<Connection> {
+    zbus::blocking::connection::Builder::system()?
+        .method_timeout(ACTIVATION_DEADLINE)
+        .build()
+        .map_err(Into::into)
+}
+
+/// [`observe_connection`] with the activation phase caller-supplied —
+/// the seam the tests drive against private buses.
+pub(crate) fn observe_connection_with_activation<F>(
+    signals: &Connection,
+    reads: &Connection,
+    events: &Sender<PowerEvent>,
+    stop: &AtomicBool,
+    activate: F,
+) -> Result<End>
+where
+    F: Fn() -> Result<Connection>,
+{
+    // L13: installed-but-inactive daemons never appeared — the session
+    // answered `has_owner` without ever asking the bus to start the
+    // daemon. Ask once, before the first snapshot; every failure stays
+    // an honest absence (`activate_services` is silent by design).
+    activate_services(activate);
     // Subscribe first, snapshot second: nothing can be missed between
     // the initial read and the signal stream (the tray's rule). One
     // iterator per narrow rule; each forwards into one shared queue so
@@ -636,6 +691,33 @@ fn get_all_properties(
         &(interface,),
     )?;
     Ok(reply.body().deserialize()?)
+}
+
+/// Asks the bus (`org.freedesktop.DBus.StartServiceByName`) to start
+/// each watched service, ONCE per watcher session, before the first
+/// snapshot — on the watcher thread, never the UI thread. Every
+/// failure is silent by design: not installed (`ServiceUnknown`),
+/// masked or wedged past the deadline, already running — all stay a
+/// plain absence (`None` → no icon). No retry loop: the next session
+/// (the bounded-backoff reconnect) asks again, once.
+fn activate_services<F>(connect: F)
+where
+    F: Fn() -> Result<Connection>,
+{
+    let Ok(connection) = connect() else {
+        return; // no bus at all: the session's snapshots answer absence
+    };
+    let Ok(dbus) = DBusProxy::new(&connection) else {
+        return;
+    };
+    for name in ACTIVATABLE_SERVICES {
+        let Ok(bus_name) = WellKnownName::try_from(*name) else {
+            continue;
+        };
+        // The reply (started vs already running) does not matter: the
+        // snapshot below reads the live ownership state either way.
+        let _ = dbus.start_service_by_name(bus_name, 0);
+    }
 }
 
 /// Bounded exponential reconnect backoff (the tray's rule).

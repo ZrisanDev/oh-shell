@@ -25,12 +25,19 @@
 #   2. A strict sway (a fake binary on PATH implementing the same flag
 #      scan and include following) accepts the whole config after the
 #      run, and a second run is idempotent (no new backups).
-#   3. When sway IS present and `sway -C` fails after the edit — whether
-#      the error is ours (fail-after-baseline mode) or pre-existing
-#      (always-fail mode) — the run stops with exit 2, reports sway's
-#      errors, rolls its sway changes back (user config byte-identical,
-#      files it created removed, seeded copy dropped, no setup-state
-#      record) and says so on stderr.
+#   3. When sway IS present and CAN run here, and `sway -C` fails on a
+#      real config — whether the error is ours (fail-after-baseline
+#      mode) or pre-existing (fail-config mode) — the run stops with
+#      exit 2, reports sway's errors, rolls its sway changes back (user
+#      config byte-identical, files it created removed, seeded copy
+#      dropped, no setup-state record) and says so on stderr.
+#   3b. When sway is present but the ENVIRONMENT cannot run it — every
+#      invocation fails even for a known-good empty config, the laptop's
+#      "[libseat] No backend was able to open a seat" shape (always-fail
+#      mode) — that environment failure is NOT an invalid config: the
+#      run skips validation with a clear note, KEEPS its edits and exits
+#      0. (The probe runs sway -C on /dev/null, so the fake sees an
+#      empty config there.)
 #   4. --dry-run writes nothing.
 #   5. With sway absent, validation is skipped and the run still exits 0.
 #      (Soft-skipped on machines that really do have sway on PATH.)
@@ -198,13 +205,30 @@ shift
 shift
 cfg=${1:?fake-sway: missing config path}
 
+# An empty config is the probe's known-good input: modes use it to
+# distinguish "the environment cannot run sway -C at all" (fails even
+# here) from "the config is invalid" (only real configs fail).
+probe_input() { [ ! -s "$cfg" ]; }
+
 if [ "$mode" = always-fail ]; then
-  printf 'fake-sway: injected validation failure (OH_FAKE_SWAY_MODE=always-fail)\n' >&2
+  # The laptop's environment failure: sway -C cannot run here at all —
+  # it dies opening a seat/backend before ever judging the config.
+  printf '%s\n' '[libseat] No backend was able to open a seat' >&2
+  printf '%s\n' 'Unable to create backend' >&2
+  exit 1
+fi
+if [ "$mode" = fail-config ]; then
+  # The environment is fine (the empty probe passes) but every REAL
+  # config is invalid: a pre-existing invalid config, never ours.
+  if probe_input; then exit 0; fi
+  printf '%s\n' 'fake-sway: injected config rejection (OH_FAKE_SWAY_MODE=fail-config)' >&2
   exit 1
 fi
 if [ "$mode" = fail-after-baseline ]; then
-  # First invocation (the setup script's baseline check) passes; every
-  # later invocation fails, simulating an edit-introduced error.
+  # First REAL-config invocation (the setup script's baseline check)
+  # passes; every later real-config invocation fails, simulating an
+  # edit-introduced error. The empty probe always passes.
+  if probe_input; then exit 0; fi
   if [ -e "${OH_FAKE_SWAY_COUNT:?OH_FAKE_SWAY_COUNT must be set}" ]; then
     printf '%s\n' 'fake-sway: injected post-edit validation failure (OH_FAKE_SWAY_MODE=fail-after-baseline)' >&2
     exit 1
@@ -343,16 +367,49 @@ after="$(find "$XDG_CONFIG_HOME/oh-shell/backups" -mindepth 1 -maxdepth 1 -type 
 [ "$before" = "$after" ] && pass "second run takes no backups" \
   || fail "second run created backups ($before -> $after)"
 
-# --- 2. sway present, rejects even the pristine baseline (pre-existing) ---
-scenario "2. always-failing sway: stop, report, roll back, exit 2"
+# --- 2. sway present but the ENVIRONMENT cannot run it (L13) -------------
+scenario "2. seat-less environment: sway -C fails even for an empty config → skip validation, keep edits, exit 0"
 h="$(new_home)"; setup_env "$h"
 make_user_sway_config "$h"
-cp "$XDG_CONFIG_HOME/sway/config" "$WORK/user-config.before"
+cp "$XDG_CONFIG_HOME/sway/config" "$WORK/user-config.before2"
 export OH_FAKE_SWAY_MODE=always-fail
 run_setup "$WORK/s2"
 unset OH_FAKE_SWAY_MODE
-assert_rc "$WORK/s2" 2 "setup exits 2 when sway -C fails"
-if cmp -s "$WORK/user-config.before" "$XDG_CONFIG_HOME/sway/config"; then
+assert_rc "$WORK/s2" 0 "setup exits 0 when sway -C cannot run in this environment"
+if cmp -s "$WORK/user-config.before2" "$XDG_CONFIG_HOME/sway/config"; then
+  fail "the run left the sway config untouched instead of applying the setup"
+else
+  pass "the config edits are kept (no rollback on an environment failure)"
+fi
+assert_has "$XDG_CONFIG_HOME/sway/config" "include ~/.config/oh-shell/sway.conf" "include line kept"
+assert_has "$XDG_CONFIG_HOME/sway/config" "oh-shell-neutralised" "neutralise markers kept"
+[ -f "$XDG_CONFIG_HOME/oh-shell/sway.conf" ] && pass "managed sway.conf kept" \
+  || fail "managed sway.conf was removed on an environment failure"
+if grep -q "validated=skipped" "$XDG_CONFIG_HOME/oh-shell/setup-state" 2>/dev/null; then
+  pass "state record marks validated=skipped"
+else
+  fail "state record does not say validated=skipped"
+fi
+grep -q "cannot run in this environment" "$WORK/s2.out" \
+  && pass "the skip is reported with a clear note" \
+  || fail "the skip note is missing from the output"
+grep -q "rolled back" "$WORK/s2.err" \
+  && fail "an environment failure must not roll back" \
+  || pass "no rollback on an environment failure"
+grep -q "aborted" "$WORK/s2.err" \
+  && fail "an environment failure must not abort the run" \
+  || pass "no abort on an environment failure"
+
+# --- 2b. a REAL config error still aborts and rolls back ------------------
+scenario "2b. real config error (pre-existing invalid): stop, report, roll back, exit 2"
+h="$(new_home)"; setup_env "$h"
+make_user_sway_config "$h"
+cp "$XDG_CONFIG_HOME/sway/config" "$WORK/user-config.before2b"
+export OH_FAKE_SWAY_MODE=fail-config
+run_setup "$WORK/s2b"
+unset OH_FAKE_SWAY_MODE
+assert_rc "$WORK/s2b" 2 "setup exits 2 on a real config error"
+if cmp -s "$WORK/user-config.before2b" "$XDG_CONFIG_HOME/sway/config"; then
   pass "user sway config restored byte-identical"
 else
   fail "user sway config was left modified after the failed run"
@@ -361,10 +418,10 @@ assert_lacks "$XDG_CONFIG_HOME/sway/config" "include ~/.config/oh-shell/sway.con
 assert_lacks "$XDG_CONFIG_HOME/sway/config" "oh-shell-neutralised" "neutralise markers rolled back"
 assert_no_file "$XDG_CONFIG_HOME/oh-shell/sway.conf" "managed sway.conf removed again"
 assert_no_file "$XDG_CONFIG_HOME/oh-shell/setup-state" "no setup-state record left"
-grep -q "injected validation failure" "$WORK/s2.err" \
+grep -q "injected config rejection" "$WORK/s2b.err" \
   && pass "sway's error output is reported" \
   || fail "sway's error output missing from stderr"
-grep -q "rolled back" "$WORK/s2.err" \
+grep -q "rolled back" "$WORK/s2b.err" \
   && pass "rollback reported on stderr" \
   || fail "rollback not reported on stderr"
 

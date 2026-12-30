@@ -8983,6 +8983,26 @@ impl Shell {
                         // instead of trusting a hit the state refused.
                         if !frame.drawers_mut().focus_popout(popout.clone(), center, now) {
                             frame.reset_popout_routing();
+                        } else if frame.drawers().popout().current() == Some(&popout)
+                            && frame.drawers().popout().fade() < 1.0
+                        {
+                            // An identity switch owes pixels AT ONCE: the
+                            // outgoing page cross-fades, and the arriving
+                            // page's extent re-measures only in a draw
+                            // (`set_popout_extent` rides the frame sweep).
+                            // A switch whose first instants move no SPAN —
+                            // the center still eases from the old item, the
+                            // height not yet retargeted, the fade invisible
+                            // to the spans — could leave the frame un-dirty,
+                            // so no draw ran, the arriving page kept the
+                            // previous panel's box height («paso de la
+                            // lista de wifi y paso al de audio, aun se
+                            // mantiene el tamaño del hover»). One mark per
+                            // switch, every popout pair, both directions —
+                            // never per frame, never while idle (the
+                            // b451778 event gates' own shape; no S27
+                            // resize churn, no idle animation).
+                            frame.mark_edge_dirty(desktop::frame::Edge::Left);
                         }
                     }
                     desktop::popout::PopoutPointerEvent::Keep => {

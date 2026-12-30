@@ -759,3 +759,37 @@ fn worker_commands_write_through_bluezs_own_shapes() {
     worker.join().expect("the worker ends when the commands drop");
     let _ = connection;
 }
+
+// --- L13: BlueZ D-Bus activation -------------------------------------------
+//
+// bluetoothd can be INSTALLED yet INACTIVE: a session that only asked
+// NameHasOwner never started it, so the icon never appeared. The
+// activation phase must ask the bus (StartServiceByName) exactly once —
+// and every failure (here: no activation entry at all on the private
+// bus) stays a silent absence, promptly, with no retry loop. (The
+// request-really-starts-a-daemon mechanism is proven end to end by the
+// power suite's servicedir test; this test pins BlueZ's share of the
+// contract: one ask, silent failure, no hang.)
+
+#[test]
+fn the_activation_phase_asks_for_bluez_and_stays_silent_when_absent() {
+    let bus = TestBus::start();
+    let address = bus.address.clone();
+    // No activation entry exists on this private bus and no fake owns
+    // the name: the request's ServiceUnknown reply is swallowed, the
+    // call returns promptly (no hang, no retry, no panic).
+    let started = Instant::now();
+    activate_services(|| {
+        zbus::blocking::connection::Builder::address(address.as_str())
+            .expect("valid private bus address")
+            .method_timeout(ACTIVATION_DEADLINE)
+            .build()
+            .map_err(Into::into)
+    });
+    assert!(
+        started.elapsed() < ACTIVATION_DEADLINE,
+        "a failed activation answers promptly instead of hanging"
+    );
+    // TestBus drops here: nothing was started on this machine's real
+    // bus, radio or services.
+}

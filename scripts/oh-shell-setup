@@ -31,11 +31,22 @@
 #      autostart lines and sway's default `bar { }` block(s) in the sway
 #      config, each tagged `# oh-shell-neutralised:` so --revert or a
 #      diff can restore them;
-#   6. validates the result with `sway -C` when sway is available and
-#      stops with exit 2 when it fails, printing sway's errors; this
-#      run's sway changes are then rolled back from the backups it took
-#      (a pre-existing invalid config is never blamed on this script,
-#      but this run's own edits are reverted either way).
+#   6. validates the result with `sway -C` when sway is available AND
+#      this environment can actually run it: some sway builds initialise
+#      a wlroots seat/backend even for check-only validation, so run from
+#      a seat-less context (tty-less SSH, CI, another compositor session)
+#      they die with "[libseat] No backend was able to open a seat" /
+#      "Unable to create backend" before judging the config. Validation
+#      therefore runs with WLR_BACKENDS=headless (no seat needed), and a
+#      probe on a known-good empty config decides whether sway -C works
+#      here at all: if the probe fails, validation is SKIPPED with a
+#      clear note and the run is NOT aborted or rolled back (an
+#      environment failure is never an invalid config). A REAL config
+#      error (probe passes, the config fails) still stops with exit 2,
+#      printing sway's errors; this run's sway changes are then rolled
+#      back from the backups it took (a pre-existing invalid config is
+#      never blamed on this script, but this run's own edits are
+#      reverted either way).
 #
 # Safety rules:
 #   - never root: refuses to run as UID 0;
@@ -190,6 +201,36 @@ rollback_run() {
     restored=yes
   fi
   [ "$restored" = yes ] || info "rolled back: this run had changed nothing"
+}
+
+# ---------------------------------------------------------------------------
+# sway -C validation (L13: an environment failure is not an invalid config)
+# ---------------------------------------------------------------------------
+
+# Can this environment run 'sway -C' at all? Some sway builds initialise
+# a wlroots seat/backend even for check-only validation and die from a
+# seat-less context ("[libseat] No backend was able to open a seat",
+# "Unable to create backend") BEFORE judging the config. The probe runs
+# the same validation on /dev/null (a known-good EMPTY config) with
+# WLR_BACKENDS=headless (no seat, no windows, check-only): if even that
+# fails, sway -C cannot run here and every later failure is an
+# environment failure — never an invalid config.
+SWAY_RUNS=unknown # yes | no | unknown (sway absent)
+
+sway_probe() {
+  command -v sway >/dev/null 2>&1 || { SWAY_RUNS=unknown; return 0; }
+  if WLR_BACKENDS=headless sway -C -c /dev/null >/dev/null 2>&1; then
+    SWAY_RUNS=yes
+  else
+    SWAY_RUNS=no
+  fi
+}
+
+# One sway -C validation run, headless: no seat is opened and no window
+# can appear (check-only mode). The exit code judges the config alone —
+# the probe above has already established the environment can run it.
+sway_check() {
+  WLR_BACKENDS=headless sway -C -c "$1" >/dev/null 2>&1
 }
 
 # ---------------------------------------------------------------------------
@@ -397,7 +438,7 @@ bindsym --no-warn --locked XF86AudioMicMute exec wpctl set-mute @DEFAULT_AUDIO_S
   fi
 
   # --- 3/4. wire it into the sway config --------------------------------
-  local seeded=no had_sway=no baseline_ok=unknown
+  local seeded=no had_sway=no baseline_ok=unknown validated=skipped
   if [ -f "$SWAY_CONFIG" ]; then
     had_sway=yes
   elif [ -f "$SYSTEM_SWAY_CONFIG" ]; then
@@ -416,13 +457,18 @@ bindsym --no-warn --locked XF86AudioMicMute exec wpctl set-mute @DEFAULT_AUDIO_S
 
   if [ "$had_sway" = yes ]; then
     # Baseline validation BEFORE touching anything, so a pre-existing
-    # invalid config is never blamed on this script.
+    # invalid config is never blamed on this script. An environment
+    # that cannot run sway -C at all (no seat/backend) is neither a
+    # pre-existing problem nor a config verdict: baseline stays unknown.
     if command -v sway >/dev/null 2>&1; then
-      if sway -C -c "$SWAY_CONFIG" >/dev/null 2>&1; then
+      sway_probe
+      if [ "$SWAY_RUNS" = yes ] && sway_check "$SWAY_CONFIG"; then
         baseline_ok=yes
-      else
+      elif [ "$SWAY_RUNS" = yes ]; then
         baseline_ok=no
         info "note: sway config already fails 'sway -C' BEFORE any edit (pre-existing)"
+      else
+        baseline_ok=unknown
       fi
     else
       baseline_ok=unknown
@@ -440,13 +486,22 @@ bindsym --no-warn --locked XF86AudioMicMute exec wpctl set-mute @DEFAULT_AUDIO_S
 
     # --- 5. validate ------------------------------------------------
     if command -v sway >/dev/null 2>&1; then
-      if sway -C -c "$SWAY_CONFIG" >/dev/null 2>&1; then
+      sway_probe
+      if [ "$SWAY_RUNS" != yes ]; then
+        # The environment cannot run sway -C (the probe on a known-good
+        # empty config fails too): an environment failure is NEVER an
+        # invalid config. Skip validation with a clear note and keep
+        # this run's edits — no abort, no rollback. The config edits are
+        # the same ones a machine WITH a working sway -C would keep.
+        info "sway -C cannot run in this environment (no seat/backend available); validation SKIPPED — the config edits are kept"
+        validated=skipped
+      elif sway_check "$SWAY_CONFIG"; then
         info "sway -C: config valid"
         validated=yes
       else
         validated=failed
         printf 'oh-shell-setup: error: sway -C rejects the config after the edit:\n' >&2
-        sway -C -c "$SWAY_CONFIG" >&2 || true
+        WLR_BACKENDS=headless sway -C -c "$SWAY_CONFIG" >&2 || true
         if [ "$baseline_ok" = no ]; then
           info "the config already failed validation before this run; this run's changes are rolled back too"
         fi

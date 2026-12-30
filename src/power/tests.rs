@@ -13,7 +13,188 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use zbus::blocking::connection::Builder as BlockingBuilder;
+use zbus::blocking::fdo::MonitoringProxy;
 use zbus::zvariant::{ObjectPath, Value};
+
+/// An activator that never talks to a bus: most tests here are about
+/// snapshots and signals, not about the activation phase (L13), and
+/// `activate_services` swallows the connect failure silently — exactly
+/// the honest-absence behaviour.
+fn no_activation() -> Result<Connection> {
+    Err(anyhow::anyhow!("this test does not exercise activation"))
+}
+
+// ---- L13: D-Bus activation ------------------------------------------------
+//
+// The laptop's daemons were INSTALLED but INACTIVE: the session only ever
+// asked NameHasOwner, so a D-Bus-activatable service was never started and
+// the battery/profile icons never appeared. One session must ask the bus
+// (StartServiceByName) for each watched service, ONCE, before the first
+// snapshot — and every failure stays a silent absence (no icon, no retry
+// loop). The fake here is REAL activation: the private bus runs with a
+// servicedir whose Exec starts this same test binary as a peer daemon —
+// installed (a .service file exists) but inactive (nobody claimed the
+// name), the laptop's exact shape.
+
+#[test]
+fn a_session_activates_an_installed_but_inactive_daemon_once() {
+    let root = std::env::temp_dir().join(format!("oh-l13-{}", std::process::id()));
+    let services = root.join("services");
+    std::fs::create_dir_all(&services).expect("create the servicedir");
+    let count = root.join("activations");
+    let exe = std::env::current_exe().expect("the test binary");
+    let peer_log = root.join("peer.log");
+    let out = root.join("peer.out");
+    unsafe { std::env::set_var("OSH_L13_PEER_LOG", &peer_log) };
+    let bus = TestBus::start_with_servicedir(Some(&root));
+    // The Exec line bakes in the bus address, which only exists after
+    // the daemon started, so the entry is written only now. One entry
+    // (UPower); the two profile names have NONE — "not installed" — so
+    // their activation failures must stay silent.
+    std::fs::write(
+        services.join("org.freedesktop.UPower.service"),
+        format!(
+            "[D-BUS Service]\nName=org.freedesktop.UPower\nExec=/usr/bin/env OSH_L13_PEER_LOG={log} OSH_L13_PEER_ADDR={addr} OSH_L13_PEER_NAME=org.freedesktop.UPower /bin/sh -c 'echo started >> {count}; exec {exe} zz_l13_activation_peer >>{out} 2>&1'\n",
+            log = peer_log.display(),
+            addr = bus.address,
+            count = count.display(),
+            exe = exe.display(),
+            out = out.display(),
+        ),
+    )
+    .expect("write the activation entry");
+
+    let signals = bus.connect();
+    let reads = bus.connect();
+    let (tx, rx) = calloop::channel::channel::<PowerEvent>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let address = bus.address.clone();
+    let handle = thread::spawn(move || {
+        observe_connection_with_activation(
+            &signals,
+            &reads,
+            &tx,
+            &thread_stop,
+            || {
+                BlockingBuilder::address(address.as_str())
+                    .expect("valid private bus address")
+                    .method_timeout(Duration::from_secs(5))
+                    .build()
+                    .map_err(Into::into)
+            },
+        )
+    });
+
+    // A bounded drain of the calloop channel (its own recv has no
+    // timeout).
+    let wait = |rx: &calloop::channel::Channel<PowerEvent>,
+                timeout: Duration|
+     -> Result<PowerEvent, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match rx.try_recv() {
+                Ok(event) => return Ok(event),
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(TryRecvError::Empty) => {
+                    return Err("no power event within the deadline".to_string())
+                }
+                Err(err) => return Err(format!("{err}")),
+            }
+        }
+    };
+
+    // THE fix: the activation request really STARTED the installed-but-
+    // inactive daemon, and the first snapshot sees its battery — the
+    // icon appears on the laptop (S2). The profiles stayed absent
+    // (their names have no activation entry): an honest None, silently.
+    let battery = wait(&rx, Duration::from_secs(15)).expect("the battery snapshot arrives");
+    let profiles = wait(&rx, Duration::from_secs(10)).expect("the profiles snapshot arrives");
+    assert_eq!(
+        battery,
+        PowerEvent::Battery(Some(BatteryState {
+            percentage: 56.4,
+            charging: ChargeState::Charging,
+        })),
+        "the activated daemon's battery is shown (the L13 bug: it never appeared)"
+    );
+    assert_eq!(profiles, PowerEvent::Profiles(None), "absent profiles stay absent");
+
+    // No retry loop: the Exec ran exactly once for this session.
+    thread::sleep(Duration::from_millis(300));
+    let runs = std::fs::read_to_string(&count).expect("the activation counter").lines().count();
+    assert_eq!(runs, 1, "the daemon was activated exactly once this session");
+
+    // The session still ends cleanly when the shell goes away: set the
+    // stop flag and unblock the session's read with any forwarded
+    // message (a fresh connection's Hello makes the bus emit
+    // NameOwnerChanged, which the session's rule forwards).
+    stop.store(true, Ordering::Relaxed);
+    let _wake = bus.connect();
+    let end = handle
+        .join()
+        .expect("the session thread did not panic on failed activations");
+    assert_eq!(end.expect("a clean end"), End::Closed);
+}
+
+/// The activation peer: NOT a behaviour test but a tiny daemon the
+/// private bus can D-Bus-activate (the servicedir's Exec re-invokes
+/// this same test binary with a filter matching only this function).
+/// It claims the requested well-known name and serves a present
+/// battery until the bus goes away. Without the peer's env (e.g. in
+/// the normal suite run) it is a no-op.
+#[test]
+fn zz_l13_activation_peer() {
+    let (Ok(address), Ok(name)) = (
+        std::env::var("OSH_L13_PEER_ADDR"),
+        std::env::var("OSH_L13_PEER_NAME"),
+    ) else {
+        return; // running as part of the normal suite: nothing to do
+    };
+    let log = |text: &str| {
+        if let Ok(path) = std::env::var("OSH_L13_PEER_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(file, "{text}");
+            }
+        }
+    };
+    let Ok(connection) = BlockingBuilder::address(address.as_str())
+        .and_then(|builder| builder.build())
+    else {
+        log("connect failed");
+        return; // the bus went away before we could even connect
+    };
+    log("connected");
+    connection
+        .object_server()
+        .at(UPOWER_PATH, FakeUpowerRoot)
+        .expect("serve the fake UPower root");
+    connection
+        .object_server()
+        .at(
+            DEVICE_DISPLAY_PATH,
+            FakeDevice {
+                present: Arc::new(Mutex::new(true)),
+                kind: Arc::new(Mutex::new(DEVICE_TYPE_BATTERY)),
+                percentage: Arc::new(Mutex::new(56.4)),
+                state: Arc::new(Mutex::new(1)),
+            },
+        )
+        .expect("serve the fake DisplayDevice");
+    let name: zbus::names::WellKnownName<'static> =
+        name.try_into().expect("a well-known name");
+    connection
+        .request_name(name)
+        .inspect(|_| log("claimed"))
+        .expect("claim the activated name");
+    log("serving");
+    // Hold the name until the private bus (or the harness timeout)
+    // takes us down.
+    thread::sleep(Duration::from_secs(20));
+}
 
 // ---- pure mapping --------------------------------------------------------
 
@@ -157,8 +338,45 @@ struct TestBus {
 
 impl TestBus {
     fn start() -> Self {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
+        Self::start_with_servicedir(None)
+    }
+
+    /// A private daemon with an optional D-Bus servicedir: service files
+    /// in it make names REALLY activatable (the bus runs their Exec on
+    /// StartServiceByName) — the installed-but-inactive laptop's shape.
+    fn start_with_servicedir(root: Option<&std::path::Path>) -> Self {
+        let mut command = Command::new("dbus-daemon");
+        if let Some(root) = root {
+            let services = root.join("services");
+            std::fs::create_dir_all(&services).expect("create the services dir");
+            let conf = root.join("bus.conf");
+            std::fs::write(
+                &conf,
+                format!(
+                    "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN\" \
+                     \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+                     <busconfig>\n\
+                       <type>session</type>\n\
+                       <listen>unix:tmpdir=/tmp</listen>\n\
+                       <auth>EXTERNAL</auth>\n\
+                       <policy context=\"default\">\n\
+                         <allow send_destination=\"*\" eavesdrop=\"true\"/>\n\
+                         <allow eavesdrop=\"true\"/>\n\
+                         <allow own=\"*\"/>\n\
+                         <allow user=\"*\"/>\n\
+                       </policy>\n\
+                       <servicedir>{}</servicedir>\n\
+                     </busconfig>\n",
+                    services.display()
+                ),
+            )
+            .expect("write the private bus config");
+            command.arg(format!("--config-file={}", conf.display()));
+        } else {
+            command.arg("--session");
+        }
+        command.args(["--nofork", "--print-address=1"]);
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -352,7 +570,13 @@ impl Session {
                 match (signals, reads) {
                     (Ok(signals), Ok(reads)) => {
                         failures = 0;
-                        let _ = observe_connection(&signals, &reads, &tx, &thread_stop);
+                        let _ = observe_connection_with_activation(
+                            &signals,
+                            &reads,
+                            &tx,
+                            &thread_stop,
+                            no_activation,
+                        );
                     }
                     _ => {
                         failures += 1;
@@ -788,7 +1012,9 @@ fn observe_ends_instead_of_hanging_when_the_bus_dies() {
     let reads = bus.connect();
     let (tx, events) = calloop::channel::channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let handle = thread::spawn(move || observe_connection(&signals, &reads, &tx, &stop));
+    let handle = thread::spawn(move || {
+        observe_connection_with_activation(&signals, &reads, &tx, &stop, no_activation)
+    });
     // Let it subscribe and snapshot, then kill the daemon: the session
     // must END (StreamEnded or an error — reconnect-worthy), never hang
     // and never claim Closed.
@@ -1017,7 +1243,7 @@ fn the_watcher_stops_when_the_receiver_drops() {
         let Ok(reads) = BlockingBuilder::address(address.as_str()).and_then(|b| b.build()) else {
             return;
         };
-        let _ = observe_connection(&signals, &reads, &tx, &thread_stop);
+        let _ = observe_connection_with_activation(&signals, &reads, &tx, &thread_stop, no_activation);
     });
     // Let it snapshot, then drop the receiver: the watcher must end at
     // its next send. A real battery signal unblocks the read so the

@@ -73,11 +73,34 @@ that are not x86_64, downloads `oh-shell-x86_64.pkg.tar.zst` plus its
 exit), verifies the checksum and aborts on a mismatch, installs the
 package with `sudo pacman -U` — pacman's confirmation prompt reads the
 terminal, never the pipe — and finally runs `oh-shell-setup` as your
-user (see "Set up" below). Two environment overrides:
+user (see "Set up" below). Then, if your `~/oh-shell/wallpapers` still
+holds no image, it installs the wallpaper pack for you: it downloads
+`wallpapers-laptop.tar` plus its `.sha256` from the
+[`wallpapers-v1` release](https://github.com/ZrisanDev/oh-shell/releases/tag/wallpapers-v1)
+(a flat tar of JPGs, ~20 MB), verifies the checksum, refuses any
+member whose path would escape the folder, and extracts it there
+without ever overwriting an existing file. The step is best-effort — a
+download, checksum or extraction problem only warns and the install
+continues — and if `oh-shell-setup` itself fails (say, the sway
+validation aborts on an existing install), the wallpaper step still
+runs and the setup's exit status is raised at the end, unchanged.
+Three environment overrides:
 
 - `OH_SHELL_VERSION=0.1.0` — install tag `v0.1.0` instead of the latest
   release;
-- `OH_SHELL_NO_SETUP=1` — skip the `oh-shell-setup` step.
+- `OH_SHELL_NO_SETUP=1` — skip the `oh-shell-setup` step;
+- `OH_SHELL_NO_WALLPAPERS=1` — skip the wallpaper pack download and
+  extraction.
+
+The installer is exercised headless by
+`bash tests/wallpapers_test.sh`: it runs `install.sh` inside a temp
+`HOME` with fake `curl`/`sudo`/`pacman`/`oh-shell-setup` on `PATH` and
+the release assets as local fixture files (never the real network,
+pacman, sudo or `$HOME`), asserting the fresh-install extraction, that
+existing images win, the `OH_SHELL_NO_WALLPAPERS=1` opt-out, the warn-only
+contract for checksum, download and unsafe-path failures, that the
+wallpapers still install when `oh-shell-setup` fails with the exit
+status unchanged, and that a missing `oh-shell-setup` still exits 1.
 
 ### Manual install
 
@@ -172,10 +195,14 @@ The setup command, as the desktop user:
    `dashboard` button is turned on so the Dashboard tab (weather,
    bongo) is reachable.
 2. creates `~/oh-shell/wallpapers` (S26) — the default folder the
-   `>wallpaper` carousel scans. It is created empty: no image ships in
-   the package or the repo, the images are yours — copy JPEG or PNG
-   files into it (an archive extracts straight there, e.g.
-   `tar -xf mis-wallpapers.tar -C ~/oh-shell/wallpapers`). While the
+   `>wallpaper` carousel scans. Setup itself creates it empty: no
+   image ships in the package or the repo, the images are yours —
+   copy JPEG or PNG files into it (an archive extracts straight there,
+   e.g. `tar -xf mis-wallpapers.tar -C ~/oh-shell/wallpapers`), or let
+   the installer do it: after setup it fills this same folder from the
+   `wallpapers-v1` release's wallpaper pack when the folder holds no
+   image yet (`OH_SHELL_NO_WALLPAPERS=1` skips it; images already
+   there always win). While the
    folder holds no image the shell falls back to the old default
    `~/Pictures/Wallpapers`, so an existing setup keeps working; a
    configured `[desktop.launcher] wallpapers_dir` always wins. The
@@ -202,13 +229,21 @@ The setup command, as the desktop user:
    (never deleting)**, the `exec`/`exec_always` lines that start
    `mako`/`dunst` and sway's default `bar { }` block(s), so the shell's
    notifications (S19) and its bar/desktop are the only ones shown.
-6. validates with `sway -C` when sway is installed — including a
-   baseline check first, so a pre-existing invalid config is never
-   blamed on the setup. If validation still fails, the run stops with
-   exit 2, prints sway's errors and rolls its sway changes back from
-   the backups it took (edited configs restored byte-identical, files
-   it created removed, no state record), then asks you to fix the
-   config problem and re-run.
+6. validates with `sway -C` when sway is installed AND this environment
+   can actually run it: some sway builds initialise a wlroots
+   seat/backend even for check-only validation, so from a seat-less
+   context (tty-less SSH, CI, another compositor session) they die with
+   "[libseat] No backend was able to open a seat" / "Unable to create
+   backend" before ever judging the config. Validation therefore runs
+   headless (`WLR_BACKENDS=headless`, no seat, no windows) and a probe
+   on a known-good empty config decides whether `sway -C` works here at
+   all: if the probe fails, validation is skipped with a clear note and
+   the run KEEPS its edits — an environment failure is never treated as
+   an invalid config. If the probe passes but the config still fails,
+   the run stops with exit 2, prints sway's errors and rolls its sway
+   changes back from the backups it took (edited configs restored
+   byte-identical, files it created removed, no state record), then
+   asks you to fix the config problem and re-run.
 
 Every edit of an existing file is preceded by a timestamped backup under
 `~/.config/oh-shell/backups/<UTC>/`; a second run changes nothing and
@@ -224,9 +259,11 @@ exercised
 headless by `bash tests/sway_setup_test.sh`: it runs `oh-shell-setup`
 inside a temp `HOME`/`XDG_CONFIG_HOME` with a fake `sway` on `PATH`,
 rejects any `bindsym` flag outside sway's valid set, asserts that a
-failing `sway -C` stops the run and rolls it back, and asserts the
-wallpapers folder contract (created by apply, absent after a dry run,
-kept with its files by `--revert`); it never touches the
+real config error (the probe passes, the config fails) stops the run
+and rolls it back, asserts that a seat-less environment (even the
+probe's empty config fails) skips validation and KEEPS the edits, and
+asserts the wallpapers folder contract (created by apply, absent after
+a dry run, kept with its files by `--revert`); it never touches the
 real `~/.config` and soft-skips its sway-absent scenario on a machine
 that really has sway.
 
@@ -539,6 +576,15 @@ backoff, zero idle CPU. Profile switches run on a separate worker
 thread with its own lazily-opened system-bus connection; all D-Bus work
 stays off the UI thread.
 
+The watchers also **D-Bus-activate** their daemons once per session
+(`org.freedesktop.DBus.StartServiceByName`, with a method deadline,
+off the UI thread): a daemon that is installed but not yet running —
+the laptop's case after an upgrade — is asked to start, so the icons
+appear instead of staying hidden. A missing, masked, or wedged daemon
+stays a silent absence (no icon); there is no retry loop. BlueZ's
+watcher does the same for `org.bluez` (safe on adapterless machines:
+bluetoothd runs fine without a radio); NetworkManager is left alone.
+
 The packages are optional (`packaging/arch/PKGBUILD` optdepends):
 install `upower` for the battery indicator and `power-profiles-daemon`
 for the profile icon and switching. Without them the pill just keeps
@@ -579,7 +625,8 @@ pill simply draws no Wi-Fi icon.
 A fourth live indicator rides the same pill when the machine has
 Bluetooth (F18): a **Bluetooth** rune drawn from BlueZ over the system
 bus (D-Bus signals, never polling — no bluetoothd or no adapter means
-no icon at all). Hovering or clicking the slot opens the Bluetooth
+no icon at all; an installed-but-inactive bluetoothd is D-Bus-activated
+once per session). Hovering or clicking the slot opens the Bluetooth
 panel:
 
 - **On/off**: the switch row toggles the adapter's `Powered`; the pill

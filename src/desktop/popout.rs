@@ -845,6 +845,76 @@ mod tests {
         assert_eq!(s.next_wakeup(), None);
     }
 
+    /// The F18 laptop report, rehearsed at the state level with the
+    /// production drive's exact shape: the extent is only ever set by a
+    /// DRAW (the frame's sweep re-measures the live page), and the pace
+    /// loop ticks while the state owes wakeups. A settled-open Wi-Fi
+    /// panel (a real network list, tall) switches to the audio page
+    /// (short): the box must morph DOWN to the audio page's height and
+    /// settle there — and the reverse switch must morph UP. Regression
+    /// guard for «paso de la lista de wifi y paso al de audio, aun se
+    /// mantiene el tamaño del hover».
+    #[test]
+    fn a_switch_between_open_panels_settles_the_box_at_the_new_page_s_height() {
+        const WIFI_PAGE: f32 = 620.0;
+        const AUDIO_PAGE: f32 = 296.0;
+        // The production drive: one draw = re-measure the CURRENT page's
+        // height; one pace step = tick to the earliest owed instant.
+        fn drive(s: &mut PopoutState, page_height: f32, mut now: Duration) -> Duration {
+            let mut guard = 0;
+            while let Some(at) = s.next_wakeup() {
+                now = now.max(at);
+                s.tick(now);
+                s.expire_due_leave(now);
+                s.set_extent(page_height, now); // the draw's re-measure
+                guard += 1;
+                assert!(guard < 200, "the drive never settled");
+            }
+            now
+        }
+        let ms = |value: u64| Duration::from_millis(value);
+
+        // The Wi-Fi panel settled open (the pointer rested on it; the
+        // draws re-measured the tall page until the box settled).
+        let mut s = state();
+        s.focus(Popout::Wifi, 300.0, ms(0));
+        s.set_extent(WIFI_PAGE, ms(0));
+        let now = drive(&mut s, WIFI_PAGE, ms(0));
+        close_to(s.height_or(0.0), WIFI_PAGE);
+        assert_eq!(s.next_wakeup(), None, "settled open arms nothing");
+
+        // The pointer rests on the box (the user reads the list), then
+        // leaves it and lands on the speaker item: the router sends the
+        // hover enter, the hover leave and the switch, applied in order.
+        let now_ms = now.as_millis() as u64;
+        let events = popout_pointer_events(&s, Some(PopoutPointerHit::Rail(Popout::Wifi)), Some(PopoutPointerHit::Box));
+        assert_eq!(events, vec![PopoutPointerEvent::Hover(true)]);
+        s.set_hover(true, ms(now_ms));
+        let events = popout_pointer_events(&s, Some(PopoutPointerHit::Box), Some(PopoutPointerHit::Rail(audio())));
+        assert_eq!(events, vec![PopoutPointerEvent::Hover(false), PopoutPointerEvent::Open(audio())]);
+        for event in events {
+            match event {
+                PopoutPointerEvent::Hover(hovering) => s.set_hover(hovering, ms(now_ms)),
+                PopoutPointerEvent::Open(popout) => s.focus(popout, 340.0, ms(now_ms)),
+                _ => unreachable!(),
+            }
+        }
+        // The next draw re-measures the AUDIO page and the box morphs
+        // down to it, settling exactly there.
+        let now = ms(now_ms);
+        s.set_extent(AUDIO_PAGE, now);
+        let now = drive(&mut s, AUDIO_PAGE, now);
+        close_to(s.height_or(0.0), AUDIO_PAGE);
+        assert_eq!(s.next_wakeup(), None, "the switch must settle, not hover tall forever");
+
+        // The reverse switch (audio → wifi) morphs UP to the tall page.
+        s.focus(Popout::Wifi, 300.0, now);
+        s.set_extent(WIFI_PAGE, now);
+        drive(&mut s, WIFI_PAGE, now);
+        close_to(s.height_or(0.0), WIFI_PAGE);
+        assert_eq!(s.next_wakeup(), None);
+    }
+
     #[test]
     fn a_not_ready_page_is_suppressed_and_reopens_from_zero() {
         let mut s = state();
