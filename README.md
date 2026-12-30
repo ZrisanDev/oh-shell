@@ -59,6 +59,10 @@ with sway), one command:
 curl -fsSL https://raw.githubusercontent.com/ZrisanDev/oh-shell/main/install.sh | sh
 ```
 
+**Update:** re-run the same `curl` command above, then restart the
+shell (`pkill -x oh-shell; swaymsg exec oh-shell`); your `config.toml`
+is kept.
+
 Piping runs whatever `main` serves, so prefer looking at
 [install.sh](install.sh) first — the manual install below is the fully
 inspectable alternative.
@@ -101,7 +105,7 @@ On the machine with the checkout (no root needed):
 ```sh
 cd packaging/arch
 makepkg -f
-# -> oh-shell-0.1.1-1-x86_64.pkg.tar.zst
+# -> oh-shell-0.1.2-1-x86_64.pkg.tar.zst
 ```
 
 `prepare()` copies the working tree (uncommitted changes included; `.git`,
