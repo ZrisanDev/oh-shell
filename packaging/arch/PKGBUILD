@@ -24,7 +24,7 @@
 # package.
 
 pkgname=oh-shell
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc="Wayland desktop shell (classic bar + framed Caelestia desktop) and F12 app launcher, measured per feature"
 arch=("x86_64")

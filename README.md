@@ -105,7 +105,7 @@ On the machine with the checkout (no root needed):
 ```sh
 cd packaging/arch
 makepkg -f
-# -> oh-shell-0.1.2-1-x86_64.pkg.tar.zst
+# -> oh-shell-0.1.3-1-x86_64.pkg.tar.zst
 ```
 
 `prepare()` copies the working tree (uncommitted changes included; `.git`,
