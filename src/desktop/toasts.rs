@@ -66,6 +66,18 @@ impl ToastState {
         }
     }
 
+    /// S27 diagnosis: the raw presence leg and progress for the perf log.
+    pub(crate) fn leg_debug(&self) -> Option<(f32, f32, u64, u64)> {
+        self.leg.map(|leg| {
+            (
+                leg.from,
+                leg.to,
+                leg.start.as_millis() as u64,
+                leg.duration.as_millis() as u64,
+            )
+        })
+    }
+
     /// The eased presence fraction in `0.0..=1.0` — the drawers' own
     /// rule: the active leg's timeline through the pinned OPEN/CLOSE
     /// curve, settled targets exact.
@@ -89,6 +101,18 @@ impl ToastState {
     /// timer renders at its bounded cadence only while this holds).
     pub fn is_animating(&self) -> bool {
         self.leg.is_some() || self.extent_leg.is_some()
+    }
+
+    /// Jumps the presence and the measured depth to their legs' targets
+    /// and retires the legs (S27): the frame's geometry union needs the
+    /// settled extents at arm time; runs on a clone, never on live state.
+    pub(crate) fn snap_to_target(&mut self) {
+        if let Some(leg) = self.leg.take() {
+            self.progress = leg.to;
+        }
+        if let Some(leg) = self.extent_leg.take() {
+            self.extent = Some(leg.to);
+        }
     }
 
     /// The animated stack depth, or `fallback` before the first draw
@@ -162,6 +186,17 @@ impl ToastState {
     /// pinned fast toast pace (`Self::CLOSE_MS`, toasts only — the
     /// panels keep the configured close curve).
     fn set_target(&mut self, open: bool, now: Duration) {
+        // S27: the wiring calls show/hide on EVERY draw from the model
+        // rows. A leg already flying at this target keeps its start — a
+        // re-arm would reset `start` per tick, `elapsed` would never
+        // reach the duration, and the corner would crawl closed at the
+        // bezier-drift rate for seconds (measured: x fell 0.99→0.23
+        // over 3 idle seconds, replanning + resizing + pool-swapping
+        // every tick). Only a TARGET FLIP retargets from the displayed
+        // value; a settled re-assert snaps below.
+        if self.target_open == open && self.leg.is_some() {
+            return;
+        }
         self.target_open = open;
         let current = self.eased();
         self.progress = current;
@@ -217,6 +252,16 @@ fn advance_scalar(value: &mut Option<f32>, leg: &mut Option<Leg>, now: Duration)
 /// Retargets one scalar from its displayed value (a mid-flight retarget
 /// never jumps back to the linear base). A zero-duration move snaps.
 fn retarget_scalar(value: &mut Option<f32>, leg: &mut Option<Leg>, target: f32, now: Duration, ms: u32) {
+    // S27: the wiring re-asserts the measured depth on EVERY draw. A leg
+    // already flying at this exact target keeps its start — a re-arm
+    // would reset `start` each tick, `elapsed` would never reach the
+    // duration, and the morph would crawl at the bezier-drift rate for
+    // seconds (measured: the corner extent crawled 3 s per expiry). A
+    // CHANGED target (the next toast row expiring) still retargets from
+    // the displayed value below.
+    if leg.is_some_and(|current| current.to == target) {
+        return;
+    }
     let current = value.map_or(target, |value| eased_scalar(value, *leg));
     *value = Some(current);
     if ms == 0 || (target - current).abs() <= ToastState::EPSILON {

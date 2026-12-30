@@ -178,6 +178,26 @@ impl PopoutState {
         self.hovered
     }
 
+    /// Jumps every animated value to its leg's target and retires the
+    /// legs (S27): the frame's geometry union needs the SETTLED-OPEN
+    /// extents at the instant an animation arms, without disturbing the
+    /// live state — this runs on a clone. A snap touches no decision
+    /// state (current, ready, routing memory stay as they are).
+    pub(crate) fn snap_to_target(&mut self) {
+        if let Some(leg) = self.leg.take() {
+            self.progress = leg.to;
+        }
+        if let Some(leg) = self.center_leg.take() {
+            self.center = leg.to;
+        }
+        if let Some(leg) = self.height_leg.take() {
+            self.height = Some(leg.to);
+        }
+        if let Some(leg) = self.fade_leg.take() {
+            self.fade = leg.to;
+        }
+    }
+
     /// Whether the popout's box occupies pixels (`progress > epsilon` —
     /// the
     /// frame's half-pixel rules make anything below invisible anyway).
@@ -541,6 +561,14 @@ fn advance_scalar(value: &mut f32, leg: &mut Option<Leg>, now: Duration) {
 /// Retargets one scalar from its displayed value (a mid-flight retarget
 /// never jumps back to the linear base). A zero-duration move snaps.
 fn retarget_scalar(value: &mut f32, leg: &mut Option<Leg>, target: f32, now: Duration, ms: u32) {
+    // S27: the draw re-measures the page every sweep and re-asserts the
+    // box height. A leg already flying at this exact target keeps its
+    // start — a re-arm would reset `start` each tick and the leg would
+    // never retire (measured: the popout height crawled 57→40 px over
+    // 3 idle seconds). A genuinely NEW target retargets below.
+    if leg.is_some_and(|current| current.to == target) {
+        return;
+    }
     let current = eased_scalar(*value, *leg);
     *value = current;
     if ms == 0 || (target - current).abs() <= PopoutState::EPSILON {

@@ -71,6 +71,25 @@ pub struct Span {
 impl Span {
     /// No drawer.
     pub const CLOSED: Span = Span { from: 0.0, to: 0.0, depth: 0.0, radius: 0.0 };
+
+    /// The bounding box of two spans (S27): what a strip buffer must
+    /// cover to paint either span. A `CLOSED` partner yields the other;
+    /// two open spans union `from..to` along the edge, take the deeper
+    /// wall, keep the wider radius.
+    pub fn union(a: Span, b: Span) -> Span {
+        if a == Self::CLOSED {
+            return b;
+        }
+        if b == Self::CLOSED {
+            return a;
+        }
+        Span {
+            from: a.from.min(b.from),
+            to: a.to.max(b.to),
+            depth: a.depth.max(b.depth),
+            radius: a.radius.max(b.radius),
+        }
+    }
 }
 
 impl Default for Span {

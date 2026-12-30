@@ -87,14 +87,14 @@ use crate::render::launcher::{
 use crate::render::popout::{self as render_popout, PopoutLayout, PopoutRow};
 use crate::render::rail::{self, RailLayout};
 use crate::render::{BarConfig, BarModel, Rect, TextEngine};
-use smithay_client_toolkit::compositor::{CompositorState, Region, SurfaceData};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region, SurfaceData};
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, Layer, LayerShell, LayerSurface, LayerSurfaceData,
 };
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::Shm;
-use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_callback, wl_output, wl_shm, wl_surface};
 use wayland_client::protocol::wl_output::Transform;
 use wayland_client::{Dispatch, Proxy, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
@@ -324,11 +324,38 @@ pub fn apply_drawer_spans(
     // else): its eased depth fraction, so the scrim fades in and out
     // with the drawer's own animation. Every hover-opened drawer — the
     // OSD panel included — leaves the fraction at 0.
-    let session_fraction = (spans.right.depth / crate::desktop::drawer::SESSION_SIZE.0)
-        .clamp(0.0, 1.0)
-        * (spans.right != frame::Span::CLOSED) as u8 as f32;
+    let session_fraction = session_scrim_fraction(&spans.right);
     logical.scrim = session_fraction;
     device.scrim = session_fraction;
+}
+
+/// The session drawer's scrim fraction for one right-edge span (F16 S4):
+/// its eased depth as a fraction of the session's full width, zero when
+/// closed. S27 keeps this computed from SHOWN spans even when the strips'
+/// geometry unions in the settled targets — the fade IS the animation.
+pub fn session_scrim_fraction(right: &frame::Span) -> f32 {
+    (right.depth / crate::desktop::drawer::SESSION_SIZE.0)
+        .clamp(0.0, 1.0)
+        * (*right != frame::Span::CLOSED) as u8 as f32
+}
+
+/// The first differing field between two plans (S27 diagnosis): names
+/// the edge and whether the buffer rect or an input rect moved.
+fn plan_diff(a: &frame::FramePlan, b: &frame::FramePlan) -> String {
+    for (edge, (x, y)) in [
+        ("left", (&a.left, &b.left)),
+        ("top", (&a.top, &b.top)),
+        ("right", (&a.right, &b.right)),
+        ("bottom", (&a.bottom, &b.bottom)),
+    ] {
+        if x.buffer != y.buffer {
+            return format!("{edge} buffer {:?} -> {:?}", y.buffer, x.buffer);
+        }
+        if x.input != y.input {
+            return format!("{edge} input {:?} -> {:?}", y.input, x.input);
+        }
+    }
+    "none".to_string()
 }
 
 /// The whole plan lifted into device pixels: buffers for
@@ -349,8 +376,48 @@ pub fn scale_plan(plan: &FramePlan, scale: u32) -> FramePlan {
 }
 
 /// Double-buffered pool bytes for a strip buffer (device px).
+/// S27: how long a strip's commit gate waits for the compositor's
+/// frame callback before the strip draws anyway. Real sway fires the
+/// done on the output's frame clock (vsync); an idle output that cycles
+/// frames only on damage must not deadlock a mid-leg strip — the old
+/// behavior starved the whole animation until the next pointer event.
+const FRAME_GATE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub fn strip_pool_bytes(rect: PixelRect) -> usize {
     rect.width as usize * rect.height as usize * 4 * POOL_SLOTS
+}
+
+/// Replaces the plan's per-strip input rects with another (SHOWN) plan's,
+/// clipped into the plan's own buffers (S27): buffers cover the union
+/// geometry; the interactive area stays exactly what is painted.
+fn clip_plan_inputs(plan: &mut FramePlan, shown: &FramePlan) {
+    for (strip, shown_strip) in [
+        (&mut plan.left, &shown.left),
+        (&mut plan.top, &shown.top),
+        (&mut plan.right, &shown.right),
+        (&mut plan.bottom, &shown.bottom),
+    ] {
+        let buffer = strip.buffer;
+        strip.input = shown_strip
+            .input
+            .iter()
+            .filter_map(|rect| intersect_rect(*rect, buffer))
+            .collect();
+    }
+}
+
+/// The intersection of two pixel rects, `None` when empty.
+fn intersect_rect(a: PixelRect, b: PixelRect) -> Option<PixelRect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width as i32).min(b.x + b.width as i32);
+    let y1 = (a.y + a.height as i32).min(b.y + b.height as i32);
+    (x1 > x0 && y1 > y0).then_some(PixelRect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    })
 }
 
 /// The edges whose planned buffers are non-empty — the only edges that
@@ -385,6 +452,18 @@ pub fn plan_edge(plan: &FramePlan, edge: Edge) -> &StripPlan {
 /// candidate is clamped to `max` — the real output's logical size, from
 /// `wl_output` — and a `None` bound adopts nothing. Zero echo
 /// dimensions report nothing for their axis. `None` when unchanged.
+///
+/// S27 (the live sway flap): a candidate BELOW the authoritative bound is
+/// refused too. A fill echo smaller than the output legitimately happens
+/// whenever one of OUR OWN strips is squeezed by another surface's
+/// exclusive zone — the bottom frame band under an open launcher drawer
+/// echoed height 19 with margin 879, and the fold used to adopt
+/// "screen height 898", then the next strip's echo restored 1080: the
+/// whole frame plan flapped two geometries ~80×/s, repainting every
+/// strip (up to 88 Mpx/s of damage) for the rest of the session. The
+/// fold's one honest job is refining the initial guess toward the
+/// output's real size; an echo that disagrees with `max` while `max` is
+/// known is drawer geometry, not screen evidence.
 pub fn adopt_configure_size(
     screen: (u32, u32),
     fill: (bool, bool),
@@ -401,6 +480,18 @@ pub fn adopt_configure_size(
         .then(|| (new_size.0 + margins.1.max(0) as u32 + margins.3.max(0) as u32).min(max_w));
     let height = (fill.1 && new_size.1 > 0)
         .then(|| (new_size.1 + margins.0.max(0) as u32 + margins.2.max(0) as u32).min(max_h));
+    // S27: an echoed candidate is honest only when it CONFIRMS the
+    // bound, REVEALS more screen than the current guess, or sits AT the
+    // current screen (a fixpoint: nothing learned, nothing at risk).
+    // Anything else — in particular a candidate below the bound and
+    // smaller than the current screen — is our own drawer squeeze (see
+    // the doc comment) or transient echo noise: refuse.
+    let honest = |candidate: Option<u32>, bound: u32, current: u32| {
+        candidate.map_or(true, |c| c == bound || c > current || c == current)
+    };
+    if !honest(width, max_w, screen.0) || !honest(height, max_h, screen.1) {
+        return None;
+    }
     let width = width.unwrap_or(screen.0);
     let height = height.unwrap_or(screen.1);
     if (width, height) == screen {
@@ -408,7 +499,6 @@ pub fn adopt_configure_size(
     }
     Some((width, height))
 }
-
 /// Which output event a desktop frame is handling (both orders occur in
 /// practice: `update_output` can deliver the true size before the frame's
 /// surfaces ever enter the output — the inverse-order reproduction).
@@ -1774,6 +1864,105 @@ struct Strip {
     region: Option<Region>,
     /// The placement request currently asserted on the surface.
     placement: Placement,
+    /// S27: the buffer the strip last committed (its slot returns to the
+    /// pool's freelist once released, and the next draw paints into it
+    /// instead of allocating a fresh slot every frame).
+    canvas: Option<Buffer>,
+    /// S27: the retained buffer's pixel size (a resize retires it).
+    canvas_size: (i32, i32),
+}
+
+/// A desktop strip's frame callback rides sctk's `FrameCallbackData`
+/// (S27 pacing): the shell's `CompositorHandler::frame` finds the strip
+/// by surface and releases its commit gate.
+
+/// The union of two ticks' span boxes for one edge (S27): the damage
+/// band of a pure animation tick, in logical screen px. The boxes are
+/// the drawer bodies the edge's strip paints (left: controls + popout;
+/// top: dashboard + the notification corner hanging off the top-right;
+/// right: session + OSD; bottom: launcher); `None` when neither tick
+/// paints that edge (a narrow damage stands in at the draw).
+fn spans_band(
+    prev: &drawer::DrawerSpans,
+    cur: &drawer::DrawerSpans,
+    edge: Edge,
+    screen: (u32, u32),
+) -> Option<PixelRect> {
+    let w = screen.0.max(1) as f32;
+    let h = screen.1.max(1) as f32;
+    let mut rects: Vec<PixelRect> = Vec::new();
+    let mut push_span = |rects: &mut Vec<PixelRect>, span: frame::Span, on: Edge| {
+        if span == frame::Span::CLOSED {
+            return;
+        }
+        let (x, y, bw, bh) = match on {
+            Edge::Left => (0.0, span.from, span.depth, span.to - span.from),
+            Edge::Top => (span.from, 0.0, span.to - span.from, span.depth),
+            Edge::Right => (w - span.depth, span.from, span.depth, span.to - span.from),
+            Edge::Bottom => (span.from, h - span.depth, span.to - span.from, span.depth),
+        };
+        if bw > 0.5 && bh > 0.5 {
+            rects.push(PixelRect {
+                x: x.floor() as i32,
+                y: y.floor() as i32,
+                width: bw.ceil() as u32,
+                height: bh.ceil() as u32,
+            });
+        }
+    };
+    for spans in [prev, cur] {
+        match edge {
+            Edge::Left => {
+                push_span(&mut rects, spans.left, edge);
+                push_span(&mut rects, spans.popout, edge);
+            }
+            Edge::Top => {
+                push_span(&mut rects, spans.top, edge);
+                if spans.corner.0 > 0.5 && spans.corner.1 > 0.5 {
+                    rects.push(PixelRect {
+                        x: (w - spans.corner.0).floor() as i32,
+                        y: 0,
+                        width: spans.corner.0.ceil() as u32,
+                        height: spans.corner.1.ceil() as u32,
+                    });
+                }
+            }
+            Edge::Right => {
+                push_span(&mut rects, spans.right, edge);
+                push_span(&mut rects, spans.osd, edge);
+            }
+            Edge::Bottom => push_span(&mut rects, spans.bottom, edge),
+        }
+    }
+    let mut iter = rects.iter().copied();
+    let Some(first) = iter.next() else {
+        return None;
+    };
+    let mut acc = first;
+    for rect in iter {
+        let x0 = acc.x.min(rect.x);
+        let y0 = acc.y.min(rect.y);
+        let x1 = (acc.x + acc.width as i32).max(rect.x + rect.width as i32);
+        let y1 = (acc.y + acc.height as i32).max(rect.y + rect.height as i32);
+        acc = PixelRect { x: x0, y: y0, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
+    }
+    Some(acc)
+}
+
+/// Lifts a logical rect into device px and grows it by `reach` on every
+/// side (the shadow rings hug the span boxes).
+fn grow_rect_device(rect: PixelRect, scale: u32, reach: f32) -> PixelRect {
+    let scale = scale.max(1) as f32;
+    let x = rect.x as f32 * scale;
+    let y = rect.y as f32 * scale;
+    let w = rect.width as f32 * scale;
+    let h = rect.height as f32 * scale;
+    PixelRect {
+        x: (x - reach).floor().max(0.0) as i32,
+        y: (y - reach).floor().max(0.0) as i32,
+        width: (w + 2.0 * reach).ceil() as u32,
+        height: (h + 2.0 * reach).ceil() as u32,
+    }
 }
 
 /// The framed desktop of one output: the rail strip plus the three frame
@@ -1859,6 +2048,40 @@ pub struct DesktopFrame {
     /// The popout identity the snapshots belong to: a real switch starts
     /// the cross-fade, a data update of the same page never does.
     popout_page: Option<crate::desktop::popout::Popout>,
+    /// S27: the monotone geometry union of the current animation
+    /// episode (`None` while settled — the exact shown spans ride).
+    geometry_latch: Option<drawer::DrawerSpans>,
+    /// S27 diagnosis: the live model's toast row count, latched by draw.
+    model_toast_rows: usize,
+    /// S27 diagnosis: the `now` the last draw ran with.
+    last_draw_now: std::time::Duration,
+    /// S27: the spans whose pixels each strip's last COMMIT encoded —
+    /// the damage banding's per-strip baseline. A strip held by its
+    /// frame gate repaints, on release, from ITS OWN baseline, so the
+    /// band covers every tick it skipped (the global last-sweep spans
+    /// live in [`Self::last_swept_spans`]).
+    painted_spans: [Option<drawer::DrawerSpans>; 4],
+    /// S27: the spans of the last sweep (committed or held) — the
+    /// per-tick span-motion marking's baseline.
+    last_swept_spans: Option<drawer::DrawerSpans>,
+    /// S27: the session-scrim fraction the last committed draw encoded;
+    /// a change repaints the strip (the alpha animates everywhere).
+    painted_scrim: f32,
+    /// S27: the committed buffer size per `[EDGES]` slot — an arm or
+    /// settle resize repaints the whole strip (its static pixels moved).
+    painted_buffers: [(u32, u32); 4],
+    /// S27: a data-driven repaint is owed full-strip damage (any static
+    /// band pixel may have changed; the band cannot know which).
+    pending_full_damage: bool,
+    /// S27: per-strip frame callbacks in flight — a strip whose previous
+    /// buffer is not yet released holds its dirty flag for the callback
+    /// instead of committing again (one commit per compositor frame).
+    strip_frame_pending: [bool; 4],
+    /// S27: when each strip's gate armed — a callback starved past
+    /// [`FRAME_GATE_MAX_WAIT`] releases locally, so an idle compositor
+    /// that cycles frames only on damage cannot deadlock a leg
+    /// (measured: headless sway sent no done for 674 ms mid-leg).
+    strip_frame_armed: [Option<std::time::Instant>; 4],
     /// F16 T3: the popout half of the pointer-routing memory — the hit
     /// the last left-strip motion routed (the drawer router's own rule,
     /// mirrored).
@@ -1957,6 +2180,16 @@ impl DesktopFrame {
                     popout_shown: None,
                     popout_outgoing: None,
                     popout_page: None,
+                    geometry_latch: None,
+                    model_toast_rows: 0,
+                    last_draw_now: std::time::Duration::ZERO,
+                    painted_spans: [None; 4],
+                    last_swept_spans: None,
+                    painted_scrim: 0.0,
+                    painted_buffers: [(0, 0); 4],
+                    pending_full_damage: true,
+                    strip_frame_pending: [false; 4],
+                    strip_frame_armed: [None; 4],
                     popout_hit: None,
                     launcher_catalog: Catalog { entries: Vec::new() },
                     launcher_input: LauncherInput::fresh(),
@@ -2006,6 +2239,16 @@ impl DesktopFrame {
             popout_shown: None,
             popout_outgoing: None,
             popout_page: None,
+            geometry_latch: None,
+            model_toast_rows: 0,
+            last_draw_now: std::time::Duration::ZERO,
+            painted_spans: [None; 4],
+            last_swept_spans: None,
+            painted_scrim: 0.0,
+            painted_buffers: [(0, 0); 4],
+            pending_full_damage: true,
+            strip_frame_pending: [false; 4],
+            strip_frame_armed: [None; 4],
             popout_hit: None,
             launcher_catalog: Catalog { entries: Vec::new() },
             launcher_input: LauncherInput::fresh(),
@@ -2081,7 +2324,7 @@ impl DesktopFrame {
         commit_checked(&layer, placement.anchor, placement.size);
         self.lifecycle[index].on_request();
         self.strips[index] =
-            Some(Strip { edge, layer, pool, region: Some(region), placement });
+            Some(Strip { edge, layer, pool, region: Some(region), placement, canvas: None, canvas_size: (0, 0) });
         Ok(())
     }
 
@@ -3133,18 +3376,170 @@ impl DesktopFrame {
             return false; // an off desktop never grows spans
         };
         let scale = self.scale.max(1);
+        // S27: the strips' geometry (buffer rects, placement, pool) rides
+        // the union of the SHOWN spans and the SETTLED targets while a
+        // leg animates: one resize at arm, one at settle, instead of a
+        // configure round-trip, a fresh shm pool and a placement
+        // re-assert on every animation frame (measured: 1 885 resizes +
+        // 2 569 pool swaps in a 14 s hover run). The pages still paint
+        // at the shown spans; the hole's cutout leads at the target
+        // extents, exactly the settled-open frame's paper.
+        let animating = self.drawers.is_animating();
+        let geometry_spans = if !animating {
+            self.geometry_latch = None;
+            spans
+        } else {
+            self.latched_union(desktop, &spans)
+        };
         let mut logical = self.logical.clone();
         let mut device = self.device.clone();
-        apply_drawer_spans(&mut logical, &mut device, &spans, scale);
-        let plan = logical.plan();
+        apply_drawer_spans(&mut logical, &mut device, &geometry_spans, scale);
+        // The scrim fades with the SHOWN session depth (the union's
+        // fraction would snap to the target at arm — the fade IS the
+        // animation).
+        let shown_scrim = session_scrim_fraction(&spans.right);
+        logical.scrim = shown_scrim;
+        device.scrim = shown_scrim;
+        // The input regions stay SHOWN: the pointer enters a box only
+        // when the box is under it. The plan's buffers cover the union;
+        // the shown plan contributes the interactive rects, clipped in.
+        let mut shown_logical = logical.clone();
+        let mut shown_device = device.clone();
+        apply_drawer_spans(&mut shown_logical, &mut shown_device, &spans, scale);
+        shown_logical.scrim = shown_scrim;
+        shown_device.scrim = shown_scrim;
+        let shown_plan = shown_logical.plan();
+        let mut plan = logical.plan();
+        clip_plan_inputs(&mut plan, &shown_plan);
+        // S27 diagnosis (opt-in): name the first field that differs.
+        if plan != self.plan {
+            let diff = plan_diff(&plan, &self.plan);
+            crate::perf::perf_line(|| {
+                format!("perf t={} plandiff {diff}", crate::perf::t())
+            });
+        }
+        // S27: a span change on an edge repaints it even when the plan
+        // held (a stable union no longer resizes surfaces into dirtying
+        // them — the repaint request moves here, per edge).
+        let motion_edges = self.spans_motion_edges(&spans);
         if plan == self.plan {
-            return false; // idle or sub-pixel: the exact current plan, no churn
+            if motion_edges.is_empty() {
+                return false; // idle or sub-pixel: the exact current plan, no churn
+            }
+            for edge in motion_edges {
+                self.mark_edge_motion(edge);
+            }
+            return false; // pixels owed, no replan
         }
         let zones = exclusive_zones(logical.reservations());
         let device_plan = scale_plan(&plan, scale);
         let left_inputs_before = self.swap_plan(logical, device, plan, device_plan);
         self.sync_strips(zones, &left_inputs_before, layer_shell, shm, qh);
+        // S27 diagnosis (opt-in): what still moves the plan.
+        let ds = &self.drawers;
+        let pop = ds.popout();
+        let popout_line = pop
+            .current()
+            .map(|_| (
+                pop.eased(),
+                pop.center(),
+                pop.height_or(0.0),
+                pop.fade(),
+                pop.ready(),
+            ));
+        let toasts = ds.toasts();
+        let corner = spans.corner;
+        crate::perf::apply_line(
+            ds.is_animating(),
+            [
+                ds.eased_depth(drawer::Drawer::Dashboard),
+                ds.eased_depth(drawer::Drawer::Launcher),
+                ds.eased_depth(drawer::Drawer::Session),
+                ds.eased_depth(drawer::Drawer::Notifications),
+                ds.eased_depth(drawer::Drawer::Osd),
+            ],
+            (self.drawer_sizes.launcher_width, self.drawer_sizes.launcher_height),
+            self.drawer_sizes.dashboard,
+            self.drawer_sizes.toasts_depth,
+            popout_line,
+            (toasts.showing(), toasts.eased(), toasts.extent_or(0.0), self.model_toast_rows, corner),
+            self.last_draw_now.as_millis() as u64,
+            toasts.leg_debug(),
+        );
+        // A replan that rode a span change still owes those edges their
+        // pixels (sync_strips dirties the geometry paths; a same-size
+        // union that only moved a cutout would not).
+        for edge in motion_edges {
+            self.mark_edge_motion(edge);
+        }
         true
+    }
+
+    /// The geometry spans for the strips' surfaces (S27): the shown
+    /// spans, unioned with the settled targets while any leg animates,
+    /// LATCHED monotone within one animation episode — a closing leg's
+    /// union would otherwise shrink per tick (union(shown, 0) = shown),
+    /// and measurement morphs (toast rows expiring) re-target per event,
+    /// each shrink costing a resize + pool swap. Idle states ride the
+    /// exact shown spans (no union, no churn, latch dropped).
+    fn latched_union(
+        &mut self,
+        desktop: &DesktopConfig,
+        shown: &drawer::DrawerSpans,
+    ) -> drawer::DrawerSpans {
+        let snapped = self.drawers.snapped_to_targets();
+        let target = drawer::frame_spans(desktop, self.screen, &self.drawer_sizes, &snapped);
+        let (latch, union) =
+            Self::latched_union_pure(self.geometry_latch.take(), shown, target.as_ref());
+        self.geometry_latch = latch;
+        union
+    }
+
+    /// The pure half of the latch (unit-tested): one episode's union
+    /// never shrinks; the latch drops when the episode settles.
+    fn latched_union_pure(
+        latch: Option<drawer::DrawerSpans>,
+        shown: &drawer::DrawerSpans,
+        target: Option<&drawer::DrawerSpans>,
+    ) -> (Option<drawer::DrawerSpans>, drawer::DrawerSpans) {
+        let mut union = match target {
+            Some(target) => shown.union(target),
+            None => *shown,
+        };
+        let latch = match latch {
+            Some(latched) => {
+                union = union.union(&latched);
+                Some(latched.union(&union))
+            }
+            None => Some(union),
+        };
+        (latch, union)
+    }
+
+    /// The edges whose painted spans moved since the last committed
+    /// draw (S27): the per-edge repaint request of an animation tick on
+    /// a stable plan.
+    fn spans_motion_edges(&self, spans: &drawer::DrawerSpans) -> Vec<Edge> {
+        let mut edges = Vec::new();
+        let Some(painted) = self.last_swept_spans else {
+            return edges; // nothing swept yet: the first draw is owed anyway
+        };
+        if painted.top != spans.top || painted.corner != spans.corner {
+            edges.push(Edge::Top);
+        }
+        if painted.left != spans.left || painted.popout != spans.popout {
+            edges.push(Edge::Left);
+        }
+        if painted.right != spans.right || painted.osd != spans.osd {
+            edges.push(Edge::Right);
+        }
+        if painted.bottom != spans.bottom
+            || (painted.bottom != frame::Span::CLOSED
+                && painted.bottom_radius != spans.bottom_radius)
+        {
+            edges.push(Edge::Bottom);
+        }
+        edges
     }
 
     /// A pointer position on one of this frame's live strips, mapped
@@ -3202,7 +3597,11 @@ impl DesktopFrame {
 
     /// Marks every strip dirty (a global data change: workspaces, tray
     /// — the clock rides the narrower [`Self::mark_clock_strip_dirty`]).
+    /// S27: a data change may alter any static band pixel, so the next
+    /// draw damages the full strips (the animation band cannot know
+    /// which band pixel moved).
     pub fn mark_dirty(&mut self) {
+        self.pending_full_damage = true;
         for life in &mut self.lifecycle {
             life.mark_dirty();
         }
@@ -3210,8 +3609,21 @@ impl DesktopFrame {
 
     /// F16 T4: marks ONE strip dirty — the launcher page's keystrokes
     /// and hover-selects repaint only the bottom strip (the T10
-    /// narrow-mark convention).
+    /// narrow-mark convention). S27: data changes owe full damage, as
+    /// in [`Self::mark_dirty`].
     pub fn mark_edge_dirty(&mut self, edge: Edge) {
+        if let Some(index) = EDGES.iter().position(|candidate| *candidate == edge) {
+            self.pending_full_damage = true;
+            self.lifecycle[index].mark_dirty();
+        }
+    }
+
+    /// Marks ONE strip for repaint WITHOUT full-strip damage (S27): the
+    /// per-tick span motion of an animation — the damage band plan
+    /// covers exactly the pixels the spans moved. A data mark (workspaces,
+    /// tray, launcher keystrokes) still owes full through
+    /// [`Self::mark_edge_dirty`].
+    fn mark_edge_motion(&mut self, edge: Edge) {
         if let Some(index) = EDGES.iter().position(|candidate| *candidate == edge) {
             self.lifecycle[index].mark_dirty();
         }
@@ -3264,6 +3676,15 @@ impl DesktopFrame {
         if let Some(screen) =
             adopt_configure_size(self.screen, fill, margins, new_size, max_screen)
         {
+            // S27 instrumentation (opt-in): the configure fold's inputs —
+            // a wrong adoption here oscillates the whole frame plan.
+            crate::perf::perf_line(|| {
+                format!(
+                    "perf t={} fold {:?} fill={fill:?} echo={new_size:?} margins={margins:?} max={max_screen:?} -> {screen:?}",
+                    crate::perf::t(),
+                    self.screen
+                )
+            });
             self.reload(config, screen, self.scale, layer_shell, shm, qh);
         }
         true
@@ -3408,6 +3829,14 @@ impl DesktopFrame {
                             strip.placement = strip_placement;
                             commit_checked(&strip.layer, strip.placement.anchor, strip.placement.size);
                             self.lifecycle[index].on_request();
+                            // S27 instrumentation (opt-in): a layer-surface
+                            // resize per animation frame is a configure
+                            // round-trip under sway — count them.
+                            crate::perf::place_line(
+                                &format!("{edge:?}"),
+                                strip_placement.size.0,
+                                strip_placement.size.1,
+                            );
                         } else {
                             eprintln!(
                                 "oh-shell desktop: refusing a zero-sized {edge:?} placement"
@@ -3431,6 +3860,7 @@ impl DesktopFrame {
                     // latched by an earlier failed growth holds either
                     // way (only a growth revives it).
                     let required = strip_pool_bytes(scale_rect(strip_plan.buffer, self.scale));
+                    let pool_before = strip.pool.len();
                     if let PoolResize::Shrink { bytes } = pool_resize(strip.pool.len(), required)
                     {
                         match transactional_shrink(
@@ -3441,7 +3871,10 @@ impl DesktopFrame {
                             // Either way the strip still owes its replan
                             // redraw — the fresh or the kept oversized
                             // pool both satisfy the plan.
-                            Ok(()) => self.lifecycle[index].mark_dirty(),
+                            Ok(()) => {
+                                crate::perf::pool_line(&format!("{edge:?}"), pool_before, strip.pool.len());
+                                self.lifecycle[index].mark_dirty()
+                            }
                             Err(err) => {
                                 eprintln!(
                                     "oh-shell desktop: {edge:?} pool shrink failed ({err}); keeping the oversized pool"
@@ -3456,7 +3889,10 @@ impl DesktopFrame {
                             |target| SlotPool::new(target, shm),
                             |fresh| strip.pool = fresh,
                         ) {
-                            GrowthOutcome::Grew => self.lifecycle[index].reset_for_replan(),
+                            GrowthOutcome::Grew => {
+                                crate::perf::pool_line(&format!("{edge:?}"), pool_before, strip.pool.len());
+                                self.lifecycle[index].reset_for_replan()
+                            }
                             GrowthOutcome::Failed => {
                                 eprintln!(
                                     "oh-shell desktop: {edge:?} pool growth failed; parked until the next replan"
@@ -3555,13 +3991,26 @@ impl DesktopFrame {
     /// value untouched. Every page's published hits follow the same rule
     /// through [`page_hits_after`], fed by that page's own strip's draw
     /// truth. Returns whether anything was drawn.
-    pub fn draw(
+    ///
+    /// S27 pacing: `qh` arms each committed strip's frame callback; a
+    /// strip whose previous buffer is not yet released holds its dirty
+    /// flag for that callback instead of queueing a commit the
+    /// compositor cannot latch.
+    pub fn draw<D>(
         &mut self,
         engine: &mut TextEngine,
         model: &BarModel,
         config: &BarConfig,
         now: Duration,
-    ) -> bool {
+        qh: &QueueHandle<D>,
+    ) -> bool
+    where
+        D: CompositorHandler
+            + Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+            + Dispatch<wl_callback::WlCallback, FrameCallbackData>
+            + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+            + 'static,
+    {
         let paper = config.theme.bg;
         // Sizes ride the content (F15 T5 S3): since T7 the REAL panels
         // measure — the controls page's level rows and the notification
@@ -3661,6 +4110,8 @@ impl DesktopFrame {
             &self.drawer_sizes,
             &self.drawers,
         );
+        self.model_toast_rows = model.toasts.len();
+        self.last_draw_now = now;
         let dash_hole = spans.as_ref().and_then(dashboard::dashboard_hole);
         let dash_scale = self.scale as f32;
         // F17 T14: the corner's ownership — the toast stack owns it when
@@ -3671,6 +4122,14 @@ impl DesktopFrame {
             model.toasts.is_empty(),
             self.drawers.eased_depth(drawer::Drawer::Notifications),
         );
+        // S27: the damage policy for this sweep. A data-driven mark
+        // (`pending_full_damage`) may have changed any static band pixel,
+        // so those strips damage fully; an animation tick on a stable
+        // plan damages only the band the spans moved in. The flag is
+        // restored when a strip holds its repaint for its frame callback
+        // (the next sweep must stay full).
+        let full_now = std::mem::take(&mut self.pending_full_damage);
+        let damage_plan = self.strip_damage_plan(&spans, full_now);
         let mut drew = false;
         for index in 0..EDGES.len() {
             let edge = EDGES[index];
@@ -3689,8 +4148,29 @@ impl DesktopFrame {
                 if !self.lifecycle[index].ready() {
                     break 'draw RailHitsEvent::Other;
                 }
+                // S27 pacing: this strip's previous buffer is not yet
+                // released (the frame callback has not fired). Hold the
+                // dirty flag — the callback's sweep redraws — instead of
+                // queueing another commit the compositor cannot latch.
+                if self.strip_frame_pending[index] {
+                    let starved = self.strip_frame_armed[index]
+                        .is_some_and(|armed| armed.elapsed() >= FRAME_GATE_MAX_WAIT);
+                    if !starved {
+                        break 'draw RailHitsEvent::Other;
+                    }
+                    // The compositor's frame callback is overdue (an idle
+                    // output cycles frames only on damage): proceed. The
+                    // eventual done releases an already-open gate, a
+                    // no-op; the fresh commit takes a fresh slot because
+                    // the retained buffer is still in flight.
+                    self.strip_frame_pending[index] = false;
+                    self.strip_frame_armed[index] = None;
+                }
                 let device_strip = plan_edge(&self.device_plan, edge);
                 let (width, height) = (device_strip.buffer.width, device_strip.buffer.height);
+                // S27 instrumentation (opt-in): paint-phase timing covers
+                // canvas alloc + frame + pages, up to the shm buffer step.
+                let paint_started = std::time::Instant::now();
                 let Some(mut pixmap) = tiny_skia::Pixmap::new(width, height) else {
                     self.lifecycle[index].on_allocation_failure();
                     strip_draw = StripDrawOutcome::Failed;
@@ -3901,29 +4381,89 @@ impl DesktopFrame {
                 // but the time string changed since it); every other
                 // redraw damages the full strip exactly as before, and
                 // so does a clock draw with no confident clock box.
+                // S27: every other redraw damages the precomputed plan —
+                // the full strip for data changes, arm and settle resizes,
+                // scrim fades and idle redraws; the animation band (the
+                // union of the shown span boxes of the two ticks, grown by
+                // the shadow reach) for pure motion ticks.
                 let damage = if edge == Edge::Left && self.lifecycle[index].clock_only_draw() {
                     clock_damage_rects(painted_rail.as_ref(), self.scale, device_strip.buffer)
                         .unwrap_or_else(|| vec![(0, 0, width as i32, height as i32)])
                 } else {
-                    vec![(0, 0, width as i32, height as i32)]
+                    damage_plan[index]
+                        .clone()
+                        .unwrap_or_else(|| vec![(0, 0, width as i32, height as i32)])
                 };
-                let (buffer, canvas) = match strip.pool.create_buffer(
-                    width as i32,
-                    height as i32,
-                    stride,
-                    wl_shm::Format::Argb8888,
-                ) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        // R4: park the strip — no endless dirty retries; the
-                        // next re-plan (with growth) revives it.
-                        self.lifecycle[index].on_allocation_failure();
-                        strip_draw = StripDrawOutcome::Failed;
-                        eprintln!("oh-shell desktop: cannot create {edge:?} buffer: {err}");
-                        break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                let buf_started = std::time::Instant::now();
+                // S27: reuse the strip's shm buffer when its slot has been
+                // released and the size is unchanged — a steady state stops
+                // allocating slots (the pool file stops growing under
+                // wlroots). A held or resized strip allocates as before.
+                // The buffer is stored back into the strip after the
+                // commit (sctk buffers are not cloned; the slot refcount
+                // rides the one handle).
+                let retained = strip.canvas.take();
+                let size_matches = strip.canvas_size == (width as i32, height as i32);
+                let reused;
+                let buffer;
+                let canvas;
+                match retained {
+                    Some(held) if size_matches && held.height() == height as i32 => {
+                        match strip.pool.canvas(&held) {
+                            Some(bytes) => {
+                                reused = true;
+                                buffer = held;
+                                canvas = bytes;
+                            }
+                            None => {
+                                // Still in flight: a fresh slot (the pace
+                                // gate above makes this rare). The held
+                                // buffer goes back for its release.
+                                strip.canvas = Some(held);
+                                let Ok((fresh, bytes)) =
+                                    strip.pool.create_buffer(
+                                        width as i32,
+                                        height as i32,
+                                        stride,
+                                        wl_shm::Format::Argb8888,
+                                    ) else {
+                                        self.lifecycle[index].on_allocation_failure();
+                                        strip_draw = StripDrawOutcome::Failed;
+                                        eprintln!("oh-shell desktop: cannot create {edge:?} buffer");
+                                        break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                                    };
+                                reused = false;
+                                buffer = fresh;
+                                canvas = bytes;
+                            }
+                        }
                     }
-                };
+                    held => {
+                        // Different size (arm or settle): the old slot
+                        // retires with the drop.
+                        drop(held);
+                        strip.canvas_size = (width as i32, height as i32);
+                        let Ok((fresh, bytes)) =
+                            strip.pool.create_buffer(
+                                width as i32,
+                                height as i32,
+                                stride,
+                                wl_shm::Format::Argb8888,
+                            ) else {
+                                self.lifecycle[index].on_allocation_failure();
+                                strip_draw = StripDrawOutcome::Failed;
+                                eprintln!("oh-shell desktop: cannot create {edge:?} buffer");
+                                break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
+                            };
+                        reused = false;
+                        buffer = fresh;
+                        canvas = bytes;
+                    }
+                }
+                let paint_us = paint_started.elapsed().as_micros();
+                let copy_started = std::time::Instant::now();
                 render_rgba_to_bgra(pixmap.data(), canvas);
+                let copy_us = copy_started.elapsed().as_micros();
                 let surface = strip.layer.wl_surface();
                 surface.set_buffer_scale(self.scale as i32);
                 for (dx, dy, dw, dh) in &damage {
@@ -3938,7 +4478,45 @@ impl DesktopFrame {
                     eprintln!("oh-shell desktop: cannot attach {edge:?} buffer: {err}");
                     break 'draw rail_event_for(edge, RailHitsEvent::DrawFailed);
                 }
+                // S27: the painted buffer rides back onto the strip (the
+                // slot refcount keeps it alive through the compositor's
+                // release; the next draw reuses it in place). The strip's
+                // damage baseline is the spans this commit encoded.
+                strip.canvas = Some(buffer);
                 commit_checked(&strip.layer, strip.placement.anchor, strip.placement.size);
+                // S27 pacing: arm the frame callback BEFORE the commit's
+                // release can land and hold the gate — the next draw of
+                // this strip waits for the compositor's frame instead of
+                // queueing buffers at the timer's cadence (the bars' own
+                // rule).
+                surface.frame(qh, FrameCallbackData(surface.clone()));
+                self.strip_frame_pending[index] = true;
+                self.strip_frame_armed[index] = Some(std::time::Instant::now());
+                self.painted_buffers[index] = (width, height);
+                self.painted_spans[index] = spans.clone();
+                // The strip's damage baseline is the spans this commit
+                // encoded — set only after the commit succeeded (a failed
+                // commit leaves the old pixels, and the old baseline).
+                // S27 instrumentation (opt-in): one line per committed strip
+                // draw — paint/copy/buf timings, damage pixels, pool bytes.
+                let buf_us = buf_started.elapsed().as_micros();
+                let damage_px: u64 = damage
+                    .iter()
+                    .map(|(_, _, w, h)| u64::try_from(*w).unwrap_or(0) * u64::try_from(*h).unwrap_or(0))
+                    .sum();
+                let full_damage = damage.len() == 1
+                    && damage[0] == (0, 0, width as i32, height as i32);
+                crate::perf::draw_line(
+                    &format!("{edge:?}"),
+                    width,
+                    height,
+                    paint_us,
+                    copy_us,
+                    buf_us,
+                    damage_px,
+                    full_damage,
+                    strip.pool.len(),
+                );
                 self.lifecycle[index].drawn();
                 drew = true;
                 strip_draw = StripDrawOutcome::Committed;
@@ -3978,7 +4556,88 @@ impl DesktopFrame {
                 Edge::Bottom => {}
             }
         }
+        // S27: the last sweep's spans (motion marking) and, at each
+        // commit site, that strip's own baseline. A held strip repaints
+        // on release from its own older baseline — the band then covers
+        // every tick the hold skipped; no full-damage restore needed.
+        self.last_swept_spans = spans;
+        self.painted_scrim = spans
+            .as_ref()
+            .map(|spans| session_scrim_fraction(&spans.right))
+            .unwrap_or(0.0);
         drew
+    }
+
+    /// The per-strip damage rectangles for one sweep (S27). Full strip
+    /// when: a data change is pending (`full`), the committed buffer
+    /// resized (arm or settle), the scrim fraction moved (the alpha
+    /// animates across the whole wallpaper area), the spans did not move
+    /// since the last commit (a data-driven redraw — any static band
+    /// pixel may have changed), or there is no committed baseline yet.
+    /// Otherwise — a pure animation tick on a stable plan — the band is
+    /// the union of the two ticks' span boxes grown by the shadow reach.
+    /// Rects are DEVICE px, clipped into the strip's buffer.
+    fn strip_damage_plan(
+        &self,
+        spans: &Option<drawer::DrawerSpans>,
+        full: bool,
+    ) -> [Option<Vec<(i32, i32, i32, i32)>>; 4] {
+        let mut plan = [const { None }; 4];
+        let Some(spans) = spans else {
+            return plan; // no spans: the draw paints nothing per edge
+        };
+        let scrim = session_scrim_fraction(&spans.right);
+        for index in 0..EDGES.len() {
+            let edge = EDGES[index];
+            let device_strip = plan_edge(&self.device_plan, edge);
+            let (width, height) = (device_strip.buffer.width, device_strip.buffer.height);
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let buffer_changed = self.painted_buffers[index] != (width, height);
+            let Some(painted) = self.painted_spans[index].as_ref() else {
+                plan[index] = Some(vec![(0, 0, width as i32, height as i32)]);
+                continue;
+            };
+            // This strip's OWN edges since its own last commit. A strip
+            // held by its frame gate repaints from a baseline one or more
+            // ticks old — the band then covers every skipped tick, which
+            // is why a hold owes NO full-damage restore.
+            let strip_moved = match edge {
+                frame::Edge::Top => {
+                    painted.top != spans.top || painted.corner != spans.corner
+                }
+                frame::Edge::Left => {
+                    painted.left != spans.left || painted.popout != spans.popout
+                }
+                frame::Edge::Right => {
+                    painted.right != spans.right || painted.osd != spans.osd
+                }
+                frame::Edge::Bottom => {
+                    painted.bottom != spans.bottom
+                        || (painted.bottom != frame::Span::CLOSED
+                            && painted.bottom_radius != spans.bottom_radius)
+                }
+            } || self.painted_scrim != scrim;
+            if full || buffer_changed || !strip_moved {
+                plan[index] = Some(vec![(0, 0, width as i32, height as i32)]);
+                continue;
+            }
+            let Some(band) = spans_band(painted, spans, edge, self.screen) else {
+                // Nothing of this edge moved in either tick: a narrow
+                // empty damage (the strip only commits when dirty).
+                plan[index] = Some(vec![(0, 0, 1, 1)]);
+                continue;
+            };
+            let reach = (frame::SHADOW_REACH + 1.0) * self.scale.max(1) as f32;
+            let band = grow_rect_device(band, self.scale.max(1), reach);
+            let clipped = intersect_rect(band, device_strip.buffer);
+            plan[index] = Some(match clipped {
+                Some(rect) => vec![(rect.x, rect.y, rect.width as i32, rect.height as i32)],
+                None => vec![(0, 0, width as i32, height as i32)],
+            });
+        }
+        plan
     }
 
     /// Adopts the identity of the output a strip's surface entered
@@ -3995,6 +4654,22 @@ impl DesktopFrame {
         self.strips
             .iter()
             .position(|strip| strip.as_ref().is_some_and(|strip| strip.layer == *layer))
+    }
+
+    /// Releases one strip's frame-callback gate (S27 pacing): the
+    /// compositor consumed the frame; the strip may commit again. The
+    /// dirty flag stays — the sweep decides whether pixels are owed.
+    pub fn release_strip_frame(&mut self, surface: &wl_surface::WlSurface) {
+        for (index, strip) in self.strips.iter().enumerate() {
+            if strip
+                .as_ref()
+                .is_some_and(|strip| strip.layer.wl_surface() == surface)
+            {
+                self.strip_frame_pending[index] = false;
+                self.strip_frame_armed[index] = None;
+                return;
+            }
+        }
     }
 }
 
@@ -5949,6 +6624,89 @@ system: None,
         assert_eq!(
             adopt_configure_size((1280, 800), (false, true), (0, 1207, 0, 0), (9999, 800), real),
             None
+        );
+    }
+
+    #[test]
+    fn the_geometry_latch_holds_the_widest_union_until_settle() {
+        // S27: one animation episode's union never shrinks. A closing
+        // leg unions shown with a settled target of zero — union(shown,
+        // closed) = shown — which used to shrink the strips' buffers per
+        // tick (a resize + pool swap each), and toast-row morphs
+        // re-target per expiry with the same effect. The latch holds the
+        // widest box the episode painted; the caller drops it on settle.
+        use crate::desktop::frame::Span;
+        let base = DrawerSpans {
+            top: Span { from: 0.0, to: 800.0, depth: 250.0, radius: 25.0 },
+            corner: (0.0, 0.0),
+            right: frame::Span::CLOSED,
+            bottom: frame::Span::CLOSED,
+            bottom_radius: 0.0,
+            left: frame::Span::CLOSED,
+            osd: frame::Span::CLOSED,
+            popout: frame::Span::CLOSED,
+        };
+        let target = DrawerSpans {
+            top: Span { from: 0.0, to: 800.0, depth: 300.0, radius: 25.0 },
+            ..base.clone()
+        };
+        // Arm: the union rides shown + target, the latch takes it.
+        let (latch, union) = DesktopFrame::latched_union_pure(None, &base, Some(&target));
+        assert_eq!(union.top.depth, 300.0);
+        assert!(latch.is_some());
+        // Mid-flight: a shallower shown must NOT shrink the geometry.
+        let mut mid = base.clone();
+        mid.top.depth = 180.0;
+        let (latch, union) = DesktopFrame::latched_union_pure(latch, &mid, Some(&target));
+        assert_eq!(union.top.depth, 300.0, "the union holds at its widest");
+        // Closing: the settled target collapses; the latch still holds.
+        let mut closed_target = target.clone();
+        closed_target.top = frame::Span::CLOSED;
+        let (latch, union) =
+            DesktopFrame::latched_union_pure(latch, &mid, Some(&closed_target));
+        assert_eq!(union.top.depth, 300.0, "a closing leg does not shrink per tick");
+        assert!(latch.is_some());
+        // Settle: the caller drops the latch (animating false) and the
+        // exact shown spans ride.
+        let (_, union) = DesktopFrame::latched_union_pure(None, &mid, None);
+        assert_eq!(union.top.depth, 180.0);
+    }
+
+    #[test]
+    fn a_drawer_squeezed_echo_cannot_shrink_the_screen() {
+        // The S27 sway flap, pinned: while the launcher drawer is open its
+        // exclusive zone squeezes the bottom frame band, whose fill echo
+        // (height 19 + margin 879) used to fold into "screen height 898";
+        // the next strip's echo restored 1080 and the whole frame plan
+        // flapped two geometries for the rest of the session, repainting
+        // every strip ~80×/s (88 Mpx/s of damage measured). A fill echo
+        // whose candidate is neither the authoritative output size nor a
+        // bigger truth than the current screen is our own drawer geometry.
+        let screen = (1920u32, 1080u32);
+        let real = Some((1920u32, 1080u32));
+        // The launcher-open bottom band: both axes fill, top margin 879.
+        assert_eq!(
+            adopt_configure_size(screen, (true, true), (879, 0, 0, 73), (1847, 19), real),
+            None,
+            "the squeezed echo is drawer geometry, not screen evidence"
+        );
+        // The same echo with a STALE bound (wl_output has not caught up
+        // yet) still refuses: 898 < the screen and confirms nothing.
+        assert_eq!(
+            adopt_configure_size(screen, (true, true), (879, 0, 0, 73), (1847, 19), Some((1920, 2560))),
+            None
+        );
+        // A reveal still adopts: a bigger truth than the current guess.
+        assert_eq!(
+            adopt_configure_size(screen, (true, true), (879, 0, 0, 73), (1847, 3199), Some((3840, 4096))),
+            Some((1920, 4078)),
+            "height 3199 + 879 reveals the real 4078"
+        );
+        // A confirming echo (matches the bound exactly) is a fixpoint:
+        // the adoption would equal the current screen, so nothing moves.
+        assert_eq!(
+            adopt_configure_size((1920, 1080), (true, true), (0, 0, 0, 73), (1847, 1080), Some((1920, 1080))),
+            None,
         );
     }
 

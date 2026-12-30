@@ -49,6 +49,7 @@ mod stats;
 mod spectrum;
 mod sysinfo;
 mod theme;
+mod perf;
 mod trace;
 mod themes;
 mod weather;
@@ -5830,6 +5831,22 @@ impl Shell {
     /// F15 T4: redraws every dirty desktop strip set, one BarModel per
     /// output. Strips whose configure has not landed yet stay parked (the
     /// lifecycle gate) and draw on their configure instead.
+    /// S27 pacing: one strip's frame callback fired — the compositor
+    /// released the previous frame, the commit gate opens. Redraw what
+    /// the strip still owes through the same sweep (strips whose gates
+    /// are still closed hold their dirty flags for their own callbacks).
+    fn desktop_strip_frame(&mut self, surface: &wl_surface::WlSurface) {
+        let Some(index) = self.desktop_frames.iter().position(|frame| frame.owns_surface(surface))
+        else {
+            return; // a removed frame's late callback: nothing to release
+        };
+        self.desktop_frames[index].release_strip_frame(surface);
+        self.draw_desktop();
+    }
+
+    /// F15 T4: redraws every dirty desktop strip set, one BarModel per
+    /// output. Strips whose configure has not landed yet stay parked (the
+    /// lifecycle gate) and draw on their configure instead.
     fn draw_desktop(&mut self) {
         // The dashboard's cover art follows its openness: opening starts
         // one fetch, closing cancels it. Synced before the models are
@@ -5852,7 +5869,7 @@ impl Shell {
             let name = self.desktop_frames[idx].output_name().map(str::to_string);
             let model = self.model_for_output(name.as_deref());
             let now = self.desktop_now();
-            self.desktop_frames[idx].draw(&mut self.engine, &model, &self.bar_config, now);
+            self.desktop_frames[idx].draw(&mut self.engine, &model, &self.bar_config, now, &self.qh);
         }
     }
 
@@ -10508,6 +10525,10 @@ impl CompositorHandler for Shell {
         _time: u32,
     ) {
         let Some(idx) = self.bar_index_by_surface(_surface) else {
+            // S27: a desktop strip's frame callback — release the strip's
+            // commit gate and redraw what it still owes (the bars' own
+            // rule: not dirty, the loop goes quiet).
+            self.desktop_strip_frame(_surface);
             return;
         };
         self.bars[idx].frame_pending = false;

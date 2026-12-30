@@ -401,6 +401,24 @@ impl DrawerState {
             || self.toasts.is_animating()
     }
 
+    /// A clone of this state with every animation snapped to its target
+    /// and the legs retired (S27): the frame computes the SETTLED extents
+    /// at the instant a leg arms, so the strip surfaces size once at arm
+    /// and once at settle instead of resizing (a configure round-trip, a
+    /// fresh shm pool and a new placement) on every animation frame.
+    /// Pure: the live state is untouched.
+    pub fn snapped_to_targets(&self) -> Self {
+        let mut settled = self.clone();
+        for index in 0..settled.legs.len() {
+            if let Some(leg) = settled.legs[index].take() {
+                settled.progress[index] = leg.to;
+            }
+        }
+        settled.popout.snap_to_target();
+        settled.toasts.snap_to_target();
+        settled
+    }
+
     /// The popout's own leg-in-flight check (the private leg stays
     /// encapsulated in [`PopoutState`]; animating is all the pace timer
     /// needs).
@@ -785,6 +803,28 @@ pub struct DrawerSpans {
     /// the same edge: a showing controls drawer owns the edge and the
     /// popout yields (one left box at every instant).
     pub popout: frame::Span,
+}
+
+impl DrawerSpans {
+    /// The bounding box of two span sets (S27): what the strips must
+    /// COVER to paint either the shown spans or the settled targets.
+    /// Per drawer: a `CLOSED` partner yields the other; two open spans
+    /// union `from..to` along the edge, take the deeper wall, and keep
+    /// the wider radius (rounding only shapes the hole's cutout
+    /// corners; the union shows at settle, where the two sets coincide).
+    /// The corner unions both axes; the launcher's radius takes the max.
+    pub fn union(&self, target: &Self) -> Self {
+        Self {
+            top: frame::Span::union(self.top, target.top),
+            corner: (self.corner.0.max(target.corner.0), self.corner.1.max(target.corner.1)),
+            right: frame::Span::union(self.right, target.right),
+            bottom: frame::Span::union(self.bottom, target.bottom),
+            bottom_radius: self.bottom_radius.max(target.bottom_radius),
+            left: frame::Span::union(self.left, target.left),
+            osd: frame::Span::union(self.osd, target.osd),
+            popout: frame::Span::union(self.popout, target.popout),
+        }
+    }
 }
 
 /// Maps drawer progress and the configured profile to the measured
@@ -2397,6 +2437,140 @@ mod tests {
     }
 
     #[test]
+    fn a_hide_reasserted_every_draw_retires_on_schedule() {
+        // S27: the wiring calls hide() on EVERY draw while the model rows
+        // are empty (and show()/set_extent() while they are not). A
+        // re-arm used to reset the leg's `start` per tick, `elapsed`
+        // never reached the duration, and the corner crawled closed at
+        // the bezier-drift rate for seconds (measured: the presence
+        // ease fell 0.99 -> 0.23 over 3 idle seconds while the frame
+        // replanned, resized and pool-swapped per tick). The same-target
+        // re-assert must keep the in-flight leg so it retires on time.
+        let mut s = state();
+        s.toasts_mut().show(ms(0));
+        s.toasts_mut().set_extent(190.0, ms(0));
+        s.tick(ms(1_000));
+        assert!(s.toasts().showing(), "the stack is open");
+        assert!(!s.toasts().is_animating(), "settled open");
+        let mut t = 1_000;
+        while s.toasts().showing() {
+            s.toasts_mut().hide(ms(t)); // every draw, while the rows stay empty
+            s.tick(ms(t + 16));
+            t += 16;
+            assert!(
+                t < 1_000 + 600,
+                "the hide leg never retired (t={t}, eased={:.3})",
+                s.toasts().eased()
+            );
+        }
+        assert!(!s.toasts().is_animating(), "settled closed");
+        assert_eq!(s.toasts().eased(), 0.0);
+    }
+
+    #[test]
+    fn an_extent_morph_reasserted_per_draw_settles_at_its_target() {
+        // S27: after a toast row expires, every draw re-asserts the SAME
+        // measured depth. The morph leg must retire on schedule instead
+        // of restarting per tick.
+        let mut s = state();
+        s.toasts_mut().show(ms(0));
+        s.toasts_mut().set_extent(190.0, ms(0));
+        s.tick(ms(1_000));
+        s.toasts_mut().set_extent(92.0, ms(1_000));
+        let mut t = 1_000;
+        while s.toasts().is_animating() {
+            s.toasts_mut().set_extent(92.0, ms(t)); // every draw
+            s.tick(ms(t + 16));
+            t += 16;
+            assert!(t < 1_000 + 800, "the extent morph never retired (t={t})");
+        }
+        assert_eq!(s.toasts().extent_or(0.0), 92.0);
+    }
+
+    #[test]
+    fn a_popout_height_morph_reasserted_per_draw_settles() {
+        // S27: the draw re-measures the popout page every sweep and
+        // re-asserts the box height. A same-target re-assert must not
+        // restart the in-flight morph.
+        let mut s = state();
+        s.focus_popout(audio_popout(), 540.0, ms(0));
+        s.tick(ms(1_000));
+        assert!(s.popout().eased() > 0.99, "the box is open");
+        s.set_popout_extent(120.0, ms(1_000));
+        let mut t = 1_000;
+        while s.popout().is_animating() {
+            s.set_popout_extent(120.0, ms(t)); // every draw
+            s.tick(ms(t + 16));
+            t += 16;
+            assert!(t < 1_000 + 1_200, "the height morph never retired (t={t})");
+        }
+        assert_eq!(s.popout().height_or(0.0), 120.0);
+    }
+
+    #[test]
+    fn the_union_geometry_holds_stable_across_an_open_leg() {
+        // S27: while the popout's open leg animates, the frame's geometry
+        // spans (shown ∪ settled targets) must be IDENTICAL at every
+        // instant — that stability is what sizes the strip surfaces once
+        // at arm and once at settle instead of resizing (a configure
+        // round-trip, a fresh shm pool, a placement re-assert) per frame.
+        let quarter_state = {
+            let mut s = state();
+            s.focus_popout(audio_popout(), 540.0, ms(0));
+            s.tick(ms(105)); // a quarter open
+            s
+        };
+        let three_quarters_state = {
+            let mut s = state();
+            s.focus_popout(audio_popout(), 540.0, ms(0));
+            s.tick(ms(315)); // three quarters open
+            s
+        };
+        let settled_state = {
+            let mut s = state();
+            s.focus_popout(audio_popout(), 540.0, ms(0));
+            s.tick(ms(1_000)); // settled open
+            s
+        };
+        let shown_quarter = spans_with_popout(&quarter_state, screen());
+        let shown_three_quarters = spans_with_popout(&three_quarters_state, screen());
+        assert_ne!(shown_quarter, shown_three_quarters, "the shown spans move");
+        let union_quarter = shown_quarter
+            .union(&spans_with_popout(&quarter_state.snapped_to_targets(), screen()));
+        let union_three_quarters = shown_three_quarters
+            .union(&spans_with_popout(&three_quarters_state.snapped_to_targets(), screen()));
+        let settled = spans_with_popout(&settled_state, screen());
+        assert_eq!(
+            union_quarter, union_three_quarters,
+            "the union geometry must not move mid-leg"
+        );
+        assert_eq!(
+            union_quarter, settled,
+            "the union at arm equals the settled-open frame's geometry"
+        );
+    }
+
+    #[test]
+    fn a_snap_jumps_every_leg_to_its_target_and_retires_it() {
+        let mut s = state();
+        s.focus_popout(audio_popout(), 540.0, ms(0));
+        s.tick(ms(105)); // mid-leg
+        assert!(s.is_animating(), "the leg is in flight");
+        let settled = s.snapped_to_targets();
+        assert!(!settled.is_animating(), "the snap retires the legs");
+        assert_eq!(settled.popout.eased(), 1.0, "the box settles open");
+        let mut full = s.clone();
+        full.tick(ms(1_000));
+        assert_eq!(
+            spans_with_popout(&settled, screen()),
+            spans_with_popout(&full, screen()),
+            "the snapped spans equal the fully-driven state's"
+        );
+        // The live state stays untouched (the snap runs on a clone).
+        assert!(s.is_animating(), "the live leg still flies");
+    }
+
+    #[test]
     fn the_popout_span_hangs_off_the_rail_centered_on_its_item() {
         let spans = spans_with_popout(&focused(), screen());
         assert!(spans.popout != frame::Span::CLOSED, "the box shows");
@@ -2497,21 +2671,13 @@ mod tests {
 
     #[test]
     fn a_one_pixel_configure_screen_never_panics_the_popout_span() {
-        // A revealing strip configure can ratchet the frame's working
-        // screen down before the real output size is reconciled:
-        // adopt_configure_size clamps to the output maximum but has no
-        // minimum beyond one pixel. The popout's centered clamp must
-        // survive that degenerate run instead of panicking the whole shell
-        // (the live crash: min 6, max -5 on a 6 px border).
-        let screen = crate::desktop::window::adopt_configure_size(
-            (1680, 1050),
-            (true, true),
-            (0, 0, 0, 0),
-            (1680, 1),
-            Some((1680, 1050)),
-        )
-        .expect("a revealing configure adopts");
-        assert_eq!(screen, (1680, 1));
+        // A degenerate working screen (one pixel tall) must never panic
+        // the popout's centered clamp (the live crash: min 6, max -5 on a
+        // 6 px border). S27 refuses drawer-squeezed configure folds, so
+        // the fold no longer ratchets the screen down to one pixel — the
+        // clamp guard stays as a belt against any other path that hands
+        // the spans a degenerate screen.
+        let screen = (1680u32, 1u32);
         let spans = spans_with_popout(&focused(), screen);
         assert_eq!(
             spans.popout,

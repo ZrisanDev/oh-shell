@@ -247,6 +247,34 @@ this same method). `pactl` here is the shell's single long-lived
 `pactl subscribe` child; `cava` the visualizer feed; `oh-launcher`
 appears only while its overlay is open.
 
+### Diagnose frame churn (S27)
+
+When a session stutters on hover, two opt-in logs measure it without a
+debugger — both are off by default and cost one env lookup per event
+when off:
+
+```sh
+# one line per strip draw: paint/copy/buf µs, damaged px, pool bytes;
+# plus replans (the drawer/toast state that moved), pool swaps and
+# layer-surface resize re-asserts
+OH_SHELL_PERF_LOG=/tmp/perf.log oh-shell
+
+# the popout/router trace (T11)
+OH_SHELL_TRACE_HOVER=1 oh-shell
+```
+
+Read the perf log for the S27 signatures: `draw ... full=1` on every
+frame of a steady animation means the damage bands are not engaging;
+`place`/`pool` lines firing several times a second while idle mean a
+morph leg never retires (a same-target re-arm resetting its own start);
+a `replan` line per tick with `depths=[0.000,...]` means the churn is
+driven by something outside the drawer depths — check `leg=` in the
+same line. The F17 S27 scripted run (a virtual pointer over rail, tray,
+edges, drawers and toasts in a headless `WLR_BACKENDS=headless` sway)
+compared builds on exactly these lines: 26 151 -> 2 222 commits, 9 832
+-> 85 layer-surface resizes, 11 789 -> 89 shm pool swaps, idle CPU
+99.3% -> 1.0% after interaction.
+
 ## Configuration
 
 oh-shell reads a TOML document: the embedded Tokyo Night default, or
