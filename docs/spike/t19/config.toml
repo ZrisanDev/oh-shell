@@ -1,0 +1,163 @@
+# oh-shell default configuration — Tokyo Night bar.
+#
+# This file is embedded into the binary (include_str! in src/theme.rs), so it
+# always describes the built-in look. It reproduces the F0 spike bar exactly:
+# a centered island cluster (workspaces | focused app | clock | tray) in a
+# 40px strip.
+#
+# Everything here is declarative: tokens are theme values, [module.<id>]
+# declares a module, [[slot]] composes islands and [bar] holds geometry.
+
+[tokens]
+bg = "#1e1f25"
+fg = "#e2e2e9"
+accent = "#adc6ff"
+hover = "#282a2f"
+
+font = "Noto Sans"
+font_size = 12
+line_height = 16
+
+pill_radius = 15
+chip_width = 26
+chip_height = 20
+chip_radius = 10
+chip_gap = 4
+
+island_y = 5
+island_height = 30
+ws_padding = 10
+text_padding = 14
+card = "#282a2f"
+muted = "#c4c6d0"
+on_accent = "#102f60"
+
+[module.workspaces]
+type = "workspaces"
+
+[desktop.rail]
+width = 60  # the vertical rail (the reference bar's width)
+# The reference bar's fixed slots (T3, second slice). They decorate the
+# configured groups: the logo tops the first rendered group and the
+# status/power slots join the last one. The dashboard button stays off —
+# the clock block carries the calendar now (F16 S2); the option itself
+# stays supported. `layout_code` stays unset: the shell does not track
+# keyboard-layout state yet, so there is nothing honest to show.
+logo = "distributor-logo-symbolic"  # the reference logo's own fallback name
+dashboard = false
+status = true  # one pill: speaker over mic (the reference statusIcons)
+power = true
+settings = true  # the settings gear: opens the panel from the desktop (F17)
+min_workspaces = 5  # the reference clamps the pill to at least 5 slots
+
+[module.focused_app]
+type = "focused_app"
+hide_empty = true
+show_title = true
+
+# Rail sections, top to bottom — the reference entries order: logo,
+# workspaces, spacer, active window, spacer, tray, clock, statusIcons,
+# power. The spacers are the gaps the shell distributes between the
+# groups, the logo tops the first group and status/power join the last.
+# Media stays out of the rail (it lives in the dashboard; the module
+# stays supported for configs that declare it) and so does the bell
+# (notifications remain reachable at the top-right corner). Every id
+# must name a declared module, so a typo here is a config error, not a
+# silently missing section.
+[[desktop.rail.group]]
+name = "workspaces"
+modules = ["workspaces"]
+
+[module.clock]
+type = "clock"
+format = "%H:%M"
+
+[[desktop.rail.group]]
+name = "window"
+modules = ["focused_app"]
+
+[module.notifications]
+type = "notifications"
+
+[[desktop.rail.group]]
+name = "system"
+modules = ["tray", "clock"]
+
+[module.audio]
+type = "audio"
+
+[desktop.frame]
+border = 6          # the paper frame around the screen edges
+screen_radius = 12  # the wallpaper window's corner radius
+drawer_radius = 25  # drawer corners and their concave fillets
+
+[module.tray]
+menu = true
+type = "tray"
+icon_size = 17
+
+[desktop.motion]
+open_ms = 420   # drawer open: a long, soft landing
+close_ms = 240  # drawer close: a quick exit
+leave_ms = 220  # hover-off grace before a peeked drawer closes
+
+[bar]
+height = 39
+gap = 8
+
+[desktop.fonts]
+sans = "Rubik"
+mono = "Cascadia Code"
+fallback = "Noto Sans"
+
+[dashboard]
+bongo_cat = true
+
+# One island per slot, left to right. The layout engine centers the cluster
+# and drops a slot when all of its modules produce no content.
+[[slot]]
+modules = ["workspaces"]
+
+[[slot]]
+modules = ["focused_app"]
+
+
+[module.media]
+type = "media"
+
+[[slot]]
+modules = ["media"]
+
+
+[[slot]]
+modules = ["clock"]
+
+# Rightmost island, like the QML bar (workspaces | app | clock | tray). An
+# empty tray hides its island, so the default look is unchanged without items.
+[[slot]]
+modules = ["notifications", "audio", "tray"]
+
+# Opt-in notification daemon + banner. Off by default: if dunst/mako (or any
+# other daemon) owns org.freedesktop.Notifications, oh-shell leaves it alone.
+[notifications]
+enabled = true
+
+[behavior]
+auto_hide = true
+
+[output]
+
+[output.HDMI-A-2]
+enabled = false
+
+[desktop]
+enabled = true
+# Drawers peek open while the pointer rests near a screen edge.
+hot_edges = true
+
+# [output."HDMI-A-2"]
+# enabled = false  # quita la barra de ese monitor (por nombre de salida)
+# Si desactivas TODAS las barras, el proceso queda vivo sin barras:
+# vuelve a habilitarlas editando este archivo (se aplican en vivo).
+
+

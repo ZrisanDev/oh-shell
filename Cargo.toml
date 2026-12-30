@@ -58,6 +58,13 @@ codegen-units = 1
 strip = true
 
 # Reduce idle RSS while keeping dependencies at their default release optimization.
+# F17 T19 (S24) measured both directions and kept this split:
+# - all-deps at "s" (E1): binary 12.23→9.44 MB but only ~0.6 MB less resident
+#   text at idle — not enough to pay for a global perf risk on the render
+#   crates (tiny-skia, cosmic-text, harfbuzz) with no measured CPU gain.
+# - oh-shell at 3 (E2): interleaved A/B×3 showed NO drawer-anim CPU gain
+#   (median 86.9%/s for both) over "s", only +1.1 MB binary and +2 MB
+#   post-close PSS. Rejected; the crate split stays.
 [profile.release.package.oh-shell]
 opt-level = "s"
 

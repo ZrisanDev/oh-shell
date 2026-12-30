@@ -213,13 +213,12 @@ fn load_bar_config(path: Option<&str>) -> render::BarConfig {
 
 /// Quiet window after the last config change before a reload runs. Editors
 /// emit a burst of inotify events per save, so one save means one reload.
+/// F17 T19 (S24): the arming quantum of the parked reload debounce — the
+/// timer exists only while a change is pending.
 const RELOAD_QUIET: Duration = Duration::from_millis(300);
-/// Period of the repeating reload timer (the gammastep debounce pattern).
-const RELOAD_TICK: Duration = Duration::from_millis(300);
 /// Quiet window after the last slider move before the settings panel writes.
+/// F17 T19 (S24): the arming quantum of the parked settings-save debounce.
 const SETTINGS_SAVE_QUIET: Duration = Duration::from_millis(300);
-/// Period of the repeating panel-save timer (same debounce pattern).
-const SETTINGS_SAVE_TICK: Duration = Duration::from_millis(300);
 
 /// What the reload timer should do on one tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,6 +308,12 @@ struct SettingsPanel {
 }
 
 fn main() -> Result<()> {
+    // F17 T19 (S24), measured and rejected: mallopt(M_ARENA_MAX, 2) was A/B
+    // tested (idle and post-drawer PSS/RSS, 2×2 interleaved runs) and showed
+    // no measurable effect on this workload — glibc's arena count never
+    // becomes the constraint for one UI thread plus single-threaded workers
+    // (idle 14.6 vs 14.7 MB, post-close 23.5 vs 23.4 MB, within run noise).
+    // Dropped per the measure-first rule.
     let scale: u32 = std::env::var("OH_SHELL_SCALE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -398,6 +403,8 @@ fn main() -> Result<()> {
         config_watched: false,
         settings: SettingsPanel::default(),
         reload: ReloadDebounce::default(),
+        reload_timer: None,
+        settings_save_timer: None,
         qh: qh.clone(),
         compositor: None,
         layer_shell: None,
@@ -420,6 +427,7 @@ fn main() -> Result<()> {
         menu_requested: false,
         test_panel_step: 0,
         test_popout_step: 0,
+        test_drawer_step: 0,
         menu_origin: (0.0, 0.0),
         menu: None,
         menu_hover: None,
@@ -841,24 +849,10 @@ fn main() -> Result<()> {
 
     // Settings panel slider writes: one gesture is one write burst, fired
     // 300ms after the last move (same quiet-window pattern as the reload).
-    event_loop
-        .handle()
-        .insert_source(
-            Timer::from_duration(SETTINGS_SAVE_TICK),
-            |deadline, (), state: &mut Shell| {
-                match state.settings.save.tick(deadline, SETTINGS_SAVE_QUIET) {
-                    ReloadTick::Fire => state.flush_settings_write(),
-                    ReloadTick::Waiting(remaining) => {
-                        return TimeoutAction::ToDuration(
-                            remaining.max(Duration::from_millis(10)),
-                        );
-                    }
-                    ReloadTick::Idle => {}
-                }
-                TimeoutAction::ToDuration(SETTINGS_SAVE_TICK)
-            },
-        )
-        .map_err(|e| anyhow::anyhow!("failed to register settings save timer: {e}"))?;
+    // F17 T19 (S24): the debounce timer is PARKED at startup — the idle
+    // shell arms nothing; the first edit arms it at the quiet window
+    // ([`Shell::arm_settings_save_timer`]), so an idle session costs zero
+    // wakeups instead of a permanent 300ms poll.
 
     // OH_SHELL_TEST_PANEL: self-drive open/close/open to debug the panel
     // reopen path without manual input.
@@ -925,6 +919,35 @@ fn main() -> Result<()> {
             })
             .map_err(|e| anyhow::anyhow!("failed to register test popout timer: {e}"))?;
     }
+    // OH_SHELL_TEST_DRAWER (F17 T19): open/close the Dashboard drawer twice
+    // through the REAL rail press path and END CLOSED, so a memory probe
+    // sees the drawer surface, its pools and every dashboard asset after
+    // the same close a user's dismissal takes. Each open dwell (8s) lets
+    // the card fetch, the bongo decode and the drawer drive settle.
+    if std::env::var("OH_SHELL_TEST_DRAWER").is_ok() {
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(Duration::from_secs(4)), |_, (), state| {
+                state.test_drawer_step += 1;
+                match state.test_drawer_step {
+                    1 | 3 => {
+                        eprintln!("oh-shell dbg: TEST drawer open step {}", state.test_drawer_step);
+                        state.desktop_drawer_press(0, desktop::drawer::Drawer::Dashboard);
+                        TimeoutAction::ToDuration(Duration::from_secs(8))
+                    }
+                    2 | 4 => {
+                        eprintln!("oh-shell dbg: TEST drawer close step {}", state.test_drawer_step);
+                        state.desktop_drawer_press(0, desktop::drawer::Drawer::Dashboard);
+                        TimeoutAction::ToDuration(Duration::from_secs(8))
+                    }
+                    _ => {
+                        eprintln!("oh-shell dbg: TEST drawer probe END CLOSED");
+                        TimeoutAction::Drop
+                    }
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("failed to register test drawer timer: {e}"))?;
+    }
 
     // Live reload (F3 S2): only a file-backed config is watched. Raw inotify
     // events feed a quiet-window debounce; the timer then re-reads the file and
@@ -959,28 +982,10 @@ fn main() -> Result<()> {
                             Event::Closed => {}
                         })
                         .map_err(|e| anyhow::anyhow!("failed to register config watch: {e}"))?;
-                    event_loop
-                        .handle()
-                        .insert_source(
-                            Timer::from_duration(RELOAD_TICK),
-                            |deadline, (), state: &mut Shell| {
-                                if state.config_path.is_none() {
-                                    // The watch ended: nothing can change anymore.
-                                    return TimeoutAction::ToDuration(Duration::from_secs(3600));
-                                }
-                                match state.reload.tick(deadline, RELOAD_QUIET) {
-                                    ReloadTick::Fire => state.reload_config(),
-                                    ReloadTick::Waiting(remaining) => {
-                                        return TimeoutAction::ToDuration(
-                                            remaining.max(Duration::from_millis(10)),
-                                        );
-                                    }
-                                    ReloadTick::Idle => {}
-                                }
-                                TimeoutAction::ToDuration(RELOAD_TICK)
-                            },
-                        )
-                        .map_err(|e| anyhow::anyhow!("failed to register reload timer: {e}"))?;
+                    // F17 T19 (S24): the reload debounce timer is PARKED — the
+                    // idle shell arms nothing; [`Shell::config_changed`] arms
+                    // it at the quiet window, so an untouched config costs
+                    // zero wakeups instead of a permanent 300ms poll.
                 }
                 Err(err) => {
                     eprintln!("oh-shell: cannot watch {path}: {err}; live reload disabled");
@@ -1454,6 +1459,27 @@ impl<B: ArtworkHandle> ArtworkPanel<B> {
     fn art(&self) -> Option<media_panel::SharedArt> {
         self.art.clone()
     }
+}
+
+/// F17 T19 (S24): everything a CLOSED shell can show of the media state —
+/// the media island's one line ([`media_ui::displayed_player`] +
+/// [`media_ui::island_text`]), the exact pair both the classic bar's media
+/// module and a rail media module render. `None` when nothing plays (the
+/// island hides). A media event that changes nothing here — the browser's
+/// 1 Hz progress tick, a paused player's metadata churn — must not cost a
+/// full desktop repaint. Pure so tests pin the redraw gate.
+type MediaIslandSummary = Option<(String, media::PlaybackStatus, String)>;
+
+fn media_island_summary(players: &[media::PlayerState]) -> MediaIslandSummary {
+    media_ui::displayed_player(players)
+        .map(|player| (player.identity.clone(), player.status, media_ui::island_text(player)))
+}
+
+/// F17 T19 (S24): whether a media event moving `before` → `after` needs a
+/// repaint while every media surface is closed: only when the island
+/// summary moved. Pure so tests pin it.
+fn closed_media_event_needs_redraw(before: MediaIslandSummary, after: MediaIslandSummary) -> bool {
+    before != after
 }
 
 /// F11: applies one media event to the retained player list — the exact
@@ -3954,7 +3980,14 @@ fn update_clock(state: &mut Shell) {
         now.day(),
         MESES_ABBR[now.month() as usize - 1],
     );
-    state.time_text = now.format("%H:%M").to_string();
+    let time_text = now.format("%H:%M").to_string();
+    // F17 T19 (S24): a tick whose strings did not move (5 of every 6 at a
+    // 10 s cadence) draws nothing — the repaint fires only on the minute
+    // boundary the time actually changes at.
+    if state.time_text == time_text && state.date_text == date_text {
+        return;
+    }
+    state.time_text = time_text;
     state.date_text = date_text;
     // T10: the tick dirties the clock strip only — no full-frame sweep
     // for a time string.
@@ -4171,6 +4204,12 @@ struct Shell {
     settings: SettingsPanel,
     /// Quiet-window debounce for config file changes.
     reload: ReloadDebounce,
+    /// F17 T19 (S24): the parked reload-debounce source's registration;
+    /// `None` while idle (no deadline armed, zero wakeups).
+    reload_timer: Option<calloop::RegistrationToken>,
+    /// F17 T19 (S24): the parked settings-save debounce's registration;
+    /// `None` while idle (no deadline armed, zero wakeups).
+    settings_save_timer: Option<calloop::RegistrationToken>,
     scale: u32,
     qh: QueueHandle<Shell>,
     /// Kept so the tray menu surface can be created on demand.
@@ -4205,6 +4244,8 @@ struct Shell {
     test_panel_step: u32,
     /// OH_SHELL_TEST_POPOUT self-drive step.
     test_popout_step: u32,
+    /// OH_SHELL_TEST_DRAWER self-drive step (F17 T19 memory probe).
+    test_drawer_step: u32,
     /// Latest menu layout; `None` until the first fetch answers.
     menu: Option<render::MenuLayout>,
     /// Id of the hovered menu row.
@@ -5029,6 +5070,13 @@ impl Shell {
         let mic_went_stale = mic_stale_transition(&mut self.audio_mic_stale, &event);
         match event {
             audio::AudioEvent::State(state) => {
+                // F17 T19 (S24): an IDENTICAL snapshot (a re-read after a
+                // pulse that moved nothing, e.g. a client churn event)
+                // must not repaint the whole desktop — the equal state
+                // changes no pixel anywhere. The mic-stale mark and the
+                // status line still resolve below; only the repaint is
+                // gated.
+                let unchanged = self.audio_state == state;
                 // A fresh snapshot is current truth: the mic-stale mark
                 // (R1-1) and the write-failure line both resolve here.
                 self.audio_status = None;
@@ -5042,9 +5090,11 @@ impl Shell {
                 // change (media keys, external apps, the panel's writes)
                 // pops the indicator; identical forced snapshots don't.
                 self.osd_sync_audio();
-                self.dirty_all();
-                if !self.any_frame_pending() {
-                    self.draw();
+                if !unchanged {
+                    self.dirty_all();
+                    if !self.any_frame_pending() {
+                        self.draw();
+                    }
                 }
             }
             audio::AudioEvent::StreamLost(reason) => {
@@ -5394,6 +5444,12 @@ impl Shell {
             }
             _ => None,
         };
+        // F17 T19 (S24): what the shell can show BEFORE the event — an
+        // event that moves no visible pixel (a browser's 1 Hz progress
+        // tick while every media surface is closed) must not repaint the
+        // whole desktop.
+        let island_before = media_island_summary(&self.media.players);
+        let surface_open_before = self.media_surface_visible();
         self.media.handle_event((generation, event));
         if self.audio_panel_open {
             // T4: a failed command surfaces on the panel's status line
@@ -5413,10 +5469,40 @@ impl Shell {
         // F17 T12: the bongo pace follows too — a pause disarms the
         // 100ms timer, a play (Dashboard tab visible) arms it.
         self.sync_bongo_pace();
-        self.dirty_all();
-        if !self.any_frame_pending() {
-            self.draw();
+        // F17 T19 (S24): the redraw gate. An OPEN media surface (audio
+        // panel, dashboard media tab, controls drawer) keeps the old
+        // contract — every state change repaints (the seek groove and
+        // the card move with position updates). With every media surface
+        // closed, only the island summary is visible: an event that
+        // changes nothing there (position, capabilities, a paused
+        // player's metadata) costs no repaint at all.
+        if surface_open_before
+            || self.media_surface_visible()
+            || media_island_summary(&self.media.players) != island_before
+        {
+            self.dirty_all();
+            if !self.any_frame_pending() {
+                self.draw();
+            }
         }
+    }
+
+    /// F17 T19 (S24): whether any surface is currently SHOWING media —
+    /// the horizontal bar's audio panel, any open dashboard drawer (the
+    /// overview tab's card adds an album line and a progress ring the
+    /// closed island never shows), or the desktop controls drawer (the
+    /// audio panel page's card). These keep the old contract — every
+    /// state change repaints. The cost is bounded: [`dash_seek_tick`]
+    /// already dirties at 500 ms while a dashboard is open, so the events
+    /// only sharpen what that tick paints. Pure over the live state so
+    /// tests pin the redraw gate's open branch.
+    fn media_surface_visible(&self) -> bool {
+        self.audio_panel_open
+            || self.desktop_frames.iter().any(|frame| {
+                let drawers = frame.drawers();
+                drawers.is_open(desktop::drawer::Drawer::Controls)
+                    || drawers.is_open(desktop::drawer::Drawer::Dashboard)
+            })
     }
 
     /// F11 T4: one artwork sync for the panel's displayed card. The card
@@ -7445,7 +7531,17 @@ impl Shell {
         if let Some(frames) = &self.bongo_frames {
             self.bongo_frame = (self.bongo_frame + 1) % frames.len().max(1);
         }
-        self.dirty_all();
+        // F17 T19 (S24): only the frames actually showing the bongo cat
+        // repaint, and only the strip that draws it — the visualizer
+        // tick's rule. dirty_all swept every bar and every other output
+        // at 10 fps for a 200×126 pixmap on one dashboard page.
+        for frame in &mut self.desktop_frames {
+            if frame.drawers().is_open(desktop::drawer::Drawer::Dashboard)
+                && frame.dash_tab() == render::dashboard::DashTab::Dashboard
+            {
+                frame.mark_edge_dirty(desktop::frame::Edge::Top);
+            }
+        }
         self.draw();
         self.sync_bongo_pace();
     }
@@ -8497,6 +8593,17 @@ impl Shell {
         // bongo frames, pace) follow the drawer through the same point.
         self.sync_stats_sampler();
         self.sync_dashboard_state();
+        // F17 T19 (S24): which frames were still mid-drive before this
+        // one — a frame that settles in this drive (its last leg retired,
+        // its grace expired) is the moment its transient allocations are
+        // all free and one trim hands them back (the launcher close's
+        // rule, generalized to every drawer).
+        let settle_now = self.desktop_now();
+        let settling_before: Vec<bool> = self
+            .desktop_frames
+            .iter()
+            .map(|frame| drawer_frame_delay(settle_now, frame.drawers()).is_some())
+            .collect();
         // F16 T3: the tray-menu popout's worker state follows its popout
         // (a close, a switch or a modal suppression stops the fetch); a
         // cleared tree marks its frame dirty for the draw below.
@@ -8550,6 +8657,21 @@ impl Shell {
         self.sync_launcher_surface();
         self.sync_launcher_input();
         self.draw_launcher_surface();
+        // F17 T19 (S24): a drive that settled a closing drawer hands the
+        // freed pages back. Measured guard: the glyph raster cache is NOT
+        // cleared here — clearing it regressed the open→close→reopen
+        // pattern (each reopen re-rasterized every page glyph while the
+        // freed bitmaps fragmented the heap; plateau +1 MB). Trim alone is
+        // a cheap no-op when nothing was released.
+        let settle_after = self.desktop_now();
+        if self.desktop_frames.iter().enumerate().any(|(index, frame)| {
+            settling_before[index]
+                && drawer_frame_delay(settle_after, frame.drawers()).is_none()
+        }) {
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
         self.arm_drawer_pace();
     }
 
@@ -8948,6 +9070,72 @@ impl Shell {
     /// window.
     fn config_changed(&mut self) {
         self.reload.changed(Instant::now());
+        // F17 T19 (S24): the debounced reload's only wake — the timer is
+        // parked until a real change and re-arms at the remaining quiet
+        // window while the burst continues (the old 300ms poll's exact
+        // latency, without the permanent poll).
+        if self.config_path.is_some() {
+            self.arm_reload_timer(RELOAD_QUIET);
+        }
+    }
+
+    /// F17 T19 (S24): arms (or re-arms) the parked reload debounce at `at`
+    /// from now. One source, re-inserted: the old registration is removed
+    /// first, so a change burst can never stack deadlines. The closure's
+    /// machine mirrors the old always-armed tick: Fire applies, Waiting
+    /// re-arms at the remainder, Idle parks (Drop).
+    fn arm_reload_timer(&mut self, at: Duration) {
+        let Some(handle) = self.loop_handle.clone() else {
+            return;
+        };
+        if let Some(token) = self.reload_timer.take() {
+            handle.remove(token);
+        }
+        let token = handle.insert_source(Timer::from_duration(at), |deadline, (), state: &mut Shell| {
+            state.reload_timer = None;
+            match state.reload.tick(deadline, RELOAD_QUIET) {
+                ReloadTick::Fire => state.reload_config(),
+                ReloadTick::Waiting(remaining) => {
+                    state.arm_reload_timer(remaining.max(Duration::from_millis(10)));
+                }
+                ReloadTick::Idle => {}
+            }
+            // One-shot: every continuation above re-armed its own source;
+            // an idle fire parks (no deadline, no wakeups).
+            TimeoutAction::Drop
+        });
+        self.reload_timer = token.ok();
+    }
+
+    /// F17 T19 (S24): records a settings edit and wakes the parked
+    /// settings-save debounce (the write lands after the quiet window,
+    /// exactly like the old 300ms poll, without the permanent poll).
+    fn settings_save_changed(&mut self) {
+        self.settings.save.changed(Instant::now());
+        self.arm_settings_save_timer(SETTINGS_SAVE_QUIET);
+    }
+
+    /// F17 T19 (S24): arms (or re-arms) the parked settings-save debounce
+    /// at `at` from now (the reload timer's mirror; see the arm above).
+    fn arm_settings_save_timer(&mut self, at: Duration) {
+        let Some(handle) = self.loop_handle.clone() else {
+            return;
+        };
+        if let Some(token) = self.settings_save_timer.take() {
+            handle.remove(token);
+        }
+        let token = handle.insert_source(Timer::from_duration(at), |deadline, (), state: &mut Shell| {
+            state.settings_save_timer = None;
+            match state.settings.save.tick(deadline, SETTINGS_SAVE_QUIET) {
+                ReloadTick::Fire => state.flush_settings_write(),
+                ReloadTick::Waiting(remaining) => {
+                    state.arm_settings_save_timer(remaining.max(Duration::from_millis(10)));
+                }
+                ReloadTick::Idle => {}
+            }
+            TimeoutAction::Drop
+        });
+        self.settings_save_timer = token.ok();
     }
 
     /// Re-reads the watched config and swaps it in atomically.
@@ -9809,6 +9997,14 @@ impl Shell {
         self.settings.desktop_layout = None;
         self.settings_frame_index = None;
         self.settings_configured = None;
+        // F17 T19 (S24): the sheet's shm pool goes with the close (the
+        // launcher close's rule). The next open re-creates it at the size
+        // it needs; idle PSS stops carrying the sheet's buffer pages.
+        self.settings_pool = None;
+        self.settings_pool_size = 0;
+        unsafe {
+            libc::malloc_trim(0);
+        }
         if let Some(layer) = &self.settings_layer {
             // Park 1x1 so the next open is always a state change for the
             // compositor (close_menu's rule). The commit rides the
@@ -9968,7 +10164,7 @@ impl Shell {
             return;
         };
         self.set_pending_slider(index, value as f64);
-        self.settings.save.changed(Instant::now());
+        self.settings_save_changed();
         self.redraw_settings_host();
     }
 
@@ -10031,7 +10227,7 @@ impl Shell {
             self.settings.drag = Some(index);
             if let Some(value) = layout.slider_value_at(index, x) {
                 self.set_pending_slider(index, value as f64);
-                self.settings.save.changed(Instant::now());
+                self.settings_save_changed();
                 self.redraw_settings_host();
             }
         }
@@ -10041,7 +10237,7 @@ impl Shell {
     /// whole gesture is one write burst.
     fn settings_release(&mut self) {
         if self.settings.drag.take().is_some() {
-            self.settings.save.changed(Instant::now());
+            self.settings_save_changed();
         }
     }
 
@@ -10623,7 +10819,7 @@ impl PointerHandler for Shell {
                         // release (the bar paths' rule); the hover ring
                         // clears with a repaint.
                         if self.settings.drag.take().is_some() {
-                            self.settings.save.changed(Instant::now());
+                            self.settings_save_changed();
                         }
                         if self.settings.hover_swatch.take().is_some() {
                             self.draw_desktop_settings();
@@ -15222,6 +15418,88 @@ mod media_pipeline {
             },
             ..Default::default()
         }
+    }
+
+    // -- F17 T19 (S24): the invisible-media-event redraw gate ------------
+
+    #[test]
+    fn closed_media_progress_tick_changes_no_visible_pixel_and_needs_no_redraw() {
+        // The browser storm, reduced: a Playing player's position advances
+        // (and a capability flips) while every media surface is closed.
+        // The island shows title/artist/status only, so the summary is
+        // byte-identical and the redraw gate stays shut.
+        let before = vec![player("brave", media::PlaybackStatus::Playing)];
+        let mut after = before.clone();
+        after[0].position_micros = Some(42_000_000);
+        after[0].can_seek = !after[0].can_seek;
+        assert!(!closed_media_event_needs_redraw(
+            media_island_summary(&before),
+            media_island_summary(&after)
+        ));
+
+        // A paused player's metadata churn is equally invisible: nothing
+        // plays, the island hides either way.
+        let paused_before = vec![player("amberol", media::PlaybackStatus::Paused)];
+        let mut paused_after = paused_before.clone();
+        paused_after[0].track.title = "Renamed".into();
+        assert!(!closed_media_event_needs_redraw(
+            media_island_summary(&paused_before),
+            media_island_summary(&paused_after)
+        ));
+    }
+
+    #[test]
+    fn closed_media_events_that_change_the_island_still_redraw() {
+        // Title change while playing: the island text moves.
+        let before = vec![player("brave", media::PlaybackStatus::Playing)];
+        let mut after = before.clone();
+        after[0].track.title = "Next Song".into();
+        assert!(closed_media_event_needs_redraw(
+            media_island_summary(&before),
+            media_island_summary(&after)
+        ));
+
+        // The displayed player switches (a second player starts playing,
+        // lower identity wins): same island line count, different source.
+        let switched = vec![
+            player("a-new", media::PlaybackStatus::Playing),
+            player("brave", media::PlaybackStatus::Playing),
+        ];
+        assert!(closed_media_event_needs_redraw(
+            media_island_summary(&before),
+            media_island_summary(&switched)
+        ));
+
+        // The last playing player pauses: the island hides entirely.
+        let paused = vec![player("brave", media::PlaybackStatus::Paused)];
+        assert!(closed_media_event_needs_redraw(
+            media_island_summary(&before),
+            media_island_summary(&paused)
+        ));
+        // ...and the island REAPPEARS on resume.
+        assert!(closed_media_event_needs_redraw(
+            media_island_summary(&paused),
+            media_island_summary(&before)
+        ));
+    }
+
+    #[test]
+    fn media_island_summary_matches_the_island_module_s_contract() {
+        // Playing wins over paused, ties break by identity — the same
+        // ordering media_ui::displayed_player pins, so the gate can never
+        // disagree with what the (closed) island would have shown.
+        let players = vec![
+            player("zspotify", media::PlaybackStatus::Playing),
+            player("abrave", media::PlaybackStatus::Playing),
+        ];
+        let (identity, status, text) = media_island_summary(&players).expect("island live");
+        assert_eq!((identity.as_str(), status), ("abrave", media::PlaybackStatus::Playing));
+        assert_eq!(text, media_ui::island_text(&players[1]));
+
+        // Nothing playing: the island hides — the summary is None, and a
+        // Started event with only paused players is NOT a visible change.
+        assert_eq!(media_island_summary(&[player("x", media::PlaybackStatus::Paused)]), None);
+        assert!(!closed_media_event_needs_redraw(None, None));
     }
 
     /// Draws through the production path at scale 1 (audio_pipeline's
