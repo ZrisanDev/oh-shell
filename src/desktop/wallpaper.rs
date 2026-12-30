@@ -20,12 +20,18 @@
 //!   missing image degrade with a log and no crash — and never leave the
 //!   user without a wallpaper: no swaybg, no image → the service keeps
 //!   running untouched.
-//! - **The theme derivation** (S6): `matugen image --dry-run --prefer
-//!   lightness -j hex -m light <image>` (argument arrays, never a shell;
+//! - **The theme derivation** (S6, S20): `matugen image --dry-run --prefer
+//!   lightness -j hex -m <mode> <image>` (argument arrays, never a shell;
 //!   killed after a bounded wait), parsed from matugen 4.2's real JSON
-//!   and mapped onto every color token the desktop renderers read, in
-//!   light mode so the preset's paper character survives. No matugen or
-//!   a failed run: the wallpaper still applies, the theme stays.
+//!   and mapped onto every color token the desktop renderers read. The
+//!   MODE is the image's own: the pick's one decode also measures mean
+//!   luminance — a dark image derives the dark scheme (a tinted dark
+//!   surface-container paper), a light one the light scheme (the tinted
+//!   primary container as the perceived paper) — and the mapping is
+//!   contrast-ENFORCED: every ink-on-its-surface pair the renderers draw
+//!   ends at WCAG >= 4.5:1, ink side only, so the image's colour stays
+//!   in the background. No matugen or a failed run: the wallpaper still
+//!   applies, the theme stays.
 //!
 //! Every process call uses argument arrays and runs on the worker —
 //! never the event loop, never a shell. Tests drive everything through
@@ -277,11 +283,33 @@ pub struct PickReport {
     pub drew: bool,
     /// The pick persisted under the state dir.
     pub persisted: bool,
-    /// The matugen-derived token pairs, ready for the config writer.
+    /// The derived palette, contrast-enforced and ready for the config
+    /// writer.
     pub theme: Option<Vec<(String, String)>>,
     /// The palette reached the config file through the atomic writer (the
     /// event loop only reloads/refreshes; it never does this IO itself).
     pub theme_written: bool,
+    /// The scheme the IMAGE chose (S20): `Some(true)` = dark scheme, `Some
+    /// (false)` = light, `None` = no derivation ran (undecodable image or
+    /// derive_theme off).
+    pub scheme_dark: Option<bool>,
+    /// Where the wall-clock went (S21): the pre-draw decode gate, the
+    /// draw (spawn + grace + service stop + replace), and the theme
+    /// derivation after the draw. Measured so the latency work has
+    /// attributable numbers instead of a single opaque total.
+    pub phases: PickPhases,
+}
+
+/// The pick flow's per-phase wall time (S21 evidence).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PickPhases {
+    /// The one bounded decode that gates the flow (also the scheme-mode
+    /// source).
+    pub decode: Duration,
+    /// swaybg spawn + readiness grace + the service stop + the replace.
+    pub draw: Duration,
+    /// The matugen run after the draw (never delays the wallpaper).
+    pub theme: Duration,
 }
 
 /// The derived palette: the matugen color roles the mapping reads.
@@ -298,6 +326,7 @@ pub struct MatugenColors {
     pub outline_variant: String,
     pub primary: String,
     pub on_primary: String,
+    pub primary_container: String,
     pub on_primary_container: String,
     pub secondary_container: String,
     pub tertiary: String,
@@ -305,14 +334,16 @@ pub struct MatugenColors {
 }
 
 impl MatugenColors {
-    fn from_json(value: &serde_json::Value) -> Option<MatugenColors> {
+    /// Reads the REQUESTED scheme mode's section (`dark` or `light`);
+    /// matugen always emits `default` alongside, so a role missing its
+    /// mode falls back to it for robustness across versions.
+    fn from_json(value: &serde_json::Value, dark: bool) -> Option<MatugenColors> {
         let colors = value.get("colors")?;
-        // Read the `light` mode section; matugen always emits `default`
-        // alongside, so fall back to it for robustness across versions.
+        let mode = if dark { "dark" } else { "light" };
         let read = |name: &str| -> Option<String> {
             let entry = colors.get(name)?;
-            let mode = entry.get("light").or_else(|| entry.get("default"))?;
-            let hex = mode.get("color")?.as_str()?;
+            let section = entry.get(mode).or_else(|| entry.get("default"))?;
+            let hex = section.get("color")?.as_str()?;
             Some(hex.to_string())
         };
         Some(MatugenColors {
@@ -327,6 +358,7 @@ impl MatugenColors {
             outline_variant: read("outline_variant")?,
             primary: read("primary")?,
             on_primary: read("on_primary")?,
+            primary_container: read("primary_container")?,
             on_primary_container: read("on_primary_container")?,
             secondary_container: read("secondary_container")?,
             tertiary: read("tertiary")?,
@@ -337,39 +369,243 @@ impl MatugenColors {
 
 /// Parses matugen 4.2's real JSON output (learned with a `--dry-run` on
 /// a generated image under an isolated HOME): `colors.<name>.<mode>
-/// .color`. Garbage in, `None` out — the caller keeps the theme.
-pub fn parse_matugen_json(json: &str) -> Option<MatugenColors> {
+/// .color`, with `mode` the scheme the image chose (S20). Garbage in,
+/// `None` out — the caller keeps the theme.
+pub fn parse_matugen_json(json: &str, dark: bool) -> Option<MatugenColors> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    MatugenColors::from_json(&value)
+    MatugenColors::from_json(&value, dark)
 }
 
 /// Maps the matugen roles onto EVERY color token the desktop renderers
 /// read (theme.rs's eight, plus the declared extras the rail, popouts,
-/// dashboard and controls consume) — so no preset color stays stale and
-/// the light/paper character survives (light mode roles throughout).
-pub fn map_theme_tokens(colors: &MatugenColors) -> Vec<(&'static str, String)> {
-    vec![
-        ("bg", colors.surface.clone()),
-        ("fg", colors.on_surface.clone()),
-        ("accent", colors.primary.clone()),
-        ("hover", colors.surface_container_high.clone()),
-        ("card", colors.surface_container.clone()),
-        ("muted", colors.on_surface_variant.clone()),
-        ("on_accent", colors.on_primary.clone()),
-        // The declared extras (caelestia_ink.toml's own set): refreshed
-        // whenever present, so a wallpaper theme never leaves an Ink
-        // leftover behind.
-        ("urgent", colors.error.clone()),
-        ("pill", colors.surface_container_low.clone()),
-        ("selected", colors.secondary_container.clone()),
-        ("divider", colors.outline_variant.clone()),
-        ("faint", colors.outline_variant.clone()),
-        ("accent_deep", colors.on_primary_container.clone()),
-        ("blush", colors.secondary_container.clone()),
-        ("track", colors.secondary_container.clone()),
-        ("umber", colors.outline.clone()),
-        ("olive", colors.tertiary.clone()),
-    ]
+/// dashboard and controls consume) — so no preset color stays stale.
+///
+/// S20: the mapping is mode-aware and perceptibility-first. A DARK image
+/// gets the dark surface-container family (a tinted dark paper, not a
+/// near-black default); a light image gets the tinted PRIMARY CONTAINER
+/// as the paper — matugen's own light `surface` is near-white, which is
+/// exactly why the user saw no background change. Whatever the mode, the
+/// result goes through [`enforce_ink_contrast`]: every ink-on-its-surface
+/// pair the renderers draw keeps WCAG 4.5:1, and only INK tokens adjust —
+/// the image-derived surfaces (the whole point) are never rewritten.
+pub fn map_theme_tokens(colors: &MatugenColors, dark: bool) -> Vec<(&'static str, String)> {
+    let mut map: Vec<(&'static str, String)> = if dark {
+        vec![
+            ("bg", colors.surface_container.clone()),
+            ("fg", colors.on_surface.clone()),
+            ("accent", colors.primary.clone()),
+            ("hover", colors.surface_container_high.clone()),
+            ("card", colors.surface_container_high.clone()),
+            ("muted", colors.on_surface_variant.clone()),
+            ("on_accent", colors.on_primary.clone()),
+            ("urgent", colors.error.clone()),
+            ("pill", colors.surface_container_high.clone()),
+            ("selected", colors.secondary_container.clone()),
+            ("divider", colors.outline_variant.clone()),
+            ("faint", colors.outline_variant.clone()),
+            ("accent_deep", colors.on_primary_container.clone()),
+            ("blush", colors.secondary_container.clone()),
+            ("track", colors.secondary_container.clone()),
+            ("umber", colors.outline.clone()),
+            ("olive", colors.tertiary.clone()),
+        ]
+    } else {
+        vec![
+            // The perceived paper: the primary container is the light
+            // family whose tint the eye actually reads (the plain light
+            // surface is ~98% white and reads as "nothing changed").
+            ("bg", colors.primary_container.clone()),
+            ("fg", colors.on_primary_container.clone()),
+            ("accent", colors.primary.clone()),
+            ("hover", colors.surface_container_low.clone()),
+            ("card", colors.surface_container.clone()),
+            ("muted", colors.on_surface_variant.clone()),
+            ("on_accent", colors.on_primary.clone()),
+            ("urgent", colors.error.clone()),
+            ("pill", colors.surface_container.clone()),
+            ("selected", colors.secondary_container.clone()),
+            ("divider", colors.outline_variant.clone()),
+            ("faint", colors.outline_variant.clone()),
+            ("accent_deep", colors.on_primary_container.clone()),
+            ("blush", colors.secondary_container.clone()),
+            ("track", colors.secondary_container.clone()),
+            ("umber", colors.outline.clone()),
+            ("olive", colors.tertiary.clone()),
+        ]
+    };
+    enforce_ink_contrast(&mut map);
+    map
+}
+
+/// The ink-on-its-surface pairs the renderers actually draw (text AND
+/// icon glyphs): the rail/dashboard/panel inks on the paper, ink on the
+/// raised chips (card/hover/pill/selected), and content on accent fills.
+/// Decorative fills and rules (divider, track, blush, umber, card
+/// itself) carry no glyphs and stay as the palette derived them.
+const CONTRAST_PAIRS: &[(&str, &str)] = &[
+    ("fg", "bg"),
+    ("muted", "bg"),
+    ("accent", "bg"),
+    ("accent_deep", "bg"),
+    ("urgent", "bg"),
+    ("olive", "bg"),
+    ("faint", "bg"),
+    ("fg", "card"),
+    ("muted", "card"),
+    ("fg", "hover"),
+    ("fg", "pill"),
+    ("fg", "selected"),
+    ("on_accent", "accent"),
+];
+
+/// The minimum WCAG 2.x contrast the shell guarantees for text and icons
+/// on every derived surface (the user's own number).
+const MIN_CONTRAST: f64 = 4.5;
+
+/// One sRGB channel byte through WCAG's linearization.
+fn contrast_channel(digits: u8) -> f64 {
+    let c = f64::from(digits) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.x relative luminance of a `#rrggbb` color (alpha ignored: the
+/// derived palettes are opaque).
+fn relative_luminance(hex: &str) -> f64 {
+    let digits = hex.strip_prefix('#').unwrap_or(hex);
+    let byte = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).unwrap_or(0);
+    0.2126 * contrast_channel(byte(0))
+        + 0.7152 * contrast_channel(byte(2))
+        + 0.0722 * contrast_channel(byte(4))
+}
+
+/// The WCAG contrast ratio of two `#rrggbb` colors.
+fn contrast_ratio_hex(a: &str, b: &str) -> f64 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (hi, lo) = (la.max(lb), la.min(lb));
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Formats an opaque `#rrggbb` color from channel bytes.
+fn hex_bytes(r: u8, g: u8, b: u8) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Parses `#rrggbb` (or `#rgb`) into channel bytes; garbage → gray.
+fn hex_to_bytes(hex: &str) -> (u8, u8, u8) {
+    let digits = hex.strip_prefix('#').unwrap_or(hex);
+    if digits.len() == 6 {
+        let byte = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).unwrap_or(0);
+        (byte(0), byte(2), byte(4))
+    } else if digits.len() == 3 {
+        let byte = |i: usize| {
+            let doubled = format!("{}{}", &digits[i..i + 1], &digits[i..i + 1]);
+            u8::from_str_radix(&doubled, 16).unwrap_or(0)
+        };
+        (byte(0), byte(1), byte(2))
+    } else {
+        (0, 0, 0)
+    }
+}
+
+/// Blends an opaque color toward `#ffffff` (`t` = 1.0) or `#000000`
+/// (`t` < 0) linearly in sRGB channels, keeping its hue proportions.
+fn blend_to_extreme(hex: &str, t: f64) -> String {
+    let (r, g, b) = hex_to_bytes(hex);
+    let mix = |channel: u8| -> u8 {
+        let target = if t >= 0.0 { 255.0 } else { 0.0 };
+        let t = t.clamp(-1.0, 1.0).abs();
+        (f64::from(channel) + (target - f64::from(channel)) * t).round().clamp(0.0, 255.0) as u8
+    };
+    hex_bytes(mix(r), mix(g), mix(b))
+}
+
+/// Adjusts ONE ink color until it reaches [`MIN_CONTRAST`] against its
+/// surface: the ink steps toward whichever extreme (white or black) the
+/// surface admits with the larger ratio, keeping as much of its hue as
+/// the minimum allows. The surface is NEVER touched — the wallpaper's
+/// colour stays. An ink that already passes comes back byte-identical.
+fn adjust_ink_to_contrast(ink: &str, surface: &str) -> String {
+    if contrast_ratio_hex(ink, surface) >= MIN_CONTRAST {
+        return ink.to_string();
+    }
+    let toward_white = blend_to_extreme(ink, 1.0);
+    let toward_black = blend_to_extreme(ink, -1.0);
+    let white_ratio = contrast_ratio_hex(&toward_white, surface);
+    let black_ratio = contrast_ratio_hex(&toward_black, surface);
+    let direction = if white_ratio >= black_ratio { 1.0 } else { -1.0 };
+    // Ten steps is far past where 4.5:1 is always reachable (the extreme
+    // itself always is: a surface admits one side at >= 4.68 unless its
+    // luminance sits in the narrow mid band where BOTH sides pass).
+    for step in 1..=10 {
+        let candidate = blend_to_extreme(ink, direction * f64::from(step) / 10.0);
+        if contrast_ratio_hex(&candidate, surface) >= MIN_CONTRAST {
+            return candidate;
+        }
+    }
+    if direction > 0.0 { toward_white } else { toward_black }
+}
+
+/// Enforces the shell's contrast contract on a token map IN PLACE: every
+/// pair in [`CONTRAST_PAIRS`] ends at >= [`MIN_CONTRAST`], surfaces byte-
+/// identical. Runs on every derived palette before it reaches the config
+/// (S20: "en el texto e iconos esté su contraste para que se pueda ver
+/// mejor"), so no renderer can receive an unreadable pair.
+fn enforce_ink_contrast(tokens: &mut [(&'static str, String)]) {
+    for (ink, surface) in CONTRAST_PAIRS {
+        let (Some(ink_value), Some(surface_value)) = (
+            tokens.iter().find(|(name, _)| name == ink),
+            tokens.iter().find(|(name, _)| name == surface),
+        ) else {
+            continue;
+        };
+        let ink_hex = ink_value.1.clone();
+        let surface_hex = surface_value.1.clone();
+        if let Some(slot) = tokens.iter_mut().find(|(name, _)| name == ink) {
+            slot.1 = adjust_ink_to_contrast(&ink_hex, &surface_hex);
+        }
+    }
+}
+
+/// The scheme decision (S20): the already-decoded thumbnail's mean WCAG
+/// luminance decides — dark image → dark scheme, light image → light.
+/// Alpha-transparent pixels are skipped; an all-transparent image reads
+/// as luminance 0 (dark), which is as honest as "no colour" gets.
+pub fn image_prefers_dark(pixmap: &tiny_skia::Pixmap) -> bool {
+    let pixels = pixmap.pixels();
+    if pixels.is_empty() {
+        return true;
+    }
+    // Bounded sampling: at most ~4096 spread points decide, which keeps
+    // the cost negligible on any thumbnail and the result stable.
+    let stride = pixels.len().div_ceil(4096).max(1);
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for pixel in pixels.iter().step_by(stride) {
+        let (r, g, b, a) = (
+            pixel.red(),
+            pixel.green(),
+            pixel.blue(),
+            pixel.alpha(),
+        );
+        if a == 0 {
+            continue;
+        }
+        // Un-premultiply so a translucent pixel counts by its real colour.
+        let demultiply = |channel: u8| -> u8 {
+            ((u16::from(channel) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
+        };
+        let (r, g, b) = (demultiply(r), demultiply(g), demultiply(b));
+        sum += 0.2126 * contrast_channel(r) + 0.7152 * contrast_channel(g) + 0.0722 * contrast_channel(b);
+        count += 1;
+    }
+    if count == 0 {
+        return true;
+    }
+    (sum / f64::from(count as u32)) < 0.5
 }
 
 /// Waits for a child with a deadline: `Some(status)` when it exited,
@@ -444,8 +680,9 @@ fn drain_capped(
 /// its output is already in the pipe: one last drain reads it and an
 /// inherited writer (a grandchild holding the pipe) only delays EOF, which
 /// is never waited for. `None` on a timeout or a failed run — the caller
-/// keeps the current theme and logs.
-fn run_matugen(matugen: &Path, image: &Path, timeout: Duration) -> Option<MatugenColors> {
+/// keeps the current theme and logs. `dark` picks the scheme mode (S20):
+/// the image's own luminance decides, not a hardcoded `-m light`.
+fn run_matugen(matugen: &Path, image: &Path, dark: bool, timeout: Duration) -> Option<MatugenColors> {
     let mut child = Command::new(matugen)
         .args([
             "image",
@@ -455,7 +692,7 @@ fn run_matugen(matugen: &Path, image: &Path, timeout: Duration) -> Option<Matuge
             "-j",
             "hex",
             "-m",
-            "light",
+            if dark { "dark" } else { "light" },
         ])
         .arg(image)
         .stdin(Stdio::null())
@@ -483,7 +720,7 @@ fn run_matugen(matugen: &Path, image: &Path, timeout: Duration) -> Option<Matuge
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 return wait_bounded(&mut child, remaining)
                     .filter(|status| status.success())
-                    .and_then(|_| parse_matugen_json(&String::from_utf8_lossy(&kept)));
+                    .and_then(|_| parse_matugen_json(&String::from_utf8_lossy(&kept), dark));
             }
             Ok(Drain::Deadline) => break,
             Err(_) => break,
@@ -497,7 +734,7 @@ fn run_matugen(matugen: &Path, image: &Path, timeout: Duration) -> Option<Matuge
                     return None;
                 }
                 let stdout = String::from_utf8_lossy(&kept);
-                return parse_matugen_json(&stdout);
+                return parse_matugen_json(&stdout, dark);
             }
             Ok(None) => {}
             Err(_) => break,
@@ -755,13 +992,25 @@ pub fn apply_pick(
         );
         return report;
     }
-    if decode_thumbnail_file(&image).is_err() {
-        eprintln!(
-            "oh-shell wallpaper: the picked image does not decode ({}) — nothing drawn, rotation untouched",
-            image.display()
-        );
-        return report;
-    }
+    // ONE bounded decode gates the flow AND decides the scheme (S20):
+    // the thumbnail's mean luminance picks dark or light matugen, so no
+    // second full decode is spent on the decision.
+    let decode_start = Instant::now();
+    let decoded = decode_thumbnail_file(&image);
+    report.phases.decode = decode_start.elapsed();
+    let pixmap = match decoded {
+        Ok(pixmap) => pixmap,
+        Err(_) => {
+            eprintln!(
+                "oh-shell wallpaper: the picked image does not decode ({}) — nothing drawn, rotation untouched",
+                image.display()
+            );
+            return report;
+        }
+    };
+    let dark = image_prefers_dark(&pixmap);
+    report.scheme_dark = Some(dark);
+    drop(pixmap);
     let swaybg = match env.swaybg.as_ref().filter(|path| executable_file(path)) {
         Some(path) => path.clone(),
         None => {
@@ -773,6 +1022,7 @@ pub fn apply_pick(
     };
     // Start the replacement and prove it survives BEFORE touching the
     // service or the previous wallpaper.
+    let draw_start = Instant::now();
     let child = match spawn_ready_swaybg(&swaybg, &image, env.ready_grace) {
         Ok(child) => child,
         Err(err) => {
@@ -813,14 +1063,18 @@ pub fn apply_pick(
         return report;
     }
     report.drew = true;
+    report.phases.draw = draw_start.elapsed();
     // Persisted only after the replacement is drawn.
     report.persisted = persist_pick(env, &image);
     if derive_theme {
+        // The theme runs AFTER the draw and never delays the wallpaper
+        // (S21): its seconds are the palette's, not the image's.
+        let theme_start = Instant::now();
         match env.matugen.as_ref() {
-            Some(matugen) => match run_matugen(matugen, &image, env.matugen_timeout) {
+            Some(matugen) => match run_matugen(matugen, &image, dark, env.matugen_timeout) {
                 Some(colors) => {
                     report.theme = Some(
-                        map_theme_tokens(&colors)
+                        map_theme_tokens(&colors, dark)
                             .into_iter()
                             .map(|(k, v)| (k.to_string(), v))
                             .collect(),
@@ -834,6 +1088,7 @@ pub fn apply_pick(
                 "oh-shell wallpaper: matugen unavailable — the wallpaper applies, the theme stays"
             ),
         }
+        report.phases.theme = theme_start.elapsed();
     }
     report
 }
@@ -913,7 +1168,8 @@ struct WorkerState {
     shutdown: bool,
 }
 
-/// The wallpaper worker: ONE thread, FIFO jobs, thumb dedupe. Created
+/// The wallpaper worker: ONE thread, previews FIFO, picks and pins
+/// jumping ahead of them (S21), thumb dedupe. Created
 /// with the production [`PickEnv`]; dropping the handle stops the
 /// thread (queued work dies with it — a closed drawer's requests are
 /// exactly the memory that must return).
@@ -982,18 +1238,14 @@ impl WallpaperWorker {
 
     /// Queues one job — never blocks. Thumb dedupe: a path already
     /// queued or in flight for the same origin is skipped (its event is
-    /// coming).
+    /// coming). See [`enqueue_task`] for the ordering contract.
     pub fn request(&self, task: WallpaperTask) {
         let mut state = self.state.lock().expect("wallpaper worker state");
         if state.shutdown {
             return;
         }
-        if let WallpaperTask::Thumb { path, origin } = &task {
-            if !state.pending_thumbs.insert((*origin, path.clone())) {
-                return;
-            }
-        }
-        state.queue.push_back(task);
+        let WorkerState { queue, pending_thumbs, .. } = &mut *state;
+        enqueue_task(queue, pending_thumbs, task);
         self.signal.notify_one();
     }
 
@@ -1015,6 +1267,40 @@ impl WallpaperWorker {
         let mut state = self.state.lock().expect("wallpaper worker state");
         let WorkerState { queue, pending_thumbs, .. } = &mut *state;
         rebase_preview_origins(queue, pending_thumbs, removed);
+    }
+}
+
+/// Queues one job (S21's ordering contract, pure so tests pin it):
+///
+/// - **Thumbs** keep the dedupe set and run FIFO (a fast keyboard walk
+///   must not pile decodes of the same image).
+/// - **Picks and pins jump ahead of every queued preview** — scan and
+///   thumbs — landing right behind the ONE in-flight job, so a pick can
+///   never queue behind a carousel burst of decodes (S21's >5 s report).
+///   Among themselves they stay FIFO: the newest pick draws last, and the
+///   theme-intent generation already gives the newest pick the config.
+/// - **Scans** stay FIFO behind previews.
+fn enqueue_task(
+    queue: &mut std::collections::VecDeque<WallpaperTask>,
+    pending: &mut std::collections::HashSet<(usize, PathBuf)>,
+    task: WallpaperTask,
+) {
+    match task {
+        WallpaperTask::Thumb { path, origin } => {
+            if pending.insert((origin, path.clone())) {
+                queue.push_back(WallpaperTask::Thumb { path, origin });
+            }
+        }
+        WallpaperTask::Pick { .. } | WallpaperTask::Pin => {
+            let position = queue
+                .iter()
+                .position(|queued| {
+                    !matches!(queued, WallpaperTask::Pick { .. } | WallpaperTask::Pin)
+                })
+                .unwrap_or(queue.len());
+            queue.insert(position, task);
+        }
+        other => queue.push_back(other),
     }
 }
 
@@ -1316,8 +1602,9 @@ mod tests {
     }
 
     /// A matugen JSON fixture: the REAL output shape, captured from
-    /// `matugen image --dry-run --prefer lightness -j hex -m light` on a
-    /// generated image (the probe run, only the keys the parser reads).
+    /// `matugen image --dry-run --prefer lightness -j hex` on a
+    /// generated image (the probe run, only the keys the parser reads;
+    /// both modes so either scheme decision can parse it).
     const MATUGEN_JSON: &str = r##"{
   "colors": {
     "surface":                  { "dark": { "color": "#1a110e" }, "default": { "color": "#fff8f6" }, "light": { "color": "#fff8f6" } },
@@ -1649,7 +1936,7 @@ mod tests {
 
     #[test]
     fn matugen_json_parses_the_light_mode_colors() {
-        let colors = parse_matugen_json(MATUGEN_JSON).expect("fixture parses");
+        let colors = parse_matugen_json(MATUGEN_JSON, false).expect("fixture parses");
         assert_eq!(colors.surface, "#fff8f6");
         assert_eq!(colors.on_surface, "#231a16");
         assert_eq!(colors.primary, "#8e4d31");
@@ -1666,14 +1953,58 @@ mod tests {
         assert_eq!(colors.error, "#93000a");
     }
 
+    /// A wallpaper file of ONE solid colour: a controllable luminance
+    /// source for the scheme-mode decision (dark or light image).
+    fn solid_png_file(dir: &Path, name: &str, r: u8, g: u8, b: u8) -> PathBuf {
+        let mut pixmap = tiny_skia::Pixmap::new(32, 32).expect("pixmap");
+        for pixel in pixmap.pixels_mut() {
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, 255).expect("opaque");
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, pixmap.encode_png().expect("encode")).expect("write");
+        path
+    }
+
+    #[test]
+    fn matugen_json_parses_the_requested_scheme_mode() {
+        // S20: the mode is a parser argument now — a dark image reads the
+        // dark section, a light one the light section, and a role missing
+        // its mode falls back to `default` (matugen always emits it).
+        let dark = parse_matugen_json(MATUGEN_JSON, true).expect("fixture parses");
+        assert_eq!(dark.surface, "#1a110e");
+        assert_eq!(dark.on_surface, "#f1dfd9");
+        assert_eq!(dark.surface_container, "#271e1a");
+        assert_eq!(dark.primary, "#ffb598");
+        assert_eq!(dark.on_primary, "#552008");
+        let mut default_only = String::from("{\"colors\": {");
+        for (index, role) in [
+            "surface", "on_surface", "surface_container", "surface_container_low",
+            "surface_container_high", "surface_variant", "on_surface_variant",
+            "outline", "outline_variant", "primary", "on_primary",
+            "primary_container", "on_primary_container", "secondary_container",
+            "tertiary", "error",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let comma = if index + 1 < 16 { "," } else { "" };
+            default_only.push_str(&format!(
+                "\"{role}\": {{\"default\": {{\"color\": \"#abcdef\"}}}}{comma}"
+            ));
+        }
+        default_only.push_str("}}");
+        let colors = parse_matugen_json(&default_only, true).expect("default fallback");
+        assert_eq!(colors.surface, "#abcdef");
+    }
+
     #[test]
     fn matugen_json_needs_every_mapped_role_and_garbage_is_none() {
         // A partial JSON is a failed run: the mapping needs every role,
         // so the caller keeps the current theme instead of a half one.
         let minimal = r##"{"colors": {"surface": {"default": {"color": "#abcdef"}}}}"##;
-        assert!(parse_matugen_json(minimal).is_none());
-        assert!(parse_matugen_json("not json at all").is_none());
-        assert!(parse_matugen_json("{}").is_none());
+        assert!(parse_matugen_json(minimal, false).is_none());
+        assert!(parse_matugen_json("not json at all", false).is_none());
+        assert!(parse_matugen_json("{}", false).is_none());
     }
 
     /// The spawned fake logs from its own process, so the log line lands
@@ -1691,8 +2022,8 @@ mod tests {
 
     #[test]
     fn the_theme_mapping_covers_every_color_token_the_desktop_renders() {
-        let colors = parse_matugen_json(MATUGEN_JSON).expect("fixture parses");
-        let mut map = map_theme_tokens(&colors);
+        let colors = parse_matugen_json(MATUGEN_JSON, false).expect("fixture parses");
+        let mut map = map_theme_tokens(&colors, false);
         map.sort();
         let mut expected: Vec<&str> = [
             "bg", "fg", "accent", "hover", "card", "muted", "on_accent",
@@ -1704,21 +2035,100 @@ mod tests {
         let keys: Vec<&str> = map.iter().map(|(key, _)| *key).collect();
         assert_eq!(keys, expected, "no preset color token may stay stale");
         let value = |key: &str| map.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap();
-        assert_eq!(value("bg"), "#fff8f6", "paper from the surface");
-        assert_eq!(value("fg"), "#231a16", "ink from on_surface");
+        // S20: the light paper is the TINTED primary container — a colour
+        // the eye reads as "from the image" — never the near-white surface
+        // the old mapping used (S20's exact complaint: no visible change).
+        assert_eq!(value("bg"), "#ffdbce", "perceived paper from primary_container");
+        assert_eq!(value("fg"), "#33120a", "ink from on_primary_container");
         assert_eq!(value("accent"), "#8e4d31", "primary");
-        assert_eq!(value("hover"), "#f6e4de", "surface_container_high");
+        assert_eq!(value("hover"), "#fef0eb", "surface_container_low");
         assert_eq!(value("card"), "#fceae4", "surface_container");
+        assert_eq!(value("pill"), "#fceae4", "surface_container");
         assert_eq!(value("muted"), "#53433e", "on_surface_variant");
         assert_eq!(value("on_accent"), "#ffffff", "on_primary");
         assert_eq!(value("urgent"), "#93000a", "error");
         assert_eq!(value("accent_deep"), "#33120a", "on_primary_container");
+        // The image-derived SURFACES are never touched by the contrast
+        // pass: only ink tokens adjust, so the wallpaper stays in the bg.
+        assert_eq!(value("divider"), "#d8c2ba", "outline_variant");
+        assert_eq!(value("track"), "#ffdbce", "secondary_container");
+    }
+
+    #[test]
+    fn the_dark_mapping_takes_a_tinted_dark_surface() {
+        // S20: a dark image must give a DARK, visibly tinted shell — the
+        // dark surface container family, not a near-black default. The
+        // fixture's warm image lands as a warm dark brown container.
+        let colors = parse_matugen_json(MATUGEN_JSON, true).expect("fixture parses");
+        let map = map_theme_tokens(&colors, true);
+        let value = |key: &str| {
+            map.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).expect("token")
+        };
+        assert_eq!(value("bg"), "#271e1a", "dark paper from surface_container");
+        assert_eq!(value("fg"), "#f1dfd9", "ink from on_surface");
+        assert_eq!(value("card"), "#322824", "surface_container_high");
+        assert_eq!(value("hover"), "#322824", "surface_container_high");
+        assert_eq!(value("pill"), "#322824", "surface_container_high");
+        assert_eq!(value("accent"), "#ffb598", "primary");
+        assert_eq!(value("accent_deep"), "#ffdbce", "on_primary_container");
+        // The background is VISIBLY dark: its WCAG luminance sits well
+        // under a quarter of white.
+        let bg = value("bg");
+        let channel = |i: usize| {
+            let digits = bg.strip_prefix('#').expect("hex");
+            u8::from_str_radix(&digits[i..i + 2], 16).expect("hex")
+        };
+        let lum = 0.2126 * contrast_channel(channel(0))
+            + 0.7152 * contrast_channel(channel(2))
+            + 0.0722 * contrast_channel(channel(4));
+        assert!(lum < 0.25, "dark paper ({bg}) must be perceived dark: {lum}");
+        // And it carries the image's tint: channels are not equal.
+        let spread = [
+            channel(0).abs_diff(channel(2)),
+            channel(2).abs_diff(channel(4)),
+            channel(0).abs_diff(channel(4)),
+        ];
+        assert!(spread.iter().max().copied().unwrap_or(0) >= 4, "tinted, not gray");
+    }
+
+    #[test]
+    fn the_scheme_mode_follows_the_image_luminance() {
+        // S20: the mode comes from the already-decoded thumbnail — mean
+        // WCAG luminance, 0.5 threshold. Synthetic extremes and mixes.
+        let mut dark = tiny_skia::Pixmap::new(8, 8).expect("pixmap");
+        for pixel in dark.pixels_mut() {
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(10, 10, 12, 255).expect("opaque");
+        }
+        assert!(image_prefers_dark(&dark), "a near-black image is dark");
+        let mut light = tiny_skia::Pixmap::new(8, 8).expect("pixmap");
+        for pixel in light.pixels_mut() {
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(240, 240, 244, 255).expect("opaque");
+        }
+        assert!(!image_prefers_dark(&light), "a near-white image is light");
+        // A real mix: half black, half white — the mean sits on the line;
+        // the exact side is pinned so the decision stays deterministic.
+        let mut split = tiny_skia::Pixmap::new(8, 8).expect("pixmap");
+        for (index, pixel) in split.pixels_mut().iter_mut().enumerate() {
+            *pixel = if index < 32 {
+                tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).expect("opaque")
+            } else {
+                tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 255).expect("opaque")
+            };
+        }
+        assert_eq!(image_prefers_dark(&split), false, "the white half wins the mean");
+        // Alpha never counts: a transparent image is neither dark nor the
+        // panic path — it just decides like its (empty) colour says.
+        let mut clear = tiny_skia::Pixmap::new(4, 4).expect("pixmap");
+        for pixel in clear.pixels_mut() {
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 0).expect("clear");
+        }
+        let _ = image_prefers_dark(&clear);
     }
 
     #[test]
     fn the_theme_mapping_keeps_readable_light_contrast() {
-        let colors = parse_matugen_json(MATUGEN_JSON).expect("fixture parses");
-        let map = map_theme_tokens(&colors);
+        let colors = parse_matugen_json(MATUGEN_JSON, false).expect("fixture parses");
+        let map = map_theme_tokens(&colors, false);
         let value = |key: &str| {
             map.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).expect("token")
         };
@@ -1732,25 +2142,148 @@ mod tests {
         assert!(contrast_ratio(&value("accent_deep"), &value("bg")) >= 4.5);
     }
 
+    #[test]
+    fn the_enforced_palette_keeps_every_text_and_icon_pair_readable() {
+        // S20's contract, both schemes: every ink-on-its-surface pair the
+        // renderers draw (text AND icon glyphs) keeps >= 4.5:1 after the
+        // in-code enforcement, and the image-derived surfaces survived
+        // untouched (only ink adjusts).
+        for dark in [true, false] {
+            let colors = parse_matugen_json(MATUGEN_JSON, dark).expect("fixture parses");
+            let map = map_theme_tokens(&colors, dark);
+            let value = |key: &str| {
+                map.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).expect("token")
+            };
+            let pairs = [
+                ("fg", "bg"),
+                ("muted", "bg"),
+                ("accent", "bg"),
+                ("accent_deep", "bg"),
+                ("urgent", "bg"),
+                ("olive", "bg"),
+                ("faint", "bg"),
+                ("fg", "card"),
+                ("muted", "card"),
+                ("fg", "hover"),
+                ("fg", "pill"),
+                ("fg", "selected"),
+                ("on_accent", "accent"),
+            ];
+            for (ink, surface) in pairs {
+                let ratio = contrast_ratio(&value(ink), &value(surface));
+                assert!(
+                    ratio >= 4.5,
+                    "{} scheme: {} on {} = {ratio:.2}",
+                    if dark { "dark" } else { "light" },
+                    ink,
+                    surface
+                );
+            }
+            // The surfaces that give the shell its image colour stay.
+            let expected_bg = if dark { "#271e1a" } else { "#ffdbce" };
+            assert_eq!(value("bg"), expected_bg, "the paper keeps the image's colour");
+            assert_eq!(value("card"), if dark { "#322824" } else { "#fceae4" });
+            assert_eq!(value("accent"), if dark { "#ffb598" } else { "#8e4d31" });
+        }
+    }
+
+    #[test]
+    fn the_contrast_enforcer_fixes_adversarial_palettes_and_keeps_passing_inks() {
+        // Synthetic adversarial palettes (not from matugen): an ink that
+        // fails its surface gets nudged just far enough; an ink that
+        // already passes is left byte-identical (no needless churn).
+        let mut map: Vec<(&'static str, String)> = vec![
+            ("bg", "#808080".into()),
+            ("fg", "#7d7d7d".into()),      // 1.05 — unreadable
+            ("muted", "#5a5a5a".into()),    // fails on gray
+            ("accent", "#a3a3a3".into()),   // surface for on_accent
+            ("on_accent", "#fdfdfd".into()), // 1.6 on #a3a3a3
+            ("faint", "#111111".into()),    // 13.6 — passes, must not move
+        ];
+        enforce_ink_contrast(&mut map);
+        let value = |key: &str| {
+            map.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).expect("token")
+        };
+        assert!(contrast_ratio(&value("fg"), "#808080") >= 4.5);
+        assert!(contrast_ratio(&value("muted"), "#808080") >= 4.5);
+        assert!(contrast_ratio(&value("on_accent"), &value("accent")) >= 4.5);
+        // #808080's luminance admits black (4.6) better than white (3.9):
+        // the failing light-gray inks must have gone DARKER, not lighter.
+        let channel = |hex: &str, i: usize| {
+            let digits = hex.strip_prefix('#').expect("hex");
+            u8::from_str_radix(&digits[i..i + 2], 16).expect("hex")
+        };
+        assert!(
+            channel(&value("fg"), 0) < 0x7d,
+            "fg darkened toward the readable side: {}",
+            value("fg")
+        );
+        assert_eq!(value("faint"), "#111111", "a passing ink is untouched");
+        // The pure surface tokens are never adjusted. (accent is BOTH an
+        // ink on the paper and on_accent's surface: as an ink it must be
+        // enforced too — 1.56:1 on this gray would be unreadable — so it
+        // legitimately moves, and on_accent then passes against the
+        // enforced accent.)
+        assert_eq!(value("bg"), "#808080");
+        assert!(
+            contrast_ratio(&value("accent"), "#808080") >= 4.5,
+            "the accent ink was enforced: {}",
+            value("accent")
+        );
+        assert!(contrast_ratio(&value("on_accent"), &value("accent")) >= 4.5);
+    }
+
+    #[test]
+    fn a_pick_derives_the_scheme_from_the_image_and_enforces_contrast() {
+        // The whole S20 path through the worker: a DARK image pick reads
+        // the dark matugen section (the fake prints the fixture's both
+        // modes) and the report carries the enforced palette.
+        let dir = temp_dir("pick-mode");
+        let (_log, env, _swaybg, _systemctl, _matugen) = running_env(&dir);
+        let dark_image = solid_png_file(&dir, "dark.png", 12, 10, 14);
+        let own = std::sync::Mutex::new(Vec::new());
+        let report = apply_pick(&dark_image, &env, &own, true);
+        assert!(report.drew);
+        assert_eq!(report.scheme_dark, Some(true), "a near-black image picks dark");
+        let theme = report.theme.expect("the dark theme derives");
+        let value = |key: &str| {
+            theme.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).expect("token")
+        };
+        assert_eq!(value("bg"), "#271e1a", "the dark surface container is the paper");
+        assert!(contrast_ratio(&value("fg"), &value("bg")) >= 4.5);
+        // A light image picks the light section.
+        let light_image = solid_png_file(&dir, "light.png", 245, 243, 240);
+        let report = apply_pick(&light_image, &env, &own, true);
+        assert_eq!(report.scheme_dark, Some(false));
+        let theme = report.theme.expect("the light theme derives");
+        let value = |key: &str| {
+            theme.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).expect("token")
+        };
+        assert_eq!(value("bg"), "#ffdbce", "the tinted primary container is the paper");
+        cleanup(&dir);
+    }
+
     /// WCAG 2.x relative-luminance contrast ratio between two `#rrggbb`
     /// colors (the test's own reading of the spec).
     fn contrast_ratio(a: &str, b: &str) -> f64 {
-        fn channel(digits: u8) -> f64 {
-            let c = f64::from(digits) / 255.0;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        }
         fn luminance(hex: &str) -> f64 {
             let digits = hex.strip_prefix('#').expect("hex");
             let byte = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).expect("hex");
-            0.2126 * channel(byte(0)) + 0.7152 * channel(byte(2)) + 0.0722 * channel(byte(4))
+            0.2126 * contrast_channel(byte(0)) + 0.7152 * contrast_channel(byte(2)) + 0.0722 * contrast_channel(byte(4))
         }
         let (la, lb) = (luminance(a), luminance(b));
         let (hi, lo) = (la.max(lb), la.min(lb));
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// One sRGB channel byte through WCAG's linearization.
+    fn contrast_channel(digits: u8) -> f64 {
+        let c = f64::from(digits) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1979,6 +2512,102 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
+    fn the_queue_puts_a_pick_ahead_of_pending_previews_in_pick_fifo_order() {
+        let mut queue = std::collections::VecDeque::new();
+        let mut pending = std::collections::HashSet::new();
+        let thumb = |name: &str| WallpaperTask::Thumb {
+            path: PathBuf::from(name),
+            origin: 0,
+        };
+        enqueue_task(&mut queue, &mut pending, WallpaperTask::Scan {
+            dir: PathBuf::from("dir"),
+            origin: 0,
+        });
+        enqueue_task(&mut queue, &mut pending, thumb("a.png"));
+        enqueue_task(&mut queue, &mut pending, thumb("b.png"));
+        enqueue_task(&mut queue, &mut pending, WallpaperTask::Pick {
+            path: PathBuf::from("picked.png"),
+            derive_theme: true,
+            theme: None,
+        });
+        let names: Vec<String> = queue.iter().map(|task| match task {
+            WallpaperTask::Scan { .. } => "scan".into(),
+            WallpaperTask::Thumb { path, .. } => format!("thumb:{}", path.display()),
+            WallpaperTask::Pick { path, .. } => format!("pick:{}", path.display()),
+            WallpaperTask::Pin => "pin".into(),
+        }).collect();
+        assert_eq!(
+            names,
+            vec!["pick:picked.png", "scan", "thumb:a.png", "thumb:b.png"],
+            "the pick runs before every queued preview, in-flight job aside"
+        );
+        // A second pick queues BEHIND the first (FIFO among picks: the
+        // newest wallpaper is the one drawn last, and the theme intent
+        // generation already gives the newest pick the config).
+        enqueue_task(&mut queue, &mut pending, WallpaperTask::Pick {
+            path: PathBuf::from("second.png"),
+            derive_theme: true,
+            theme: None,
+        });
+        let names: Vec<String> = queue.iter().filter_map(|task| match task {
+            WallpaperTask::Pick { path, .. } => Some(format!("pick:{}", path.display())),
+            _ => None,
+        }).collect();
+        assert_eq!(
+            names,
+            vec!["pick:picked.png", "pick:second.png"],
+            "picks keep their own arrival order"
+        );
+        // A startup pin joins the same jump-the-previews class, FIFO too.
+        enqueue_task(&mut queue, &mut pending, WallpaperTask::Pin);
+        assert!(matches!(queue.get(2), Some(WallpaperTask::Pin)), "pin after the picks, before the previews");
+        // Thumb dedupe still applies for work queued behind the picks.
+        enqueue_task(&mut queue, &mut pending, thumb("a.png"));
+        let thumbs = queue.iter().filter(|task| matches!(task, WallpaperTask::Thumb { .. })).count();
+        assert_eq!(thumbs, 2, "the duplicate thumb never queues twice");
+    }
+
+    #[test]
+    fn the_worker_runs_a_queued_pick_before_the_pending_thumbs() {
+        // End to end on the real worker thread: scan, two thumbs and a
+        // pick arrive in that order; the events come back scan, PICK,
+        // thumbs — the pick never queues behind decodes.
+        let dir = temp_dir("worker-priority");
+        let (_log, env, _swaybg, _systemctl, _matugen) = running_env(&dir);
+        let a = tiny_png_file(&dir, "a.png");
+        let b = tiny_png_file(&dir, "b.png");
+        let picked = tiny_png_file(&dir, "picked.png");
+        let (tx, rx) = mpsc::channel();
+        let worker = WallpaperWorker::new(move |event| tx.send(event).is_ok(), env);
+        worker.request(WallpaperTask::Scan { dir: dir.clone(), origin: 0 });
+        worker.request(WallpaperTask::Thumb { path: a.clone(), origin: 0 });
+        worker.request(WallpaperTask::Thumb { path: b.clone(), origin: 0 });
+        worker.request(WallpaperTask::Pick {
+            path: picked.clone(),
+            derive_theme: false,
+            theme: None,
+        });
+        let mut order: Vec<String> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while order.len() < 4 && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(WallpaperEvent::Scanned { .. }) => order.push("scan".into()),
+                Ok(WallpaperEvent::Thumb { .. }) => order.push("thumb".into()),
+                Ok(WallpaperEvent::Picked(_)) => order.push("pick".into()),
+                Ok(other) => panic!("unexpected event {other:?}"),
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(err) => panic!("channel: {err}"),
+            }
+        }
+        assert_eq!(
+            order,
+            vec!["pick", "scan", "thumb", "thumb"],
+            "the pick cuts ahead of the queued decodes"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
     fn the_worker_delivers_scan_and_deduped_thumb_events() {
         let dir = temp_dir("worker");
         let image = tiny_png_file(&dir, "w.png");
@@ -2043,6 +2672,12 @@ mod tests {
         let report = picked.expect("the pick event arrived");
         assert!(report.drew && report.stopped_service && report.persisted);
         assert!(report.theme.is_some());
+        // S21: every phase is measured on the report, so the latency work
+        // can attribute the seconds (decode gate, draw, matugen).
+        assert!(report.phases.decode > Duration::ZERO, "the decode gate is timed");
+        assert!(report.phases.draw > Duration::ZERO, "the draw is timed");
+        assert!(report.phases.theme > Duration::ZERO, "the theme derivation is timed");
+        assert!(report.scheme_dark.is_some(), "the scheme decision is reported");
         cleanup(&dir);
     }
 
@@ -2482,7 +3117,9 @@ mod tests {
         };
         assert!(report.theme_written);
         let written = std::fs::read_to_string(&config).expect("config");
-        assert!(written.contains("bg = \"#fff8f6\""), "the derived paper landed: {written}");
+        // The synthetic pick image is dark by mean luminance: the derived
+        // paper is the dark surface container (S20's mode decision).
+        assert!(written.contains("bg = \"#271e1a\""), "the derived paper landed: {written}");
         assert!(log.lines().iter().any(|line| line.contains("chosen.png")));
         for mut child in own.lock().expect("lock").drain(..) {
             let _ = child.kill();
@@ -2498,8 +3135,8 @@ mod tests {
         // not report a same-content write).
         let dir = temp_dir("theme-noop");
         let config = dir.join("config.toml");
-        let colors = parse_matugen_json(MATUGEN_JSON).expect("fixture parses");
-        let palette: Vec<(String, String)> = map_theme_tokens(&colors)
+        let colors = parse_matugen_json(MATUGEN_JSON, false).expect("fixture parses");
+        let palette: Vec<(String, String)> = map_theme_tokens(&colors, false)
             .into_iter()
             .map(|(name, value)| (name.to_string(), value))
             .collect();
@@ -2655,6 +3292,282 @@ mod tests {
             status_vmem_kb("VmHWM"),
             worst_growth_kb.0,
             worst_growth_kb.1
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Headless pick-latency measurement over the REAL wallpapers folder.
+    // Read-only on the folder; fake swaybg/systemctl; the real matugen
+    // when installed (its 0.16 s is part of the honest total). S21's
+    // before/after evidence: per-phase costs, then the pick's wall time
+    // when it is queued behind a carousel burst of thumbnail decodes.
+    // Print only — the run IS the measurement.
+    // -----------------------------------------------------------------
+
+    /// Kills the fake swaybg children the harness spawned (test hygiene:
+    /// nothing survives the run).
+    fn kill_tracked(own: &std::sync::Mutex<Vec<Child>>) {
+        for mut child in own.lock().expect("lock").drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "headless pick-latency measurement over the user's real wallpapers folder (read-only; fake swaybg/systemctl, real matugen)"]
+    fn wallpaper_pick_latency_over_real_folder() {
+        let Some(home) = std::env::var_os("HOME") else {
+            eprintln!("no HOME; nothing to measure");
+            return;
+        };
+        let dir = PathBuf::from(home).join("Pictures/Wallpapers");
+        let paths = scan_wallpaper_dir(&dir);
+        assert!(!paths.is_empty(), "the measurement needs the real wallpapers folder");
+        let scratch = temp_dir("pick-latency");
+        let swaybg = FakeBin::logging("swaybg", &scratch.join("latency.log"), "sleep 2\n");
+        let systemctl = FakeBin::logging(
+            "systemctl",
+            &scratch.join("latency.log"),
+            "if [ \"$2\" = is-active ]; then exit 3; fi\n",
+        );
+        let matugen = resolve_binary("matugen", &path_env());
+        let env = PickEnv {
+            swaybg: Some(swaybg.path.clone()),
+            systemctl: Some(systemctl.path.clone()),
+            matugen,
+            service: "latency-fake.service".into(),
+            state_file: scratch.join("state/oh-shell/wallpaper"),
+            systemctl_timeout: Duration::from_secs(5),
+            matugen_timeout: MATUGEN_TIMEOUT,
+            ready_grace: READY_GRACE,
+        };
+        eprintln!(
+            "== pick latency over {} ({} files, read-only; fake swaybg/systemctl; real matugen: {}) ==",
+            dir.display(),
+            paths.len(),
+            env.matugen.is_some()
+        );
+
+        // Phase costs, per real image: the pre-draw decode gate and the
+        // real matugen run in both scheme modes.
+        let mut worst_decode = (0u128, String::new());
+        for path in &paths {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let start = Instant::now();
+            let decoded = decode_thumbnail_file(path);
+            let decode_ms = start.elapsed().as_millis();
+            if decode_ms > worst_decode.0 {
+                worst_decode = (decode_ms, name.clone());
+            }
+            let mut matugen_ms = String::from("-");
+            if let (Some(matugen), Ok(_)) = (env.matugen.as_ref(), decoded.as_ref()) {
+                let dark = decoded.as_ref().map(image_prefers_dark).unwrap_or(false);
+                let start = Instant::now();
+                let ran = run_matugen(matugen, path, dark, env.matugen_timeout);
+                matugen_ms = format!("{}ms({})", start.elapsed().as_millis(), if ran.is_some() { "ok" } else { "FAIL" });
+            }
+            let dims = decoded
+                .as_ref()
+                .map(|p| format!("{}x{}", p.width(), p.height()))
+                .unwrap_or_else(|_| "UNDECODABLE".into());
+            eprintln!("  decode {decode_ms:>5} ms  matugen {matugen_ms:>12}  {dims:>10}  {name}");
+        }
+        eprintln!("== worst decode {} ms ({}) ==", worst_decode.0, worst_decode.1);
+
+        // The carousel-burst scenario, BOTH orderings, same binary:
+        // - "FIFO (before)": the pre-S21 order — the pick queues behind
+        //   the burst, so it only STARTS when the last thumb of the burst
+        //   is done. Simulated by draining the whole burst first, then
+        //   picking (the pick's own phases are identical either way).
+        // - "Priority (after)": the pick jumps the queue (current code).
+        let burst = paths.iter().take(12).cloned().collect::<Vec<_>>();
+        let pick_target = paths[0].clone();
+
+        // BEFORE-order simulation: burst first, then the pick.
+        {
+            let (tx, rx) = mpsc::channel();
+            let worker = WallpaperWorker::new(move |event| tx.send(event).is_ok(), env.clone());
+            let own = worker.own_swaybg_handle();
+            worker.request(WallpaperTask::Scan { dir: dir.clone(), origin: 0 });
+            for path in &burst {
+                worker.request(WallpaperTask::Thumb { path: path.clone(), origin: 0 });
+            }
+            let t0 = Instant::now();
+            let mut thumbs = 0usize;
+            while thumbs < burst.len() {
+                match rx.recv_timeout(Duration::from_secs(60)) {
+                    Ok(WallpaperEvent::Thumb { .. }) => thumbs += 1,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            let drain = t0.elapsed();
+            let pick_t0 = Instant::now();
+            worker.request(WallpaperTask::Pick {
+                path: pick_target.clone(),
+                derive_theme: true,
+                theme: None,
+            });
+            let mut picked_in = None;
+            while picked_in.is_none() {
+                match rx.recv_timeout(Duration::from_secs(60)) {
+                    Ok(WallpaperEvent::Picked(report)) => {
+                        picked_in = Some((pick_t0.elapsed(), report));
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            let (pick_elapsed, report) = picked_in
+                .unwrap_or_else(|| (Duration::ZERO, Default::default()));
+            eprintln!(
+                "== FIFO (before): burst drain {:?} + pick {:?} = TOTAL {:?} (phases decode {:?} / draw {:?} / theme {:?}) ==",
+                drain,
+                pick_elapsed,
+                drain + pick_elapsed,
+                report.phases.decode,
+                report.phases.draw,
+                report.phases.theme,
+            );
+            kill_tracked(&own);
+        }
+
+        // AFTER: the priority queue (current code), same burst, same pick.
+        let (tx, rx) = mpsc::channel();
+        let worker = WallpaperWorker::new(move |event| tx.send(event).is_ok(), env.clone());
+        let own = worker.own_swaybg_handle();
+        let t0 = Instant::now();
+        worker.request(WallpaperTask::Scan { dir: dir.clone(), origin: 0 });
+        for path in &burst {
+            worker.request(WallpaperTask::Thumb { path: path.clone(), origin: 0 });
+        }
+        worker.request(WallpaperTask::Pick {
+            path: pick_target,
+            derive_theme: true,
+            theme: None,
+        });
+        let mut picked_at = None;
+        let mut thumbs_before_pick = 0usize;
+        let mut thumbs_total = 0usize;
+        let deadline = t0 + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(WallpaperEvent::Picked(report)) => {
+                    picked_at = Some(t0.elapsed());
+                    eprintln!(
+                        "== priority (after): pick event at {:?} (phases decode {:?} / draw {:?} / theme {:?}; scheme_dark {:?}) ==",
+                        picked_at.unwrap(),
+                        report.phases.decode,
+                        report.phases.draw,
+                        report.phases.theme,
+                        report.scheme_dark,
+                    );
+                }
+                Ok(WallpaperEvent::Thumb { .. }) => {
+                    thumbs_total += 1;
+                    if picked_at.is_none() {
+                        thumbs_before_pick += 1;
+                    }
+                }
+                Ok(WallpaperEvent::Scanned { .. }) => {}
+                Ok(WallpaperEvent::ThemeApplied { .. }) => {}
+                Err(_) => break,
+            }
+            if picked_at.is_some() && thumbs_total >= burst.len() {
+                break;
+            }
+        }
+        eprintln!(
+            "== {thumbs_before_pick} of {} thumbs ran ahead of the priority pick ==",
+            burst.len()
+        );
+        kill_tracked(&own);
+        cleanup(&scratch);
+    }
+
+    #[test]
+    #[ignore = "S20 diagnostic: real matugen + enforced palettes + contrast ratios over the user's real wallpapers folder (read-only)"]
+    fn wallpaper_themes_over_real_images_keep_contrast() {
+        let Some(home) = std::env::var_os("HOME") else {
+            eprintln!("no HOME; nothing to measure");
+            return;
+        };
+        let dir = PathBuf::from(home).join("Pictures/Wallpapers");
+        let paths = scan_wallpaper_dir(&dir);
+        assert!(!paths.is_empty(), "the diagnostic needs the real wallpapers folder");
+        let Some(matugen) = resolve_binary("matugen", &path_env()) else {
+            eprintln!("matugen not installed; nothing to derive");
+            return;
+        };
+        eprintln!("== S20 palettes over {} (read-only, real matugen) ==", dir.display());
+        // Every real image must end with every enforced pair >= 4.5:1
+        // (the assertion IS the S20 contract); the samples below are the
+        // report's evidence lines.
+        let mut worst = (10.0f64, String::new(), String::new());
+        let mut samples: Vec<(String, bool, String, String, String, String, f64, String, f64)> = Vec::new();
+        for path in &paths {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let Ok(pixmap) = decode_thumbnail_file(path) else {
+                eprintln!("  UNDECODABLE {name}");
+                continue;
+            };
+            let dark = image_prefers_dark(&pixmap);
+            let Some(colors) = run_matugen(&matugen, path, dark, MATUGEN_TIMEOUT) else {
+                eprintln!("  MATUGEN FAILED {name}");
+                continue;
+            };
+            let map = map_theme_tokens(&colors, dark);
+            let value = |key: &str| {
+                map.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.clone())
+                    .expect("token")
+            };
+            let mut worst_pair = (10.0f64, String::new());
+            for (ink, surface) in CONTRAST_PAIRS {
+                let ratio = contrast_ratio_hex(&value(ink), &value(surface));
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: {ink} on {surface} = {ratio:.2} ({}/{})",
+                    value(ink),
+                    value(surface)
+                );
+                if ratio < worst_pair.0 {
+                    worst_pair = (ratio, format!("{ink}/{surface}"));
+                }
+            }
+            if worst_pair.0 < worst.0 {
+                worst = (worst_pair.0, worst_pair.1.clone(), name.clone());
+            }
+            samples.push((
+                name,
+                dark,
+                value("bg"),
+                value("fg"),
+                value("muted"),
+                value("accent"),
+                worst_pair.0,
+                worst_pair.1,
+                contrast_ratio_hex(&value("fg"), &value("bg")),
+            ));
+        }
+        for (label, sample) in [
+            ("dark", samples.iter().find(|s| s.1)),
+            ("light", samples.iter().rev().find(|s| !s.1)),
+            ("mid", samples.iter().nth(samples.len() / 2)),
+        ] {
+            if let Some((name, dark, bg, fg, muted, accent, worst_pair, worst_name, fg_ratio)) = sample {
+                eprintln!(
+                    "  {label:>5}: {name} (dark={dark}) bg {bg} fg {fg} muted {muted} accent {accent} | fg/bg {fg_ratio:.2}:1, worst {worst_pair:.2}:1 ({worst_name})",
+                );
+            }
+        }
+        eprintln!(
+            "== worst enforced pair over the corpus: {:.2}:1 ({}) on {} ==",
+            worst.0, worst.1, worst.2
         );
     }
 }

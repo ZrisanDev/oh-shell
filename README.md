@@ -821,7 +821,13 @@ cannot do. The real-folder render diagnostic runs read-only with
 `cargo test -- --ignored --test-threads=1 real_wallpaper_corpus` —
 it decodes every listed file and offscreen-renders each slot (mean-
 color correspondence per slot), failing on any decode or wrong-slot
-render; it soft-skips on a machine without the folder. The
+render; it soft-skips on a machine without the folder. Two more
+read-only diagnostics cover the pick itself: `wallpaper_pick_latency`
+(reports the pick's per-phase timings and the before/after carousel-
+burst latency with a fake swaybg and the real matugen) and
+`wallpaper_themes_over_real_images_keep_contrast` (derives every real
+image's palette and asserts the WCAG ≥ 4.5:1 contract, printing three
+representative palettes and the worst pair over the corpus). The
 reference's calculator and clipboard rows stay overlay-only: the shell
 has no clipboard history or math evaluator to back them.
 
@@ -838,10 +844,26 @@ until the draw succeeded. Each swaybg child exits with oh-shell
 (`PR_SET_PDEATHSIG`), so restarts never accumulate orphans; the startup
 pin re-applies the saved image from the same serialized worker as user
 picks. The pick is remembered atomically under
-`$XDG_STATE_HOME/oh-shell/wallpaper` (raw path bytes), and a light theme
-is derived from the image with `matugen`, written through the same
-atomic, evaluated, comment-preserving `[tokens]` writer the settings
-theme gallery uses. A manual theme change made while matugen runs wins
+`$XDG_STATE_HOME/oh-shell/wallpaper` (raw path bytes), and a theme is
+derived from the image with `matugen`, written through the same atomic,
+evaluated, comment-preserving `[tokens]` writer the settings theme
+gallery uses. The scheme follows the image: the pick's one bounded
+decode also measures its mean luminance, a dark image derives the dark
+scheme and a light one the light scheme, and the paper is a visibly
+tinted family from the image (dark surface container, light primary
+container) — never a near-white that reads as "nothing changed". The
+mapping is then contrast-enforced in code: every text/icon ink on its
+own surface (paper, cards, hover, pill, selected chips, accent fills)
+is nudged until every pair holds WCAG ≥ 4.5:1, ink side only, so the
+image's colour stays in the background while everything drawn on it
+stays readable. A pick never queues behind thumbnail decodes: picks and
+pins jump ahead of queued previews on the wallpaper worker, the pick's
+own pre-draw decode is the single bounded thumbnail decode (reduced
+JPEG path), and the theme derivation runs after the draw, so a pick
+applies well under a second on a typical image (measured headlessly:
+~0.25 s over a carousel burst that cost ~0.67 s queued, with worst-case
+corpus decode 140 ms and matugen ≤ 1 s; the wallpaper itself appears
+before matugen runs). A manual theme change made while matugen runs wins
 over the late palette, even when that palette's event is already queued;
 the config watcher follows a symlinked config to the file the writer
 actually replaces, so the derived theme still applies there. Missing

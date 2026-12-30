@@ -5765,6 +5765,30 @@ system: None,
     }
 
     #[test]
+    fn paint_strip_follows_the_paper_token() {
+        // S20 audit: the frame's paper comes from the config's bg token at
+        // PAINT time — no cached pixmap keyed without colour may survive a
+        // theme change. Two papers on the same strip geometry must give
+        // different pixels (the repaint-from-tokens contract).
+        let config = scale_one_config();
+        let device = device_geometry(&config, (1920, 1080), 2).expect("device geometry");
+        let device_plan = scale_plan(&preset_plan(), 2);
+        let strip = plan_edge(&device_plan, Edge::Left);
+        let paint_with = |paper: crate::theme::Rgba| {
+            let mut pixmap =
+                tiny_skia::Pixmap::new(strip.buffer.width, strip.buffer.height).expect("strip");
+            assert!(crate::desktop::frame::paint_strip(&mut pixmap, &device, strip, paper));
+            let center = (strip.buffer.width / 2, strip.buffer.height / 2);
+            pixmap.pixel(center.0, center.1).map(|p| p.demultiply()).expect("center pixel")
+        };
+        let ink = paint_with(crate::theme::Rgba::rgb(0x1a, 0x1b, 0x26));
+        let paper = paint_with(crate::theme::Rgba::rgb(0xff, 0xdb, 0xce));
+        let channels = [(ink.red(), paper.red()), (ink.green(), paper.green()), (ink.blue(), paper.blue())];
+        let differing = channels.iter().filter(|(a, b)| a != b).count();
+        assert_eq!(differing, 3, "every channel follows the paper token");
+    }
+
+    #[test]
     fn device_geometry_paints_at_the_screen_times_scale() {
         let config = scale_one_config();
         let device = device_geometry(&config, (1920, 1080), 2).expect("device geometry");
