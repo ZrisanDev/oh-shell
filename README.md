@@ -184,15 +184,28 @@ The setup command, as the desktop user:
    `mako`/`dunst` and sway's default `bar { }` block(s), so the shell's
    notifications (S19) and its bar/desktop are the only ones shown.
 5. validates with `sway -C` when sway is installed — including a
-   baseline check first, so a pre-existing invalid config is never blamed
-   on the setup (a config broken BY the setup exits 2 with the revert
-   hint).
+   baseline check first, so a pre-existing invalid config is never
+   blamed on the setup. If validation still fails, the run stops with
+   exit 2, prints sway's errors and rolls its sway changes back from
+   the backups it took (edited configs restored byte-identical, files
+   it created removed, no state record), then asks you to fix the
+   config problem and re-run.
 
 Every edit of an existing file is preceded by a timestamped backup under
 `~/.config/oh-shell/backups/<UTC>/`; a second run changes nothing and
 takes no backups; `--revert` restores the pre-setup state (backing up the
 current files first), removes the managed files and the state record.
 Uninstall is `oh-shell-setup --revert` plus `sudo pacman -R oh-shell`.
+
+The generated bindings only ever use flags from sway's real option set
+(`--locked` here; sway-bind(5) has no `--repeat` — key repeat is the
+default and only `--no-repeat` turns it off). The setup is exercised
+headless by `bash tests/sway_setup_test.sh`: it runs `oh-shell-setup`
+inside a temp `HOME`/`XDG_CONFIG_HOME` with a fake `sway` on `PATH`,
+rejects any `bindsym` flag outside sway's valid set, and asserts that a
+failing `sway -C` stops the run and rolls it back; it never touches the
+real `~/.config` and soft-skips its sway-absent scenario on a machine
+that really has sway.
 
 ### Measure consumption (S1/S24)
 
