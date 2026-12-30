@@ -6977,8 +6977,9 @@ impl Shell {
     }
 
     /// F16 T5: keeps every open carousel fed — the one scan request per
-    /// drawer session (the configured dir) and the bounded decode window
-    /// around the selection.
+    /// drawer session (the resolved dir: the configured one, else the
+    /// S26 default with its Pictures fallback) and the bounded decode
+    /// window around the selection.
     fn sync_wallpaper_needs(&mut self) {
         let configured = self.bar_config.document.desktop.launcher.wallpapers_dir.clone();
         let dir = desktop::wallpaper::wallpapers_dir(configured.as_deref());

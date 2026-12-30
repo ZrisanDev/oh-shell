@@ -248,8 +248,10 @@ impl Default for FontConfig {
 /// `[desktop.launcher]`: the bottom launcher's knobs (F16 T5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LauncherConfig {
-    /// The folder the `>wallpaper` carousel scans; `None` (or empty) keeps
-    /// the reference default `~/Pictures/Wallpapers`. `~/` expands.
+    /// The folder the `>wallpaper` carousel scans; `None` (or empty)
+    /// keeps the default — `~/oh-shell/wallpapers` (S26), falling back to
+    /// `~/Pictures/Wallpapers` only while the new folder holds no image
+    /// (an explicitly configured dir never falls back). `~/` expands.
     pub wallpapers_dir: Option<String>,
 }
 

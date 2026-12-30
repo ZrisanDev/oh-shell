@@ -167,14 +167,24 @@ The setup command, as the desktop user:
    applies). An existing config is never touched. The preset's rail
    `dashboard` button is turned on so the Dashboard tab (weather,
    bongo) is reachable.
-2. writes `~/.config/oh-shell/sway.conf`, the managed include:
+2. creates `~/oh-shell/wallpapers` (S26) — the default folder the
+   `>wallpaper` carousel scans. It is created empty: no image ships in
+   the package or the repo, the images are yours — copy JPEG or PNG
+   files into it (an archive extracts straight there, e.g.
+   `tar -xf mis-wallpapers.tar -C ~/oh-shell/wallpapers`). While the
+   folder holds no image the shell falls back to the old default
+   `~/Pictures/Wallpapers`, so an existing setup keeps working; a
+   configured `[desktop.launcher] wallpapers_dir` always wins. The
+   folder is never removed — not even by `--revert` — so your images
+   always survive.
+3. writes `~/.config/oh-shell/sway.conf`, the managed include:
    `exec oh-shell`; media keys `XF86AudioPlay/Pause/Next/Prev/Stop` via
    `playerctl` (the shell follows the state for its OSD); volume and
    mute via `pactl` (or `wpctl` when pactl is absent); brightness via
    `brightnessctl`; `Print` = region screenshot with `grim` + `slurp`
    saved to `~/Pictures/Screenshots/`; and `bindsym $mod+d exec
    oh-launcher`.
-3. appends an `include ~/.config/oh-shell/sway.conf` line at the very
+4. appends an `include ~/.config/oh-shell/sway.conf` line at the very
    end of `~/.config/sway/config` (seeding that file from
    `/etc/sway/config` first if you had none). Sourced last, the include's
    bindings replace matching defaults — the default lines themselves are
@@ -184,11 +194,11 @@ The setup command, as the desktop user:
    **overridden silently**: sway reloads without the `overwriting
    binding` swaynag warning. If you preferred your own bindings for
    those keys, `oh-shell-setup --revert` restores the pre-setup state.
-4. neutralises, by **commenting with a `# oh-shell-neutralised:` tag
+5. neutralises, by **commenting with a `# oh-shell-neutralised:` tag
    (never deleting)**, the `exec`/`exec_always` lines that start
    `mako`/`dunst` and sway's default `bar { }` block(s), so the shell's
    notifications (S19) and its bar/desktop are the only ones shown.
-5. validates with `sway -C` when sway is installed — including a
+6. validates with `sway -C` when sway is installed — including a
    baseline check first, so a pre-existing invalid config is never
    blamed on the setup. If validation still fails, the run stops with
    exit 2, prints sway's errors and rolls its sway changes back from
@@ -199,7 +209,8 @@ The setup command, as the desktop user:
 Every edit of an existing file is preceded by a timestamped backup under
 `~/.config/oh-shell/backups/<UTC>/`; a second run changes nothing and
 takes no backups; `--revert` restores the pre-setup state (backing up the
-current files first), removes the managed files and the state record.
+current files first), removes the managed files and the state record —
+and never touches `~/oh-shell/wallpapers`.
 Uninstall is `oh-shell-setup --revert` plus `sudo pacman -R oh-shell`.
 
 The generated bindings only ever use flags from sway's real option set
@@ -208,8 +219,10 @@ repeat is the default and only `--no-repeat` turns it off). The setup is
 exercised
 headless by `bash tests/sway_setup_test.sh`: it runs `oh-shell-setup`
 inside a temp `HOME`/`XDG_CONFIG_HOME` with a fake `sway` on `PATH`,
-rejects any `bindsym` flag outside sway's valid set, and asserts that a
-failing `sway -C` stops the run and rolls it back; it never touches the
+rejects any `bindsym` flag outside sway's valid set, asserts that a
+failing `sway -C` stops the run and rolls it back, and asserts the
+wallpapers folder contract (created by apply, absent after a dry run,
+kept with its files by `--revert`); it never touches the
 real `~/.config` and soft-skips its sway-absent scenario on a machine
 that really has sway.
 
@@ -668,7 +681,8 @@ mono = "Cascadia Code"      # monospaced faces, e.g. the rail clock
 fallback = "Noto Sans"      # used when a configured family is missing
 
 [desktop.launcher]
-wallpapers_dir = "~/Pictures/Wallpapers"  # the >wallpaper carousel's folder
+wallpapers_dir = "~/Pictures/Wallpapers"  # override the >wallpaper carousel's
+                                          # folder (default ~/oh-shell/wallpapers)
 ```
 
 Every knob is validated on parse and on live reload: out-of-range values,
@@ -1004,17 +1018,29 @@ instead of inventing a glyph. The launcher opens from the bottom hot
 edge or the rail logo. Typing `>` opens the reference's action list with
 only the actions that really work here: **Wallpaper**, which
 autocompletes to `>wallpaper `. That carousel shows the images in the
-wallpapers folder (`[desktop.launcher] wallpapers_dir`, default
-`~/Pictures/Wallpapers`) filtered by file name, the current item centred
-and larger with its file name, thumbnails decoded off the event loop
-and bounded in size and count. The carousel moves only with the
+wallpapers folder (`[desktop.launcher] wallpapers_dir`) filtered by
+file name, the current item centred and larger with its file name,
+thumbnails decoded off the event loop and bounded in size and count.
+The folder defaults to `~/oh-shell/wallpapers` (S26) — the folder
+`oh-shell-setup` creates at install time, so your images live in the
+shell's own place instead of inside `~/Pictures`; copy JPEG or PNG
+files into it (e.g. extract an archive straight there:
+`tar -xf mis-wallpapers.tar -C ~/oh-shell/wallpapers`) and the next
+`>wallpaper` shows them, no restart needed. An existing setup keeps
+working untouched: only while the new folder holds no image does the
+shell fall back to the old default `~/Pictures/Wallpapers`, and an
+explicitly configured `wallpapers_dir` always wins exactly as set,
+empty or not. The carousel moves only with the
 keyboard's arrows and the mouse wheel (F17 S15): `←`/`→`/`↑`/`↓` and
 one wheel notch step one image (a touchpad's pixel stream accumulates
 into the same one-step-per-120px budget, so a glide cannot run away);
 Tab and hovering decide nothing here, Enter or a click picks, Escape
 closes, and typing still filters. An empty folder paints the
-reference's own "No wallpapers found" state, naming the folder to
-fill. The search field below the band is the reference's SearchBar: the
+reference's own "No wallpapers found" state plus a clear instruction —
+"Copy JPEG or PNG images into:" over the exact folder path, on its own
+line and never clipped (a long configured path wraps inside the band
+and a cut always shows as an ellipsis). The search field below the band
+is the reference's SearchBar: the
 typed command stays visible and the `×` at its right clears the whole
 query back to the app list (a click there never picks or dismisses).
 Thumbnails decode the folder's own sizes: the local decode bounds

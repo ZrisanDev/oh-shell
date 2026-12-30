@@ -714,6 +714,11 @@ pub const WALL_MAX_SHOWN: usize = 9;
 /// The reference's empty state, verbatim (`ContentList.qml`'s wallpaper
 /// branch).
 pub const WALL_EMPTY_TITLE: &str = "No wallpapers found";
+/// S26: with no image anywhere the command must still help — the line
+/// that says what belongs in the folder, above the folder's own line(s).
+pub const WALL_EMPTY_HINT: &str = "Copy JPEG or PNG images into:";
+/// The empty state's glyph box (the wallpaper branch's larger icon).
+const WALL_EMPTY_ICON: f32 = 32.0;
 /// The cache window: decodes are requested for the selection plus this
 /// many neighbors on each side — exactly half of [`WALL_MAX_SHOWN`], so
 /// every visible slot decodes (F17 T11 S15: the old ±3 slit left the
@@ -726,6 +731,67 @@ pub const WALL_CACHE_WINDOW: usize = WALL_MAX_SHOWN / 2;
 /// stays exactly the app page's).
 pub fn measured_wallpaper_height() -> f32 {
     BORDER + 2.0 * PAD + GAP + WALL_ITEM_H + FIELD
+}
+
+/// The empty state's lines: the reference's title, the JPEG/PNG hint,
+/// then `dir` wrapped to fit `room` — one whole line whenever it fits
+/// (the default `~/oh-shell/wallpapers` always does), greedily split
+/// after a `/` when it does not, a segment wider than the room hard-split
+/// per character. At most `max_lines` lines (the band's height, not the
+/// text edge, is the budget): a truncated wrap keeps its whole lines and
+/// carries the ellipsis on the final one, so a cut never reads as whole.
+/// Pure given the engine's measures; the painter draws what this
+/// returns, so the exact folder path S26 asks for is never clipped.
+fn wallpaper_empty_lines(
+    engine: &mut TextEngine,
+    dir: &str,
+    spec: TextSpec,
+    room: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut lines = vec![
+        elide_text(engine, WALL_EMPTY_TITLE, spec, room),
+        elide_text(engine, WALL_EMPTY_HINT, spec, room),
+    ];
+    let mut current = String::new();
+    // `split_inclusive('/')` keeps each slash with the piece before it, so
+    // a break leaves the slash ending the line above (a path reads as a
+    // path across lines).
+    for segment in dir.split_inclusive('/') {
+        let candidate = format!("{current}{segment}");
+        if engine.measure(&candidate, spec, 1.0) <= room {
+            current = candidate;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        if engine.measure(segment, spec, 1.0) <= room {
+            current = segment.to_string();
+            continue;
+        }
+        // One segment wider than the whole room: hard-split per character.
+        for ch in segment.chars() {
+            let next = format!("{current}{ch}");
+            if engine.measure(&next, spec, 1.0) <= room {
+                current = next;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current = ch.to_string();
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        let last = lines.pop().unwrap_or_default();
+        // The band, not the text edge, cuts here — say so: the kept final
+        // line carries the ellipsis instead of silently dropping the rest.
+        lines.push(elide_text(engine, &format!("{last}\u{2026}"), spec, room));
+    }
+    lines
 }
 
 /// How many items the carousel shows for `count` entries on a band that
@@ -1191,40 +1257,42 @@ pub fn paint_wallpaper(
         );
     }
 
-    // The empty state: the reference's wallpaper branch, verbatim texts.
+    // The empty state: the reference's title, then the S26 fill
+    // instructions — what belongs in the folder and the exact folder
+    // path, wrapped to the column so the path is never clipped.
     if page.entries.is_empty() {
         let column = page.width - 2.0 * PAD;
-        let title = elide_text(engine, WALL_EMPTY_TITLE, label_spec, column);
-        let hint_text = format!("Try putting some wallpapers in {}", page.dir);
-        let hint = elide_text(engine, &hint_text, label_spec, column);
-        let title_w = engine.measure(&title, label_spec, 1.0);
-        let hint_w = engine.measure(&hint, label_spec, 1.0);
-        let text_w = title_w.max(hint_w);
-        let glyph = 32.0;
-        let gap = EMPTY_GAP;
-        let content = glyph + gap + text_w;
-        let x0 = PAD + (column - content) / 2.0;
+        let room = (column - WALL_EMPTY_ICON - EMPTY_GAP).max(1.0);
+        let step = label_spec.line_height + 1.0;
+        let max_lines = ((WALL_ITEM_H / step) as usize).saturating_sub(2).max(1);
+        let lines = wallpaper_empty_lines(engine, page.dir, label_spec, room, max_lines);
+        let text_w = lines
+            .iter()
+            .map(|line| engine.measure(line, label_spec, 1.0))
+            .fold(0.0f32, f32::max);
+        let content = WALL_EMPTY_ICON + EMPTY_GAP + text_w;
+        let x0 = PAD + (column - content).max(0.0) / 2.0;
         let cy = PAD + WALL_ITEM_H / 2.0;
-        let top = cy - (2.0 * label_spec.line_height + 1.0) / 2.0;
-        draw_image_glyph(pixmap, x0 + glyph / 2.0, cy, glyph, s, rgba(palette.faint));
-        engine.draw_text(
+        let top = cy - (lines.len() as f32 * step) / 2.0;
+        draw_image_glyph(
             pixmap,
-            &title,
-            (x0 + glyph + gap) * s,
-            top * s,
-            label_spec,
+            x0 + WALL_EMPTY_ICON / 2.0,
+            cy,
+            WALL_EMPTY_ICON,
             s,
-            rgba(palette.muted),
+            rgba(palette.faint),
         );
-        engine.draw_text(
-            pixmap,
-            &hint,
-            (x0 + glyph + gap) * s,
-            (top + label_spec.line_height + 1.0) * s,
-            label_spec,
-            s,
-            rgba(palette.muted),
-        );
+        for (index, line) in lines.iter().enumerate() {
+            engine.draw_text(
+                pixmap,
+                line,
+                (x0 + WALL_EMPTY_ICON + EMPTY_GAP) * s,
+                (top + index as f32 * step) * s,
+                label_spec,
+                s,
+                rgba(palette.muted),
+            );
+        }
     }
     layout
 }
@@ -1999,7 +2067,7 @@ mod tests {
         let cfg = config();
         let entries: Vec<WallpaperThumb> = Vec::new();
         let width = page_width(1);
-        let page = wall_page(&entries, 0, width, "~/Pictures/Wallpapers");
+        let page = wall_page(&entries, 0, width, "~/oh-shell/wallpapers");
         let mut pixmap =
             tiny_skia::Pixmap::new(width as u32, measured_wallpaper_height() as u32).expect("page");
         let mut engine = TextEngine::new();
@@ -2015,6 +2083,125 @@ mod tests {
         assert!(texts > 60, "the empty texts paint, got {texts}");
         assert!(layout.items.is_empty(), "nothing hits in the empty state");
         assert!(layout.hole_contains(layout.field.0 + 10.0, layout.field.1 + 5.0));
+    }
+
+    #[test]
+    fn the_empty_wallpaper_page_names_the_exact_folder_to_fill() {
+        // S26: the empty state tells the user where images go — the
+        // reference's title, the JPEG/PNG hint, then the folder path on
+        // its own line, WHOLE (never elided while it fits, and the default
+        // folder always fits).
+        let mut engine = TextEngine::new();
+        let cfg = config();
+        let spec = sans_spec(&cfg, DETAIL_SIZE);
+        let column = page_width(1) - 2.0 * PAD;
+        let room = (column - WALL_EMPTY_ICON - EMPTY_GAP).max(1.0);
+        let lines =
+            wallpaper_empty_lines(&mut engine, "~/oh-shell/wallpapers", spec, room, 8);
+        assert_eq!(lines[0], WALL_EMPTY_TITLE, "the reference title stays");
+        assert_eq!(lines[1], WALL_EMPTY_HINT, "the JPEG/PNG instruction");
+        assert_eq!(
+            lines[2], "~/oh-shell/wallpapers",
+            "the exact folder path, not shortened, not elided"
+        );
+        assert_eq!(lines.len(), 3, "nothing else");
+    }
+
+    #[test]
+    fn a_wide_folder_path_wraps_instead_of_being_clipped_or_elided() {
+        // A configured dir can be long (up to its 512-char cap): the path
+        // wraps onto as many lines as the budget allows — every line inside
+        // its room and the whole path consumed; a budget too small for the
+        // path keeps its whole lines and elides only the final one.
+        let mut engine = TextEngine::new();
+        let cfg = config();
+        let spec = sans_spec(&cfg, DETAIL_SIZE);
+        let column = page_width(1) - 2.0 * PAD;
+        let room = (column - WALL_EMPTY_ICON - EMPTY_GAP).max(1.0);
+        let deep = format!(
+            "~/oh-shell/wallpapers/{}",
+            "a-really-long-folder-name/".repeat(12)
+        );
+        // A generous budget: the whole path survives (the greedy fill
+        // takes one 196 px segment per ~355 px line here — 13 path lines).
+        let lines = wallpaper_empty_lines(&mut engine, &deep, spec, room, 16);
+        assert!(lines.len() > 3, "the path takes more than one line, got {}", lines.len());
+        assert!(lines.len() <= 16, "the budget holds, got {}", lines.len());
+        for line in &lines {
+            assert!(
+                engine.measure(line, spec, 1.0) <= room,
+                "every line fits its room: {line}"
+            );
+        }
+        let joined: String = lines[2..].iter().cloned().collect();
+        assert_eq!(joined, deep, "the wrap consumes the whole path");
+        assert!(!joined.contains('\u{2026}'), "no ellipsis in a wrap that fits the budget");
+        // A tight budget truncates: the lines before the last stay whole,
+        // the last carries the ellipsis and still fits its room.
+        let tight = wallpaper_empty_lines(&mut engine, &deep, spec, room, 5);
+        assert_eq!(tight.len(), 5);
+        let head: String = tight[2..4].iter().cloned().collect();
+        assert!(deep.starts_with(&head), "everything before the ellipsis is whole");
+        assert!(tight[4].contains('\u{2026}'), "the truncating line is elided");
+        for line in &tight {
+            assert!(
+                engine.measure(line, spec, 1.0) <= room,
+                "the elided line fits too: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_empty_wallpaper_state_paints_the_message_whole_and_inside_the_page() {
+        // The offscreen-pixmap proof S26 asks for: with no image the page
+        // paints the fill message and the exact default folder path, and
+        // every ink pixel of that block stays inside the padded column —
+        // nothing clipped at the page edge, nothing drawn short.
+        let cfg = config();
+        let entries: Vec<WallpaperThumb> = Vec::new();
+        let width = page_width(1);
+        let page = wall_page(&entries, 0, width, "~/oh-shell/wallpapers");
+        let mut pixmap =
+            tiny_skia::Pixmap::new(width as u32, measured_wallpaper_height() as u32).expect("page");
+        let mut engine = TextEngine::new();
+        paint_wallpaper(&mut pixmap, &mut engine, &page, &cfg, 1.0);
+        // The empty-state band: everything above the search field.
+        let band_bottom = PAD + WALL_ITEM_H + GAP;
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut ink = 0u32;
+        for y in 0..band_bottom as u32 {
+            for x in 0..pixmap.width() {
+                if pixel(&pixmap, x, y)[3] > 0 {
+                    ink += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert!(ink > 200, "the empty-state message paints, got {ink}");
+        assert!(min_x as f32 >= PAD - 1.5, "nothing paints left of the column (min {min_x})");
+        assert!(
+            max_x as f32 <= width - PAD + 1.5,
+            "nothing paints right of the column (max {max_x} of {width})"
+        );
+        // The block's painted width matches the widest line measured whole
+        // (glyph + gap + text): the message is neither cut nor squeezed.
+        let spec = sans_spec(&cfg, DETAIL_SIZE);
+        let widest = [
+            WALL_EMPTY_TITLE,
+            WALL_EMPTY_HINT,
+            "~/oh-shell/wallpapers",
+        ]
+        .into_iter()
+        .map(|text| engine.measure(text, spec, 1.0))
+        .fold(0.0, f32::max);
+        let expected = WALL_EMPTY_ICON + EMPTY_GAP + widest;
+        let painted = max_x as f32 - min_x as f32;
+        assert!(
+            (painted - expected).abs() <= 4.0,
+            "the block paints its full content width: painted {painted}, expected {expected}"
+        );
     }
 
     #[test]

@@ -12,22 +12,26 @@
 #      enabled (the shell's own daemon replaces mako/dunst) and the weather
 #      city derived from the system timezone (/etc/localtime, e.g.
 #      America/Lima -> "Lima", the same rule the shell itself applies);
-#   2. writes ~/.config/oh-shell/sway.conf — a managed sway include with:
+#   2. creates ~/oh-shell/wallpapers — the default folder the >wallpaper
+#      carousel scans (S26; put your own JPEG/PNG images there; nothing
+#      is shipped in it). An existing folder is kept as is, and --revert
+#      NEVER deletes it, so your images always survive;
+#   3. writes ~/.config/oh-shell/sway.conf — a managed sway include with:
 #      exec oh-shell, the XF86Audio media keys via playerctl (play-pause,
 #      next, previous and the Stop key), volume and brightness keys, the
 #      Print region screenshot (grim+slurp into ~/Pictures/Screenshots)
 #      and the oh-launcher binding;
-#   3. includes that file from ~/.config/sway/config (the include is
+#   4. includes that file from ~/.config/sway/config (the include is
 #      appended last, so its bindings override matching defaults without
 #      touching them — the default lines stay commented/untouched; every
 #      binding carries --no-warn, so a key the user's config already
 #      binds (Mod4+d, Print, media/volume keys) is overridden silently
 #      instead of raising a swaynag warning; --revert restores);
-#   4. neutralises, by COMMENTING (never deleting), the mako/dunst
+#   5. neutralises, by COMMENTING (never deleting), the mako/dunst
 #      autostart lines and sway's default `bar { }` block(s) in the sway
 #      config, each tagged `# oh-shell-neutralised:` so --revert or a
 #      diff can restore them;
-#   5. validates the result with `sway -C` when sway is available and
+#   6. validates the result with `sway -C` when sway is available and
 #      stops with exit 2 when it fails, printing sway's errors; this
 #      run's sway changes are then rolled back from the backups it took
 #      (a pre-existing invalid config is never blamed on this script,
@@ -40,7 +44,8 @@
 #   - idempotent: a second run changes nothing and takes no backups;
 #   - --dry-run prints exactly what would happen and writes nothing;
 #   - --revert restores the pre-setup state (backing up the current files
-#     first), removes the managed files and the state record.
+#     first), removes the managed files and the state record; the
+#     wallpapers folder and everything inside it always survive.
 #
 # Environment overrides (used by the headless test-suite):
 #   OH_SHELL_PRESET   path to the preset TOML
@@ -69,7 +74,7 @@ dry()  { printf 'oh-shell-setup: [dry-run] would %s\n' "$*"; }
 # ---------------------------------------------------------------------------
 
 usage() {
-  sed -n '2,43p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'
+  sed -n '2,49p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -261,6 +266,21 @@ apply() {
 
   mkdir -p -- "$OH_DIR"
   info "config dir: ${OH_DIR#"$HOME"/}"
+
+  # --- 0. the wallpapers folder (S26) ----------------------------------
+  # The default folder the >wallpaper carousel scans (while it holds no
+  # image, the shell falls back to ~/Pictures/Wallpapers so an existing
+  # setup keeps working). Created empty — no image ships in the package —
+  # and never removed, not even by --revert: the images are the user's.
+  local walls_dir="$HOME/oh-shell/wallpapers"
+  if [ -d "$walls_dir" ]; then
+    info "wallpapers folder: ${walls_dir#"$HOME"/} (kept; copy JPEG/PNG images into it)"
+  elif [ "$DRY" -eq 1 ]; then
+    dry "create ${walls_dir#"$HOME"/} (the default wallpaper folder)"
+  else
+    mkdir -p -- "$walls_dir"
+    info "created ${walls_dir#"$HOME"/} (the default wallpaper folder; copy your JPEG/PNG images into it)"
+  fi
 
   # --- 1. config.toml: only when absent --------------------------------
   local config_toml="$OH_DIR/config.toml"
@@ -575,6 +595,13 @@ revert() {
       rm -f -- "$STATE"
       info "state record removed"
     fi
+  fi
+
+  # 5. the wallpapers folder: user data space — never removed, not even
+  #    when empty (S26: the folder is the shell's own, the images inside
+  #    are the user's).
+  if [ -d "$HOME/oh-shell/wallpapers" ]; then
+    info "wallpapers folder ~/oh-shell/wallpapers kept (your images stay)"
   fi
 
   info "revert done; every pre-revert file stays in ~/.config/oh-shell/backups/."

@@ -49,8 +49,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The wallpapers folder the `>wallpaper` carousel scans when the config
-/// does not override it (the reference `wallpapersDir` default).
+/// does not override it (S26: the shell's own folder under `$HOME`, the
+/// one `oh-shell-setup` creates — the user's images travel privately,
+/// nothing ships in it).
 pub fn default_wallpapers_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("oh-shell/wallpapers"))
+}
+
+/// The pre-S26 default (`~/Pictures/Wallpapers`): no longer the default,
+/// but still probed as the fallback so an existing setup keeps working
+/// until images land in the new folder (a legacy folder with images wins
+/// only while the new one holds none).
+pub fn legacy_wallpapers_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join("Pictures/Wallpapers"))
 }
@@ -86,7 +97,9 @@ const READY_GRACE: Duration = Duration::from_millis(150);
 const MATUGEN_OUTPUT_MAX: u64 = 1024 * 1024;
 
 /// Resolves the wallpapers folder for a scan: the configured dir
-/// (`~`-expanded) when set, else the default. `None` = no usable HOME.
+/// (`~`-expanded) when set — never a fallback, the user's own choice wins
+/// even while it holds nothing — else the default pair through
+/// [`resolve_default_wallpapers_dir`]. `None` = no usable HOME.
 pub fn wallpapers_dir(configured: Option<&str>) -> Option<PathBuf> {
     match configured {
         Some(dir) if !dir.is_empty() => {
@@ -96,7 +109,29 @@ pub fn wallpapers_dir(configured: Option<&str>) -> Option<PathBuf> {
             }
             Some(absolute_path(Path::new(dir)))
         }
-        _ => default_wallpapers_dir(),
+        _ => {
+            let new = default_wallpapers_dir()?;
+            Some(resolve_default_wallpapers_dir(
+                &new,
+                legacy_wallpapers_dir().as_deref(),
+            ))
+        }
+    }
+}
+
+/// Picks between the two default folders (a configured dir never gets
+/// here): the new default when it already holds a usable image, else the
+/// legacy folder while IT holds one (existing setups keep working), else
+/// the new default — the empty state must name the folder to fill.
+/// Probes are the scan's own bounded listing, so "usable" means exactly
+/// what the carousel would show.
+pub fn resolve_default_wallpapers_dir(new: &Path, legacy: Option<&Path>) -> PathBuf {
+    if !scan_wallpaper_dir(new).is_empty() {
+        return new.to_path_buf();
+    }
+    match legacy {
+        Some(legacy) if !scan_wallpaper_dir(legacy).is_empty() => legacy.to_path_buf(),
+        _ => new.to_path_buf(),
     }
 }
 
@@ -2952,6 +2987,51 @@ mod tests {
         assert_eq!(absolute_path(Path::new("-walls/a.png")), cwd.join("-walls/a.png"));
         assert_eq!(wallpapers_dir(Some("-walls")), Some(cwd.join("-walls")));
         assert_eq!(absolute_path(Path::new("/already/absolute.png")), PathBuf::from("/already/absolute.png"));
+    }
+
+    #[test]
+    fn the_default_wallpaper_folder_is_oh_shell_wallpapers_pictures_stays_the_fallback() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set in tests"));
+        assert_eq!(
+            default_wallpapers_dir(),
+            Some(home.join("oh-shell/wallpapers")),
+            "S26: the default folder is the shell's own ~/oh-shell/wallpapers"
+        );
+        assert_eq!(
+            legacy_wallpapers_dir(),
+            Some(home.join("Pictures/Wallpapers")),
+            "the F16 default survives as the fallback for existing setups"
+        );
+    }
+
+    #[test]
+    fn the_default_resolution_uses_pictures_wallpapers_until_the_new_folder_holds_images() {
+        let new = temp_dir("resolve-new");
+        let legacy = temp_dir("resolve-legacy");
+        // Fresh install, both folders empty: the new folder is the answer
+        // (the empty state must name the folder the user is asked to fill).
+        assert_eq!(resolve_default_wallpapers_dir(&new, Some(&legacy)), new);
+        // A missing legacy folder cannot win either.
+        let missing = temp_dir("resolve-missing");
+        cleanup(&missing);
+        assert_eq!(resolve_default_wallpapers_dir(&new, Some(&missing)), new);
+        // The legacy folder holds images, the new one does not (every
+        // setup carried over from F16): the legacy folder keeps working.
+        tiny_png_file(&legacy, "old.png");
+        assert_eq!(resolve_default_wallpapers_dir(&new, Some(&legacy)), legacy);
+        // One image lands in the new folder: it takes over from then on.
+        tiny_png_file(&new, "new.png");
+        assert_eq!(resolve_default_wallpapers_dir(&new, Some(&legacy)), new);
+        cleanup(&new);
+        cleanup(&legacy);
+    }
+
+    #[test]
+    fn a_configured_wallpapers_dir_wins_even_while_it_holds_nothing() {
+        // The user's own choice never falls back: an explicitly configured
+        // empty folder keeps the empty state naming itself.
+        let configured = "/oh-f22-t22-not-created/walls";
+        assert_eq!(wallpapers_dir(Some(configured)), Some(PathBuf::from(configured)));
     }
 
     #[test]

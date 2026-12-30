@@ -34,6 +34,10 @@
 #   4. --dry-run writes nothing.
 #   5. With sway absent, validation is skipped and the run still exits 0.
 #      (Soft-skipped on machines that really do have sway on PATH.)
+#   6. The wallpapers folder ~/oh-shell/wallpapers: created by apply (the
+#      default folder the >wallpaper carousel scans, S26), not created by
+#      --dry-run, and never removed — not even by --revert when it holds
+#      the user's images.
 #
 # Run: bash tests/sway_setup_test.sh
 
@@ -328,6 +332,8 @@ if grep -q "validated=yes" "$XDG_CONFIG_HOME/oh-shell/setup-state"; then
 else
   fail "state record does not say validated=yes"
 fi
+[ -d "$h/oh-shell/wallpapers" ] && pass "setup created ~/oh-shell/wallpapers" \
+  || fail "setup did not create ~/oh-shell/wallpapers"
 
 # idempotent second run: exit 0, no new backup dirs
 before="$(find "$XDG_CONFIG_HOME/oh-shell/backups" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)"
@@ -416,6 +422,7 @@ fi
 assert_no_file "$XDG_CONFIG_HOME/oh-shell/sway.conf" "no managed sway.conf"
 assert_no_file "$XDG_CONFIG_HOME/oh-shell/config.toml" "no config.toml"
 assert_no_file "$XDG_CONFIG_HOME/oh-shell/setup-state" "no setup-state record"
+assert_no_file "$h/oh-shell/wallpapers" "dry run creates no wallpapers folder"
 grep -q "dry-run" "$WORK/s5.out" && pass "dry run prints what it would do" \
   || fail "dry run printed no [dry-run] lines"
 
@@ -436,6 +443,24 @@ else
   fi
   grep -q "skipped 'sway -C' validation" "$WORK/s6.out" \
     && pass "skip reported" || fail "skip not reported"
+fi
+
+# ===========================================================================
+# --- 7. the wallpapers folder: created on apply, kept on revert -------------
+scenario "7. wallpapers folder: apply creates it, revert keeps it and its files"
+h="$(new_home)"; setup_env "$h"
+make_user_sway_config "$h"
+run_setup "$WORK/s7"
+assert_rc "$WORK/s7" 0 "setup exits 0"
+[ -d "$h/oh-shell/wallpapers" ] && pass "apply created ~/oh-shell/wallpapers" \
+  || fail "apply did not create ~/oh-shell/wallpapers"
+printf 'user image bytes\n' > "$h/oh-shell/wallpapers/mine.png"
+run_setup "$WORK/s7r" --revert
+assert_rc "$WORK/s7r" 0 "revert exits 0"
+if [ -f "$h/oh-shell/wallpapers/mine.png" ] && [ -d "$h/oh-shell/wallpapers" ]; then
+  pass "revert keeps the wallpapers folder and the user's files"
+else
+  fail "revert removed the wallpapers folder or its files"
 fi
 
 # ===========================================================================
