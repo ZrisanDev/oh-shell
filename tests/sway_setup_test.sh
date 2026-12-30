@@ -16,6 +16,12 @@
 #      and only --no-repeat disables it. An unknown flag falls through
 #      the option loop to the key parser and sway rejects the config
 #      with `Unknown key or button '<flag>'` (sway -C included).
+#      Beyond being valid, EVERY generated binding must carry --no-warn:
+#      the include is sourced after the user's config, distro defaults
+#      often already bind Mod4+d, Print and the media/volume keys, and
+#      sway would otherwise raise a swaynag "overwriting binding"
+#      warning for each re-bound key on reload (sway-bind(5):
+#      --no-warn = don't warn when the binding is overwritten).
 #   2. A strict sway (a fake binary on PATH implementing the same flag
 #      scan and include following) accepts the whole config after the
 #      run, and a second run is idempotent (no new backups).
@@ -85,6 +91,33 @@ check_bindsym_flags() {
   if [ -n "$violations" ]; then
     printf 'bindsym flags outside sway%s valid set (sway/commands/bind.c):\n%s\n' \
       "'s" "$violations" >&2
+    return 1
+  fi
+  return 0
+}
+
+# check_no_warn FILE... — every generated binding must carry --no-warn
+# as its first flag, so keys the user's config already binds (Mod4+d,
+# Print, media/volume on distro configs) are overridden silently instead
+# of raising sway's swaynag "overwriting binding" warning on reload.
+check_no_warn() {
+  local violations="" file line
+  for file in "$@"; do
+    while IFS= read -r line; do
+      case $line in \#*) continue ;; esac
+      set -f; set -- $line; set +f
+      case ${1:-} in
+        bindsym|bindcode) ;;
+        *) continue ;;
+      esac
+      shift
+      [ "${1:-}" = --no-warn ] || violations="$violations
+  $file: $line"
+    done < "$file"
+  done
+  if [ -n "$violations" ]; then
+    printf 'bindings missing --no-warn (would trigger sway overwriting-binding warnings):\n%s\n' \
+      "$violations" >&2
     return 1
   fi
   return 0
@@ -261,6 +294,13 @@ if check_bindsym_flags "$SWAY_CONF"; then
 else
   fail "generated include carries bindsym flags sway rejects"
 fi
+if check_no_warn "$SWAY_CONF"; then
+  pass "every generated binding carries --no-warn (no overwriting-binding warnings)"
+else
+  fail "generated bindings lack --no-warn"
+fi
+assert_has "$SWAY_CONF" "bindsym --no-warn \$mod+d exec oh-launcher" "launcher binding carries --no-warn"
+assert_has "$SWAY_CONF" "bindsym --no-warn Print" "Print binding carries --no-warn"
 if grep -q -- '--repeat' "$SWAY_CONF"; then
   fail "generated include contains the nonexistent --repeat flag"
 else
@@ -282,7 +322,7 @@ if [ "$n" = 13 ]; then
 else
   fail "expected 13 bindings, found $n"
 fi
-assert_has "$SWAY_CONF" "bindsym --locked XF86AudioRaiseVolume" "volume up keeps --locked (repeat stays default)"
+assert_has "$SWAY_CONF" "bindsym --no-warn --locked XF86AudioRaiseVolume" "volume up carries --no-warn and keeps --locked (repeat stays default)"
 if grep -q "validated=yes" "$XDG_CONFIG_HOME/oh-shell/setup-state"; then
   pass "state record marks validated=yes"
 else

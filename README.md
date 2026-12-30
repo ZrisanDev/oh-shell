@@ -178,7 +178,12 @@ The setup command, as the desktop user:
    end of `~/.config/sway/config` (seeding that file from
    `/etc/sway/config` first if you had none). Sourced last, the include's
    bindings replace matching defaults — the default lines themselves are
-   not edited for this.
+   not edited for this. Every generated binding carries sway's
+   `--no-warn` flag, so a key your config (or the distro default) already
+   binds — typically `Mod4+d`, `Print` and the media/volume keys — is
+   **overridden silently**: sway reloads without the `overwriting
+   binding` swaynag warning. If you preferred your own bindings for
+   those keys, `oh-shell-setup --revert` restores the pre-setup state.
 4. neutralises, by **commenting with a `# oh-shell-neutralised:` tag
    (never deleting)**, the `exec`/`exec_always` lines that start
    `mako`/`dunst` and sway's default `bar { }` block(s), so the shell's
@@ -198,8 +203,9 @@ current files first), removes the managed files and the state record.
 Uninstall is `oh-shell-setup --revert` plus `sudo pacman -R oh-shell`.
 
 The generated bindings only ever use flags from sway's real option set
-(`--locked` here; sway-bind(5) has no `--repeat` — key repeat is the
-default and only `--no-repeat` turns it off). The setup is exercised
+(`--locked` and `--no-warn` here; sway-bind(5) has no `--repeat` — key
+repeat is the default and only `--no-repeat` turns it off). The setup is
+exercised
 headless by `bash tests/sway_setup_test.sh`: it runs `oh-shell-setup`
 inside a temp `HOME`/`XDG_CONFIG_HOME` with a fake `sway` on `PATH`,
 rejects any `bindsym` flag outside sway's valid set, and asserts that a
