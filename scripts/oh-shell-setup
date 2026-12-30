@@ -1,0 +1,525 @@
+#!/usr/bin/env bash
+# oh-shell-setup — per-user setup for oh-shell on sway (F17 T4).
+#
+#   oh-shell-setup [--dry-run]   apply the setup (idempotent)
+#   oh-shell-setup --revert [--dry-run]
+#                                undo what apply did
+#
+# What apply does (as the desktop user, never root):
+#   1. writes ~/.config/oh-shell/config.toml ONLY if absent — the Caelestia
+#      framed-desktop preset (shipped at
+#      /usr/share/oh-shell/preset-caelestia-ink.toml) plus notifications
+#      enabled (the shell's own daemon replaces mako/dunst) and the weather
+#      city derived from the system timezone (/etc/localtime, e.g.
+#      America/Lima -> "Lima", the same rule the shell itself applies);
+#   2. writes ~/.config/oh-shell/sway.conf — a managed sway include with:
+#      exec oh-shell, the XF86Audio media keys via playerctl (play-pause,
+#      next, previous and the Stop key), volume and brightness keys, the
+#      Print region screenshot (grim+slurp into ~/Pictures/Screenshots)
+#      and the oh-launcher binding;
+#   3. includes that file from ~/.config/sway/config (the include is
+#      appended last, so its bindings replace matching defaults without
+#      touching them — the default lines stay commented/untouched);
+#   4. neutralises, by COMMENTING (never deleting), the mako/dunst
+#      autostart lines and sway's default `bar { }` block(s) in the sway
+#      config, each tagged `# oh-shell-neutralised:` so --revert or a
+#      diff can restore them;
+#   5. validates the result with `sway -C` when sway is available, and
+#      distinguishes a pre-existing invalid config from one this script
+#      broke (exit 2 + revert hint in the latter case).
+#
+# Safety rules:
+#   - never root: refuses to run as UID 0;
+#   - never overwrites an existing file without a timestamped backup under
+#     ~/.config/oh-shell/backups/<UTC timestamp>/;
+#   - idempotent: a second run changes nothing and takes no backups;
+#   - --dry-run prints exactly what would happen and writes nothing;
+#   - --revert restores the pre-setup state (backing up the current files
+#     first), removes the managed files and the state record.
+#
+# Environment overrides (used by the headless test-suite):
+#   OH_SHELL_PRESET   path to the preset TOML
+#                     (default /usr/share/oh-shell/preset-caelestia-ink.toml)
+#   OH_SHELL_SYSTEM_SWAY_CONFIG
+#                     path to the system default sway config
+#                     (default /etc/sway/config; only consulted to seed
+#                     a config when the user has none)
+#   XDG_CONFIG_HOME   config root (default ~/.config)
+
+set -euo pipefail
+
+STATE_VERSION=1
+MARK_NL="oh-shell-neutralised"
+INCLUDE_LINE="include ~/.config/oh-shell/sway.conf"
+
+DRY=0
+REVERT=0
+
+die()  { printf 'oh-shell-setup: error: %s\n' "$*" >&2; exit 1; }
+info() { printf 'oh-shell-setup: %s\n' "$*"; }
+dry()  { printf 'oh-shell-setup: [dry-run] would %s\n' "$*"; }
+
+# ---------------------------------------------------------------------------
+# Flags and environment
+# ---------------------------------------------------------------------------
+
+usage() {
+  sed -n '2,40p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1 ;;
+    --revert)  REVERT=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument: $1 (try --help)" ;;
+  esac
+  shift
+done
+
+[ "$(id -u)" -eq 0 ] && die "never run as root: this setup is per-user"
+
+CONF_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}"
+OH_DIR="$CONF_ROOT/oh-shell"
+BACKUPS="$OH_DIR/backups"
+SWAY_DIR="$CONF_ROOT/sway"
+SWAY_CONFIG="$SWAY_DIR/config"
+PRESET="${OH_SHELL_PRESET:-/usr/share/oh-shell/preset-caelestia-ink.toml}"
+SYSTEM_SWAY_CONFIG="${OH_SHELL_SYSTEM_SWAY_CONFIG:-/etc/sway/config}"
+STATE="$OH_DIR/setup-state"
+
+# A fresh backup directory for THIS run, created on first use.
+RUN_BACKUP=""
+new_backup_dir() {
+  local ts dir n=0
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  dir="$BACKUPS/$ts"
+  while [ -e "$dir" ]; do n=$((n + 1)); dir="$BACKUPS/$ts-$n"; done
+  if [ "$DRY" -eq 1 ]; then dry "create backup dir ${dir#"$HOME"/}"; else
+    mkdir -p "$dir"; fi
+  RUN_BACKUP="$dir"
+  printf '%s\n' "$dir"
+}
+
+# Back up one file into this run's backup dir — ONCE per file per run, so
+# the pristine copy stays under its plain name (later edits mutate the
+# file, not the backup). No-op when nothing was backed up yet and no
+# edits will happen (dry-run).
+BACKED_UP=""
+backup_file() {
+  local path=$1 base dest
+  case " $BACKED_UP " in *" $path "*) return 0 ;; esac
+  base="$(basename -- "$path")"
+  if [ -z "$RUN_BACKUP" ]; then new_backup_dir >/dev/null; fi
+  dest="$RUN_BACKUP/$base"
+  if [ -e "$dest" ]; then dest="$RUN_BACKUP/$base.2"; fi
+  if [ "$DRY" -eq 1 ]; then dry "back up ${path#"$HOME"/} -> backups"; return 0; fi
+  cp -p -- "$path" "$dest"
+  BACKED_UP="$BACKED_UP $path"
+}
+
+# edit_in_place PATH PRODUCER DESC
+# Runs PRODUCER with stdin = current file, stdout = candidate; swaps the
+# candidate in only when it differs (backing up first). Exits 1 on
+# producer failure.
+edit_in_place() {
+  local path=$1 producer=$2 desc=$3 tmp rc
+  # Temp file in the target's own directory: atomic mv, and no dependence
+  # on $TMPDIR having spare room.
+  tmp="$(mktemp "$(dirname -- "$path")/.oh-shell-setup.tmp.XXXXXX")"
+  if ! "$producer" < "$path" > "$tmp"; then
+    rc=$?; rm -f -- "$tmp"; die "internal: producer '$producer' failed (rc=$rc)"
+  fi
+  if cmp -s -- "$tmp" "$path"; then
+    rm -f -- "$tmp"; info "already in place: $desc"
+    return 0
+  fi
+  if [ "$DRY" -eq 1 ]; then
+    dry "$desc (would edit ${path#"$HOME"/} after backup)"; rm -f -- "$tmp"; return 0
+  fi
+  backup_file "$path"
+  mv -- "$tmp" "$path"
+  info "$desc"
+}
+
+# ---------------------------------------------------------------------------
+# Weather city from the system timezone (mirrors src/weather.rs exactly)
+# ---------------------------------------------------------------------------
+
+city_from_localtime() {
+  local target tz city
+  target="$(readlink /etc/localtime 2>/dev/null)" || return 0
+  case "$target" in
+    */zoneinfo/*) tz="${target#*/zoneinfo/}" ;;
+    *) return 0 ;;
+  esac
+  [ -n "$tz" ] || return 0
+  city="${tz##*/}"
+  [ -n "$city" ] || return 0
+  printf '%s\n' "${city//_/ }"
+}
+
+# ---------------------------------------------------------------------------
+# Producers (stdin -> candidate stdout)
+# ---------------------------------------------------------------------------
+
+# Comment (keep!) mako/dunst autostart lines. Idempotent: the marker
+# prefix starts with '#', so already-commented lines never match again.
+p_helpers() {
+  awk -v mark="$MARK_NL" '
+    {
+      if ($0 ~ /^[[:space:]]*exec(_always)?[[:space:]]/ && $0 ~ /(^|[^[:alnum:]_])(mako|dunst)([^[:alnum:]_]|$)/) {
+        print "# " mark ": " $0
+      } else {
+        print
+      }
+    }'
+}
+
+# Comment whole top-level `bar { ... }` blocks (sway's default swaybar).
+# Brace counting handles the nested `colors { }` table of the stock
+# config. Idempotent: commented trigger lines start with '#'.
+p_neutralise_bars() {
+  awk -v mark="$MARK_NL" '
+    !inbar && $0 ~ /^bar([ \t]*\{)?[ \t]*$/ {
+      inbar = 1; depth = 0; open_seen = 0
+      if ($0 ~ /\{/) { depth = gsub(/\{/, "{"); open_seen = 1 }
+      print "# " mark ": " $0; next
+    }
+    inbar {
+      if ($0 ~ /\{/) { depth += gsub(/\{/, "{"); if (depth > 0) open_seen = 1 }
+      if ($0 ~ /\}/) { depth -= gsub(/\}/, "}") }
+      print "# " mark ": " $0
+      if (open_seen && depth <= 0) inbar = 0
+      next
+    }
+    { print }'
+}
+
+# Append the oh-shell include block at the end (last wins over defaults).
+# The block is exactly delimited so --revert can strip it whole even
+# without its state record.
+p_append_include() {
+  cat
+  printf '\n# --- oh-shell (added by oh-shell-setup; managed block, kept on the end) ---\n'
+  printf '#     sourced last, so its bindings replace matching defaults\n'
+  printf '%s\n' "$INCLUDE_LINE"
+  printf '# --- end oh-shell ---\n'
+}
+
+# ---------------------------------------------------------------------------
+# apply
+# ---------------------------------------------------------------------------
+
+apply() {
+  [ -f "$PRESET" ] || die "preset not found: $PRESET (installed by the oh-shell package; override with OH_SHELL_PRESET)"
+
+  mkdir -p -- "$OH_DIR"
+  info "config dir: ${OH_DIR#"$HOME"/}"
+
+  # --- 1. config.toml: only when absent --------------------------------
+  local config_toml="$OH_DIR/config.toml"
+  local created=no city
+  city="$(city_from_localtime)"
+  if [ -f "$config_toml" ]; then
+    info "config.toml exists — kept untouched (${config_toml#"$HOME"/})"
+  else
+    created=yes
+    local tmp
+    tmp="$(mktemp "$OH_DIR/.config.toml.new.XXXXXX")"
+    {
+      # The preset's dashboard button is off upstream (F16 S2); the
+      # installed preset turns it on so the Dashboard tab (weather,
+      # S17) is reachable. Single flip on our own packaged copy.
+      sed 's/^dashboard = false$/dashboard = true/' "$PRESET"
+      printf '\n# --- added by oh-shell-setup (managed block; edit freely) ---\n'
+      printf '\n[notifications]\nenabled = true  # the shell shows notifications itself (replaces mako/dunst)\n'
+      printf '\n[dashboard]\nweather = true  # Open-Meteo card on the Dashboard tab\n'
+      if [ -n "$city" ]; then
+        printf 'weather_city = "%s"  # derived from /etc/localtime; change it to any city name\n' "$city"
+      else
+        printf '# weather_city unset: /etc/localtime carries no IANA zone, so the shell\n# falls back to its own derivation at runtime (never IP geolocation)\n'
+      fi
+      printf '# --- end oh-shell managed block ---\n'
+    } > "$tmp"
+    if [ "$DRY" -eq 1 ]; then
+      dry "write ${config_toml#"$HOME"/} (Caelestia preset + notifications + weather city ${city:-<none>})"
+      rm -f -- "$tmp"
+    else
+      mv -- "$tmp" "$config_toml"
+      info "wrote ${config_toml#"$HOME"/} (Caelestia preset + notifications + weather city ${city:-<none>})"
+    fi
+  fi
+
+  # --- 2. the managed sway include --------------------------------------
+  local sway_conf="$OH_DIR/sway.conf"
+  # The shell watches `pactl subscribe` and prefers wpctl for state; prefer
+  # pactl here too (volume bindings land on the watched source), fall back
+  # to wpctl. Neither found (headless pre-install run): emit pactl lines —
+  # the package depends on libpulse, so pactl ships with it.
+  local audio
+  if command -v pactl >/dev/null 2>&1; then audio=pactl
+  elif command -v wpctl >/dev/null 2>&1; then audio=wpctl
+  else audio=pactl
+  fi
+  local vol_up vol_down vol_mute
+  if [ "$audio" = "pactl" ]; then
+    vol_up='bindsym --locked --repeat XF86AudioRaiseVolume exec pactl set-sink-volume @DEFAULT_SINK@ +5%'
+    vol_down='bindsym --locked --repeat XF86AudioLowerVolume exec pactl set-sink-volume @DEFAULT_SINK@ -5%'
+    vol_mute='bindsym --locked XF86AudioMicMute exec pactl set-source-mute @DEFAULT_SOURCE@ toggle'
+    vol_mute="bindsym --locked XF86AudioMute exec pactl set-sink-mute @DEFAULT_SINK@ toggle
+$vol_mute"
+  else
+    vol_up='bindsym --locked --repeat XF86AudioRaiseVolume exec wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+'
+    vol_down='bindsym --locked --repeat XF86AudioLowerVolume exec wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%-'
+    vol_mute='bindsym --locked XF86AudioMute exec wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+bindsym --locked XF86AudioMicMute exec wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle'
+  fi
+  local sway_conf_tmp
+  sway_conf_tmp="$(mktemp "$OH_DIR/sway.conf.new.XXXXXX")"
+  {
+    printf '# Managed by oh-shell-setup — regenerated per run; edit a copy if you\n# need divergent bindings, or run `oh-shell-setup --revert` to remove it.\n'
+    printf '# Included from ~/.config/sway/config (see the oh-shell block at its end).\n'
+    printf '\n# The shell: classic bar or framed Caelestia desktop ([desktop] in config.toml).\n'
+    printf 'exec oh-shell\n'
+    printf '\n# App launcher overlay (exists only while open).\n'
+    printf 'bindsym $mod+d exec oh-launcher\n'
+    printf '\n# Media keys (S18) — the shell tracks playerctl state for its OSD.\n'
+    printf 'bindsym --locked XF86AudioPlay  exec playerctl play-pause\n'
+    printf 'bindsym --locked XF86AudioPause exec playerctl pause\n'
+    printf 'bindsym --locked XF86AudioNext  exec playerctl next\n'
+    printf 'bindsym --locked XF86AudioPrev  exec playerctl previous\n'
+    printf 'bindsym --locked XF86AudioStop  exec playerctl stop\n'
+    printf '\n# Volume (%s as audio CLI; the shell follows any source for its OSD).\n' "$audio"
+    printf '%s\n%s\n%s\n' "$vol_up" "$vol_down" "$vol_mute"
+    printf '\n# Brightness.\n'
+    printf 'bindsym --locked --repeat XF86MonBrightnessUp   exec brightnessctl set +5%%\n'
+    printf 'bindsym --locked --repeat XF86MonBrightnessDown exec brightnessctl set 5%%-\n'
+    printf '\n# Print: region screenshot into ~/Pictures/Screenshots (grim + slurp).\n'
+    printf "# Sourced after the main config, so this replaces any earlier Print binding.\n"
+    printf "bindsym Print exec sh -c 'mkdir -p -- \"\$HOME/Pictures/Screenshots\" && grim -g \"\$(slurp)\" \"\$HOME/Pictures/Screenshots/screenshot-\$(date +%%Y%%m%%d-%%H%%M%%S).png\"'\n"
+  } > "$sway_conf_tmp"
+
+  local sway_conf_existed=no
+  [ -f "$sway_conf" ] && sway_conf_existed=yes
+  if [ "$sway_conf_existed" = yes ] && cmp -s -- "$sway_conf_tmp" "$sway_conf"; then
+    rm -f -- "$sway_conf_tmp"
+    info "already in place: ${sway_conf#"$HOME"/}"
+  elif [ "$DRY" -eq 1 ]; then
+    if [ "$sway_conf_existed" = yes ]; then
+      dry "rewrite ${sway_conf#"$HOME"/} (backed up first)"
+    else
+      dry "write ${sway_conf#"$HOME"/}"
+    fi
+    rm -f -- "$sway_conf_tmp"
+  else
+    [ "$sway_conf_existed" = yes ] && backup_file "$sway_conf"
+    mv -- "$sway_conf_tmp" "$sway_conf"
+    info "wrote ${sway_conf#"$HOME"/} (exec oh-shell, playerctl keys, $audio volume, brightness, Print screenshot, oh-launcher)"
+  fi
+
+  # --- 3/4. wire it into the sway config --------------------------------
+  local seeded=no had_sway=no baseline_ok=unknown
+  if [ -f "$SWAY_CONFIG" ]; then
+    had_sway=yes
+  elif [ -f "$SYSTEM_SWAY_CONFIG" ]; then
+    # No user config yet: seed a pristine copy from the system default so
+    # sway keeps its standard behaviour plus our include.
+    seeded=yes
+    if [ "$DRY" -eq 1 ]; then
+      dry "seed ${SWAY_CONFIG#"$HOME"/} from $SYSTEM_SWAY_CONFIG"
+    else
+      mkdir -p -- "$SWAY_DIR"
+      cp -p -- "$SYSTEM_SWAY_CONFIG" "$SWAY_CONFIG"
+      info "seeded ${SWAY_CONFIG#"$HOME"/} from $SYSTEM_SWAY_CONFIG"
+    fi
+    had_sway=yes
+  fi
+
+  if [ "$had_sway" = yes ]; then
+    # Baseline validation BEFORE touching anything, so a pre-existing
+    # invalid config is never blamed on this script.
+    if command -v sway >/dev/null 2>&1; then
+      if sway -C -c "$SWAY_CONFIG" >/dev/null 2>&1; then
+        baseline_ok=yes
+      else
+        baseline_ok=no
+        info "note: sway config already fails 'sway -C' BEFORE any edit (pre-existing)"
+      fi
+    else
+      baseline_ok=unknown
+    fi
+
+    edit_in_place "$SWAY_CONFIG" p_helpers "neutralised mako/dunst autostart (commented, tagged '# ${MARK_NL}:')"
+    edit_in_place "$SWAY_CONFIG" p_neutralise_bars "neutralised sway's default bar block(s) (commented, tagged '# ${MARK_NL}:')"
+    if grep -qF -- "$INCLUDE_LINE" "$SWAY_CONFIG"; then
+      info "already in place: the oh-shell include line"
+    elif [ "$DRY" -eq 1 ]; then
+      dry "append the oh-shell include line to ${SWAY_CONFIG#"$HOME"/}"
+    else
+      edit_in_place "$SWAY_CONFIG" p_append_include "appended the oh-shell include line"
+    fi
+
+    # --- 5. validate ------------------------------------------------
+    if command -v sway >/dev/null 2>&1; then
+      if sway -C -c "$SWAY_CONFIG" >/dev/null 2>&1; then
+        info "sway -C: config valid"
+        validated=yes
+      else
+        validated=failed
+        printf 'oh-shell-setup: error: sway -C rejects the config after the edit:\n' >&2
+        sway -C -c "$SWAY_CONFIG" >&2 || true
+        if [ "$baseline_ok" = no ]; then
+          info "the config already failed validation before this run; compare with the backup under ~/.config/oh-shell/backups/"
+          exit 2
+        fi
+        printf 'oh-shell-setup: error: this edit broke the config; run `oh-shell-setup --revert`\n' >&2
+        exit 2
+      fi
+    else
+      info "sway not available — skipped 'sway -C' validation"
+      validated=skipped
+    fi
+  else
+    info "no sway config found (~/.config/sway/config nor /etc/sway/config): wrote the include file; add '${INCLUDE_LINE}' to your sway config manually"
+    validated=skipped
+  fi
+
+  # --- state record ------------------------------------------------------
+  # Merge, never clobber: an idempotent re-run takes no backups and creates
+  # nothing, so it must not erase the facts of the first run (revert needs
+  # them). Only genuinely new facts overwrite.
+  if [ "$DRY" -eq 1 ]; then
+    dry "record setup state in ${STATE#"$HOME"/}"
+  else
+    local prev_created=no prev_seeded=no prev_backup_dir=none
+    if [ -f "$STATE" ]; then
+      prev_created="$(state_get created_config_toml)"; prev_created=${prev_created:-no}
+      prev_seeded="$(state_get seeded_sway_config)"; prev_seeded=${prev_seeded:-no}
+      prev_backup_dir="$(state_get backup_dir)"; prev_backup_dir=${prev_backup_dir:-none}
+    fi
+    [ "$created" = yes ] || created=$prev_created
+    [ "$seeded" = yes ] || seeded=$prev_seeded
+    local backup_dir_out=$prev_backup_dir
+    [ -n "$RUN_BACKUP" ] && backup_dir_out=$RUN_BACKUP
+    {
+      printf 'version=%s\n' "$STATE_VERSION"
+      printf 'created_config_toml=%s\n' "$created"
+      printf 'sway_config=%s\n' "$([ "$had_sway" = yes ] && printf '%s' "$SWAY_CONFIG" || printf none)"
+      printf 'seeded_sway_config=%s\n' "$seeded"
+      printf 'backup_dir=%s\n' "$backup_dir_out"
+      printf 'audio_backend=%s\n' "$audio"
+      printf 'validated=%s\n' "$validated"
+      printf 'city=%s\n' "${city:-none}"
+    } > "$STATE"
+    info "state recorded in ${STATE#"$HOME"/}"
+  fi
+
+  info "done. Apply with 'swaymsg reload' or re-log into sway."
+}
+
+# ---------------------------------------------------------------------------
+# revert
+# ---------------------------------------------------------------------------
+
+state_get() {
+  local key=$1
+  sed -n "s/^${key}=//p" "$STATE" 2>/dev/null | head -1
+}
+
+revert() {
+  local had_state=no
+  [ -f "$STATE" ] && had_state=yes
+
+  if [ "$had_state" = no ]; then
+    info "no setup-state record found — best-effort cleanup"
+  fi
+
+  local sway_cfg created seeded backup_dir
+  sway_cfg="$( [ "$had_state" = yes ] && state_get sway_config || printf '%s' "$SWAY_CONFIG" )"
+  created="$( [ "$had_state" = yes ] && state_get created_config_toml || printf no )"
+  seeded="$( [ "$had_state" = yes ] && state_get seeded_sway_config || printf no )"
+  backup_dir="$( [ "$had_state" = yes ] && state_get backup_dir || printf none )"
+
+  # 1. the managed include file: back up (if present), then remove.
+  if [ -f "$OH_DIR/sway.conf" ]; then
+    if [ "$DRY" -eq 1 ]; then dry "remove ${OH_DIR#"$HOME"/}/sway.conf"; else
+      backup_file "$OH_DIR/sway.conf"
+      rm -f -- "$OH_DIR/sway.conf"
+      info "removed ${OH_DIR#"$HOME"/}/sway.conf"
+    fi
+  fi
+
+  # 2. the sway config: restore the backup, drop a seeded copy, or strip
+  #    the include line as a last resort.
+  if [ "$sway_cfg" != none ] && [ -f "$sway_cfg" ]; then
+    if [ "$seeded" = yes ]; then
+      if [ "$DRY" -eq 1 ]; then dry "remove seeded ${sway_cfg#"$HOME"/}"; else
+        backup_file "$sway_cfg"
+        rm -f -- "$sway_cfg"
+        info "removed seeded ${sway_cfg#"$HOME"/}"
+      fi
+    elif [ "$backup_dir" != none ] && [ -f "$backup_dir/$(basename -- "$sway_cfg")" ]; then
+      if [ "$DRY" -eq 1 ]; then dry "restore ${sway_cfg#"$HOME"/} from backups"; else
+        backup_file "$sway_cfg"
+        cp -p -- "$backup_dir/$(basename -- "$sway_cfg")" "$sway_cfg"
+        info "restored ${sway_cfg#"$HOME"/} from ${backup_dir#"$HOME"/}"
+      fi
+    elif grep -qF -- "$INCLUDE_LINE" "$sway_cfg" || grep -q -- "$MARK_NL" "$sway_cfg"; then
+      if [ "$DRY" -eq 1 ]; then dry "strip oh-shell markers from ${sway_cfg#"$HOME"/}"; else
+        backup_file "$sway_cfg"
+        # Fallback (no state record): strip our markers by hand. The held-
+        # line dance also drops the blank line our managed block added
+        # right before its opener, so the file comes back whole.
+        awk -v mark="$MARK_NL" -v inc="$INCLUDE_LINE" '
+          BEGIN { hold = "\x01" }
+          function flush() { if (hold != "\x01") { print hold; hold = "\x01" } }
+          index($0, "# --- oh-shell (added by oh-shell-setup") == 1 {
+            if (hold == "") { hold = "\x01" }  # drop the blank our block added
+            flush()
+            inblock = 1
+            next
+          }
+          inblock && index($0, "# --- end oh-shell") == 1 { inblock = 0; next }
+          inblock { next }
+          index($0, "# " mark ": ") == 1 { flush(); sub("^# " mark ": ", ""); print; next }
+          { flush(); hold = $0 }
+          END { flush() }
+        ' "$sway_cfg" > "$sway_cfg.revert.tmp"
+        mv -- "$sway_cfg.revert.tmp" "$sway_cfg"
+        info "stripped oh-shell markers from ${sway_cfg#"$HOME"/} (no backup record existed)"
+      fi
+    else
+      info "nothing of ours found in ${sway_cfg#"$HOME"/}"
+    fi
+  fi
+
+  # 3. config.toml only when this setup created it.
+  if [ "$created" = yes ] && [ -f "$OH_DIR/config.toml" ]; then
+    if [ "$DRY" -eq 1 ]; then dry "remove ${OH_DIR#"$HOME"/}/config.toml (created by setup)"; else
+      backup_file "$OH_DIR/config.toml"
+      rm -f -- "$OH_DIR/config.toml"
+      info "removed ${OH_DIR#"$HOME"/}/config.toml (it was created by setup; kept your backup)"
+    fi
+  elif [ "$created" = yes ]; then
+    info "config.toml already gone"
+  else
+    info "config.toml pre-dates setup — left untouched"
+  fi
+
+  # 4. drop the state record.
+  if [ "$had_state" = yes ]; then
+    if [ "$DRY" -eq 1 ]; then dry "remove ${STATE#"$HOME"/}"; else
+      rm -f -- "$STATE"
+      info "state record removed"
+    fi
+  fi
+
+  info "revert done; every pre-revert file stays in ~/.config/oh-shell/backups/."
+}
+
+main() {
+  if [ "$REVERT" -eq 1 ]; then revert; else apply; fi
+}
+
+main "$@"

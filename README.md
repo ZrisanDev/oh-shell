@@ -50,6 +50,131 @@ open — idle footprint **14.5MB RSS / 7.3MB PSS, 0.00% CPU**, closed by
 Escape, a launch, focus loss or the compositor (see `docs/f12-benchmark.md`
 and the App launcher section below).
 
+## Install on CachyOS with sway (F17 T4)
+
+The stable installer is an Arch package built from this checkout (the F17
+branch is unpushed, so nothing is downloaded from a remote), copied to the
+laptop and installed with `pacman -U`.
+
+### Build
+
+On the machine with the checkout (no root needed):
+
+```sh
+cd packaging/arch
+makepkg -f
+# -> oh-shell-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+`prepare()` copies the working tree (uncommitted changes included; `.git`,
+`target/` and worktrees are skipped) into `src/`, and `build()` runs
+`cargo build --release --locked` (makedepend: `rust`, which provides
+cargo; the first build may fetch crates from crates.io per `Cargo.lock`).
+
+### Copy and install
+
+```sh
+scp packaging/arch/oh-shell-0.1.0-1-x86_64.pkg.tar.zst laptop:
+# on the laptop:
+sudo pacman -U oh-shell-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+The package ships: `/usr/bin/oh-shell`, `/usr/bin/oh-launcher`,
+`/usr/bin/oh-shell-setup`, `/usr/bin/oh-shell-usage`, the Caelestia preset
+at `/usr/share/oh-shell/preset-caelestia-ink.toml` (the same file as
+`src/caelestia_ink.toml`), `assets/bongocat.LICENSE` under
+`/usr/share/licenses/oh-shell/`, and this README under
+`/usr/share/doc/oh-shell/`.
+
+Runtime dependencies, all declared under their real package names and
+verified with `pacman -Si` (extra / cachyos-extra-znver4): `sway`,
+`swaybg` and `matugen` (framed-desktop wallpaper and its colour
+extraction), `playerctl` (media keys — a hard dependency by explicit
+request, S18/L23) and `cava` (visualizer — also a hard dependency by
+request, although the shell degrades cleanly without it), `grim` +
+`slurp` (the Print screenshot binding), `brightnessctl`, `libpulse`
+(provides `pactl`, the volume bindings and the shell's audio watcher) and
+`wireplumber` (provides `wpctl`, the shell's first-choice volume
+backend), `noto-fonts` and `ttf-cascadia-code` (the preset's fallback and
+mono faces). Optional, because the shell falls back cleanly:
+`niri` (only for niri sessions — never needed under sway),
+`papirus-icon-theme` (richer tray/rail icons over the built-in fallbacks)
+and `noto-fonts-cjk` (CJK coverage, at a little resident-memory cost).
+One preset face, `Rubik`, is not packaged in the configured repos (AUR
+only); `[desktop.fonts] fallback = "Noto Sans"` covers its absence.
+
+Licensing is marked honestly: the repository carries no project license,
+so the package is `LicenseRef-Unlicensed`; the embedded bongo cat is
+GPL-3 material from caelestia-dots/shell and its provenance/terms ship in
+the package (`assets/bongocat.LICENSE`).
+
+### Set up (per user, no root)
+
+```sh
+oh-shell-setup          # apply (idempotent)
+oh-shell-setup --dry-run
+oh-shell-setup --revert
+```
+
+The setup command, as the desktop user:
+
+1. writes `~/.config/oh-shell/config.toml` **only if absent**: the
+   Caelestia framed desktop (`[desktop] enabled = true`),
+   `[notifications] enabled = true` (the shell's own daemon replaces
+   mako/dunst, S19) and `[dashboard] weather = true` with
+   `weather_city` derived from the system timezone — `/etc/localtime`
+   `America/Lima` → `"Lima"` (S17; the same rule the shell itself
+   applies). An existing config is never touched. The preset's rail
+   `dashboard` button is turned on so the Dashboard tab (weather,
+   bongo) is reachable.
+2. writes `~/.config/oh-shell/sway.conf`, the managed include:
+   `exec oh-shell`; media keys `XF86AudioPlay/Pause/Next/Prev/Stop` via
+   `playerctl` (the shell follows the state for its OSD); volume and
+   mute via `pactl` (or `wpctl` when pactl is absent); brightness via
+   `brightnessctl`; `Print` = region screenshot with `grim` + `slurp`
+   saved to `~/Pictures/Screenshots/`; and `bindsym $mod+d exec
+   oh-launcher`.
+3. appends an `include ~/.config/oh-shell/sway.conf` line at the very
+   end of `~/.config/sway/config` (seeding that file from
+   `/etc/sway/config` first if you had none). Sourced last, the include's
+   bindings replace matching defaults — the default lines themselves are
+   not edited for this.
+4. neutralises, by **commenting with a `# oh-shell-neutralised:` tag
+   (never deleting)**, the `exec`/`exec_always` lines that start
+   `mako`/`dunst` and sway's default `bar { }` block(s), so the shell's
+   notifications (S19) and its bar/desktop are the only ones shown.
+5. validates with `sway -C` when sway is installed — including a
+   baseline check first, so a pre-existing invalid config is never blamed
+   on the setup (a config broken BY the setup exits 2 with the revert
+   hint).
+
+Every edit of an existing file is preceded by a timestamped backup under
+`~/.config/oh-shell/backups/<UTC>/`; a second run changes nothing and
+takes no backups; `--revert` restores the pre-setup state (backing up the
+current files first), removes the managed files and the state record.
+Uninstall is `oh-shell-setup --revert` plus `sudo pacman -R oh-shell`.
+
+### Measure consumption (S1/S24)
+
+```sh
+oh-shell-usage 5        # sample CPU over 5 s (default 1)
+```
+
+```text
+PROCESS          PID     RSS(kB)   PSS(kB)   CPU%
+oh-shell          812      29700     24000    0.2
+swaybg            904       9700      9700    0.0
+pactl             815       2300      2200    0.0
+cava             1031       6800      5100    1.4
+TOTAL          4 procs      48500     41000    1.6
+```
+
+RSS counts shared pages whole; PSS splits them across sharers, so the
+TOTAL's PSS is the honest footprint (L42's clean-start numbers came from
+this same method). `pactl` here is the shell's single long-lived
+`pactl subscribe` child; `cava` the visualizer feed; `oh-launcher`
+appears only while its overlay is open.
+
 ## Configuration
 
 oh-shell reads a TOML document: the embedded Tokyo Night default, or

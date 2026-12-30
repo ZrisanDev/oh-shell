@@ -1,0 +1,137 @@
+# oh-shell — Arch package (F17 T4).
+#
+# This PKGBUILD builds from the LOCAL CHECKOUT that contains it: the
+# packaging/arch directory lives two levels below the repository root and
+# `makepkg` runs from inside packaging/arch. No remote source is
+# downloaded (the F17 branch is unpushed); the working tree next to this
+# file IS the source, so uncommitted changes are built too.
+#
+#   makepkg -f
+#   # -> oh-shell-<version>-<pkgrel>-x86_64.pkg.tar.zst
+#   # copy it to the target machine and install:
+#   pacman -U oh-shell-<version>-<pkgrel>-x86_64.pkg.tar.zst
+#
+# After installing, run `oh-shell-setup` as the desktop user to write the
+# default config and the sway include (see README.md, "Install on
+# CachyOS with sway").
+#
+# Licensing, marked honestly: this repository carries no project license
+# file, hence LicenseRef-Unlicensed. The embedded bongo cat asset is
+# GPL-3 material from caelestia-dots/shell; assets/bongocat.LICENSE ships
+# with the package and documents that provenance and its terms.
+
+pkgname=oh-shell
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Wayland desktop shell (classic bar + framed Caelestia desktop) and F12 app launcher, measured per feature"
+arch=("x86_64")
+license=("LicenseRef-Unlicensed")
+# Real runtime dependencies, each verified with `pacman -Si` (extra /
+# cachyos-extra-znver4):
+#   sway                      target compositor (S2; the backend is picked
+#                             by SWAYSOCK/NIRI_SOCKET, niri is NOT needed)
+#   swaybg, matugen           spawned by the framed desktop's wallpaper
+#                             window and its matugen colour extraction
+#   playerctl                 media keys (user-requested hard dependency)
+#   cava                      media visualizer data source (user-requested
+#                             hard dependency; the shell degrades without it)
+#   grim, slurp               the shipped Print region-screenshot binding
+#   brightnessctl             XF86MonBrightness bindings
+#   libpulse                  provides `pactl` (volume bindings + the
+#                             shell's `pactl subscribe` watcher)
+#   wireplumber               provides `wpctl` (the shell's first-choice
+#                             volume/mute backend)
+#   noto-fonts                `[tokens] font` and the preset's fallback face
+#   ttf-cascadia-code         the preset's `[desktop.fonts] mono` face
+#   freetype2, libxkbcommon   direct dynamic links of both binaries (ldd;
+#                             no other declared dependency guarantees them)
+#   bash                      oh-shell-setup / oh-shell-usage
+# NOTE the preset's sans face "Rubik" is NOT packaged in the configured
+# repos (AUR only); [desktop.fonts] fallback "Noto Sans" covers its
+# absence (documented in README.md).
+depends=(
+  sway
+  swaybg
+  matugen
+  playerctl
+  cava
+  grim
+  slurp
+  brightnessctl
+  libpulse
+  wireplumber
+  noto-fonts
+  ttf-cascadia-code
+  freetype2
+  libxkbcommon
+  bash
+)
+# `rust` provides cargo. The build is --locked against Cargo.lock.
+makedepends=("rust")
+# The shell degrades cleanly without all of these (one log line / inline
+# fallbacks), so they stay optional:
+optdepends=(
+  "niri: run the shell under the niri compositor (under sway it is not required)"
+  "papirus-icon-theme: fuller tray and rail icon coverage (unthemed fallbacks otherwise)"
+  "noto-fonts-cjk: CJK glyph coverage (costs a little resident memory when installed)"
+)
+source=()
+# makepkg's default strip is fine; release profile already strips.
+options=()
+
+# Locate the checkout: packaging/arch/PKGBUILD -> repo root is two levels
+# above $startdir.
+_repo_root() {
+  local root
+  root="$(cd -- "$startdir/../.." && pwd -P)" || return 1
+  if [ ! -f "$root/Cargo.toml" ]; then
+    error "Not inside the oh-shell checkout: no Cargo.toml at %s" "$root"
+    plain "Run makepkg from the checkout's packaging/arch directory."
+    return 1
+  fi
+  printf '%s\n' "$root"
+}
+
+prepare() {
+  local root
+  root="$(_repo_root)" || return 1
+  mkdir -p "$srcdir/oh-shell"
+  # Copy the working tree (uncommitted changes included), skipping the
+  # heavy and generated paths. No network, no git.
+  (cd -- "$root" && tar \
+    --exclude=./.git \
+    --exclude=./target \
+    --exclude=./.worktrees \
+    --exclude=./packaging/arch/src \
+    --exclude=./packaging/arch/pkg \
+    --exclude='./packaging/arch/*.pkg.tar.zst' \
+    --exclude='./packaging/arch/*.pkg.tar' \
+    -cf - .) | tar -xf - -C "$srcdir/oh-shell"
+}
+
+build() {
+  export CARGO_TARGET_DIR="$srcdir/oh-shell/target"
+  cd "$srcdir/oh-shell"
+  # makepkg appends LTOFLAGS (-flto=auto) to CFLAGS. aws-lc-sys compiles its
+  # C/asm archive with those flags into GCC LTO bytecode, which rust-lld
+  # cannot read -> "undefined symbol: aws_lc_0_48_0_*" at the final link.
+  # Strip -flto* for the C side; the release profile's own fat LTO stays.
+  export CFLAGS="$(printf '%s' "${CFLAGS:-}" | tr ' ' '\n' | grep -v -- '-flto' | tr '\n' ' ')"
+  export CXXFLAGS="$(printf '%s' "${CXXFLAGS:-}" | tr ' ' '\n' | grep -v -- '-flto' | tr '\n' ' ')"
+  # First build may fetch crates from crates.io per Cargo.lock; the tree
+  # itself comes only from this checkout.
+  cargo build --release --locked --bins
+}
+
+package() {
+  cd "$srcdir/oh-shell"
+  install -Dm755 target/release/oh-shell     "$pkgdir/usr/bin/oh-shell"
+  install -Dm755 target/release/oh-launcher  "$pkgdir/usr/bin/oh-launcher"
+  install -Dm755 scripts/oh-shell-setup      "$pkgdir/usr/bin/oh-shell-setup"
+  install -Dm755 scripts/oh-shell-usage      "$pkgdir/usr/bin/oh-shell-usage"
+  # The Caelestia preset, verbatim single source of the default user
+  # config (oh-shell-setup composes from it).
+  install -Dm644 src/caelestia_ink.toml      "$pkgdir/usr/share/oh-shell/preset-caelestia-ink.toml"
+  install -Dm644 assets/bongocat.LICENSE     "$pkgdir/usr/share/licenses/oh-shell/bongocat.LICENSE"
+  install -Dm644 README.md                   "$pkgdir/usr/share/doc/oh-shell/README.md"
+}

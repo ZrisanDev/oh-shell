@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# oh-shell-usage — what does the oh-shell desktop actually consume?
+# (F17 T4: the measurement half of "instalarlo en mi laptop para ver
+# cuánto consume", S1/S24.)
+#
+#   oh-shell-usage [INTERVAL]
+#
+# Prints one row per running oh-shell-related process — the shell itself,
+# the launcher while it is open, swaybg (framed-desktop wallpaper), pactl
+# (the audio watcher child) and cava (visualizer) — with:
+#   RSS  resident set size, everything in the address space that is
+#        resident, shared pages counted whole;
+#   PSS  proportional set size from smaps_rollup, shared pages divided
+#        across their sharers (the honest number to sum);
+#   CPU  % of one core, sampled over INTERVAL seconds (default 1).
+# Plus a TOTAL row (RSS and CPU summed raw; PSS summed proportionally, so
+# shared libraries are never double-counted).
+#
+# Reads only /proc for processes owned by this user; no root, no installs.
+
+set -euo pipefail
+
+INTERVAL="${1:-1}"
+case "$INTERVAL" in
+  ''|*[!0-9]*|0) printf 'oh-shell-usage: interval must be a positive integer (seconds)\n' >&2; exit 1 ;;
+esac
+
+CLK_TCK="$(getconf CLK_TCK)"
+NAMES_RE='^(oh-shell|oh-launcher|swaybg|pactl|cava)$'
+
+# pid|comm|rss_kb|pss_kb|ticks
+snapshot() {
+  local pid comm rss pss rest
+  for statfile in /proc/[0-9]*/comm; do
+    pid="${statfile#/proc/}"; pid="${pid%/comm}"
+    comm="$(cat "$statfile" 2>/dev/null)" || continue
+    printf '%s' "$comm" | grep -qE "$NAMES_RE" || continue
+    rss="$(awk '/^VmRSS:/ {print $2; exit}' "/proc/$pid/status" 2>/dev/null || printf -- '-')"
+    [ -n "$rss" ] || rss='-'
+    pss="$(awk '/^Pss:/ {print $2; exit}' "/proc/$pid/smaps_rollup" 2>/dev/null || printf -- '-')"
+    [ -n "$pss" ] || pss='-'
+    # utime (field 14) + stime (15). Strip "pid (comm) " greedily to the
+    # LAST ") " so a comm containing spaces or parens cannot shift fields;
+    # what remains starts at state, making utime the 11th and stime the
+    # 12th remaining field.
+    ticks="$(sed -E 's/^[0-9]+ \(.+\) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $11 + $12}')"
+    [ -n "$ticks" ] || ticks=0
+    printf '%s|%s|%s|%s|%s\n' "$pid" "$comm" "$rss" "$pss" "$ticks"
+  done
+}
+
+A="$(mktemp)"; B="$(mktemp)"
+trap 'rm -f -- "$A" "$B"' EXIT
+snapshot > "$A"
+sleep "$INTERVAL"
+snapshot > "$B"
+
+awk -v interval="$INTERVAL" -v clk_tck="$CLK_TCK" '
+  BEGIN { OFS = "\t"; FS = "|" }
+  FILENAME == ARGV[1] { ticks0[$1] = $5; next }
+  {
+    rss = $3; pss = $4; ticks = $5 - ticks0[$1]
+    cpu = (ticks * 100) / (interval * clk_tck)
+    n++
+    pid[n] = $1; comm[n] = $2
+    if (rss == "-") { rssv[n] = "-"; rss_sum += 0 } else { rssv[n] = rss; rss_sum += rss }
+    if (pss == "-") { pssv[n] = "-"; pss_sum += 0 } else { pssv[n] = pss; pss_sum += pss }
+    cpuv[n] = sprintf("%.1f", cpu)
+    cpu_sum += cpu
+    printf "%-12s %7s %9s %9s %6s\n", comm[n], pid[n], rssv[n] == "-" ? "-" : rssv[n] " kB", pssv[n] == "-" ? "-" : pssv[n] " kB", cpuv[n]
+  }
+  END {
+    if (n == 0) { print "no oh-shell processes found (is the shell running?)"; exit 1 }
+    printf "%-12s %7s %9.0f %9.0f %6.1f\n", "TOTAL", n " procs", rss_sum, pss_sum, cpu_sum
+    print ""
+    print "RSS = resident set (shared pages counted whole); PSS = proportional set"
+    print "(shared pages split across sharers — sum PSS, not RSS, for a total footprint)."
+    printf "CPU sampled over %s s at %s ticks/s. swaybg/pactl/cava/oh-launcher are\n", interval, clk_tck
+    print "child helpers: swaybg draws the framed-desktop wallpaper, pactl feeds the"
+    print "audio state (a single long-lived `pactl subscribe`), cava feeds the media"
+    print "visualizer, oh-launcher exists only while its overlay is open."
+  }
+' "$A" "$B"

@@ -2,3 +2,8 @@
 /.atl/
 /.codegraph/
 .codegraph/
+# makepkg build products from an in-tree run of packaging/arch
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/*.pkg.tar.zst
+/packaging/arch/*.pkg.tar
