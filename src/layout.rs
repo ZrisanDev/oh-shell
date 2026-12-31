@@ -16,6 +16,7 @@ use std::fmt;
 use crate::audio::{AudioState, Device};
 use crate::config::{Document, EvalError, ModuleKind, Value};
 use crate::media;
+use crate::render::rail::StatusSlot;
 use crate::theme::{Rgba, Theme};
 
 /// Default tray icon edge in logical pixels (`icon_size` module param).
@@ -131,6 +132,14 @@ pub struct BarState {
     /// F10 S4: live audio snapshot for the speaker + mic indicators;
     /// unavailable devices still draw (dimmed), they never hide.
     pub audio: AudioState,
+    /// F18 T5 (S6): the laptop snapshots the audio module mirrors into
+    /// classic-bar status icons. `None` = no icon (the pill's exact
+    /// gates: no battery, no profile daemon, no NM/adapter, no BlueZ
+    /// adapter — the rail's rules verbatim).
+    pub wifi: Option<crate::wifi::WifiState>,
+    pub bluetooth: Option<crate::bluetooth::BtState>,
+    pub battery: Option<crate::power::BatteryState>,
+    pub power_profiles: Option<crate::power::ProfilesState>,
     /// F11 S2: every tracked MPRIS player. Paused players are retained
     /// here for the control-center panel (T4); the media island displays
     /// only actively playing players and hides when none is.
@@ -161,6 +170,10 @@ pub(crate) fn test_bar_state() -> BarState {
         clock_text: String::new(),
         tray: Vec::new(),
         audio: AudioState::default(),
+        wifi: None,
+        bluetooth: None,
+        battery: None,
+        power_profiles: None,
         media: Vec::new(),
         output: None,
     }
@@ -201,6 +214,13 @@ pub enum IslandItem {
         text: String,
         color: Rgba,
     },
+    /// F18 T5 (S6): one laptop status icon (Wi-Fi, Bluetooth, battery,
+    /// power profile). The renderer draws the live glyph from the bar
+    /// model's snapshot — the same drawing code the rail's pill uses —
+    /// and the bar routes the click to the matching panel. Only the
+    /// state's existence places the item (the gates), never the config:
+    /// an existing config.toml gains the icons without an edit.
+    Status { rect: Rect, slot: StatusSlot },
     /// One tray icon slot. `key` identifies the SNI item so the renderer can
     /// resolve its icon and the bar can route clicks back to it.
     Icon {
@@ -222,6 +242,10 @@ impl IslandItem {
             },
             Self::Bell { rect } => Self::Bell {
                 rect: rect.translated(dx, dy),
+            },
+            Self::Status { rect, slot } => Self::Status {
+                rect: rect.translated(dx, dy),
+                slot,
             },
             Self::Audio { rect, device } => Self::Audio {
                 rect: rect.translated(dx, dy),
@@ -443,7 +467,7 @@ impl Module for AudioModule {
 
     fn content(
         &self,
-        _state: &BarState,
+        state: &BarState,
         theme: &Theme,
         _measure: &mut dyn TextMeasure,
         _available: f32,
@@ -452,7 +476,7 @@ impl Module for AudioModule {
         // changes what the glyphs draw (unavailable renders dimmed), so
         // the module never hides its slot.
         let y = (theme.island.height - APP_ICON_DRAW) / 2.0;
-        let items = vec![
+        let mut items = vec![
             IslandItem::Audio {
                 rect: Rect::new(theme.island.text_padding, y, APP_ICON_DRAW, APP_ICON_DRAW),
                 device: Device::Output,
@@ -467,10 +491,32 @@ impl Module for AudioModule {
                 device: Device::Mic,
             },
         ];
-        Some(ModuleContent {
-            width: APP_ICON_DRAW * 2.0 + AUDIO_ICON_GAP + theme.island.text_padding * 2.0,
-            items,
-        })
+        // F18 T5 (S6): the laptop status icons ride the audio module in
+        // the pill's exact order (speaker, mic, Wi-Fi, Bluetooth,
+        // battery, power profile) and under its exact gates: only a
+        // present state places its icon, so the module never grows for
+        // a machine that lacks one. This is why an existing config.toml
+        // needs no edit and keeps its module order: the icons are the
+        // audio module's own content, not a new slot.
+        let mut next_x =
+            theme.island.text_padding + 2.0 * (APP_ICON_DRAW + AUDIO_ICON_GAP);
+        for (slot, present) in [
+            (StatusSlot::Wifi, state.wifi.is_some()),
+            (StatusSlot::Bluetooth, state.bluetooth.is_some()),
+            (StatusSlot::Battery, state.battery.is_some()),
+            (StatusSlot::PowerProfile, state.power_profiles.is_some()),
+        ] {
+            if present {
+                items.push(IslandItem::Status {
+                    rect: Rect::new(next_x, y, APP_ICON_DRAW, APP_ICON_DRAW),
+                    slot,
+                });
+                next_x += APP_ICON_DRAW + AUDIO_ICON_GAP;
+            }
+        }
+        let width =
+            next_x - AUDIO_ICON_GAP + theme.island.text_padding;
+        Some(ModuleContent { width, items })
     }
 }
 
@@ -1014,6 +1060,10 @@ mod tests {
 
     fn state() -> BarState {
         BarState {
+            wifi: None,
+            bluetooth: None,
+            battery: None,
+            power_profiles: None,
             workspaces: vec![
                 WorkspaceState::new(1, 1, true, "DP-2"),
                 WorkspaceState::new(2, 2, false, "DP-2"),
@@ -1207,6 +1257,83 @@ mod tests {
             island.rect.width,
             APP_ICON_DRAW * 3.0 + AUDIO_ICON_GAP + theme.island.text_padding * 4.0
         );
+    }
+
+    #[test]
+    fn audio_module_carries_the_laptop_status_icons_behind_their_gates() {
+        // F18 T5 (S6): the classic bar's audio module mirrors the rail
+        // pill's status slots — same order, same gates. No state, no
+        // icons: the two-chip island keeps its exact width.
+        let islands = layout(&state());
+        let island = islands
+            .iter()
+            .find(|i| i.modules.iter().any(|m| m == "audio"))
+            .expect("audio island");
+        assert!(
+            island.items.iter().all(|item| !matches!(item, IslandItem::Status { .. })),
+            "no status icon without state"
+        );
+
+        // A full laptop: every icon rides, in the pill's exact order
+        // (speaker, mic, Wi-Fi, Bluetooth, battery, power profile).
+        let mut s = state();
+        s.wifi = Some(crate::wifi::WifiState { enabled: true, networks: Vec::new() });
+        s.bluetooth = Some(crate::bluetooth::BtState {
+            powered: true,
+            discovering: false,
+            devices: Vec::new(),
+        });
+        s.battery = Some(crate::power::BatteryState {
+            percentage: 88.0,
+            charging: crate::power::ChargeState::Discharging,
+        });
+        s.power_profiles = Some(crate::power::ProfilesState {
+            available: vec!["balanced".into()],
+            active: "balanced".into(),
+        });
+        let islands = layout(&s);
+        let island = islands
+            .iter()
+            .find(|i| i.modules.iter().any(|m| m == "audio"))
+            .expect("audio island");
+        let slots: Vec<StatusSlot> = island
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                IslandItem::Status { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            slots,
+            vec![
+                StatusSlot::Wifi,
+                StatusSlot::Bluetooth,
+                StatusSlot::Battery,
+                StatusSlot::PowerProfile,
+            ],
+            "the pill's order, only the present states"
+        );
+
+        // One icon at a time: each gate is its own — a Wi-Fi-only
+        // machine grows by exactly one icon slot and nothing else.
+        let mut s = state();
+        s.wifi = Some(crate::wifi::WifiState { enabled: false, networks: Vec::new() });
+        let islands = layout(&s);
+        let island = islands
+            .iter()
+            .find(|i| i.modules.iter().any(|m| m == "audio"))
+            .expect("audio island");
+        let status: Vec<&IslandItem> = island
+            .items
+            .iter()
+            .filter(|item| matches!(item, IslandItem::Status { .. }))
+            .collect();
+        assert_eq!(status.len(), 1, "exactly the Wi-Fi icon");
+
+        // The icons live INSIDE the audio module: the island list keeps
+        // its module order, so an existing config never re-orders.
+        assert_eq!(island.modules.last().map(String::as_str), Some("audio"));
     }
 
     #[test]

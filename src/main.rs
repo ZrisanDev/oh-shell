@@ -493,6 +493,9 @@ fn main() -> Result<()> {
         bluetooth_scan_open: false,
         audio_panel_open: false,
         audio_panel_bar: 0,
+        // F18 T5 (S6): the classic bar's status panel (None = closed).
+        status_panel_open: None,
+        status_panel_bar: 0,
         audio_drag: AudioDrag::new(),
         // F16 S7: no panel drag in flight, no remembered desktop pointer.
         osd_drag: None,
@@ -3014,6 +3017,66 @@ enum WifiRowAction {
     Nothing,
 }
 
+/// F18 T5 (S6): which surface hosts the open password entry — the
+/// framed desktop's frame strip (the popout path) or a classic bar's
+/// layer surface (the status-panel path). The host decides both where
+/// the keyboard grab is taken and how it comes down; the release always
+/// rides the same shared path so no close path can strand the grab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WifiEntryHost {
+    Frame(usize),
+    Bar(usize),
+}
+
+/// F18 T5 (S6): the grab invariant's classic-bar arm — the entry page
+/// is visible exactly while the bar's status panel is still open on
+/// Wi-Fi. Anything else (another panel kind, closed) hides the page,
+/// and the grab must come down with it.
+fn wifi_entry_page_visible_on_bar(open: Option<render::StatusPanelKind>) -> bool {
+    open == Some(render::StatusPanelKind::Wifi)
+}
+
+/// F18 T5 (S6): one classic status-panel row press's decision, pure so
+/// tests pin it — the desktop popout's slots route to the SAME actions:
+/// profile rows switch, radio toggles write through the workers, the
+/// entry's rows submit/cancel, and an audio/menu slot (impossible on
+/// these pages) stays inert.
+#[derive(Clone, Debug, PartialEq)]
+enum StatusPanelPress {
+    Profile { name: String },
+    WifiToggle,
+    BluetoothToggle,
+    BluetoothRow { path: String },
+    WifiRow { ssid_bytes: Vec<u8> },
+    WifiEntrySubmit,
+    WifiEntryCancel,
+    Inert,
+}
+
+fn status_panel_press_decision(
+    slot: Option<&render::popout::Slot>,
+    x: f32,
+    y: f32,
+    panel: &render::StatusPanelLayout,
+) -> StatusPanelPress {
+    // A press outside the card closes the panel (the audio panel's
+    // outside rule); inside without a row it is consumed (the popout's
+    // rule). The slot lookup happened before this call.
+    if !render::rect_contains(panel.rect, x, y) {
+        return StatusPanelPress::Inert;
+    }
+    match slot {
+        Some(render::popout::Slot::Profile { name }) => StatusPanelPress::Profile { name: name.clone() },
+        Some(render::popout::Slot::WifiToggle) => StatusPanelPress::WifiToggle,
+        Some(render::popout::Slot::BluetoothToggle) => StatusPanelPress::BluetoothToggle,
+        Some(render::popout::Slot::BluetoothRow { path }) => StatusPanelPress::BluetoothRow { path: path.clone() },
+        Some(render::popout::Slot::NetworkPress { ssid_bytes }) => StatusPanelPress::WifiRow { ssid_bytes: ssid_bytes.clone() },
+        Some(render::popout::Slot::EntrySubmit) => StatusPanelPress::WifiEntrySubmit,
+        Some(render::popout::Slot::EntryCancel) => StatusPanelPress::WifiEntryCancel,
+        _ => StatusPanelPress::Inert,
+    }
+}
+
 fn wifi_row_decision(state: &Option<wifi::WifiState>, ssid_bytes: &[u8]) -> WifiRowAction {
     let Some(state) = state else {
         return WifiRowAction::Nothing;
@@ -4655,11 +4718,11 @@ struct Shell {
     /// reports IN_PROGRESS once NM accepted the activation, then the
     /// device's own outcome).
     wifi_attempt: Option<wifi::AttemptState>,
-    /// The password entry while it is open: the owning frame index
-    /// (the keyboard rides ITS strip surface) plus the typed state.
+    /// The password entry while it is open: the owning surface (the
+    /// keyboard rides ITS layer surface) plus the typed state.
     /// `None` when the panel shows the list. The password lives only
     /// inside the entry until it moves into the D-Bus command.
-    wifi_entry: Option<(usize, desktop::wifi::WifiEntry)>,
+    wifi_entry: Option<(WifiEntryHost, desktop::wifi::WifiEntry)>,
     /// F18 T2 (S4): the Wi-Fi write worker's command channel.
     wifi_commands: Option<std::sync::mpsc::Sender<wifi::WifiCommand>>,
     /// The strip surface that currently holds the keyboard for the
@@ -4691,6 +4754,11 @@ struct Shell {
     /// line, and the mic-stale mark (R1-1).
     audio_panel_open: bool,
     audio_panel_bar: usize,
+    /// F18 T5 (S6): the classic bar's open status panel — which page it
+    /// hosts and the bar whose grown surface draws it. The panel shares
+    /// the audio panel's mechanism (one open panel per shell).
+    status_panel_open: Option<render::StatusPanelKind>,
+    status_panel_bar: usize,
     /// T2 S3: the volume drag's write state machine — live preview, one
     /// tagged in-flight write, one pending value, the held final until its
     /// post-snapshot settlement, and the rejection latch.
@@ -5049,6 +5117,7 @@ impl Shell {
                 ssid: entry.ssid.clone(),
                 mask: entry.mask(),
             }),
+            status_panel: self.status_panel_open,
             power_profiles: self.power_profiles.clone(),
             media: self.media.players.clone(),
             media_art: self.artwork.art(),
@@ -5131,6 +5200,12 @@ impl Shell {
         }
         if !unchanged {
             self.dirty_all();
+            if self.status_panel_open == Some(render::StatusPanelKind::Power) {
+                // F18 T5 (S6): a battery or profile source appearing or
+                // vanishing changes the page's rows — the box follows
+                // (the desktop arm rides the drawer drive's re-measure).
+                self.set_status_panel_surface_height();
+            }
             if !self.any_frame_pending() {
                 self.draw();
             }
@@ -5161,6 +5236,14 @@ impl Shell {
                     // morphs instead of clipping the new rows.
                     if self.wifi_popout_showing() {
                         self.apply_desktop_drawers();
+                    } else if self.status_panel_open.is_some() {
+                        // F18 T5 (S6): the classic arm of the same rule
+                        // — the panel's box follows its content, on
+                        // every page change (rows, radio echo).
+                        self.set_status_panel_surface_height();
+                        if !self.any_frame_pending() {
+                            self.draw();
+                        }
                     } else if !self.any_frame_pending() {
                         self.draw();
                     }
@@ -5175,6 +5258,11 @@ impl Shell {
                     // (the Wi-Fi state arm's extent rule).
                     if self.wifi_popout_showing() {
                         self.apply_desktop_drawers();
+                    } else if self.status_panel_open.is_some() {
+                        self.set_status_panel_surface_height();
+                        if !self.any_frame_pending() {
+                            self.draw();
+                        }
                     } else if !self.any_frame_pending() {
                         self.draw();
                     }
@@ -5217,6 +5305,16 @@ impl Shell {
                     // scan here too).
                     if self.bluetooth_popout_showing() {
                         self.apply_desktop_drawers();
+                    } else if self.status_panel_open.is_some() {
+                        // F18 T5 (S6): the classic arm — the box follows
+                        // the rows, and the scan reconcile rides the same
+                        // choke point (a power-on echo with the classic
+                        // panel open starts the scan here too).
+                        self.set_status_panel_surface_height();
+                        self.reconcile_bluetooth_scan();
+                        if !self.any_frame_pending() {
+                            self.draw();
+                        }
                     } else if !self.any_frame_pending() {
                         self.draw();
                     }
@@ -5231,6 +5329,11 @@ impl Shell {
                     // (the state arm's extent rule).
                     if self.bluetooth_popout_showing() {
                         self.apply_desktop_drawers();
+                    } else if self.status_panel_open.is_some() {
+                        self.set_status_panel_surface_height();
+                        if !self.any_frame_pending() {
+                            self.draw();
+                        }
                     } else if !self.any_frame_pending() {
                         self.draw();
                     }
@@ -5256,14 +5359,15 @@ impl Shell {
     /// `Discovering` echo (not a local flag) is the pill's truth.
     fn reconcile_bluetooth_scan(&mut self) {
         // The gate is the WHOLE contract: the discovery is wanted
-        // EXACTLY while a Bluetooth panel is visibly shown AND the
-        // radio is on — a powered-off adapter refuses StartDiscovery,
+        // EXACTLY while a Bluetooth panel is visibly shown — the desktop
+        // frames' popout OR the classic bar's status panel — AND the
+        // radio is on. A powered-off adapter refuses StartDiscovery,
         // so the shell must not even send it (the power-on echo
         // re-drives this reconcile through the event handler and the
         // scan starts then). The adapter's `Discovering` echo (not a
         // local flag) is the pill's truth.
-        let open =
-            self.bluetooth.as_ref().is_some_and(|state| state.powered) && self.bluetooth_popout_showing();
+        let open = self.bluetooth.as_ref().is_some_and(|state| state.powered)
+            && (self.bluetooth_popout_showing() || self.bluetooth_panel_showing_on_bar());
         if open == self.bluetooth_scan_open {
             return;
         }
@@ -5284,14 +5388,19 @@ impl Shell {
     /// the live popout: a hidden page ends the entry through the one
     /// shared release path (grab, pin and password buffer together).
     fn reconcile_wifi_entry_grab(&mut self) {
-        let Some((index, _entry)) = self.wifi_entry.as_ref() else {
+        let Some((host, _entry)) = self.wifi_entry.as_ref() else {
             return; // no entry, nothing to reconcile
         };
-        let index = *index;
-        let visible = self.desktop_frames.get(index).is_some_and(|frame| {
-            let popout = frame.drawers().popout();
-            wifi_entry_page_visible(popout.current(), popout.showing())
-        });
+        let visible = match *host {
+            WifiEntryHost::Frame(index) => self.desktop_frames.get(index).is_some_and(|frame| {
+                let popout = frame.drawers().popout();
+                wifi_entry_page_visible(popout.current(), popout.showing())
+            }),
+            // F18 T5 (S6): the classic bar's grab rides the panel's own
+            // openness — the entry page exists exactly while the Wi-Fi
+            // status panel does.
+            WifiEntryHost::Bar(_) => wifi_entry_page_visible_on_bar(self.status_panel_open),
+        };
         if !visible {
             self.wifi_entry_end();
         }
@@ -5302,25 +5411,37 @@ impl Shell {
     /// release path — the grab comes down on EVERY close path, not
     /// only when an entry is still tracked.
     fn wifi_entry_end(&mut self) {
-        let Some((index, _entry)) = self.wifi_entry.take() else {
+        let Some((host, _entry)) = self.wifi_entry.take() else {
             return;
         };
-        self.wifi_entry_release(index);
+        self.wifi_entry_release(host);
     }
 
-    /// The entry's one grab release: unpin the owning panel and hand
+    /// The entry's one grab release: unpin the owning surface and hand
     /// the keyboard back to the compositor (the launcher's
     /// Exclusive → None hand-back). Callers that already took the
-    /// entry (the submit) pass the captured index — the release can
+    /// entry (the submit) pass the captured host — the release can
     /// never be skipped because the tracked entry is gone.
-    fn wifi_entry_release(&mut self, index: usize) {
+    fn wifi_entry_release(&mut self, host: WifiEntryHost) {
         self.wifi_focus = None;
-        if let Some(frame) = self.desktop_frames.get_mut(index) {
-            frame.drawers_mut().set_popout_pinned(false);
-            frame.set_strip_keyboard_interactivity(
-                desktop::frame::Edge::Left,
-                KeyboardInteractivity::None,
-            );
+        match host {
+            WifiEntryHost::Frame(index) => {
+                if let Some(frame) = self.desktop_frames.get_mut(index) {
+                    frame.drawers_mut().set_popout_pinned(false);
+                    frame.set_strip_keyboard_interactivity(
+                        desktop::frame::Edge::Left,
+                        KeyboardInteractivity::None,
+                    );
+                }
+            }
+            // F18 T5 (S6): the bar's own layer surface gives the
+            // keyboard back — the same Exclusive → None hand-back, on
+            // every close path through wifi_entry_end.
+            WifiEntryHost::Bar(index) => {
+                if let Some(bar) = self.bars.get_mut(index) {
+                    bar.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                }
+            }
         }
         self.dirty_all();
         if !self.any_frame_pending() {
@@ -5407,6 +5528,11 @@ impl Shell {
         if self.audio_panel_open {
             self.close_audio_panel();
         }
+        // F18 T5 (S6): the status panel never shares the surface with
+        // another panel (open_status_panel's rule, in both directions).
+        if self.status_panel_open.is_some() {
+            self.close_status_panel();
+        }
         self.center_open = true;
         self.center_bar = self.active_bar;
         self.notif_unseen = 0;
@@ -5473,6 +5599,11 @@ impl Shell {
         // A stale failure line must not greet a fresh open (either one).
         self.audio_status = None;
         self.media_status = None;
+        // F18 T5 (S6): the status panel never shares the surface with
+        // the audio panel (the exclusivity is mutual).
+        if self.status_panel_open.is_some() {
+            self.close_status_panel();
+        }
         if let Some(bar) = self.bars.get_mut(self.audio_panel_bar) {
             bar.auto_hidden = false;
             bar.revealed = false;
@@ -5515,6 +5646,115 @@ impl Shell {
         self.refresh_auto_hidden(self.audio_panel_bar);
         self.schedule_pool_shrink_and_trim(self.audio_panel_bar);
         self.mark_active_dirty();
+    }
+
+    // --- F18 T5 (S6): the classic bar's status panel ----------------------
+
+    /// Opens one status panel on the active bar (never alongside the
+    /// audio panel, the popout, the settings panel or the center —
+    /// `open_audio_panel`'s exclusivity, in both directions). The page
+    /// is the framed desktop's own panel content; it draws whatever
+    /// state exists, and a vanished state simply draws nothing until the
+    /// wiring's event handler closes the panel (never an empty box).
+    fn open_status_panel(&mut self, kind: render::StatusPanelKind) {
+        // The gate at the click: a state that no longer exists opens
+        // nothing (the icon should be gone already, but a race must not
+        // resurrect a dead panel).
+        let state_exists = match kind {
+            render::StatusPanelKind::Wifi => self.wifi.is_some(),
+            render::StatusPanelKind::Bluetooth => self.bluetooth.is_some(),
+            render::StatusPanelKind::Power => {
+                self.power_battery.is_some() || self.power_profiles.is_some()
+            }
+        };
+        if !state_exists {
+            return;
+        }
+        if self.settings.open {
+            self.close_settings_panel();
+        }
+        if self.popup_open {
+            self.set_popup_open(false);
+        }
+        if self.center_open {
+            self.close_notification_center();
+        }
+        if self.audio_panel_open {
+            self.close_audio_panel();
+        }
+        // A panel switch ends any open password entry first — the grab
+        // lesson: the keyboard rides ONLY the visible password page, and
+        // a switch hides it.
+        self.wifi_entry_end();
+        let switching = self.status_panel_open.is_some();
+        self.status_panel_open = Some(kind);
+        self.status_panel_bar = self.active_bar;
+        if let Some(bar) = self.bars.get_mut(self.status_panel_bar) {
+            bar.auto_hidden = false;
+            bar.revealed = false;
+        }
+        self.set_status_panel_surface_height();
+        // The Bluetooth page wants the discovery exactly while it shows.
+        self.reconcile_bluetooth_scan();
+        self.mark_active_dirty();
+        if switching {
+            // The surface already grew for the old page; the new page's
+            // height applies on this draw (the size lesson: the box
+            // follows the content across switches).
+            self.maybe_draw_active();
+        } else {
+            self.maybe_draw_active();
+        }
+    }
+
+    /// Closes the status panel; the surface returns to the strip and
+    /// the pool releases like any other tall surface. EVERY close path
+    /// funnels here, so the password entry (and its keyboard grab) ends
+    /// with the panel — the grab can never outlive its page.
+    fn close_status_panel(&mut self) {
+        if self.status_panel_open.is_none() {
+            return;
+        }
+        self.wifi_entry_end();
+        self.status_panel_open = None;
+        // The Bluetooth page's discovery ends with the page (S5's
+        // scan-only-while-open rule, classic arm).
+        self.reconcile_bluetooth_scan();
+        self.sync_bar_geometry(self.status_panel_bar);
+        self.refresh_auto_hidden(self.status_panel_bar);
+        self.schedule_pool_shrink_and_trim(self.status_panel_bar);
+        self.mark_active_dirty();
+    }
+
+    /// Re-syncs the host bar's grown surface with the CURRENT page size
+    /// (a panel switch, new network/device rows, an attempt banner or
+    /// the password entry opening all change the page — the popout size
+    /// lesson: the box follows its content). A closed panel resyncs
+    /// nothing (the close path restores the geometry itself).
+    fn set_status_panel_surface_height(&mut self) {
+        let Some(kind) = self.status_panel_open else {
+            return;
+        };
+        let output_name = self
+            .bars
+            .get(self.status_panel_bar)
+            .and_then(|bar| bar.output_name.clone());
+        let model = self.model_for_output(output_name.as_deref());
+        let h = render::status_panel_surface_height(self.bar_height, &model, kind);
+        if let Some(bar) = self.bars.get_mut(self.status_panel_bar) {
+            bar.layer.set_size(0, h);
+            // R3-2: the configure may lag the request; track the request
+            // so a close before delivery still restores.
+            if desktop::window::commit_checked(&bar.layer, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, h)) {
+                bar.requested.record_height(h);
+            }
+        }
+    }
+
+    /// Whether the classic status panel currently hosts the Bluetooth
+    /// page (the scan reconcile's classic arm).
+    fn bluetooth_panel_showing_on_bar(&self) -> bool {
+        self.status_panel_open == Some(render::StatusPanelKind::Bluetooth)
     }
 
     /// T2 S3: sends one machine-issued drag write. A rejected send — the
@@ -6630,6 +6870,17 @@ impl Shell {
                 // `None` arm above) and the explicit switch
                 // (`open_audio_panel`) are the only clears.
                 self.audio_panel_bar = host;
+            }
+        }
+        // F18 T5 (S6): the classic status panel follows its host exactly
+        // like the audio panel: a lower-index removal reindexes the
+        // host, the host's own removal closes the panel (its entry and
+        // keyboard grab die with it through the shared close path).
+        if let Some(host) = self.status_panel_open.map(|_| self.status_panel_bar) {
+            if host == idx {
+                self.close_status_panel();
+            } else if host > idx {
+                self.status_panel_bar = host - 1;
             }
         }
         // The classic settings panel follows its host exactly like the
@@ -7811,7 +8062,7 @@ impl Shell {
                 }
             }
             PopoutPress::WifiRow { ssid_bytes } => {
-                self.wifi_row_press(index, &ssid_bytes);
+                self.wifi_row_press(WifiEntryHost::Frame(index), &ssid_bytes);
             }
             PopoutPress::BluetoothToggle => {
                 // F18 T3 (S5): the radio switch through the command
@@ -7880,11 +8131,12 @@ impl Shell {
     /// F18 T2 (S4): one network row's press — the pure decision applies
     /// here: disconnect/saved/open write through the command worker;
     /// a secured NEW network opens the password entry instead: the
-    /// owning frame's popout pins (the keyboard rule), its left strip
-    /// takes the keyboard EXCLUSIVE (the launcher's grab rule — the
-    /// compositor hands focus at once, no second click), and the page
-    /// switches to the masked entry view.
-    fn wifi_row_press(&mut self, index: usize, ssid_bytes: &[u8]) {
+    /// owning surface takes the keyboard EXCLUSIVE (the launcher's grab
+    /// rule — the compositor hands focus at once, no second click), and
+    /// the page switches to the masked entry view. F18 T5 (S6): the
+    /// owner is the entry host — a frame strip (the popout path) or a
+    /// classic bar surface (the status-panel path).
+    fn wifi_row_press(&mut self, host: WifiEntryHost, ssid_bytes: &[u8]) {
         match wifi_row_decision(&self.wifi, ssid_bytes) {
             WifiRowAction::Disconnect { device } => {
                 if let Some(commands) = &self.wifi_commands {
@@ -7908,13 +8160,29 @@ impl Shell {
                     self.wifi_entry_end();
                 }
                 self.wifi_attempt = None;
-                self.wifi_entry = Some((index, desktop::wifi::WifiEntry::new(ssid, ssid_bytes, ap, device, sae)));
-                if let Some(frame) = self.desktop_frames.get_mut(index) {
-                    frame.drawers_mut().set_popout_pinned(true);
-                    frame.set_strip_keyboard_interactivity(
-                        desktop::frame::Edge::Left,
-                        KeyboardInteractivity::Exclusive,
-                    );
+                self.wifi_entry = Some((host, desktop::wifi::WifiEntry::new(ssid, ssid_bytes, ap, device, sae)));
+                match host {
+                    WifiEntryHost::Frame(index) => {
+                        if let Some(frame) = self.desktop_frames.get_mut(index) {
+                            frame.drawers_mut().set_popout_pinned(true);
+                            frame.set_strip_keyboard_interactivity(
+                                desktop::frame::Edge::Left,
+                                KeyboardInteractivity::Exclusive,
+                            );
+                        }
+                    }
+                    WifiEntryHost::Bar(index) => {
+                        // The classic bar grabs the keyboard on its own
+                        // layer surface; the height re-syncs too — the
+                        // entry page is a different size than the list
+                        // (the popout size lesson).
+                        if let Some(bar) = self.bars.get_mut(index) {
+                            bar.auto_hidden = false;
+                            bar.revealed = false;
+                            bar.layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                        }
+                        self.set_status_panel_surface_height();
+                    }
                 }
                 self.dirty_all();
                 if !self.any_frame_pending() {
@@ -7984,15 +8252,22 @@ impl Shell {
             desktop::wifi::EntryKeyOutcome::Cancel => {
                 // Escape closes the panel entirely and hands the
                 // keyboard back (wifi_entry_end unpins + releases).
-                let index = self.wifi_entry.as_ref().map(|(index, _)| *index);
+                let host = self.wifi_entry.as_ref().map(|(host, _)| *host);
                 self.wifi_entry_end();
-                let now = self.desktop_now();
-                if let Some(index) = index {
-                    if let Some(frame) = self.desktop_frames.get_mut(index) {
-                        frame.drawers_mut().close_popout(now);
+                match host {
+                    Some(WifiEntryHost::Bar(_)) => {
+                        // F18 T5 (S6): Escape closes the whole panel.
+                        self.close_status_panel();
                     }
+                    Some(WifiEntryHost::Frame(index)) => {
+                        let now = self.desktop_now();
+                        if let Some(frame) = self.desktop_frames.get_mut(index) {
+                            frame.drawers_mut().close_popout(now);
+                        }
+                        self.apply_desktop_drawers();
+                    }
+                    None => {}
                 }
-                self.apply_desktop_drawers();
             }
         }
     }
@@ -9625,6 +9900,13 @@ impl Shell {
             self.maybe_draw_active();
             return;
         }
+        // F18 T5 (S6): the status panel consumes pointer motion while it
+        // is open (the audio panel's rule — no island hover churn under
+        // a live panel; zero idle cost while closed, there is no timer).
+        if self.status_panel_open.is_some() {
+            self.maybe_draw_active();
+            return;
+        }
         let Some(layout) = self.active_layout() else { return };
 
         if self.slider_drag {
@@ -9772,6 +10054,74 @@ impl Shell {
             }
             return;
         }
+        if self.status_panel_open.is_some() {
+            // F18 T5 (S6): a row press routes through the PUBLISHED page
+            // layout (fail-closed: only a committed draw routes); inside
+            // the card without a row the press is consumed (the popout's
+            // rule); anywhere else closes the panel (the audio panel's
+            // outside rule).
+            let layout = self.active_layout().and_then(|l| l.status_panel.clone());
+            if let Some(panel) = layout {
+                let row = panel
+                    .rows
+                    .iter()
+                    .find(|row| render::rect_contains(row.rect, x, y));
+                match status_panel_press_decision(row.map(|row| &row.slot), x, y, &panel) {
+                    StatusPanelPress::Profile { name } => {
+                        if let Some(command) = power_profile_switch(&self.power_profiles, &name) {
+                            if let Some(commands) = &self.power_commands {
+                                let _ = commands.send(command);
+                            }
+                            self.redraw_bar();
+                        }
+                    }
+                    StatusPanelPress::WifiToggle => {
+                        if let Some(state) = &self.wifi {
+                            if let Some(commands) = &self.wifi_commands {
+                                let _ = commands.send(wifi::WifiCommand::SetEnabled(!state.enabled));
+                            }
+                        }
+                        self.redraw_bar();
+                    }
+                    StatusPanelPress::BluetoothToggle => {
+                        if let Some(state) = &self.bluetooth {
+                            if let Some(commands) = &self.bluetooth_commands {
+                                let _ = commands.send(bluetooth::BtCommand::SetPowered(!state.powered));
+                            }
+                        }
+                        self.redraw_bar();
+                    }
+                    StatusPanelPress::BluetoothRow { path } => {
+                        self.bluetooth_row_press(&path);
+                    }
+                    StatusPanelPress::WifiRow { ssid_bytes } => {
+                        self.wifi_row_press(WifiEntryHost::Bar(self.status_panel_bar), &ssid_bytes);
+                    }
+                    StatusPanelPress::WifiEntrySubmit => {
+                        self.wifi_entry_submit();
+                    }
+                    StatusPanelPress::WifiEntryCancel => {
+                        // Cancel keeps the panel open (the list returns)
+                        // but releases the keyboard and drops the buffer;
+                        // the list page's height applies with the redraw.
+                        self.wifi_entry_end();
+                        self.set_status_panel_surface_height();
+                        self.dirty_all();
+                        if !self.any_frame_pending() {
+                            self.draw();
+                        }
+                    }
+                    StatusPanelPress::Inert => {
+                        if !render::rect_contains(panel.rect, x, y) {
+                            self.close_status_panel();
+                        }
+                    }
+                }
+            } else {
+                self.close_status_panel();
+            }
+            return;
+        }
         let Some(layout) = self.active_layout() else { return };
 
         if self.popup_open {
@@ -9816,6 +10166,25 @@ impl Shell {
         // shared-island reason as the audio chips.
         if layout.media.iter().any(|rect| render::rect_contains(*rect, x, y)) {
             self.open_audio_panel();
+            return;
+        }
+        // F18 T5 (S6): the laptop status icons, routed before any
+        // island-wide hit (the audio chips' shared-island rule). Each
+        // icon opens its panel — the battery and profile icons share the
+        // power page, exactly like the desktop pill's two slots.
+        for (rect, slot) in &layout.status {
+            if !render::rect_contains(*rect, x, y) {
+                continue;
+            }
+            let kind = match slot {
+                render::rail::StatusSlot::Wifi => render::StatusPanelKind::Wifi,
+                render::rail::StatusSlot::Bluetooth => render::StatusPanelKind::Bluetooth,
+                render::rail::StatusSlot::Battery | render::rail::StatusSlot::PowerProfile => {
+                    render::StatusPanelKind::Power
+                }
+                render::rail::StatusSlot::Speaker | render::rail::StatusSlot::Mic => continue,
+            };
+            self.open_status_panel(kind);
             return;
         }
         if render::rect_contains(layout.time_pill, x, y) {
@@ -11536,12 +11905,19 @@ impl KeyboardHandler for Shell {
             .then(|| surface.clone());
         self.launcher_held_key = None;
         // The Wi-Fi entry's focus: the surface must belong to the
-        // frame whose entry is open (fail-closed like the launcher's).
+        // owner whose entry is open (fail-closed like the launcher's).
+        // F18 T5 (S6): the owner can also be a classic bar surface (the
+        // status-panel path), not only a desktop frame.
         self.wifi_focus = match (&self.wifi_entry, self.desktop_enabled()) {
-            (Some((index, _)), true) => self
+            (Some((WifiEntryHost::Frame(index), _)), true) => self
                 .desktop_frames
                 .get(*index)
                 .filter(|frame| frame.owns_surface(surface))
+                .map(|_| surface.clone()),
+            (Some((WifiEntryHost::Bar(index), _)), _) => self
+                .bars
+                .get(*index)
+                .filter(|bar| bar.layer.wl_surface().id() == surface.id())
                 .map(|_| surface.clone()),
             _ => None,
         };
@@ -12802,6 +13178,72 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn the_bar_entry_grab_is_visible_only_while_the_wifi_panel_is_open() {
+        // F18 T5 (S6), the grab lesson's classic arm: the password
+        // page exists exactly while the Wi-Fi status panel is open —
+        // any other panel kind or a closed panel hides it, and the
+        // grab must come down (reconcile_wifi_entry_grab's Bar arm).
+        assert!(wifi_entry_page_visible_on_bar(Some(render::StatusPanelKind::Wifi)));
+        assert!(!wifi_entry_page_visible_on_bar(Some(render::StatusPanelKind::Bluetooth)));
+        assert!(!wifi_entry_page_visible_on_bar(Some(render::StatusPanelKind::Power)));
+        assert!(!wifi_entry_page_visible_on_bar(None));
+    }
+
+    #[test]
+    fn status_panel_rows_route_to_the_desktop_panels_same_actions() {
+        // F18 T5 (S6): the classic panel's rows route through the SAME
+        // slot semantics the desktop popout publishes; a press inside
+        // the card without a row consumes (the popout's rule), a press
+        // outside closes (the audio panel's rule), and an audio slot
+        // (impossible on these pages) stays inert.
+        let panel = render::StatusPanelLayout {
+            kind: render::StatusPanelKind::Power,
+            rect: (0.0, 40.0, 300.0, 200.0),
+            page_origin: (10.0, 52.0),
+            page_size: (280.0, 176.0),
+            rows: vec![
+                render::popout::PopoutRow {
+                    rect: (20.0, 62.0, 260.0, 32.0),
+                    slot: render::popout::Slot::Profile { name: "performance".into() },
+                },
+                render::popout::PopoutRow {
+                    rect: (20.0, 102.0, 260.0, 32.0),
+                    slot: render::popout::Slot::EntryCancel,
+                },
+            ],
+        };
+        assert_eq!(
+            status_panel_press_decision(
+                panel.rows.first().map(|row| &row.slot),
+                100.0,
+                70.0,
+                &panel
+            ),
+            StatusPanelPress::Profile { name: "performance".into() }
+        );
+        assert_eq!(
+            status_panel_press_decision(
+                panel.rows.get(1).map(|row| &row.slot),
+                100.0,
+                110.0,
+                &panel
+            ),
+            StatusPanelPress::WifiEntryCancel
+        );
+        // Inside the card, on no row: consumed (inert), never a close.
+        assert_eq!(
+            status_panel_press_decision(None, 100.0, 180.0, &panel),
+            StatusPanelPress::Inert
+        );
+        // Outside the card: the close decision (the wiring's caller
+        // reads the same Inert verdict against the rect containment).
+        assert_eq!(
+            status_panel_press_decision(None, 100.0, 20.0, &panel),
+            StatusPanelPress::Inert
+        );
+    }
+
     fn wifi_row_presses_resolve_by_raw_ssid_bytes_not_the_lossy_display() {
         // F18 T2: two SSIDs whose LOSSY display strings collide (both
         // carry one invalid byte, both render as U+FFFD). A press must

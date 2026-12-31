@@ -652,6 +652,35 @@ scans, connections and pairing. The optional package is `bluez`
 (already present on most systems); without it — or without an adapter
 — the pill simply draws no Bluetooth icon.
 
+### The same indicators in the classic bar
+
+The classic (horizontal) bar shows the same four indicators — Wi-Fi,
+Bluetooth, battery and power profile — inside its audio island, right
+after the speaker and microphone, drawn by the same code as the framed
+desktop's status pill and under its exact gates: a machine without a
+battery, profile daemon, NetworkManager or Bluetooth adapter keeps the
+two-icon bar it always had, and a laptop gains the icons automatically.
+This needs **no config edit**: the icons are the `audio` module's own
+content, so an existing `config.toml` keeps its module order untouched.
+
+Clicking an icon opens the classic bar's status panel — the same panel
+pages the desktop's popouts draw, hosted on the audio panel's proven
+mechanism (one open panel at a time, the bar surface grows, clicking
+outside closes, Escape closes the Wi-Fi entry):
+
+- **Wi-Fi / Bluetooth**: the same radio switch, network and device rows,
+  and the same actions as the desktop panels — including the password
+  field (dots only, keyboard pinned to the panel, Escape hands the
+  keyboard back) and discovery that runs only while the Bluetooth
+  panel is open.
+- **Battery / power profile**: one shared power page — the battery line
+  over the profile rows; a profile row click switches the profile.
+
+The panel's box always follows its content: opening the password field,
+switching panels, or new network/device rows re-measure it, so nothing
+clips. Everything stays signal-driven — the panel only re-measures when
+a D-Bus event actually changes the page, and idle CPU stays ~0.
+
 ### Media island
 
 The `media` module adds an island with the song and artist of whatever is

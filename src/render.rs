@@ -203,6 +203,11 @@ pub struct BarModel {
     /// F18 T2 (S4): the password entry view while it is open (the
     /// dots-only mask precomputed; the password never reaches here).
     pub wifi_entry: Option<crate::render::popout::WifiEntryView>,
+    /// F18 T5 (S6): the classic bar's open status panel — the same
+    /// pages the framed desktop's popouts draw. `None` = closed; the
+    /// panel draws whatever state exists at draw time, so new rows and
+    /// vanished state change the page without any extra flag.
+    pub status_panel: Option<StatusPanelKind>,
     /// F11 S2: tracked MPRIS players; the island shows the active one and
     /// hides while none is playing (paused players retained for T4).
     pub media: Vec<media::PlayerState>,
@@ -277,6 +282,7 @@ impl Default for BarModel {
             wifi_attempt: None,
             bluetooth_attempt: None,
             wifi_entry: None,
+            status_panel: None,
             media: Vec::new(),
             media_art: None,
             spectrum: None,
@@ -347,6 +353,14 @@ pub struct BarLayout {
     pub center: Option<CenterLayout>,
     /// F10: the shared audio panel, when open.
     pub audio_panel: Option<AudioPanelLayout>,
+    /// F18 T5 (S6): the classic bar's open status panel — the card's
+    /// geometry plus the page's translated hit rows, in bar-canvas
+    /// coordinates like every other panel.
+    pub status_panel: Option<StatusPanelLayout>,
+    /// F18 T5 (S6): the laptop status icons' click rects with their
+    /// slot, left to right (the panel each opens lands in slice B,
+    /// routed before any island-wide hit like the audio chips).
+    pub status: Vec<(Rect, rail::StatusSlot)>,
     pub popup: Option<PopupLayout>,
     /// In-bar settings panel geometry, in bar-canvas coordinates.
     pub settings: Option<SettingsLayout>,
@@ -841,6 +855,12 @@ fn layout_frame(
         clock_text: clock_text(model),
         tray: model.tray.iter().map(|chip| chip.key.clone()).collect(),
         audio: model.audio.clone(),
+        // F18 T5 (S6): the laptop snapshots the audio module mirrors
+        // into the classic bar's status icons (the pill's gates).
+        wifi: model.wifi.clone(),
+        bluetooth: model.bluetooth.clone(),
+        battery: model.battery,
+        power_profiles: model.power_profiles.clone(),
         media: model.media.clone(),
         output: None,
     };
@@ -863,6 +883,7 @@ fn layout_frame(
     let mut tray_icons = Vec::new();
     let mut bell = None;
     let mut audio = Vec::new();
+    let mut status_icons = Vec::new();
     let mut media_islands = Vec::new();
     // F15 T10 S5: one kinds scratch reused across the loop.
     let mut kinds_scratch = Vec::new();
@@ -886,6 +907,9 @@ fn layout_frame(
                 IslandItem::Bell { rect } => bell = Some(rect_tuple(*rect)),
                 IslandItem::Audio { rect, device } => {
                     audio.push((rect_tuple(*rect), *device));
+                }
+                IslandItem::Status { rect, slot } => {
+                    status_icons.push((rect_tuple(*rect), *slot));
                 }
                 IslandItem::Media { rect, .. } => {
                     media_islands.push(rect_tuple(*rect));
@@ -921,6 +945,12 @@ fn layout_frame(
         .as_ref()
         .map(|_| layout_audio_panel((bar_w, config.theme.bar_height as f32)));
 
+    // F18 T5 (S6): the classic bar's status panel, same mechanism — one
+    // layout per bar; only the host bar's surface actually grew.
+    let status_panel = model
+        .status_panel
+        .and_then(|kind| layout_status_panel(bar_w, config.theme.bar_height as f32, model, kind));
+
     (
         islands,
         BarLayout {
@@ -930,9 +960,11 @@ fn layout_frame(
             tray_icons,
             bell,
             audio,
+            status: status_icons,
             media: media_islands,
             center,
             audio_panel,
+            status_panel,
             popup,
             settings,
         },
@@ -1285,6 +1317,62 @@ pub fn draw_bar(
                     };
                     draw_icon(pixmap, &icon, *rect, s);
                 }
+                IslandItem::Status { rect, slot } => {
+                    // F18 T5 (S6): the classic bar's status icons draw
+                    // the rail pill's exact glyphs from the same live
+                    // snapshots (an item only exists while its state
+                    // does, so the glyph always draws real state).
+                    let cx = (rect.x + rect.width / 2.0) * s;
+                    let cy = (rect.y + rect.height / 2.0) * s;
+                    match slot {
+                        rail::StatusSlot::Wifi => {
+                            let Some(wifi) = model.wifi.as_ref() else { continue };
+                            let connected = wifi
+                                .networks
+                                .iter()
+                                .find(|network| network.connected)
+                                .map(|network| crate::wifi::signal_bars(network.strength))
+                                .unwrap_or(0);
+                            let bars = if wifi.enabled { connected.max(1).min(4) } else { 0 };
+                            let color = if wifi.enabled { rgba(theme.fg) } else { dimmed(theme.fg) };
+                            rail::draw_wifi_icon(pixmap, cx, cy, s, color, rgba(theme.card), bars);
+                        }
+                        rail::StatusSlot::Bluetooth => {
+                            let Some(bluetooth) = model.bluetooth.as_ref() else { continue };
+                            let color = if bluetooth.powered { rgba(theme.fg) } else { dimmed(theme.fg) };
+                            rail::draw_bluetooth_icon(pixmap, cx, cy, s, color);
+                        }
+                        rail::StatusSlot::Battery => {
+                            let Some(battery) = model.battery else { continue };
+                            let fraction = (battery.percentage / 100.0).clamp(0.0, 1.0) as f32;
+                            rail::draw_battery_icon(
+                                pixmap,
+                                cx,
+                                cy,
+                                s,
+                                rgba(theme.fg),
+                                rgba(theme.card),
+                                rgba(theme.accent),
+                                fraction,
+                                battery.charging == crate::power::ChargeState::Charging,
+                            );
+                        }
+                        rail::StatusSlot::PowerProfile => {
+                            let Some(profiles) = model.power_profiles.as_ref() else { continue };
+                            rail::draw_power_profile_icon(
+                                pixmap,
+                                cx,
+                                cy,
+                                s,
+                                rgba(theme.fg),
+                                &profiles.active,
+                            );
+                        }
+                        // The speaker and mic draw through the audio
+                        // items; a pill slot here has no island item.
+                        rail::StatusSlot::Speaker | rail::StatusSlot::Mic => {}
+                    }
+                }
                 IslandItem::Audio { rect, device } => {
                     // F10 S4: the two live indicators — speaker and mic
                     // glyphs, muted slash, unavailable drawn dimmed.
@@ -1344,6 +1432,14 @@ pub fn draw_bar(
         (layout.audio_panel.clone(), model.audio_panel.as_ref())
     {
         draw_audio_panel(pixmap, engine, model, panel, &panel_layout, theme, s);
+    }
+    // F18 T5 (S6): the classic bar's status panel — the desktop
+    // popouts' own pages (Wi-Fi / Bluetooth / power), composited onto
+    // the audio panel's card so the two mechanisms stay one look.
+    if let Some(panel_layout) = layout.status_panel.clone() {
+        if let Some(content) = status_panel_content(model, panel_layout.kind) {
+            draw_status_panel(pixmap, engine, model, &content, &panel_layout, config, s);
+        }
     }
 
     layout
@@ -2774,6 +2870,179 @@ pub fn audio_panel_surface_height(bar_height: u32) -> u32 {
     bar_height + AUDIO_PANEL_H as u32
 }
 
+// --- F18 T5 (S6): the classic bar's status panel -------------------------
+
+/// Which status panel the classic bar hosts (the desktop popouts'
+/// Wi-Fi, Bluetooth and power pages; audio keeps its own panel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusPanelKind {
+    Wifi,
+    Bluetooth,
+    Power,
+}
+
+/// The classic bar status panel's geometry: the audio panel's card
+/// wrapped around a popout page, in bar-canvas coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusPanelLayout {
+    /// Which panel this is (the press routing's key).
+    pub kind: StatusPanelKind,
+    /// Total card rect, bar-canvas coordinates.
+    pub rect: (f32, f32, f32, f32),
+    /// The page's origin inside the card (page-local hits translate
+    /// by it; the page itself paints at this origin).
+    pub page_origin: (f32, f32),
+    /// The page's measured size (the surface height's source).
+    pub page_size: (f32, f32),
+    /// The page's hit rows, already translated to bar-canvas coords.
+    pub rows: Vec<crate::render::popout::PopoutRow>,
+}
+
+/// The panel page the model's current state draws, mirroring the
+/// desktop's `popout_content` arms exactly (the same pages, the same
+/// suppressions: a state that vanished suppresses its page instead of
+/// drawing an empty box). `None` = draw nothing (the host still owns a
+/// grown surface until the wiring notices and closes).
+pub fn status_panel_content(model: &BarModel, kind: StatusPanelKind) -> Option<crate::render::popout::Content> {
+    match kind {
+        StatusPanelKind::Power => {
+            (model.battery.is_some() || model.power_profiles.is_some()).then(|| {
+                crate::render::popout::Content::Power {
+                    battery: model.battery,
+                    profiles: model
+                        .power_profiles
+                        .as_ref()
+                        .map(|profiles| profiles.available.clone())
+                        .unwrap_or_default(),
+                    active: model
+                        .power_profiles
+                        .as_ref()
+                        .map(|profiles| profiles.active.clone()),
+                }
+            })
+        }
+        StatusPanelKind::Wifi => {
+            model.wifi.is_some().then(|| crate::render::popout::Content::Wifi {
+                enabled: model.wifi.as_ref().is_some_and(|wifi| wifi.enabled),
+                networks: model
+                    .wifi
+                    .as_ref()
+                    .map(|wifi| wifi.networks.clone())
+                    .unwrap_or_default(),
+                attempt: model.wifi_attempt.clone(),
+                entry: model.wifi_entry.clone(),
+            })
+        }
+        StatusPanelKind::Bluetooth => model
+            .bluetooth
+            .as_ref()
+            .map(|state| crate::render::popout::Content::Bluetooth {
+                state: state.clone(),
+                attempt: model.bluetooth_attempt.clone(),
+            }),
+    }
+}
+
+/// The page's box at `bar_w`: the audio panel's card (theme paper,
+/// hover border, POPUP_RADIUS) wrapped around the page with one
+/// POPUP_MARGIN on every side, top under the strip, centered
+/// horizontally, never wider than the bar. Pure.
+fn status_panel_card_box(
+    bar_w: f32,
+    bar_h: f32,
+    page: (f32, f32),
+) -> ((f32, f32, f32, f32), (f32, f32)) {
+    let width = (bar_w - 2.0 * POPUP_MARGIN).min(page.0 + 2.0 * POPUP_MARGIN);
+    let x = (bar_w - width) / 2.0;
+    let y = bar_h + PANEL_SECTION_GAP;
+    let page_origin = (
+        x + (width - page.0) / 2.0,
+        y + POPUP_MARGIN,
+    );
+    let rect = (x, y, width, page.1 + 2.0 * POPUP_MARGIN);
+    (rect, page_origin)
+}
+
+/// The panel's layout for one frame: the card box plus the page's hit
+/// rows translated to bar-canvas coordinates (the pages' convention:
+/// the caller routes presses off the PUBLISHED layout, never a
+/// re-measure).
+pub fn layout_status_panel(
+    bar_w: f32,
+    bar_h: f32,
+    model: &BarModel,
+    kind: StatusPanelKind,
+) -> Option<StatusPanelLayout> {
+    let content = status_panel_content(model, kind)?;
+    let page = crate::render::popout::page_size(&content);
+    let (rect, page_origin) = status_panel_card_box(bar_w, bar_h, page);
+    let layout = crate::render::popout::layout_popout(&content);
+    Some(StatusPanelLayout {
+        kind,
+        rect,
+        page_origin,
+        page_size: page,
+        rows: layout
+            .rows
+            .into_iter()
+            .map(|row| crate::render::popout::PopoutRow {
+                rect: (
+                    row.rect.0 + page_origin.0,
+                    row.rect.1 + page_origin.1,
+                    row.rect.2,
+                    row.rect.3,
+                ),
+                slot: row.slot,
+            })
+            .collect(),
+    })
+}
+
+/// Height the bar surface grows to while the status panel is open: the
+/// strip plus the card, both from the CURRENT page size — so a panel
+/// switch or a new row re-measures through the same call (the popout
+/// size lesson: the box follows the content).
+pub fn status_panel_surface_height(bar_height: u32, model: &BarModel, kind: StatusPanelKind) -> u32 {
+    let content = status_panel_content(model, kind);
+    let page_h = content
+        .as_ref()
+        .map(|content| crate::render::popout::page_size(content).1)
+        .unwrap_or(0.0);
+    bar_height + PANEL_SECTION_GAP as u32 + (page_h + 2.0 * POPUP_MARGIN) as u32
+}
+
+/// Draws the card and composites the popout page onto it (the page is
+/// painted on its own scratch first — `paint_popout` paints at the
+/// page's origin — then lands on the bar canvas at the page origin).
+#[allow(clippy::too_many_arguments)]
+fn draw_status_panel(
+    pixmap: &mut Pixmap,
+    engine: &mut TextEngine,
+    _model: &BarModel,
+    content: &crate::render::popout::Content,
+    panel: &StatusPanelLayout,
+    config: &BarConfig,
+    s: f32,
+) {
+    let theme = &config.theme;
+    let (rx, ry, rw, rh) = panel.rect;
+    draw_pill(pixmap, rx * s, ry * s, rw * s, rh * s, rgba(theme.bg), rgba(theme.hover), POPUP_RADIUS * s);
+    let page = tiny_skia::Pixmap::new(
+        (panel.page_size.0 * s).ceil() as u32,
+        (panel.page_size.1 * s).ceil() as u32,
+    );
+    let Some(mut page) = page else { return };
+    crate::render::popout::paint_popout(&mut page, engine, content, config, s);
+    pixmap.draw_pixmap(
+        (panel.page_origin.0 * s).round() as i32,
+        (panel.page_origin.1 * s).round() as i32,
+        page.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+}
+
 /// F10: the shared audio panel — header, volume slider (output), mute
 /// rows and the transient write-failure line. Drawn exactly like the
 /// notification center: pill background, accent title, switch rows.
@@ -4148,6 +4417,49 @@ system: None,
     }
 
     #[test]
+    #[test]
+    fn status_panel_layout_follows_its_content_and_translates_rows() {
+        // F18 T5 (S6), the popout size lesson: the classic panel's box
+        // is measured from the CURRENT page — the Wi-Fi password entry
+        // page is a different box than the list, and the surface height
+        // follows the same measure.
+        let mut model = BarModel::default();
+        model.wifi = Some(crate::wifi::WifiState { enabled: true, networks: Vec::new() });
+        let list = layout_status_panel(1440.0, 40.0, &model, StatusPanelKind::Wifi)
+            .expect("the list page lays out while the state exists");
+        assert_eq!(list.kind, StatusPanelKind::Wifi);
+        // Rows translate into bar-canvas coordinates (the press route
+        // hits the published layout, never a re-measure).
+        if let Some(row) = list.rows.first() {
+            assert!(row.rect.1 >= list.rect.1, "rows sit inside the card");
+            assert!(row.rect.0 >= list.rect.0 && row.rect.0 + row.rect.2 <= list.rect.0 + list.rect.2);
+        } else {
+            panic!("the Wi-Fi list page publishes its toggle row");
+        }
+        // The entry page replaces the list: a different page size, the
+        // same call — this is the re-measure the wiring triggers.
+        model.wifi_entry = Some(crate::render::popout::WifiEntryView {
+            ssid: "casa".into(),
+            mask: "****".into(),
+        });
+        let entry = layout_status_panel(1440.0, 40.0, &model, StatusPanelKind::Wifi)
+            .expect("the entry page lays out while the state exists");
+        assert_ne!(
+            entry.page_size.1, list.page_size.1,
+            "the entry page measures differently than the list"
+        );
+        // The surface height follows the page measure for either page.
+        assert_eq!(
+            status_panel_surface_height(40, &model, StatusPanelKind::Wifi) as f32,
+            40.0 + entry.rect.3 + 12.0,
+            "strip + gap + card, from the current page"
+        );
+        // A vanished state suppresses the page (never an empty box).
+        model.wifi = None;
+        model.wifi_entry = None;
+        assert!(layout_status_panel(1440.0, 40.0, &model, StatusPanelKind::Wifi).is_none());
+    }
+
     fn audio_panel_layout_hit_tests_and_surface_height() {
         // The panel starts at the strip's height and the surface covers
         // strip + panel — for ANY bar height, so a height-changing reload

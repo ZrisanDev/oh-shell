@@ -1589,7 +1589,7 @@ fn draw_block(
 /// accent ink. `pill` is the surface behind the glyph (the pill's own
 /// fill), used to hollow the outline.
 #[allow(clippy::too_many_arguments)]
-fn draw_battery_icon(
+pub(crate) fn draw_battery_icon(
     pixmap: &mut tiny_skia::Pixmap,
     cx: f32,
     cy: f32,
@@ -1631,7 +1631,7 @@ fn draw_battery_icon(
 /// profile — the bolt for performance, level bars for balanced, a leaf
 /// for power-saver — and a plain ring for any name the daemon invents
 /// beyond the three.
-fn draw_power_profile_icon(
+pub(crate) fn draw_power_profile_icon(
     pixmap: &mut tiny_skia::Pixmap,
     cx: f32,
     cy: f32,
@@ -1687,7 +1687,7 @@ fn chip_center(rect: Rect, s: f32) -> (f32, f32) {
 /// a dot with up to three arcs. `bars` (0..=4, the panel's own signal
 /// count) draws that many arc levels; 0 draws the dot alone (the
 /// radio-off mark, dimmed by the caller).
-fn draw_wifi_icon(
+pub(crate) fn draw_wifi_icon(
     pixmap: &mut tiny_skia::Pixmap,
     cx: f32,
     cy: f32,
@@ -1713,7 +1713,7 @@ fn draw_wifi_icon(
 /// dashboard button's shared glyph.
 /// The Bluetooth rune (F18 T3, S5): the berkanan ᛒ the logo is —
 /// vertical stem with two right-pointing half-bows.
-fn draw_bluetooth_icon(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
+pub(crate) fn draw_bluetooth_icon(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, s: f32, color: [u8; 4]) {
     stroke_polyline(
         pixmap,
         &[(cx, cy - 8.0 * s), (cx, cy + 8.0 * s)],
